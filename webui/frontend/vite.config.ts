@@ -1,8 +1,12 @@
+import { stampDist } from './scripts/stampDist'
+import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { defineConfig } from 'vitest/config'
+import type { ProxyOptions } from 'vite'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
+import { createTestCountRatchet } from './scripts/test-count-ratchet.mjs'
 
 function readPyprojectVersion(): string {
     try {
@@ -15,6 +19,29 @@ function readPyprojectVersion(): string {
 }
 
 const spaVersion = readPyprojectVersion()
+
+/** Full source SHA baked into a production bundle. Prefer Git over the exported release stamp. */
+function readSourceRevision(): string {
+    try {
+        const sha = execFileSync('git', ['rev-parse', 'HEAD'], {
+            cwd: resolve(__dirname, '../..'),
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim().toLowerCase()
+        return /^[0-9a-f]{7,64}$/.test(sha) ? sha : ''
+    } catch {
+        // Release exports omit .git. Use the same stamp as the backend.
+        try {
+            const stamp = readFileSync(resolve(__dirname, '../../source.commit'), 'utf8')
+                .trim().split(/\s+/)[0].toLowerCase()
+            return /^[0-9a-f]{7,64}$/.test(stamp) ? stamp : ''
+        } catch {
+            return ''
+        }
+    }
+}
+
+const sourceRevision = readSourceRevision()
 
 /**
  * #1443 vendor split. Returning a name pulls that package out of the entry
@@ -59,14 +86,17 @@ function vendorManualChunk(id: string): string | undefined {
  */
 const previewProxyTarget = process.env.VITE_PREVIEW_PROXY_TARGET
 
-function previewProxy(): Record<string, unknown> {
+function previewProxy(): Record<string, ProxyOptions> {
     if (!previewProxyTarget) return {}
     const httpPaths = [
-        '/v1', '/teams', '/marketplace', '/api', '/health', '/chat', '/accounts',
-        '/sessions', '/blueprint-library', '/settings', '/profiles', '/team-creator',
-        '/static', '/login', '/agent-creator',
+        '/v1', '/teams', '/marketplace', '/api', '/health',
+        '/chat/thread', '/chat/raw-context', '/chat/context-usage',
+        '/chat/compact', '/chat/context-start', '/chat/summary',
+        '/chat/replies', '/chat/coordination',
+        '/accounts', '/sessions', '/blueprint-library', '/settings',
+        '/profiles', '/team-creator', '/static', '/login', '/agent-creator',
     ]
-    const proxy: Record<string, unknown> = {}
+    const proxy: Record<string, ProxyOptions> = {}
     for (const path of httpPaths) {
         proxy[path] = { target: previewProxyTarget, changeOrigin: true }
     }
@@ -83,11 +113,13 @@ function previewProxy(): Record<string, unknown> {
 export default defineConfig(({ mode }) => ({
     define: {
         'import.meta.env.VITE_SPA_VERSION': JSON.stringify(spaVersion),
+        'import.meta.env.VITE_SOURCE_REVISION': JSON.stringify(sourceRevision),
         ...(mode === 'demo' ? { 'import.meta.env.VITE_DEMO_MODE': JSON.stringify('true') } : {}),
     },
     plugins: [
         react(),
         tailwindcss(),
+        stampDist(sourceRevision),
         {
             name: 'demo-noindex',
             transformIndexHtml(html) {
@@ -145,11 +177,31 @@ export default defineConfig(({ mode }) => ({
                 target: 'http://127.0.0.1:8000',
                 changeOrigin: true,
             },
+            '/chat/raw-context': {
+                target: 'http://127.0.0.1:8000',
+                changeOrigin: true,
+            },
+            '/chat/context-usage': {
+                target: 'http://127.0.0.1:8000',
+                changeOrigin: true,
+            },
             '/chat/compact': {
                 target: 'http://127.0.0.1:8000',
                 changeOrigin: true,
             },
             '/chat/context-start': {
+                target: 'http://127.0.0.1:8000',
+                changeOrigin: true,
+            },
+            '/chat/summary': {
+                target: 'http://127.0.0.1:8000',
+                changeOrigin: true,
+            },
+            '/chat/replies': {
+                target: 'http://127.0.0.1:8000',
+                changeOrigin: true,
+            },
+            '/chat/coordination': {
                 target: 'http://127.0.0.1:8000',
                 changeOrigin: true,
             },
@@ -241,5 +293,21 @@ export default defineConfig(({ mode }) => ({
         // must not be collected by vitest (different runner).
         include: ['src/**/*.{test,spec}.{ts,tsx}'],
         exclude: ['**/node_modules/**', '**/dist/**'],
+        // Setting `reporters` replaces vitest's own default list the moment it
+        // is non-empty, so registering the ratchet here means naming the
+        // defaults too. github-actions is restored because vitest alone adds it,
+        // and only in CI. One deliberate difference: vitest substitutes
+        // `agent` (MinimalReporter) for `default` when it detects an agent, and
+        // that choice is not reproduced here, so an agent run prints the full
+        // report instead of the minimal one. Same verdict, more output.
+        reporters: [
+            'default' as const,
+            ...(process.env.GITHUB_ACTIONS === 'true' ? ['github-actions' as const] : []),
+            // Fails the run when vitest collected fewer tests than
+            // test-count-ratchet-baseline.txt. A reporter rather than a
+            // `pretest` hook precisely because `npx vitest` must not be able to
+            // skip it; see the script for what this does and does not catch.
+            createTestCountRatchet(),
+        ],
     }
 }))

@@ -1,4 +1,4 @@
-"""#1373 — Support interactive create: routines + team/group seating.
+"""Support interactive create: routines + team/group seating.
 
 Extends the existing Support NL card flow (REQ-158) so Support can also
 draft routines and seat agents on team/group rosters. Persist stays on

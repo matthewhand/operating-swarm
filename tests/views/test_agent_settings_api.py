@@ -53,6 +53,56 @@ def test_patch_toggle_on(api_client):
     assert again.json()["new_chat_per_task"] is True
 
 
+def test_specialty_patch_roundtrip_and_defaults_empty(api_client):
+    """#2096: the agent editor's first field, over the real HTTP surface.
+
+    The unit half proves the store keeps the value; this proves the wire
+    contract does. Either alone is the wrong half — a payload that omitted the
+    key would make the editor's Save a no-op with a 200, and a store that kept
+    it would not make that visible.
+    """
+    assert api_client.get("/v1/agents/worker/settings/").json()["specialty"] == ""
+
+    saved = api_client.patch(
+        "/v1/agents/worker/settings/",
+        # The wire shape an operator's typed sentence actually takes: a pasted
+        # line with a newline and a doubled space in it.
+        {"specialty": "Reviews migrations\n  for data loss"},
+        format="json",
+    )
+    assert saved.status_code == 200
+    assert saved.json()["specialty"] == "Reviews migrations for data loss"
+
+    # A second request, not the PATCH's own response body: the editor reloads
+    # the row when it reopens, and that read has to agree with the write.
+    assert api_client.get("/v1/agents/worker/settings/").json()["specialty"] == (
+        "Reviews migrations for data loss"
+    )
+    assert store.get_settings("worker")["specialty"] == "Reviews migrations for data loss"
+
+
+def test_specialty_patch_leaves_the_storefront_profile_alone(api_client):
+    """#2096: one line of purpose is not the storefront blurb.
+
+    The two are different fields with different shapes. The blurb is
+    deliberately multi-line — `AgentEditor` gives it a textarea and says "Enter
+    adds a line" — and the specialty is one line by construction. So the
+    newline is the evidence: it survives in the profile and is gone from the
+    specialty, in the same agent, after two different writes.
+    """
+    blurb = "A storefront blurb written\nacross two lines on purpose."
+    api_client.patch("/v1/agents/worker/profile/", {"description": blurb}, format="json")
+    api_client.patch(
+        "/v1/agents/worker/settings/",
+        {"specialty": "Answers questions about the ledger"},
+        format="json",
+    )
+
+    body = api_client.get("/v1/agents/worker/settings/").json()
+    assert body["specialty"] == "Answers questions about the ledger"
+    assert body["description"] == blurb
+
+
 def test_command_allowlist_default_and_roundtrip(api_client):
     default = api_client.get("/v1/agents/worker/settings/")
     assert default.status_code == 200
@@ -164,16 +214,30 @@ def test_list_and_create_django_sessions(api_client, django_user_model, db, tmp_
     assert all(row.status_code == 200 for row in created)
     ids = {row.json()["conversation_id"] for row in created}
     assert len(ids) == 3
-    listed = api_client.get("/v1/agents/codey/sessions/")
-    assert listed.status_code == 200
-    body = listed.json()
-    assert body["object"] == "agent_session_list"
-    listed_ids = {row["id"] for row in body["sessions"]}
-    assert ids <= listed_ids
-    assert all(row["agent_id"] == "codey" for row in body["sessions"])
-    empty = created[0].json()
-    assert empty["empty"] is True
-    assert empty["title"] == "New session"
+    from swarm.models import ChatConversation, ChatMessage
+
+    blank, first_turn, imported = [row.json()["conversation_id"] for row in created]
+    ChatMessage.objects.create(conversation_id=blank, sender="status", content="Started")
+    ChatMessage.objects.create(conversation_id=blank, sender="assistant", content="Working", extra={"kind": "status"})
+    ChatConversation.objects.filter(pk=imported).update(cli_session_id="native-thread")
+
+    def listed():
+        result = api_client.get("/v1/agents/codey/sessions/")
+        assert result.status_code == 200
+        assert result.json()["object"] == "agent_session_list"
+        return {row["id"]: row for row in result.json()["sessions"]}
+
+    assert ChatConversation.objects.filter(pk__in=ids).count() == 3
+    assert ids & listed().keys() == {imported}
+    assert ids & listed().keys() == {imported}
+
+    ChatMessage.objects.create(conversation_id=first_turn, sender="user", content="A meaningful first turn")
+    ChatMessage.objects.create(conversation_id=blank, sender="user", content="", extra={"attachments": ["fixture-file"]})
+    rows = listed()
+    assert ids <= rows.keys()
+    assert rows[first_turn]["title"] == "A meaningful first turn"
+    assert rows[blank]["title"] == "Untitled conversation"
+    assert all(row["agent_id"] == "codey" for row in rows.values())
 
 
 @pytest.mark.django_db

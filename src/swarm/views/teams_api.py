@@ -34,13 +34,11 @@ from django.conf import settings as dj_settings
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiExample, extend_schema, inline_serializer
 from rest_framework import serializers, status
-from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from swarm.auth import api_permission_classes
 
 from swarm.core.blueprint_discovery import discover_blueprints
-from swarm.permissions import HasValidTokenOrSession
-from swarm.settings import ENABLE_API_AUTH
 from swarm.views.utils import (
     deregister_dynamic_team,
     load_dynamic_registry,
@@ -48,9 +46,6 @@ from swarm.views.utils import (
 )
 
 logger = logging.getLogger(__name__)
-
-# Mirrors REST_FRAMEWORK DEFAULT_PERMISSION_CLASSES in swarm/settings.py.
-TEAMS_API_PERMISSIONS = [HasValidTokenOrSession] if ENABLE_API_AUTH else [AllowAny]
 
 
 def _slugify_team_name(name: str) -> str:
@@ -73,7 +68,8 @@ class TeamsAPIView(APIView):
     POST /v1/teams/  -> register a new dynamic team
     """
 
-    permission_classes = TEAMS_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_teams_list",
@@ -203,7 +199,8 @@ class TeamDetailAPIView(APIView):
     DELETE /v1/teams/<team_id>/ -> deregister a dynamic team
     """
 
-    permission_classes = TEAMS_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     def delete(self, request, team_id: str, *_args, **_kwargs):
         try:

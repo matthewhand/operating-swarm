@@ -1,4 +1,4 @@
-"""#1081 Phase 3 — Belay ToolGate bridge for the Pi harness.
+"""Phase 3 — Belay ToolGate bridge for the Pi harness.
 
 The ADR gate: a Pi seat's tool execution runs through Swarm's Belay
 approval barrier before any mutating tool executes. This module exposes

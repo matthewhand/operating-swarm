@@ -16,8 +16,7 @@
  *   npm run build && BASE=http://127.0.0.1:8001 node scripts/measure-folder-pill-1704.mjs
  *
  * What it pins:
- *   1. the pill is the same height at rest and on hover (the reveal is opacity,
- *      so there is no reflow to measure);
+ *   1. the pill is the same height at rest and on hover (the reveal expands horizontally, never taller);
  *   2. the folder glyph and the pencil glyph share a centreline and a size;
  *   3. both icons sit inside the pill's action cluster, which is right-aligned
  *      against the pill's own padding edge, and that cluster is a ROW;
@@ -33,6 +32,7 @@
  * Exits non-zero on regression.
  */
 import { chromium } from 'playwright'
+import { CHROMIUM_ARGS, resolveChromium } from './chromiumBinary.mjs'
 import { readFileSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'url'
@@ -58,7 +58,11 @@ const fail = (msg) => failures.push(msg)
 const source = readFileSync(SRC_CSS, 'utf8')
 
 async function measure(page, url) {
-  await page.goto(`${BASE}${url}`, { waitUntil: 'networkidle' })
+  if (url) {
+    await page.goto(`${BASE}${url}`, { waitUntil: 'networkidle' })
+    await page.mouse.move(1,1)
+    await page.waitForTimeout(300)
+  }
   await page.waitForSelector('[data-testid="selected-agent-header"]')
   await page.evaluate(() => document.fonts?.ready)
   return page.evaluate(() => {
@@ -114,13 +118,15 @@ async function measure(page, url) {
   })
 }
 
-const browser = await chromium.launch()
+const browser = await chromium.launch({executablePath: resolveChromium(), args: CHROMIUM_ARGS, headless: true})
 let summary = null
 try {
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
 
   // --- the state the ticket is about: nothing bound, folder icon + pencil -----
-  const unset = await measure(page, PATH_UNSET)
+  let unset = await measure(page, PATH_UNSET)
+  const restPillH = unset.pill.h
+  if (unset.actions?.w > PX || unset.folder?.opacity !== '0' || unset.pencil?.opacity !== '0') fail('idle actions must occupy zero width and paint nothing')
   if (!unset.folder) {
     fail('folder affordance not rendered on the unset seat — is the proof harness passing workspaceFolderEditable?')
   }
@@ -128,7 +134,7 @@ try {
     fail('pencil not rendered on the unset seat — the folder icon has nothing to match density against')
   }
 
-  // --- 1. hover changes opacity, not geometry --------------------------------
+  // --- 1. hover changes width, not height --------------------------------
   let revealedPillH = unset.pill.h
   if (unset.folder) {
     const atRest = unset.pill.h
@@ -165,6 +171,7 @@ try {
   // before/after the reveal (check 1) and, across builds, the pre-fix text row
   // — which `scripts/capture_1704_folder_pill.mjs` measures against a bundle
   // that still has it.
+  unset = await measure(page, null)
   const bound = await measure(page, PATH_BOUND)
   if (bound.folder) {
     fail('#1704 the unset-folder icon is still rendered on a seat that HAS a folder — it stacks with the path')
@@ -193,8 +200,8 @@ try {
         `#1704 control heights differ: folder ${unset.folder.box.h.toFixed(2)}px vs pencil ${unset.pencil.box.h.toFixed(2)}px`,
       )
     }
-    if (unset.folder.glyph.cx >= unset.pencil.glyph.cx) {
-      fail('#1704 the folder icon is not left of the pencil — it is stacked or reversed, not a row')
+    if (unset.folder.glyph.cx <= unset.pencil.glyph.cx) {
+      fail('#1704 the folder icon is not right of the pencil — it is stacked or reversed, not a row')
     }
   }
 
@@ -249,7 +256,7 @@ try {
   }
 
   summary = {
-    rest: unset.pill.h,
+    rest: restPillH,
     revealed: revealedPillH,
     labelRows: unset.labelColumn?.rows ?? null,
     folderGlyph: unset.folder ? { w: unset.folder.glyph.w, h: unset.folder.glyph.h } : null,

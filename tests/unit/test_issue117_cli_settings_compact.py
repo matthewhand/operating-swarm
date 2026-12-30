@@ -76,14 +76,14 @@ def test_rate_limit_fields_stay_behind_the_row_popover():
     settings button, the per-row popover, the rate-limit field component, and
     the "not-detected" affordance. What the *behaviour* is (those fields absent
     from the document until the button is pressed) is asserted by rendering in
-    ``components/__tests__/CliAgentsSettingsPane.test.tsx``; a substring pin can
+    ``components/CliAgentsSettingsPane.test.tsx``; a substring pin can
     only ever prove the tokens exist, not that the gating works.
+    (Note: `os-cli-hop-prefs` was relocated to `RailPane.tsx` per A-132/A-162).
     """
     pane = PANE.read_text(encoding="utf-8")
     for token in (
         "os-cli-agent-row",
         "os-cli-settings-btn",
-        "os-cli-hop-prefs",
         "ProviderRateLimitFields",
         "not-detected",
     ):

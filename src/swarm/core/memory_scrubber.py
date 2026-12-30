@@ -1,4 +1,4 @@
-"""Credential + PII scrubber for per-agent memories (#1390).
+"""Credential + PII scrubber for per-agent memories.
 
 Template doctrine: shareable packs must never carry secrets, PII, or
 private links. Create/list writes *reject* credential-shaped strings.

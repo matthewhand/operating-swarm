@@ -163,7 +163,24 @@ describe('ChatPage REQ-191 role-agent tip', () => {
     ])
     const composer = await screen.findByRole('textbox', { name: 'Chat message' })
     expect(await screen.findByTestId('role-agent-tip')).toBeInTheDocument()
-    fireEvent.keyDown(composer, { key: 'Escape' })
+    // A blocking overlay owns Escape. An ordinary popover must not trap it.
+    const modal = document.createElement('dialog')
+    const overlay = document.createElement('div')
+    document.body.append(modal, overlay)
+    try {
+      modal.open = true
+      fireEvent.keyDown(composer, { key: 'Escape' })
+      expect(screen.getByTestId('role-agent-tip')).toBeInTheDocument()
+      modal.remove()
+      overlay.setAttribute('role', 'alertdialog')
+      fireEvent.keyDown(composer, { key: 'Escape' })
+      expect(screen.getByTestId('role-agent-tip')).toBeInTheDocument()
+      overlay.setAttribute('role', 'dialog')
+      fireEvent.keyDown(composer, { key: 'Escape' })
+    } finally {
+      modal.remove()
+      overlay.remove()
+    }
     await waitFor(() => {
       expect(screen.queryByTestId('role-agent-tip')).not.toBeInTheDocument()
     })

@@ -11,11 +11,17 @@ import pytest
 from swarm.core.blueprint_base import BlueprintBase
 from swarm.core.kind_bases import (
     ALLOWED_BLUEPRINT_BASE_NAMES,
+    BLUEPRINT_BASE_NAMES,
     KIND_BASE_NAMES,
+    AcpBlueprint,
+    ApiBlueprint,
     ApiKindBase,
+    CliBlueprint,
     CliKindBase,
     KindBase,
+    RemoteBlueprint,
     RemoteKindBase,
+    TeamBlueprint,
     TeamKindBase,
     base_class_for_kind,
 )
@@ -26,6 +32,23 @@ def test_kind_bases_subclass_blueprint_base():
     assert issubclass(CliKindBase, BlueprintBase)
     assert issubclass(RemoteKindBase, BlueprintBase)
     assert issubclass(ApiKindBase, KindBase)
+
+
+def test_blueprint_bases_subclass_blueprint_base():
+    assert issubclass(ApiBlueprint, BlueprintBase)
+    assert issubclass(CliBlueprint, BlueprintBase)
+    assert issubclass(AcpBlueprint, BlueprintBase)
+    assert issubclass(RemoteBlueprint, BlueprintBase)
+    assert issubclass(TeamBlueprint, BlueprintBase)
+    assert AcpBlueprint.kind == "acp"
+    assert AcpBlueprint.seat_type == "acp"
+    assert ApiBlueprint.seat_type == "api"
+    assert CliBlueprint.seat_type == "cli"
+    assert RemoteBlueprint.seat_type == "remote"
+    assert TeamBlueprint.seat_type == "team"
+    assert base_class_for_kind("acp") == "AcpBlueprint"
+    assert "AcpBlueprint" in BLUEPRINT_BASE_NAMES
+    assert "AcpBlueprint" in ALLOWED_BLUEPRINT_BASE_NAMES
 
 
 def test_kind_stamps_match_harness_types():
@@ -248,3 +271,41 @@ def test_emitted_library_blueprint_is_valid_against_validator(monkeypatch):
     code = generate_blueprint_code("Demo Valid", "d", "ai_assistants", "t", "")
     result = BlueprintCodeValidator().validate_blueprint_code(code)
     assert result["valid"] is True
+
+
+@pytest.mark.asyncio
+async def test_api_blueprint_emit_speaker_switch():
+    from swarm.core.safety import (
+        SafetySession,
+        install_safety_session,
+        reset_safety_session,
+    )
+
+    bp = ApiBlueprint(blueprint_id="test_api")
+    # 1. No session installed: must not raise
+    await bp.emit_speaker_switch("specialist_critic", avatar_url="/static/critic.png")
+
+    # 2. Session installed: receives payload
+    emitted = []
+    session = SafetySession(
+        agent_id="test_api",
+        emit_fn=lambda event: emitted.append(event),
+    )
+    token = install_safety_session(session)
+    try:
+        await bp.emit_speaker_switch(
+            speaker_id="specialist_critic",
+            avatar_url="/static/critic.png",
+            display_name="Critic Lens",
+            metadata={"role": "critic"},
+        )
+    finally:
+        reset_safety_session(token)
+
+    assert len(emitted) == 1
+    assert emitted[0]["type"] == "speaker_switch"
+    assert emitted[0]["speaker_id"] == "specialist_critic"
+    assert emitted[0]["avatar_url"] == "/static/critic.png"
+    assert emitted[0]["display_name"] == "Critic Lens"
+    assert emitted[0]["metadata"] == {"role": "critic"}
+

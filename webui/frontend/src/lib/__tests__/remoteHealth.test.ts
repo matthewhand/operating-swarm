@@ -15,6 +15,7 @@
  * busy is the lie the offline banner must not tell.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiThrottleError } from '../api'
 import type { SeatHealthRow } from '../api/seatHealth'
 
 import {
@@ -26,6 +27,7 @@ import {
   refreshRemoteHealth,
   remoteHealthSnapshot,
   remoteHealthStatus,
+  retryRemoteHealth,
   startRemoteHealthPolling,
   stopRemoteHealthPolling,
 } from '../remoteHealth'
@@ -196,5 +198,88 @@ describe('#1196 remoteHealth store', () => {
     await vi.waitFor(() => expect(probeMock).toHaveBeenCalledTimes(1))
     expect(remoteHealthStatus('silent-remote')).toBe('pending')
     expect(isRemoteOffline('silent-remote')).toBe(false)
+  })
+
+  it('retryRemoteHealth probes distinct remote IDs concurrently without returning the first remote promise', async () => {
+    let resolveA: (rows: SeatHealthRow[]) => void = () => {}
+    let resolveB: (rows: SeatHealthRow[]) => void = () => {}
+    probeMock
+      .mockImplementationOnce(() => new Promise<SeatHealthRow[]>((res) => { resolveA = res }))
+      .mockImplementationOnce(() => new Promise<SeatHealthRow[]>((res) => { resolveB = res }))
+
+    const pA = retryRemoteHealth('lan-a')
+    const pB = retryRemoteHealth('lan-b')
+    expect(pA).not.toBe(pB)
+    expect(probeMock).toHaveBeenCalledTimes(2)
+    expect(probeMock).toHaveBeenNthCalledWith(1, ['lan-a'])
+    expect(probeMock).toHaveBeenNthCalledWith(2, ['lan-b'])
+
+    resolveB([{ ...okRows(['lan-b'])[0], state: 'broken', broken: true }])
+    resolveA(okRows(['lan-a']))
+    await expect(pB).resolves.toBe('failed')
+    await expect(pA).resolves.toBe('ok')
+  })
+
+  it('retryRemoteHealth deduplicates concurrent calls for the same remote ID', async () => {
+    let resolveA: (rows: SeatHealthRow[]) => void = () => {}
+    probeMock.mockImplementationOnce(() => new Promise<SeatHealthRow[]>((res) => { resolveA = res }))
+
+    const p1 = retryRemoteHealth('lan-a')
+    const p2 = retryRemoteHealth('lan-a')
+    expect(p1).toBe(p2)
+    expect(probeMock).toHaveBeenCalledTimes(1)
+
+    resolveA(okRows(['lan-a']))
+    await expect(p1).resolves.toBe('ok')
+  })
+
+  it('retryRemoteHealth respects throttle.paused() on 429 and resumes after Retry-After', async () => {
+    vi.useFakeTimers()
+    probeMock.mockRejectedValueOnce(new ApiThrottleError(429, 'Too many requests', 30))
+
+    await expect(retryRemoteHealth('lan-a')).rejects.toThrow(/Too many requests/i)
+    expect(probeMock).toHaveBeenCalledTimes(1)
+
+    await expect(retryRemoteHealth('lan-a')).rejects.toThrow(/paused|busy|wait/i)
+    expect(probeMock).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(30_000)
+    probeMock.mockResolvedValueOnce(okRows(['lan-a']))
+    await expect(retryRemoteHealth('lan-a')).resolves.toBe('ok')
+    expect(probeMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('retryRemoteHealth verdict is not overwritten by an older slow batch poll', async () => {
+    let resolvePoll: (rows: SeatHealthRow[]) => void = () => {}
+    probeMock
+      .mockImplementationOnce(() => new Promise<SeatHealthRow[]>((res) => { resolvePoll = res }))
+      .mockResolvedValueOnce(okRows(['lan-a']))
+
+    refreshRemoteHealth(['lan-a'])
+    await expect(retryRemoteHealth('lan-a')).resolves.toBe('ok')
+    expect(remoteHealthStatus('lan-a')).toBe('ok')
+
+    resolvePoll([{ ...okRows(['lan-a'])[0], state: 'broken', broken: true }])
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(remoteHealthStatus('lan-a')).toBe('ok')
+  })
+
+  it('older send() batch completion does not un-shut a newer 429 throttle gate', async () => {
+    vi.useFakeTimers()
+    let resolvePoll: (rows: SeatHealthRow[]) => void = () => {}
+    probeMock
+      .mockImplementationOnce(() => new Promise<SeatHealthRow[]>((res) => { resolvePoll = res }))
+      .mockRejectedValueOnce(new ApiThrottleError(429, 'Too many requests', 30))
+
+    refreshRemoteHealth(['lan-a'])
+    await expect(retryRemoteHealth('lan-b')).rejects.toThrow(/Too many requests/i)
+
+    // Older slow poll settles with 200 OK; it must NOT clear the newer 429 gate.
+    resolvePoll(okRows(['lan-a']))
+    for (let i = 0; i < 6; i++) await Promise.resolve()
+
+    await expect(retryRemoteHealth('lan-b')).rejects.toThrow(/paused|busy|wait/i)
+    expect(probeMock).toHaveBeenCalledTimes(2)
   })
 })

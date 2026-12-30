@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react'
+import { useMemo, useState, type FormEvent } from 'react'
 import { Modal } from './DaisyUI/Modal'
 import { Input } from './DaisyUI/Input'
 import { Select } from './DaisyUI/Select'
@@ -7,11 +7,22 @@ import { Alert } from './DaisyUI/Alert'
 import { Textarea } from './DaisyUI/Textarea'
 import { createRole, type RoleDescriptor } from '../lib/api'
 import { saveCustomRole } from '../lib/customRoles'
+import { useSettingsUnsavedDraft, type SettingsSection } from './settings/unsavedEdits'
 
 export interface CreateRoleModalProps {
   isOpen: boolean
   onClose: () => void
   onCreated?: (roleName: string) => void
+  /**
+   * #2194 — the settings section this modal's draft belongs to, when there is one.
+   *
+   * Optional for the same reason `LlmProfileAddForm`'s is: `AgentEditor` mounts
+   * this modal too, and the chat-side editor has no settings section to file a
+   * draft under. Registering unconditionally would make the sheet warn about a
+   * draft in a pane it is not showing, so the sheet is what NAMES the section and
+   * every other host passes nothing.
+   */
+  section?: SettingsSection | null
 }
 
 const MECHANISM_OPTIONS = [
@@ -37,6 +48,7 @@ export default function CreateRoleModal({
   isOpen,
   onClose,
   onCreated,
+  section,
 }: CreateRoleModalProps) {
   const [name, setName] = useState('')
   const [label, setLabel] = useState('')
@@ -47,6 +59,20 @@ export default function CreateRoleModal({
   const [colorTheme, setColorTheme] = useState('default')
   const [error, setError] = useState<string | null>(null)
   const [isSubmitting, setIsSubmitting] = useState(false)
+
+  // #2194 — the draft is two levels below the registry (a `Modal` nested in the
+  // pane), which is why the audit read it as a dialog rather than as a settings
+  // form. Every field this modal owns, compared as a set: an empty form is exactly
+  // the state it opens in, so an untouched modal is silent and a half-filled one
+  // warns.
+  const touched = useMemo(
+    () => [name, label, mechanismDetail, aliases].some((v) => v.trim() !== ''),
+    [name, label, mechanismDetail, aliases],
+  )
+  useSettingsUnsavedDraft(
+    section ?? null,
+    touched ? 'The new role has not been created yet.' : null,
+  )
 
   const handleClose = () => {
     setError(null)
@@ -129,9 +155,10 @@ export default function CreateRoleModal({
       onClose={handleClose}
       title="Create Agent Role"
       size="md"
+      className="max-h-[calc(100dvh-1.5rem)] max-w-[calc(100vw-1.5rem)] overflow-y-auto overscroll-contain p-4"
       aria-label="Create Agent Role"
     >
-      <form onSubmit={handleSubmit} className="space-y-4" data-testid="create-role-form">
+      <form onSubmit={handleSubmit} className="grid min-w-0 gap-3" data-testid="create-role-form">
         {error && <Alert type="error">{error}</Alert>}
 
         <div>
@@ -224,7 +251,7 @@ export default function CreateRoleModal({
           <span className="text-sm font-medium">Allow-all cross-team mailbox scope</span>
         </label>
 
-        <div className="modal-action flex justify-end gap-2 pt-2">
+        <div className="modal-action sticky bottom-[-1rem] z-10 mt-1 flex flex-wrap justify-end gap-2 bg-base-100 py-2">
           <Button type="button" variant="outline" onClick={handleClose} disabled={isSubmitting}>
             Cancel
           </Button>

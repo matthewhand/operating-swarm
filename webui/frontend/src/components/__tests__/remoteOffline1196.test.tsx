@@ -1,9 +1,9 @@
 /**
- * #1196 — the offline-remote surfaces: rail row dot, pinned-tile dot, and the
+ * The offline-remote surfaces: rail row dot, pinned-tile dot, and the
  * chat pane's warning banner with its Manage Remotes escape hatch.
  *
  * Pure rendering pins: the store (`lib/remoteHealth.ts`) has its own suite;
- * here `isRemoteOffline` is stubbed at the module boundary.
+ * here both health reads are stubbed at the module boundary.
  */
 import { describe, expect, it, vi } from 'vitest'
 import { render, screen } from '@testing-library/react'
@@ -13,9 +13,19 @@ const isRemoteOffline = vi.fn((_id?: string) => false) as any as {
   mockImplementation: (fn: unknown) => void
   mockReturnValue: (v: boolean) => void
 }
+/**
+ * The health read is split in two: a remote ROW knows its instance id
+ * (`isRemoteOffline`) and an AGENT ROW only knows the harness kind
+ * (`isRemoteKindOffline`). Both are driven by the same stub here, so every
+ * assertion below still states the same thing it did when one read served both
+ * surfaces — and the split itself is pinned in
+ * `lib/__tests__/remoteHealthKindScope1876.test.ts`.
+ */
 vi.mock('../../lib/remoteHealth', () => ({
+  remoteHealthObservation: () => ({ checkedAt: null, latestStatus: 'pending' }),
   REMOTE_HEALTH_CHANGED_EVENT: 'swarm:remote-health-changed',
   isRemoteOffline: (...args: unknown[]) => isRemoteOffline(...(args as [string])),
+  isRemoteKindOffline: (...args: unknown[]) => isRemoteOffline(...(args as [string])),
   startRemoteHealthPolling: vi.fn(),
 }))
 
@@ -65,7 +75,6 @@ function makeDeps(overrides: Record<string, unknown> = {}) {
     defaultSessionForRemote: () => null,
     defaultSessionForTeam: () => null,
     remoteHideId: (id: string) => `remote:${id}`,
-    remoteThemeFace: () => null,
     navigate: vi.fn(),
     onClose: vi.fn(),
     activeRail: null,
@@ -100,7 +109,7 @@ const remoteRow = {
   agents: [],
 } as any
 
-describe('#1196 rail rows carry the offline dot', () => {
+describe('rail rows carry the offline dot', () => {
   it('a remote row whose gateway is down renders the dot', () => {
     isRemoteOffline.mockImplementation((id: string) => id === 'trueforge')
     const { renderRemoteRow } = createRowRenderers(makeDeps())
@@ -125,7 +134,7 @@ describe('#1196 rail rows carry the offline dot', () => {
   })
 })
 
-describe('#1196 pinned tiles carry the offline dot', () => {
+describe('pinned tiles carry the offline dot', () => {
   const props = {
     agents: [],
     teams: [],
@@ -192,7 +201,7 @@ describe('#1196 pinned tiles carry the offline dot', () => {
   })
 })
 
-describe('#1196 chat pane warning banner', () => {
+describe('chat pane warning banner', () => {
   it('renders for an offline active remote with a working Manage Remotes action', async () => {
     const { default: ChatPage } = await import('../../pages/ChatPage')
     vi.mock('@tanstack/react-query', async (importOriginal) => ({

@@ -15,7 +15,9 @@ describe('TokenDiagnosticsModal (REQ-115)', () => {
     expect(dialog).not.toHaveClass('modal-open')
   })
 
-  it('renders all honest diagnostics metrics when open', () => {
+  it('renders scoped totals and copies the conversation ID without displaying it', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
     const onClose = vi.fn()
     render(
       <TokenDiagnosticsModal
@@ -38,7 +40,11 @@ describe('TokenDiagnosticsModal (REQ-115)', () => {
     expect(screen.getByText('Session Token Diagnostics')).toBeInTheDocument()
     expect(screen.getByText(/Current Agent:/i)).toBeInTheDocument()
     expect(screen.getByTestId('diag-current-agent')).toHaveTextContent('Stewie')
-    expect(screen.getByTestId('diag-session-id')).toHaveTextContent('conv-test-123')
+    expect(screen.queryByText('conv-test-123')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Copy Conversation ID' }))
+    expect(writeText).toHaveBeenCalledWith('conv-test-123')
+    expect(await screen.findByText('Copied')).toBeInTheDocument()
+    expect(screen.getByText('Loaded conversation totals')).toBeInTheDocument()
     expect(screen.getByTestId('diag-context-usage')).toHaveTextContent('4.2k tok (max unknown)')
 
     // Breakdown metrics
@@ -98,7 +104,7 @@ describe('TokenDiagnosticsModal (REQ-115)', () => {
       />
     )
 
-    expect(screen.getByTestId('diag-session-id')).toHaveTextContent('—')
+    expect(screen.queryByRole('button', { name: 'Copy Conversation ID' })).not.toBeInTheDocument()
     expect(screen.getByTestId('diag-context-usage')).toHaveTextContent('0 tok (max unknown)')
     expect(screen.getByTestId('diag-compacts-count')).toHaveTextContent('0')
     expect(screen.getByTestId('diag-tool-calls')).toHaveTextContent('0')

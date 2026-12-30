@@ -116,10 +116,20 @@ function headerSource(): string {
     join(__dirname, '..', '..', 'features', 'chat', 'ChatHeader.tsx'),
     'utf8',
   )
-  const start = src.indexOf('<header className="os-chat-header') !== -1
-    ? src.indexOf('<header className="os-chat-header')
-    : src.indexOf('<header className={`os-chat-header')
-  expect(start).toBeGreaterThan(0)
+  // The opening tag is located by the CLASS the test is about, not by a
+  // verbatim `<header className=...` string. #2004 added a `ref` to that tag to
+  // publish the band's measured cluster extent, and an exact-attribute locator
+  // stopped matching the moment any other attribute appeared — reporting "the
+  // navbar has no header element" for a header that is right there. A locator
+  // this brittle does not pin the provider-picker contract; it pins the
+  // attribute order around the class, which is not the claim.
+  const openTag = /<header\b[^>]*\bos-chat-header\b[^>]*>/
+  const match = openTag.exec(src)
+  expect(
+    match,
+    'ChatHeader.tsx no longer opens a tag carrying os-chat-header — update this locator',
+  ).not.toBeNull()
+  const start = match!.index
   const end = src.indexOf('</header>', start)
   expect(end).toBeGreaterThan(start)
   return src.slice(start, end)

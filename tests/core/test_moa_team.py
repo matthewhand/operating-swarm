@@ -196,10 +196,10 @@ async def test_run_moa_then_team_multi_specialists(tmp_path: Path):
         "Should we enable edge rate limiting?",
         specialist_tasks=[
             TeamTask("implementer", "Write the decision", "decision.md"),
-            TeamTask("tester", "Draft verification", "test_notes.md"),
+            TeamTask("tester", "Draft verification", "test_fixture-domain-2.test"),
             TeamTask("docs", "Write ADR", "docs/ADR.md"),
         ],
-        seed_files={"notes.txt": "Public API; abuse risk high."},
+        seed_files={"fixture-domain-3.test": "Public API; abuse risk high."},
         moa_backend="fake",
         moa_participants=["analyst", "critic"],
         moa_fake_responses={
@@ -217,7 +217,7 @@ async def test_run_moa_then_team_multi_specialists(tmp_path: Path):
     assert all(s.ok for s in result.specialist_results)
     assert (ws / "moa_determination.md").is_file()
     assert (ws / "decision.md").is_file()
-    assert (ws / "test_notes.md").is_file()
+    assert (ws / "test_fixture-domain-2.test").is_file()
     assert (ws / "docs" / "ADR.md").is_file()
     assert "decision.md" in result.writes
     # Footer documents pure path (not openai-agents)
@@ -242,7 +242,7 @@ async def test_consensus_vs_team_contrast(tmp_path: Path):
         q,
         specialist_tasks=[
             TeamTask("implementer", "apply", "decision.md"),
-            TeamTask("tester", "verify", "test_notes.md"),
+            TeamTask("tester", "verify", "test_fixture-domain-2.test"),
         ],
         moa_backend="fake",
         moa_fake_responses=fakes,
@@ -250,7 +250,7 @@ async def test_consensus_vs_team_contrast(tmp_path: Path):
     assert only.mode == "consensus_only" and only.writes == []
     assert team.mode == "consensus_then_team"
     assert "decision.md" in team.writes
-    assert "test_notes.md" in team.writes
+    assert "test_fixture-domain-2.test" in team.writes
     # Panel act surface empty on both paths (real writes live on moa_payload).
     assert (only.moa_payload.get("writes") or []) == []
     assert (team.moa_payload.get("writes") or []) == []
@@ -261,12 +261,12 @@ async def test_consensus_vs_team_contrast(tmp_path: Path):
 
 def test_parse_team_tasks_string_and_at_path():
     tasks = parse_team_tasks(
-        "implementer:Apply|tester:Verify@qa/notes.md|docs|researcher:scan"
+        "implementer:Apply|tester:Verify@qa/fixture-domain-2.test|docs|researcher:scan"
     )
     assert tasks is not None
     by = {t.purpose: t for t in tasks}
     assert by["implementer"].output_path == "decision.md"
-    assert by["tester"].output_path == "qa/notes.md"
+    assert by["tester"].output_path == "qa/fixture-domain-2.test"
     assert by["docs"].output_path == "docs/ADR.md"
     assert by["researcher"].instruction == "scan"
     assert parse_team_tasks("") is None
@@ -276,11 +276,11 @@ def test_parse_team_tasks_string_and_at_path():
 def test_parse_team_tasks_normalizes_backslash_paths():
     """Windows-style paths become POSIX-relative keys at parse time."""
     # Raw strings use a single backslash (Windows separator), not an escaped pair.
-    tasks = parse_team_tasks(r"docs:Write ADR@docs\ADR.md|tester:Verify@qa\notes.md")
+    tasks = parse_team_tasks(r"docs:Write ADR@docs\ADR.md|tester:Verify@qa\fixture-domain-2.test")
     assert tasks is not None
     by = {t.purpose: t for t in tasks}
     assert by["docs"].output_path == "docs/ADR.md"
-    assert by["tester"].output_path == "qa/notes.md"
+    assert by["tester"].output_path == "qa/fixture-domain-2.test"
 
     from_list = parse_team_tasks(
         [
@@ -295,40 +295,40 @@ def test_parse_team_tasks_normalizes_backslash_paths():
 
 
 def test_parse_team_tasks_at_path_bare_filename():
-    tasks = parse_team_tasks("implementer:Apply@out.md|docs@docs/custom.md")
+    tasks = parse_team_tasks("implementer:Apply@fixture-domain-4.test|docs@docs/custom.md")
     assert tasks is not None
     assert tasks[0].instruction == "Apply"
-    assert tasks[0].output_path == "out.md"
+    assert tasks[0].output_path == "fixture-domain-4.test"
     assert tasks[1].purpose == "docs"
     assert tasks[1].output_path == "docs/custom.md"
 
 
 def test_parse_team_tasks_email_then_explicit_path():
     """Last @ wins: earlier @ (e.g. email local-part) stay in the instruction."""
-    tasks = parse_team_tasks("implementer:cc user@ex.com@artifacts/decision.md")
+    tasks = parse_team_tasks("implementer:cc user@fixture-domain-1.test@artifacts/decision.md")
     assert tasks is not None
-    assert tasks[0].instruction == "cc user@ex.com"
+    assert tasks[0].instruction == "cc user@fixture-domain-1.test"
     assert tasks[0].output_path == "artifacts/decision.md"
 
 
 def test_parse_team_tasks_list_and_dict_forms():
     as_list = parse_team_tasks(
         [
-            "implementer:Apply@x.md",
+            "implementer:Apply@fixture-domain-6.test",
             {"purpose": "tester", "instruction": "verify", "output_path": "t.md"},
             TeamTask("docs", "adr", "docs/A.md"),
         ]
     )
     assert as_list is not None
     assert [t.purpose for t in as_list] == ["implementer", "tester", "docs"]
-    assert as_list[0].output_path == "x.md"
+    assert as_list[0].output_path == "fixture-domain-6.test"
     assert as_list[1].output_path == "t.md"
     assert as_list[2].output_path == "docs/A.md"
 
     # Top-level also accepts a single dict or TeamTask
     single = parse_team_tasks({"purpose": "researcher", "instruction": "scan"})
     assert single is not None and len(single) == 1
-    assert single[0].output_path == "research_notes.md"
+    assert single[0].output_path == "research_fixture-domain-2.test"
 
     one_task = TeamTask("implementer", "go", "y.md")
     assert parse_team_tasks(one_task) == [one_task]
@@ -338,7 +338,7 @@ def test_parse_team_tasks_list_and_dict_forms():
 async def test_parse_at_path_roundtrip_writes(tmp_path: Path):
     """Parsed @path tasks actually materialize at the custom locations."""
     tasks = parse_team_tasks(
-        "implementer:Apply@custom/decision.md|tester:Check@custom/qa.md"
+        "implementer:Apply@custom/decision.md|tester:Check@custom/fixture-domain-5.test"
     )
     result = await run_moa_then_team(
         tmp_path / "ws",
@@ -352,7 +352,7 @@ async def test_parse_at_path_roundtrip_writes(tmp_path: Path):
     )
     assert all(s.ok for s in result.specialist_results)
     assert (tmp_path / "ws" / "custom" / "decision.md").is_file()
-    assert (tmp_path / "ws" / "custom" / "qa.md").is_file()
+    assert (tmp_path / "ws" / "custom" / "fixture-domain-5.test").is_file()
 
 
 def test_parse_team_tasks_list_of_dicts():
@@ -370,7 +370,7 @@ def test_parse_team_tasks_list_of_dicts():
     assert tasks[0].output_path == "out/dec.md"
     assert tasks[1].purpose == "tester"
     assert tasks[1].instruction == "tester"
-    assert tasks[1].output_path == "test_notes.md"
+    assert tasks[1].output_path == "test_fixture-domain-2.test"
     assert tasks[2].purpose == "implementer"
     assert tasks[2].instruction == "orphan"
     assert tasks[2].output_path == "decision.md"
@@ -379,20 +379,20 @@ def test_parse_team_tasks_list_of_dicts():
 def test_parse_team_tasks_list_of_team_task_objects():
     original = [
         TeamTask("docs", "Write ADR", "docs/ADR.md"),
-        TeamTask("researcher", "scan", "research_notes.md"),
+        TeamTask("researcher", "scan", "research_fixture-domain-2.test"),
     ]
     tasks = parse_team_tasks(original)
     assert tasks is not None
     assert len(tasks) == 2
     assert tasks[0] is original[0]
     assert tasks[1].purpose == "researcher"
-    assert tasks[1].output_path == "research_notes.md"
+    assert tasks[1].output_path == "research_fixture-domain-2.test"
 
 
 def test_parse_team_tasks_nested_string_in_list():
     tasks = parse_team_tasks(
         [
-            "implementer:Apply|tester:Verify@qa.md",
+            "implementer:Apply|tester:Verify@fixture-domain-5.test",
             TeamTask("docs", "ADR", "docs/ADR.md"),
             {"purpose": "researcher", "instruction": "Inventory"},
         ]
@@ -401,18 +401,18 @@ def test_parse_team_tasks_nested_string_in_list():
     purposes = [t.purpose for t in tasks]
     assert purposes == ["implementer", "tester", "docs", "researcher"]
     assert tasks[0].instruction == "Apply"
-    assert tasks[1].output_path == "qa.md"
-    assert tasks[3].output_path == "research_notes.md"
+    assert tasks[1].output_path == "fixture-domain-5.test"
+    assert tasks[3].output_path == "research_fixture-domain-2.test"
 
 
 def test_parse_team_tasks_empty_parts_with_pipes():
     """Empty segments from leading/trailing/double pipes are skipped."""
-    tasks = parse_team_tasks("||implementer:Apply||tester:Verify@qa.md||")
+    tasks = parse_team_tasks("||implementer:Apply||tester:Verify@fixture-domain-5.test||")
     assert tasks is not None
     assert len(tasks) == 2
     assert tasks[0].purpose == "implementer"
     assert tasks[1].purpose == "tester"
-    assert tasks[1].output_path == "qa.md"
+    assert tasks[1].output_path == "fixture-domain-5.test"
     # Only empty / whitespace parts → [] (explicit zero specialists, not missing)
     assert parse_team_tasks("|||") == []
     assert parse_team_tasks("  |  |  ") == []
@@ -431,7 +431,7 @@ def test_parse_team_tasks_empty_parts_with_pipes():
         "a:b:c:d@e@f",
         " purpose : instr @ path ",
         "\t\nimplementer:\nApply\n",
-        "🔥:emoji@path/x.md",
+        "🔥:emoji@path/fixture-domain-6.test",
         "solo",
         "x:",
         ":only-instruction",
@@ -439,9 +439,9 @@ def test_parse_team_tasks_empty_parts_with_pipes():
         "@just-path",
         "a|b|c",
         "|||weird|||stuff|||",
-        "tester:Verify@qa/notes.md|docs",
+        "tester:Verify@qa/fixture-domain-2.test|docs",
         "implementer:line1\nline2",
-        "researcher:scan@out/notes.md@extra",
+        "researcher:scan@out/fixture-domain-2.test@extra",
         "  ",
         "\n|\t|",
         "purpose only with spaces   ",
@@ -475,7 +475,7 @@ def test_parse_team_tasks_never_raises_on_randomish_input(raw):
         ("  implementer  :Apply", ["implementer"]),
         ("\ttester\t:Verify", ["tester"]),
         ("  docs  ", ["docs"]),
-        ("  researcher  :scan@notes.md", ["researcher"]),
+        ("  researcher  :scan@fixture-domain-2.test", ["researcher"]),
         ("  implementer :A |  tester :B ", ["implementer", "tester"]),
         ("\nimplementer\n:\nGo\n", ["implementer"]),
         ("  custom  :do it", ["custom"]),
@@ -498,11 +498,11 @@ def test_parse_team_tasks_purposes_stripped(raw, expected_purposes):
     [
         ("implementer:Apply", "implementer", "Apply", "decision.md"),
         ("  implementer  :  Apply  ", "implementer", "Apply", "decision.md"),
-        ("tester:Verify@qa/notes.md", "tester", "Verify", "qa/notes.md"),
-        ("  tester : Verify @ qa/notes.md  ", "tester", "Verify", "qa/notes.md"),
+        ("tester:Verify@qa/fixture-domain-2.test", "tester", "Verify", "qa/fixture-domain-2.test"),
+        ("  tester : Verify @ qa/fixture-domain-2.test  ", "tester", "Verify", "qa/fixture-domain-2.test"),
         ("docs", "docs", "docs", "docs/ADR.md"),
         ("  docs  ", "docs", "docs", "docs/ADR.md"),
-        ("researcher:scan", "researcher", "scan", "research_notes.md"),
+        ("researcher:scan", "researcher", "scan", "research_fixture-domain-2.test"),
         ("x:", "x", "x", None),  # empty instruction falls back to purpose
         ("p:i@", "p", "i", None),  # empty path after @ → default (none for "p")
         ("unknown:do", "unknown", "do", None),
@@ -521,13 +521,13 @@ def test_parse_team_tasks_purposes_stripped(raw, expected_purposes):
         ),
         # last path-like @ wins when email + explicit path
         (
-            "implementer:cc user@ex.com@artifacts/decision.md",
+            "implementer:cc user@fixture-domain-1.test@artifacts/decision.md",
             "implementer",
-            "cc user@ex.com",
+            "cc user@fixture-domain-1.test",
             "artifacts/decision.md",
         ),
-        ("tester:Verify@notes.md", "tester", "Verify", "notes.md"),
-        ("tester:Verify@notes.txt", "tester", "Verify", "notes.txt"),
+        ("tester:Verify@fixture-domain-2.test", "tester", "Verify", "fixture-domain-2.test"),
+        ("tester:Verify@fixture-domain-3.test", "tester", "Verify", "fixture-domain-3.test"),
         # spaces in paths are preserved
         (
             "implementer:Apply@out/path with spaces.md",
@@ -577,13 +577,13 @@ def test_parse_team_tasks_instructions_and_paths_stripped():
     assert tasks[0].instruction == "Apply decision"
     assert tasks[0].output_path == "out/dec.md"
 
-    multi = parse_team_tasks("  docs  :  Write ADR  |  tester  :  Verify  @  qa.md  ")
+    multi = parse_team_tasks("  docs  :  Write ADR  |  tester  :  Verify  @  fixture-domain-5.test  ")
     assert multi is not None
     assert [t.purpose for t in multi] == ["docs", "tester"]
     assert multi[0].instruction == "Write ADR"
     assert multi[0].output_path == "docs/ADR.md"
     assert multi[1].instruction == "Verify"
-    assert multi[1].output_path == "qa.md"
+    assert multi[1].output_path == "fixture-domain-5.test"
 
 
 def test_parse_team_tasks_list_dict_purpose_defaults():
@@ -607,7 +607,7 @@ def test_parse_team_tasks_list_dict_purpose_defaults():
     assert tasks[2].instruction == "keep"
     assert tasks[3].purpose == "tester"
     assert tasks[3].instruction == "tester"  # empty instruction → purpose
-    assert tasks[3].output_path == "test_notes.md"  # empty path → default
+    assert tasks[3].output_path == "test_fixture-domain-2.test"  # empty path → default
 
     # single dict / TeamTask also accepted at top level
     one = parse_team_tasks({"purpose": "  docs  ", "instruction": "  ADR  "})
@@ -616,7 +616,7 @@ def test_parse_team_tasks_list_dict_purpose_defaults():
     assert one[0].instruction == "ADR"
     assert one[0].output_path == "docs/ADR.md"
 
-    tt = TeamTask("researcher", "scan", "research_notes.md")
+    tt = TeamTask("researcher", "scan", "research_fixture-domain-2.test")
     assert parse_team_tasks(tt) == [tt]
 
 @pytest.mark.asyncio
@@ -725,9 +725,9 @@ def test_default_output_path_single_source():
     """Parse defaults, helper, and known purposes share one map (no path drift)."""
     expected = {
         "implementer": "decision.md",
-        "tester": "test_notes.md",
+        "tester": "test_fixture-domain-2.test",
         "docs": "docs/ADR.md",
-        "researcher": "research_notes.md",
+        "researcher": "research_fixture-domain-2.test",
     }
     for purpose, path in expected.items():
         assert default_output_path(purpose) == path
@@ -867,9 +867,9 @@ async def test_soft_panel_failure_skips_specialists_and_determination(tmp_path: 
         "Should we proceed?",
         specialist_tasks=[
             TeamTask("implementer", "apply", "decision.md"),
-            TeamTask("tester", "verify", "test_notes.md"),
+            TeamTask("tester", "verify", "test_fixture-domain-2.test"),
         ],
-        seed_files={"notes.txt": "seed only"},
+        seed_files={"fixture-domain-3.test": "seed only"},
         moa_backend="fake",
         moa_participants=["analyst", "critic"],
         # Non-empty fakes that do not cover seats → all opinions ok=False / ok_count=0.
@@ -886,10 +886,10 @@ async def test_soft_panel_failure_skips_specialists_and_determination(tmp_path: 
     assert result.writes == []
     assert result.panel_wrote is False
     # Seed may exist; team must not add determination or specialist artifacts.
-    assert (ws / "notes.txt").is_file()
+    assert (ws / "fixture-domain-3.test").is_file()
     assert not (ws / "moa_determination.md").exists()
     assert not (ws / "decision.md").exists()
-    assert not (ws / "test_notes.md").exists()
+    assert not (ws / "test_fixture-domain-2.test").exists()
     # Text summary must keep mode=consensus_then_team — not claim "consensus only".
     text = format_team_text(team_result_to_payload(result, question="Should we proceed?"))
     assert "MoA mode: consensus_then_team" in text
@@ -899,16 +899,16 @@ async def test_soft_panel_failure_skips_specialists_and_determination(tmp_path: 
 
 @pytest.mark.asyncio
 async def test_seed_files_only_write_if_missing(tmp_path: Path):
-    """seed_files must not overwrite an existing notes.txt (create-if-missing)."""
+    """seed_files must not overwrite an existing fixture-domain-3.test (create-if-missing)."""
     ws = tmp_path / "seed_preserve"
     ws.mkdir(parents=True)
-    notes = ws / "notes.txt"
+    notes = ws / "fixture-domain-3.test"
     notes.write_text("KEEP EXISTING NOTES", encoding="utf-8")
     result = await run_moa_then_team(
         ws,
         "Should we overwrite notes?",
         specialist_tasks=[TeamTask("implementer", "apply", "decision.md")],
-        seed_files={"notes.txt": "SEED SHOULD NOT WIN"},
+        seed_files={"fixture-domain-3.test": "SEED SHOULD NOT WIN"},
         moa_backend="fake",
         moa_participants=["analyst", "critic"],
         moa_fake_responses={
@@ -918,7 +918,7 @@ async def test_seed_files_only_write_if_missing(tmp_path: Path):
     )
     assert result.mode == "consensus_then_team"
     assert notes.read_text(encoding="utf-8") == "KEEP EXISTING NOTES"
-    assert "notes.txt" not in result.writes
+    assert "fixture-domain-3.test" not in result.writes
     body = (ws / "decision.md").read_text(encoding="utf-8")
     assert "KEEP EXISTING NOTES" in body
     assert "SEED SHOULD NOT WIN" not in notes.read_text(encoding="utf-8")
@@ -978,7 +978,7 @@ async def test_team_result_to_payload_and_format_consensus_then_team(tmp_path: P
         "Ship?",
         specialist_tasks=[
             TeamTask("implementer", "apply", "decision.md"),
-            TeamTask("tester", "verify", "test_notes.md"),
+            TeamTask("tester", "verify", "test_fixture-domain-2.test"),
         ],
         moa_backend="fake",
         moa_fake_responses={
@@ -1007,7 +1007,7 @@ async def test_researcher_specialist_and_payload(tmp_path: Path):
         tmp_path / "r",
         "Map risks?",
         specialist_tasks=parse_team_tasks("researcher:Inventory|implementer:Decide"),
-        seed_files={"notes.txt": "edge API"},
+        seed_files={"fixture-domain-3.test": "edge API"},
         moa_backend="fake",
         moa_fake_responses={
             "analyst": '{"claim":"inventory first","confidence":0.9}',
@@ -1015,7 +1015,7 @@ async def test_researcher_specialist_and_payload(tmp_path: Path):
         },
     )
     assert {s.persona for s in result.specialist_results} == {"researcher", "implementer"}
-    assert (tmp_path / "r" / "research_notes.md").is_file()
+    assert (tmp_path / "r" / "research_fixture-domain-2.test").is_file()
     payload = team_result_to_payload(result, question="Map risks?")
     assert payload["mode"] == "consensus_then_team"
     assert payload["panel_wrote"] is False
@@ -1182,11 +1182,11 @@ def test_parse_team_tasks_multiple_at_signs():
     assert tasks3[0].instruction == "instr"
     assert tasks3[0].output_path == "decision.md"
 
-    tasks4 = parse_team_tasks("tester:@notes.md")
+    tasks4 = parse_team_tasks("tester:@fixture-domain-2.test")
     assert tasks4 is not None
     assert tasks4[0].purpose == "tester"
     assert tasks4[0].instruction == "tester"
-    assert tasks4[0].output_path == "notes.md"
+    assert tasks4[0].output_path == "fixture-domain-2.test"
 
 
 def test_parse_team_tasks_spaces_in_purpose_instr_and_path():
@@ -1275,7 +1275,7 @@ def test_parse_team_tasks_case_insensitive_default_paths():
     assert tasks[0].purpose == "IMPLEMENTER"
     assert tasks[0].output_path == "decision.md"
     assert tasks[1].purpose == "Tester"
-    assert tasks[1].output_path == "test_notes.md"
+    assert tasks[1].output_path == "test_fixture-domain-2.test"
 
 
 @pytest.mark.asyncio
@@ -1346,7 +1346,7 @@ async def test_specialist_safe_relative_path_with_spaces_and_unicode(tmp_path: P
     ws = tmp_path / "ws"
     tasks = parse_team_tasks(
         "implementer:Apply 日本語 decision@out/path with spaces/決.md"
-        "|tester:Verify@qa/notes.md"
+        "|tester:Verify@qa/fixture-domain-2.test"
     )
     result = await run_moa_then_team(
         ws,
@@ -1360,7 +1360,7 @@ async def test_specialist_safe_relative_path_with_spaces_and_unicode(tmp_path: P
     assert target.is_file()
     body = target.read_text(encoding="utf-8")
     assert "日本語" in body
-    assert (ws / "qa" / "notes.md").is_file()
+    assert (ws / "qa" / "fixture-domain-2.test").is_file()
 
 
 @pytest.mark.asyncio
@@ -1387,7 +1387,7 @@ async def test_mixed_safe_and_escape_paths_partial_success(tmp_path: Path):
         "mix?",
         specialist_tasks=[
             TeamTask("implementer", "bad", "../../etc/passwd"),
-            TeamTask("tester", "good", "test_notes.md"),
+            TeamTask("tester", "good", "test_fixture-domain-2.test"),
         ],
         moa_backend="fake",
         moa_fake_responses=_FAKES,
@@ -1395,8 +1395,8 @@ async def test_mixed_safe_and_escape_paths_partial_success(tmp_path: Path):
     by = {s.persona: s for s in result.specialist_results}
     assert by["implementer"].ok is False
     assert by["tester"].ok is True
-    assert (ws / "test_notes.md").is_file()
-    assert "test_notes.md" in result.writes
+    assert (ws / "test_fixture-domain-2.test").is_file()
+    assert "test_fixture-domain-2.test" in result.writes
     assert "../../etc/passwd" not in result.writes
 
 
@@ -1617,7 +1617,7 @@ async def test_validate_team_payload_accepts_live_serializer(tmp_path: Path):
         "Schema check?",
         specialist_tasks=[
             TeamTask("implementer", "Apply", "decision.md"),
-            TeamTask("tester", "Verify", "test_notes.md"),
+            TeamTask("tester", "Verify", "test_fixture-domain-2.test"),
         ],
         moa_backend="fake",
         moa_fake_responses={

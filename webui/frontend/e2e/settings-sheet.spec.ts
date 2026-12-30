@@ -45,7 +45,7 @@ async function stubApis(page: import('@playwright/test').Page) {
       body: JSON.stringify({ object: 'list', data: [] }),
     })
   })
-  await page.route('**/health**', async (route) => {
+  await page.route(/\/health(?:\/|\?|$)/, async (route) => {
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
@@ -170,6 +170,9 @@ test('gear opens a DaisyUI modal-end settings sheet over chat', async ({ page })
   await expect
     .poll(() => page.evaluate(() => localStorage.getItem('swarm_avatar_theme')))
     .toBe('bee')
+  // Chromatic/Default is a supported saved theme, now under Advanced while
+  // its visual redesign is deferred; legacy storage behaviour stays intact.
+  await themes.getByText('Advanced / legacy looks').click()
   await blandTheme.check()
   await beeTheme.uncheck()
   await expect

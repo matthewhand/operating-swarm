@@ -1,11 +1,11 @@
-"""Peer mailbox tools — ``list_agents`` + ``send_message`` (REQ-153 / #561).
+"""Peer mailbox tools — ``list_agents`` + ``send_message`` (REQ-153).
 
 v1 is **API↔API** and **not a global mesh**. Discoverability is:
 
     (same-team members ∪ relationship-edge members ∪ Support/CoS allow-all)
     ∩ same kind
     ∩ (whitelist / ¬blacklist)
-    ∩ (internal-only rail section members, Issue #163)
+    ∩ (internal-only rail section members)
     − hidden − archived − self
 
 Handoff / ``as_tool`` graphs stay on openai-agents (REQ-156). This mailbox is
@@ -15,17 +15,16 @@ without the human copy-pasting between chats.
 Eligible callers (v1): harness kind ``api`` (including Support). CLI / remote
 / herdr are out of scope until a later REQ.
 
-Delivered payloads land on the **target** agent's chat JSON transcript
-(``chat_store``) as a real user turn with ``name`` = sender id, plus hop
-chrome ``Message from {sender}``. Writes are scoped to the caller's
-``user_key`` (no cross-tenant). Secrets are redacted in logs — never persist
-or log raw key-shaped payloads.
+Authenticated runtime priority messages use an owner-scoped durable ChatJob in
+a new target task conversation. Its canonical user row names the sender; the
+parent reads the actual result via message_status or wait_message. The legacy
+plain-callable transport remains for non-runtime integrations using explicit
+wake handlers. Never persist or log raw key-shaped payloads.
 
-#1255: ``send_message`` also accepts ``agent_id="all"`` / ``broadcast=true`` to
-fan out to every discoverable API peer. A target with a **live turn** cannot
-take an interleaved turn, so inbound messages are queued FIFO in
-``agent_turn_queue`` and flushed into its transcript (attributed) when the turn
-ends — see ``install_mailbox_on_blueprint``.
+``send_message`` also accepts ``agent_id="all"`` / ``broadcast=true`` to
+fan out to every discoverable API peer. Runtime tasks each own their own
+conversation: they do not interleave with an operator's existing chat. The
+legacy transport queues inbound messages in agent_turn_queue during a live turn.
 """
 
 from __future__ import annotations
@@ -33,16 +32,16 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Iterable, Literal
+from typing import Any, Callable, Iterable, Literal
 
 from swarm.core import agent_turn_queue
 from swarm.core.agent_kind import AgentKind, classify_agent_kind
 from swarm.core.agent_relationships import RelationshipEdge, iter_edges
 from swarm.core.agent_roles import (
-    ROLE_CHIEF_OF_STAFF,
     ROLE_SUPPORT,
     is_chief_of_staff,
     normalize_agent_role,
+    seat_role_for_wiring,
 )
 from swarm.core.agent_turn_queue import QueuedMessage
 from swarm.core.section_talk import (
@@ -63,6 +62,8 @@ logger = logging.getLogger(__name__)
 V1_KIND: AgentKind = "api"
 LIST_TOOL_NAME = "list_agents"
 SEND_TOOL_NAME = "send_message"
+STATUS_TOOL_NAME = "message_status"
+WAIT_TOOL_NAME = "wait_message"
 
 #: ``agent_id`` values that fan a message out to every discoverable peer.
 BROADCAST_IDS = frozenset({"all", "*", "broadcast", "everyone"})
@@ -76,6 +77,41 @@ ERROR_CALLER_KIND = "caller_kind_unsupported"
 ERROR_EMPTY_CONTENT = "empty_content"
 ERROR_KIND_FILTER = "kind_not_supported"
 ERROR_SECTION_LOCKED = "section_internal_only"
+ERROR_MISSING_PRIORITY = "missing_priority"
+ERROR_NOT_ROOM_MEMBER = "not_room_member"
+
+_wake_handlers: list[Callable[[str, str, str], Any]] = []
+
+
+def register_wake_handler(handler: Callable[[str, str, str], Any]) -> None:
+    """Register a handler called when a priority message wakes an agent."""
+    if handler not in _wake_handlers:
+        _wake_handlers.append(handler)
+
+
+def unregister_wake_handler(handler: Callable[[str, str, str], Any]) -> None:
+    """Unregister a previously registered wake handler."""
+    try:
+        _wake_handlers.remove(handler)
+    except ValueError:
+        pass
+
+
+def is_room_target(target: str) -> tuple[bool, Any]:
+    """Check if target represents a group room. Returns (is_room, room_obj)."""
+    raw = str(target or "").strip()
+    clean = raw.removeprefix("room:").strip()
+    try:
+        from uuid import UUID
+        from swarm.models import ChatRoom
+
+        uid = UUID(clean)
+        room = ChatRoom.objects.filter(id=uid).first()
+        if room is not None:
+            return True, room
+    except Exception:
+        pass
+    return False, None
 
 AclMode = Literal["whitelist", "blacklist"]
 AclEntryKind = Literal["agent", "team", "role", "section"]
@@ -95,7 +131,7 @@ class PeerMailboxError(Exception):
 
 @dataclass(frozen=True)
 class AclEntry:
-    """One allow/deny entry. Kinds: agent, team, role, section (REQ-162 / #219)."""
+    """One allow/deny entry. Kinds: agent, team, role, section (REQ-162)."""
 
     kind: AclEntryKind
     id: str
@@ -215,11 +251,16 @@ def catalog_from_rosters(
             peer = _peer_from_member(member, rid)
             if peer is None:
                 continue
-            # #739/#979: CoS authority is roster-level (``chief_of_staff_id``);
+            # CoS authority is roster-level (``chief_of_staff_id``);
             # the member stamp is demoted on write. Resolve the canonical role
             # so the catalog carries the same authority ``role_of_member``
             # promises (roster-level designation + legacy-tag recovery).
-            peer.role = role_of_member(peer.id, rosters)
+            # Roster-level designation first, then the canonical owner's answer,
+            # so a peer this seat can address as `role@rig` is also labelled with
+            # that role here. Same seam as the context and the ACL.
+            peer.role = seat_role_for_wiring(
+                peer.id, declared=role_of_member(peer.id, rosters)
+            )
             existing = catalog.get(peer.id)
             if existing is None:
                 catalog[peer.id] = peer
@@ -330,8 +371,15 @@ def apply_acl(ids: set[str], catalog: dict[str, Peer], policy: AclPolicy | None)
 
 
 def _is_allow_all_role(role: Any) -> bool:
-    canonical = normalize_agent_role(role)
-    return canonical == ROLE_SUPPORT or canonical == ROLE_CHIEF_OF_STAFF or is_chief_of_staff(role)
+    """Delegated, not restated: :mod:`swarm.core.agent_mailbox_acl` owns this set.
+
+    It used to be spelled out here as well, which is how ``primary`` ended up
+    with the authority flags but not the inbox: two copies of the same predicate
+    is two chances to add the role to one of them.
+    """
+    from swarm.core.agent_mailbox_acl import is_allow_all_role
+
+    return is_allow_all_role(role)
 
 
 def _safe_log_payload(content: str) -> str:
@@ -425,6 +473,10 @@ class MailboxContext:
     acl: AclPolicy | None = None
     chat_base_dir: Path | None = None
     section_talk: SectionTalkState | None = None
+    wake_handler: Callable[[str, str, str], Any] | None = None
+    owner: Any = None
+    conversation_id: str = ""
+    runtime_bound: bool = False
 
     def catalog(self) -> dict[str, Peer]:
         extra = list(self.extra_peers)
@@ -473,7 +525,7 @@ class MailboxContext:
         return peer.archived or peer.id in self.archived_ids
 
     def resolve_rig_target(self, agent_id: str) -> tuple[str, PeerMailboxError | None]:
-        """Resolve a ``role@rig`` address to one peer id (#1224).
+        """Resolve a ``role@rig`` address to one peer id.
 
         Bare ids pass through unchanged. A qualified address resolves against
         the section (dynamic rig) / roster (static rig) topology; an unknown
@@ -612,8 +664,22 @@ class MailboxContext:
                 f"Agent {target_id!r} is outside this caller's team/relationship graph or ACL.",
             )
 
-    def send(self, agent_id: str, content: str) -> dict[str, Any]:
-        """Unicast. Queues (FIFO) when the target has a live turn (#1255)."""
+    def send(
+        self,
+        agent_id: str,
+        content: str,
+        priority: bool | None = None,
+        tool_call_id: str = "",
+    ) -> dict[str, Any]:
+        """Unicast. Queues (FIFO) when the target has a live turn; holds when priority=False."""
+        if priority is None or not isinstance(priority, bool):
+            err = PeerMailboxError(
+                ERROR_MISSING_PRIORITY,
+                "The 'priority' boolean flag is required (true to wake now, false for quiet note).",
+            )
+            logger.info("mailbox send rejected: %s", err.reason)
+            return err.as_dict()
+
         target = str(agent_id or "").strip()
         body = content if isinstance(content, str) else str(content or "")
         if not target:
@@ -624,6 +690,47 @@ class MailboxContext:
             err = PeerMailboxError(ERROR_EMPTY_CONTENT, "Message content is required.")
             logger.info("mailbox send rejected: %s", err.reason)
             return err.as_dict()
+
+        # REQ-6: Group rooms always post immediately, ignoring priority for queueing.
+        is_room, room_obj = is_room_target(target)
+        if is_room and room_obj is not None:
+            if self.runtime_bound and (self.owner is None or room_obj.owner_id != self.owner.pk):
+                return PeerMailboxError(ERROR_NOT_ROOM_MEMBER, "Room is not available to this account.").as_dict()
+            from swarm.core.room_routing import append_room_turn, require_member
+
+            try:
+                require_member(room_obj, self.caller_id)
+            except Exception:
+                err = PeerMailboxError(
+                    ERROR_NOT_ROOM_MEMBER,
+                    f"Agent {self.caller_id!r} is not a member of room {target!r}.",
+                )
+                logger.info("mailbox send room rejected: %s", err.reason)
+                return err.as_dict()
+
+            try:
+                append_room_turn(
+                    owner=room_obj.owner,
+                    room_id=room_obj.id,
+                    conversation_id=room_obj.conversation_id,
+                    agent_id=self.caller_id,
+                    role="user",
+                    content=body,
+                )
+            except Exception as exc:
+                logger.exception("Failed to append room turn: %s", exc)
+                return {"ok": False, "error": "room_post_failed", "message": str(exc)}
+
+            return {
+                "ok": True,
+                "target_id": target,
+                "delivered": True,
+                "room": True,
+                "status": "posted_to_room",
+                "sender_id": self.caller_id,
+                "message": f"Posted to room {target} immediately.",
+            }
+
         target, resolve_error = self.resolve_rig_target(target)
         if resolve_error is not None:
             logger.info(
@@ -643,6 +750,31 @@ class MailboxContext:
                 exc.reason,
             )
             return exc.as_dict()
+
+        if not priority:
+            from swarm.core.quiet_notes import enqueue_quiet_note
+
+            note, pos = enqueue_quiet_note(
+                sender_id=self.caller_id,
+                recipient_id=target,
+                content=body,
+            )
+            return {
+                "ok": True,
+                "status": "held without waking",
+                "note_id": note["id"],
+                "queue_position": pos,
+                "target_id": target,
+                "sender_id": self.caller_id,
+                "delivered": False,
+                "held": True,
+                "message": f"Held without waking (note id: {note['id']}, position: {pos}). Do not wait or poll for a reply.",
+            }
+
+        if self.runtime_bound:
+            from swarm.core.peer_mailbox_jobs import dispatch
+
+            return dispatch(self, target, body, tool_call_id)
 
         queued = False
         if target != self.caller_id and agent_turn_queue.is_agent_busy(target):
@@ -666,6 +798,17 @@ class MailboxContext:
             )
         else:
             delivered = self._deliver(target, body)
+            if delivered:
+                if self.wake_handler is not None:
+                    try:
+                        self.wake_handler(target, self.caller_id, body)
+                    except Exception:
+                        logger.exception("MailboxContext wake_handler failed")
+                for handler in list(_wake_handlers):
+                    try:
+                        handler(target, self.caller_id, body)
+                    except Exception:
+                        logger.exception("Global wake handler failed")
             logger.info(
                 "mailbox send %s -> %s delivered=%s payload=%s",
                 self.caller_id,
@@ -675,11 +818,13 @@ class MailboxContext:
             )
         result = {
             "ok": True,
+            "status": "sent, will wake",
             "target_id": target,
             "delivered": delivered,
             "queued": queued,
             "sender_id": self.caller_id,
             "sender_hop": f"Messaged {target}",
+            "message": "Sent, will wake recipient. Do not wait or poll for a reply.",
         }
         if queued:
             result["warning"] = "queued_target_busy"
@@ -688,8 +833,21 @@ class MailboxContext:
         self._maybe_fire_mailbox_routines(target, body)
         return result
 
-    def send_broadcast(self, content: str) -> dict[str, Any]:
+    def send_broadcast(
+        self,
+        content: str,
+        priority: bool | None = None,
+        tool_call_id: str = "",
+    ) -> dict[str, Any]:
         """Fan out one message to every discoverable peer in the roster."""
+        if priority is None or not isinstance(priority, bool):
+            err = PeerMailboxError(
+                ERROR_MISSING_PRIORITY,
+                "The 'priority' boolean flag is required (true to wake now, false for quiet note).",
+            )
+            logger.info("mailbox broadcast rejected: %s", err.reason)
+            return err.as_dict()
+
         body = content if isinstance(content, str) else str(content or "")
         if not body.strip():
             err = PeerMailboxError(ERROR_EMPTY_CONTENT, "Message content is required.")
@@ -703,7 +861,7 @@ class MailboxContext:
             logger.info("mailbox broadcast rejected: %s", err.reason)
             return err.as_dict()
         targets = sorted(self.discoverable_ids(kind=V1_KIND))
-        deliveries = [self.send(ident, body) for ident in targets]
+        deliveries = [self.send(ident, body, priority=priority, tool_call_id=tool_call_id) for ident in targets]
         delivered = [row for row in deliveries if row.get("delivered")]
         queued = [row for row in deliveries if row.get("queued")]
         failed = [row for row in deliveries if row.get("ok") is False]
@@ -734,13 +892,20 @@ class MailboxContext:
         self,
         agent_id: str,
         content: str,
+        priority: bool | None = None,
         broadcast: bool = False,
+        tool_call_id: str = "",
     ) -> dict[str, Any]:
         """Unicast to one peer, or broadcast to ``all`` when asked."""
+        if priority is None or not isinstance(priority, bool):
+            return PeerMailboxError(
+                ERROR_MISSING_PRIORITY,
+                "The 'priority' boolean flag is required (true to wake now, false for quiet note).",
+            ).as_dict()
         wants_broadcast = bool(broadcast) or str(agent_id or "").strip().lower() in BROADCAST_IDS
         if wants_broadcast:
-            return self.send_broadcast(content)
-        return self.send(agent_id, content)
+            return self.send_broadcast(content, priority=priority, tool_call_id=tool_call_id)
+        return self.send(agent_id, content, priority=priority, tool_call_id=tool_call_id)
 
     def _deliver(self, target_id: str, content: str) -> bool:
         return deliver_to_transcript(
@@ -774,9 +939,12 @@ class MailboxContext:
         self,
         agent_id: str,
         content: str,
+        priority: bool,
         broadcast: bool = False,
     ) -> dict[str, Any]:
-        return self.send_message(agent_id, content, broadcast=broadcast)
+        return self.send_message(
+            agent_id, content, priority=priority, broadcast=broadcast
+        )
 
     def as_callables(self) -> list[Any]:
         """Plain callables with ``name`` / ``description`` (SDK-optional)."""
@@ -788,10 +956,18 @@ class MailboxContext:
         def send_message(
             agent_id: str,
             content: str,
+            priority: bool,
             broadcast: bool = False,
         ) -> dict[str, Any]:
-            """Send a message to one peer agent, or broadcast to all."""
-            return self.send_message(agent_id, content, broadcast=broadcast)
+            """Send a message to another agent's chat transcript.
+
+            The 'priority' boolean flag is REQUIRED:
+            - True: wakes recipient immediately (interrupts, uses recipient quota).
+            - False: quiet note held in recipient's queue until next turn (no wake, no cost).
+            """
+            return self.send_message(
+                agent_id, content, priority=priority, broadcast=broadcast
+            )
 
         list_agents.name = LIST_TOOL_NAME
         list_agents.description = (
@@ -803,6 +979,8 @@ class MailboxContext:
         send_message.description = (
             "Send a message to another agent's chat transcript. v1: API→API only. "
             "Pass agent_id='all' or broadcast=true to reach every discoverable peer. "
+            "The priority boolean flag is required: True to wake recipient immediately, "
+            "False to hold quietly in recipient's queue until their next turn (no wake, no cost). "
             "Messages to a busy target are queued FIFO until its turn ends. Fails on "
             "unknown, hidden, archived, or cross-kind / out-of-graph ids."
         )
@@ -816,6 +994,40 @@ class MailboxContext:
             logger.debug("agents SDK not available; mailbox as_function_tools() -> []")
             return []
 
+        if self.runtime_bound:
+            from agents.tool_context import ToolContext
+            from channels.db import database_sync_to_async
+
+            async def list_agents(kind: str = V1_KIND) -> dict[str, Any]:
+                """List same-kind peer agents this caller is allowed to message. Use the exact returned id."""
+                return await database_sync_to_async(self.list_peers)(kind)
+
+            async def send_message(tool_context, agent_id: str, content: str, priority: bool) -> dict[str, Any]:
+                """Send to an existing API agent by its exact list_agents id.
+                Set priority=true for an active task, false for a quiet note. Active tasks
+                return a durable message_id; call wait_message with that id for the actual reply.
+                Do not send again merely to check status. agent_id='all' explicitly broadcasts.
+                """
+                return await database_sync_to_async(self.send_message, thread_sensitive=False)(
+                    agent_id, content, priority=priority,
+                    tool_call_id=tool_context.tool_call_id,
+                )
+
+            # SDK introspection must recognize context as injected, never a model argument.
+            send_message.__annotations__["tool_context"] = ToolContext
+
+            async def message_status(message_id: str) -> dict[str, Any]:
+                """Read the state or completed reply of a previously sent active task without resending."""
+                from swarm.core.peer_mailbox_jobs import status
+                return await database_sync_to_async(status)(self, message_id)
+
+            async def wait_message(message_id: str) -> dict[str, Any]:
+                """Wait briefly for a previously sent active task and return its actual reply if complete."""
+                from swarm.core.peer_mailbox_jobs import wait
+                return await wait(self, message_id)
+
+            return [function_tool(fn) for fn in (list_agents, send_message, message_status, wait_message)]
+
         def list_agents(kind: str = V1_KIND) -> dict[str, Any]:
             """List peer agents this caller may message (same kind, team-scoped)."""
             return self.list_peers(kind=kind)
@@ -823,10 +1035,18 @@ class MailboxContext:
         def send_message(
             agent_id: str,
             content: str,
+            priority: bool,
             broadcast: bool = False,
         ) -> dict[str, Any]:
-            """Send to one peer by id, or agent_id='all' / broadcast=true to message every peer."""
-            return self.send_message(agent_id, content, broadcast=broadcast)
+            """Send to one peer by id, or agent_id='all' / broadcast=true to message every peer.
+
+            The 'priority' boolean flag is REQUIRED:
+            - True: wakes recipient immediately (interrupts, uses recipient quota).
+            - False: quiet note held in recipient's queue until next turn (no wake, no cost).
+            """
+            return self.send_message(
+                agent_id, content, priority=priority, broadcast=broadcast
+            )
 
         return [function_tool(list_agents), function_tool(send_message)]
 
@@ -934,7 +1154,7 @@ def install_mailbox_on_blueprint(blueprint: Any, ctx: MailboxContext) -> list[st
 
 
 def _wrap_run_for_turn_queue(blueprint: Any, ctx: MailboxContext) -> None:
-    """Mark this agent busy for its turn and flush queued inbound on exit (#1255).
+    """Mark this agent busy for its turn and flush queued inbound on exit.
 
     Only wraps blueprints whose ``run`` is an async generator. The target's own
     transcript is untouched while its turn is live; peers that message it are
@@ -966,7 +1186,7 @@ def _wrap_run_for_turn_queue(blueprint: Any, ctx: MailboxContext) -> None:
     blueprint._mailbox_run_wrapped = True
 
 
-def hidden_ids_for_user(user: Any) -> frozenset[str]:
+def hidden_ids_for_user(user: Any, *, strict: bool = False) -> frozenset[str]:
     """Hidden Bots list for a Django user. Empty when prefs/DB are unavailable."""
     if user is None or not getattr(user, "is_authenticated", False):
         return frozenset()
@@ -981,6 +1201,8 @@ def hidden_ids_for_user(user: Any) -> frozenset[str]:
         return frozenset(str(item) for item in (values.get(HIDDEN_KEY) or []) if item)
     except Exception:
         logger.debug("mailbox hidden_ids_for_user unavailable", exc_info=True)
+        if strict:
+            raise
         return frozenset()
 
 
@@ -993,6 +1215,8 @@ def context_from_runtime(
     rosters: dict[str, Any] | None = None,
     relationships: Any | None = None,
     chat_base_dir: Path | None = None,
+    conversation_id: str = "",
+    runtime_bound: bool = False,
 ) -> MailboxContext:
     """Build a mailbox context from a chat/completions turn."""
     params = params if isinstance(params, dict) else {}
@@ -1001,11 +1225,21 @@ def context_from_runtime(
         explicit_kind = explicit_kind.strip().lower()
     else:
         explicit_kind = None
-    kind = classify_agent_kind(caller_id, explicit=explicit_kind if explicit_kind in ("api", "cli", "remote", "blueprint") else None)
-    role = role_of_member(caller_id, rosters, fallback=params.get("role"))
+    kind = classify_agent_kind(caller_id, explicit=explicit_kind if not runtime_bound and explicit_kind in ("api", "cli", "remote", "blueprint") else None)
+    if runtime_bound:
+        from swarm.core.chat_jobs import cli_route_for_seat
+        if cli_route_for_seat(caller_id, params):
+            kind = "cli"
+    role = role_of_member(caller_id, rosters, fallback=None if runtime_bound else params.get("role"))
     meta = getattr(blueprint, "metadata", None) if blueprint is not None else None
     if (not role or role == "default") and isinstance(meta, dict) and meta.get("role"):
-        role = normalize_agent_role(meta.get("role"))
+        role = meta.get("role")
+    # The inbox scope and the ACL default both come off this string, so it is the
+    # canonical owner's answer rather than the roster/design declaration: a
+    # Primary seat whose row says `default` used to reach only its own team and
+    # lost the mailbox-wide scope it absorbed from Support. See
+    # `seat_role_for_wiring`.
+    role = seat_role_for_wiring(caller_id, declared=role)
 
     user_key = ""
     if user is not None and getattr(user, "is_authenticated", False):
@@ -1016,7 +1250,7 @@ def context_from_runtime(
         except Exception:
             logger.debug("mailbox user_key unavailable", exc_info=True)
 
-    hidden = set(hidden_ids_for_user(user))
+    hidden = set(hidden_ids_for_user(user, strict=True) if runtime_bound else hidden_ids_for_user(user))
     raw_hidden = params.get("hidden_agents") or params.get("hidden_ids")
     if isinstance(raw_hidden, list):
         hidden.update(str(item).strip() for item in raw_hidden if str(item).strip())
@@ -1031,7 +1265,7 @@ def context_from_runtime(
     except Exception:
         logger.debug("mailbox catalog archived_ids unavailable", exc_info=True)
 
-    if "mailbox_acl" in params or "acl" in params:
+    if not runtime_bound and ("mailbox_acl" in params or "acl" in params):
         acl = AclPolicy.from_raw(params.get("mailbox_acl") or params.get("acl"))
     else:
         from swarm.core.agent_mailbox_acl import resolve_acl_policy
@@ -1052,6 +1286,9 @@ def context_from_runtime(
         acl=acl,
         chat_base_dir=chat_base_dir,
         section_talk=section_talk,
+        owner=user if getattr(user, "is_authenticated", False) else None,
+        conversation_id=conversation_id,
+        runtime_bound=runtime_bound,
     )
 
 
@@ -1061,6 +1298,7 @@ def install_mailbox_for_runtime(
     caller_id: str,
     user: Any = None,
     params: dict[str, Any] | None = None,
+    conversation_id: str = "",
 ) -> MailboxContext:
     """Attach mailbox tools for an API-kind chat/completions run."""
     ctx = context_from_runtime(
@@ -1068,6 +1306,8 @@ def install_mailbox_for_runtime(
         user=user,
         params=params,
         blueprint=blueprint,
+        conversation_id=conversation_id,
+        runtime_bound=True,
     )
     install_mailbox_on_blueprint(blueprint, ctx)
     return ctx
@@ -1079,7 +1319,9 @@ __all__ = [
     "ERROR_EMPTY_CONTENT",
     "ERROR_KIND_FILTER",
     "ERROR_KIND_MISMATCH",
+    "ERROR_MISSING_PRIORITY",
     "ERROR_NOT_DISCOVERABLE",
+    "ERROR_NOT_ROOM_MEMBER",
     "ERROR_SECTION_LOCKED",
     "ERROR_TARGET_ARCHIVED",
     "ERROR_TARGET_HIDDEN",
@@ -1102,5 +1344,8 @@ __all__ = [
     "hidden_ids_for_user",
     "install_mailbox_for_runtime",
     "install_mailbox_on_blueprint",
+    "is_room_target",
+    "register_wake_handler",
     "related_peer_ids",
+    "unregister_wake_handler",
 ]

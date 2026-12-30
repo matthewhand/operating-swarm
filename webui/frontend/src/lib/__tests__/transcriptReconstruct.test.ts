@@ -108,7 +108,7 @@ it('keeps a reaction-only turn with empty content (#1411)', () => {
           role: 'assistant',
           content: '',
           reaction_only: true,
-          reactions: [{ emoji: '🔥', count: 1, agentReacted: true }],
+          reactions: [{ emoji: '🦄', count: 1, agentReacted: true }],
           seq: 1,
         },
       ],

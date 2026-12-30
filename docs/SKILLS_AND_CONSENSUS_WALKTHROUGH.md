@@ -9,7 +9,7 @@ to end, with the exact commands and their real output:
 
 Every screenshot below is a real run against the live CLIs (gemini, `claude -p`,
 grok). The proof scripts live in [`scripts/`](../scripts) and the captured
-transcripts in [`docs/examples/`](examples).
+transcripts in `docs/examples/`.
 
 ---
 
@@ -26,12 +26,10 @@ API unchanged.
 `swarm-cli skills` lists every discoverable skill, its bundled-asset count, and
 its description:
 
-![swarm-cli skills](screenshots/skills/01-skills-list.png)
 
 `--show <name>` prints a skill's full `SKILL.md` (and `--json` emits a
 machine-readable form for tooling):
 
-![swarm-cli skills --show](screenshots/skills/02-skills-show.png)
 
 ### 1.2 Apply a skill to any CLI
 
@@ -54,7 +52,6 @@ Chat renders `skills/<name>/SKILL.md` and `/skill <name>` as inline chips. Click
 `conventional-commit` skill on all three CLIs and checks each output against the
 skill's contract (`type(scope): summary`):
 
-![skill portable across CLIs](screenshots/skills/03-skill-portable.png)
 
 **3/3** — each CLI independently honored the skill, even converging on the same
 `feat(s3):` framing. Skills are portable; the CLI is interchangeable.
@@ -67,7 +64,6 @@ CLI can execute it. We give it a file engineered so eyeballing is error-prone
 (12 lines, 7 non-blank) — a correct answer is strong evidence the CLI actually
 ran the script rather than guessing:
 
-![bundled-asset tool calling](screenshots/skills/04-asset-toolcall.png)
 
 **2/2** — `staged=True` confirms `count.py` was placed in the workdir, and the
 exact `7` confirms each CLI executed it. Skills and tool calling compose.
@@ -81,7 +77,6 @@ in parallel, has a judge (grok) compare their answers, and synthesizes one
 result — surfacing each agent's individual contribution and any disagreement,
 rather than blending it away.
 
-![3-CLI consensus, REST vs GraphQL](screenshots/skills/05-consensus.png)
 
 This example is deliberately one where the panel **splits**: gemini argues for
 GraphQL while claude and grok argue for REST. The judge records the disagreement
@@ -91,13 +86,13 @@ which it would be the right call.
 
 Full transcripts — every agent's complete answer, the judge's
 agreement/disagreement/unique-insights/gaps breakdown, and the synthesis — are
-in [`docs/examples/`](examples):
+in `docs/examples/`:
 
-- [`consensus-slow-endpoint.md`](examples/consensus-slow-endpoint.md) — a case where the panel is unanimous.
-- [`consensus-rest-vs-graphql.md`](examples/consensus-rest-vs-graphql.md) — the split decision shown above.
-- [`skill-bundled-asset-toolcall.md`](examples/skill-bundled-asset-toolcall.md) — the tool-calling proof.
-- [`moa-consensus-vs-team/`](examples/moa-consensus-vs-team/) — pure MoA: consensus only vs consensus→team (no openai-agents).
-- [`moa-orchestrator/`](examples/moa-orchestrator/) — same scripted MoA→team under the orchestrator API surface (not a live Runner by default; diagrams + captured runs).
+- internal reference omitted from source export — a case where the panel is unanimous.
+- internal reference omitted from source export — the split decision shown above.
+- internal reference omitted from source export — the tool-calling proof.
+- internal reference omitted from source export — pure MoA: consensus only vs consensus→team (no openai-agents).
+- internal reference omitted from source export — same scripted MoA→team under the orchestrator API surface (not a live Runner by default; diagrams + captured runs).
 
 ---
 

@@ -1,4 +1,4 @@
-# #1440: keep a caller-supplied timestamp. auto_now_add overwrote it on insert.
+# keep a caller-supplied timestamp. auto_now_add overwrote it on insert.
 
 import django.utils.timezone
 from django.db import migrations, models

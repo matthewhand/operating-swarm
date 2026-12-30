@@ -11,7 +11,8 @@
  * - Aura palettes are deterministic per color and hue-related to it (#823).
  */
 import { render, screen } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it } from 'vitest'
+import { saveAnimatedAvatarsPreference } from '../animatedAvatar/preference'
 import AgentAvatar from '../../components/AgentAvatar'
 import {
   AVATAR_MOTION_PROFILES,
@@ -27,6 +28,10 @@ import {
 import { saveAvatarTheme } from '../avatarTheme'
 import { auraPaletteForColor } from '../auraPalette'
 
+beforeEach(() => {
+  saveAnimatedAvatarsPreference('off')
+})
+
 describe('avatar motion registry (#819)', () => {
   it('covers every installable theme', () => {
     for (const theme of INSTALLABLE_AVATAR_THEMES) {
@@ -40,6 +45,22 @@ describe('avatar motion registry (#819)', () => {
     for (const family of AVATAR_THEME_FAMILY_IDS) {
       expect(AVATAR_MOTION_PROFILES[family]).toBeTruthy()
     }
+  })
+
+  it('gives the animated sphere its own profile, not the robot-pack baseline', () => {
+    const animated = motionProfileForTheme('animated')
+    expect(animated).toBe(AVATAR_MOTION_PROFILES.animated)
+    expect(animated.idleMotion).toBe('float')
+    expect(animated).not.toEqual(ROBOT_PACK_MOTION)
+  })
+
+  it('leaves Rover playback to its sprite renderer without an independent loop', () => {
+    const rover = motionProfileForTheme('rover')
+    expect(rover).toBe(AVATAR_MOTION_PROFILES.rover)
+    expect(rover.idleMotion).toBe('none')
+    expect(rover.activeMotion).toBe('none')
+    expect(rover.blink.enabled).toBe(false)
+    expect(rover.gaze.tracking).toBe('none')
   })
 
   it('gives the bee float/flutter with organic blink (#821)', () => {

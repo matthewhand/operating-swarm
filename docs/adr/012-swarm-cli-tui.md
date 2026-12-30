@@ -40,7 +40,7 @@ No secrets. No Neon. No live `:8001` / FF host.
 |---------|----------|
 | `swarm-cli` | Typer app `swarm.core.swarm_cli:app` — `launch`, `install`, `remotes`, `cli-agents`, `wizard`, … **No interactive agent rail.** Historical front door is blueprint execution. |
 | SPA chrome | `AgentSidebar` + `ChatPage`: left rail + selected agent’s chat ([ADR-001](../ADR-001-primary-ui.md)). |
-| Rail seats | `GET /v1/blueprints/` (`rail: true` / kind `cli`\|`api`\|`herdr`), `GET /v1/cli-agents/` `.rail`, `GET /v1/remotes/` `.configured`, `GET /v1/team-rosters/`, `GET /v1/herdr-agents/`. Default-deny catalog ([REQ-170](../requirements/REQ-170.md)). |
+| Rail seats | `GET /v1/blueprints/` (`rail: true` / kind `cli`\|`api`\|`herdr`), `GET /v1/cli-agents/` `.rail`, `GET /v1/remotes/` `.configured`, `GET /v1/team-rosters/`, `GET /v1/herdr-agents/`. Default-deny catalog (internal reference omitted from source export). |
 | Chat send (SPA) | Django Channels `ws://<host>/ws/ai-demo/<conversation_id>/` — **session cookie only**. Bearer does **not** auth WS ([AUTH.md](../AUTH.md); anonymous close **4401**). |
 | Chat hydrate (SPA) | `GET /chat/thread/` (JSON-first / DB backfill). |
 | Chat send (API clients) | `POST /v1/chat/completions` (+ SSE). Bearer or session. |

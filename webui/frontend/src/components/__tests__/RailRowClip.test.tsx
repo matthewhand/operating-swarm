@@ -17,13 +17,17 @@ describe('#556 narrow rail: the row cannot paint outside the pane', () => {
     expect(ruleBody('.os-agent-row__label-col')).toContain('overflow: hidden')
   })
 
-  it('the name is cut with a fade rather than an ellipsis glyph', () => {
+  it('the name is cut with a visible ellipsis rather than a fade', () => {
+    // #1880: the fade (#556) painted the tail progressively transparent instead
+    // of dropping it, so a truncated name was half-legible with no "there is
+    // more" mark. `text-overflow: ellipsis` owns the cut, and the mask is gone
+    // rather than layered — a mask over the glyph is the smudge #556 chose the
+    // fade to avoid.
     const body = ruleBody('.os-rail-row-name')
     expect(body).toContain('white-space: nowrap')
     expect(body).toContain('overflow: hidden')
-    expect(body).toContain('mask-image')
-    // Safari still needs the prefix.
-    expect(body).toContain('-webkit-mask-image')
+    expect(body).toContain('text-overflow: ellipsis')
+    expect(body).not.toContain('mask-image')
   })
 
   it('the rail row name no longer relies on Tailwind truncate', () => {

@@ -204,7 +204,7 @@ def test_allow_any_negative_spellings_keep_the_allowlist_enforced(
     monkeypatch.setenv("SWARM_OAUTH_ALLOW_ANY", spelling)
     with override_settings(SWARM_OAUTH_ALLOW_ANY=None):
         assert oauth_pipeline.allow_any() is False
-        assert oauth_pipeline.email_allowed("anyone@anywhere.com") is False
+        assert oauth_pipeline.email_allowed("anyone@fixture-domain-1.test") is False
 
 
 @pytest.mark.parametrize("spelling", AMBIGUOUS_SPELLINGS)
@@ -216,7 +216,7 @@ def test_allow_any_unrecognised_spellings_keep_the_allowlist_enforced(
     monkeypatch.setenv("SWARM_OAUTH_ALLOW_ANY", spelling)
     with override_settings(SWARM_OAUTH_ALLOW_ANY=None):
         assert oauth_pipeline.allow_any() is False
-        assert oauth_pipeline.email_allowed("anyone@anywhere.com") is False
+        assert oauth_pipeline.email_allowed("anyone@fixture-domain-1.test") is False
 
 
 def test_allow_any_unset_keeps_the_allowlist_enforced(monkeypatch):
@@ -225,7 +225,7 @@ def test_allow_any_unset_keeps_the_allowlist_enforced(monkeypatch):
     monkeypatch.delenv("SWARM_OAUTH_ALLOW_ANY", raising=False)
     with override_settings(SWARM_OAUTH_ALLOW_ANY=None):
         assert oauth_pipeline.allow_any() is False
-        assert oauth_pipeline.email_allowed("anyone@anywhere.com") is False
+        assert oauth_pipeline.email_allowed("anyone@fixture-domain-1.test") is False
 
 
 @pytest.mark.parametrize("spelling", POSITIVE_SPELLINGS)
@@ -234,7 +234,7 @@ def test_allow_any_affirmative_spellings_disable_the_allowlist(monkeypatch, spel
     monkeypatch.setenv("SWARM_OAUTH_ALLOW_ANY", spelling)
     with override_settings(SWARM_OAUTH_ALLOW_ANY=None):
         assert oauth_pipeline.allow_any() is True
-        assert oauth_pipeline.email_allowed("anyone@anywhere.com") is True
+        assert oauth_pipeline.email_allowed("anyone@fixture-domain-1.test") is True
 
 
 def test_allow_any_from_a_django_setting_still_works(monkeypatch):

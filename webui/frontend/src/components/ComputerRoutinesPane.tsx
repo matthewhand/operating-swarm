@@ -13,12 +13,15 @@ import {
 } from './RoutineBuilderChrome'
 import {
   createRoutine,
+  cronTimezone,
   defaultToolsForTrigger,
   deleteRoutine,
   emptyTrigger,
   effectiveRoutineTools,
   fetchRoutines,
   formatDurationMs,
+  formatNextRunInZone,
+  formatScheduledNextRun,
   formatRoutineHistoryTime,
   historySucceeded,
   isDuplicateRoutineError,
@@ -41,6 +44,7 @@ import {
   type RoutineTrigger,
   type RoutineTriggerKind,
 } from '../lib/routines'
+import { RoutineTimezoneField } from './RoutineTimezoneField'
 import { RoutineToolsFields } from './RoutineToolsFields'
 import {
   incompleteFillInMessage,
@@ -57,6 +61,7 @@ export interface ComputerRoutinesPaneProps {
   hasScreenSession?: boolean
   nowMs?: number
   showThumbnail?: boolean
+  manageSaved?: boolean
   /** Proof harness only — open the + Add Tool or MCP picker (#1406). */
   toolsPickerOpen?: boolean
   /** Proof harness only — pre-dismiss instruction-gap suggestions (#1410). */
@@ -86,6 +91,7 @@ export function ComputerRoutinesPane({
   /* #1077: the screen viewport moved above the tab strip (ComputerControlStub);
      the routines pane no longer renders a duplicate. */
   showThumbnail = false,
+  manageSaved = false,
   toolsPickerOpen = false,
   suggestionDismissed,
 }: ComputerRoutinesPaneProps) {
@@ -338,8 +344,8 @@ export function ComputerRoutinesPane({
           ) : null}
 
           <div className="flex items-center justify-between gap-2">
-            <h3 className="text-base font-semibold">Routines</h3>
-            <div className="flex items-center gap-1">
+            <h3 className="text-base font-semibold">{manageSaved ? 'Saved seat routines' : 'Routines'}</h3>
+            {!manageSaved && <div className="flex items-center gap-1">
               <button
                 type="button"
                 className="btn btn-ghost btn-sm btn-square"
@@ -362,7 +368,7 @@ export function ComputerRoutinesPane({
               >
                 <Plus className="h-4 w-4" aria-hidden="true" />
               </button>
-            </div>
+            </div>}
           </div>
 
           {routinesQuery.isLoading ? (
@@ -383,7 +389,7 @@ export function ComputerRoutinesPane({
                       <Icon className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                       <span className="min-w-0">
                         <span className="block font-medium">
-                          <span>{routine.name}</span>
+                          <span>{routine.name || 'Untitled routine'}</span>
                           <RoutineStatusBadge routine={routine} />
                         </span>
                         <span className="block text-xs text-base-content/60">
@@ -427,7 +433,7 @@ export function ComputerRoutinesPane({
             <div className="flex flex-wrap items-center gap-2">
               <RoutineArmedToggle
                 active={editing.active}
-                disabled={enableGate?.blocked}
+                disabled={enableGate?.blocked || (manageSaved && !editing.active)}
                 onChange={(active) => {
                   if (active && routineListStatus(editing) === 'pending-fill') {
                     setError(incompleteFillInMessage(unresolvedFillIns([editing])))
@@ -452,9 +458,9 @@ export function ComputerRoutinesPane({
               >
                 Save
               </Button>
-              <Button type="button" size="sm" variant="ghost" onClick={() => void onRunNow()} disabled={busy}>
+              {!manageSaved && <Button type="button" size="sm" variant="ghost" onClick={() => void onRunNow()} disabled={busy}>
                 Run now
-              </Button>
+              </Button>}
               <Button
                 type="button"
                 size="sm"
@@ -463,12 +469,13 @@ export function ComputerRoutinesPane({
                 onClick={() => void onTestRun()}
                 disabled={busy}
               >
-                Test
+                {manageSaved ? 'Preview' : 'Test'}
               </Button>
               <Button type="button" size="sm" color="error" variant="ghost" onClick={() => void onDelete()}>
                 {confirmDelete ? 'Confirm delete' : 'Delete'}
               </Button>
             </div>
+            {manageSaved && !editing.active && <p className="text-xs">Create a conversation routine for background inference.</p>}
             {enableGate?.message ? (
               <p id="routine-enable-gated" className="text-xs text-base-content/60" data-testid="routine-enable-gated">
                 {enableGate.message}
@@ -601,20 +608,43 @@ export function ComputerRoutinesPane({
             ) : null}
 
             {trigger.kind === ROUTINE_TRIGGER_CRON ? (
-              <Input
-                label="Cron expression"
-                size="sm"
-                placeholder="0 3 * * *"
-                value={trigger.expression}
-                onChange={(event) =>
-                  setEditing({ ...editing, trigger: { ...trigger, expression: event.target.value } })
-                }
-                onBlur={(event) =>
-                  void onSaveField({
-                    trigger: { kind: ROUTINE_TRIGGER_CRON, expression: event.target.value },
-                  })
-                }
-              />
+              <>
+                <Input
+                  label="Cron expression"
+                  size="sm"
+                  placeholder="0 3 * * *"
+                  value={trigger.expression}
+                  onChange={(event) =>
+                    setEditing({ ...editing, trigger: { ...trigger, expression: event.target.value } })
+                  }
+                  onBlur={(event) =>
+                    void onSaveField({
+                      trigger: {
+                        kind: ROUTINE_TRIGGER_CRON,
+                        expression: event.target.value,
+                        timezone: cronTimezone(trigger),
+                      },
+                    })
+                  }
+                />
+                <RoutineTimezoneField
+                  trigger={trigger}
+                  onChange={(timezone) => {
+                    const next = { ...trigger, timezone }
+                    setEditing({ ...editing, trigger: next })
+                    void onSaveField({ trigger: next })
+                  }}
+                />
+                {editing.next_run ? (
+                  <p
+                    className="flex items-center gap-1 text-xs text-base-content/60"
+                    data-testid="routine-next-run"
+                  >
+                    <Clock className="h-3 w-3" aria-hidden="true" />
+                    Next run {formatScheduledNextRun(editing.next_run)}
+                  </p>
+                ) : null}
+              </>
             ) : null}
 
             {trigger.kind === ROUTINE_TRIGGER_ONE_SHOT ? (
@@ -720,10 +750,13 @@ export function ComputerRoutinesPane({
               </ul>
             )}
           </section>
-          {editing.next_run ? (
-            <p className="flex items-center gap-1 text-xs text-base-content/60">
+          {editing.next_run && trigger?.kind !== ROUTINE_TRIGGER_CRON ? (
+            <p
+              className="flex items-center gap-1 text-xs text-base-content/60"
+              data-testid="routine-next-run"
+            >
               <Clock className="h-3 w-3" aria-hidden="true" />
-              Next run {editing.next_run}
+              Next run {formatNextRunInZone(editing.next_run, 'UTC')}
             </p>
           ) : null}
         </div>

@@ -1,4 +1,4 @@
-"""Loopback desktop boot contracts for Operating Swarm (REQ-883 / #280).
+"""Loopback desktop boot contracts for Operating Swarm (REQ-883).
 
 Pure helpers: no Django import, no pywebview, no freeze. The window, onedir
 bundle, and installers are follow-up REQs. Tests and ``swarm-desktop

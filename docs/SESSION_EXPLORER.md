@@ -14,8 +14,8 @@ Open it at **`/sessions/`** (`@login_required`).
 
 | View | PNG | Status |
 |---|---|---|
-| Session list | [`screenshots/sessions.png`](screenshots/sessions.png) | **Current** journey capture — fresh-db **empty state** only (`PAGES` stem `sessions`); mobile twin [`screenshots/mobile/sessions.png`](screenshots/mobile/sessions.png) (same empty copy; Django **5-tab** dock, Sessions active) |
-| Session detail | [`screenshots/session-detail.png`](screenshots/session-detail.png) | **Current** journey capture — `PAGES` stem `session-detail`; seeded `responses_store` fixture (`resp_journey_seed`); PNG shows **Graph** tab (timeline/output/transcript tabs present, not open); mobile twin [`screenshots/mobile/session-detail.png`](screenshots/mobile/session-detail.png) (same seed + dock) |
+| Session list | internal reference omitted from source export | **Current** journey capture — fresh-db **empty state** only (`PAGES` stem `sessions`); mobile twin internal reference omitted from source export (same empty copy; Django **5-tab** dock, Sessions active) |
+| Session detail | internal reference omitted from source export | **Current** journey capture — `PAGES` stem `session-detail`; seeded `responses_store` fixture (`resp_journey_seed`); PNG shows **Graph** tab (timeline/output/transcript tabs present, not open); mobile twin internal reference omitted from source export (same seed + dock) |
 
 There is **no** current journey PNG of a *populated* list (many live sessions).
 The detail PNGs are the real Django `/sessions/<id>/` UI against a capture-script
@@ -24,12 +24,11 @@ PNGs do not demonstrate template ARIA (tab roles, live regions, etc.) — those
 are in the HTML, not visible in a screenshot.
 
 An older still remains under
-[`screenshots/archive/session-explorer-detail.png`](screenshots/archive/session-explorer-detail.png)
+internal reference omitted from source export
 for history only.
 
 ## Session list
 
-![Session Explorer — empty list (fresh db)](screenshots/sessions.png)
 
 The current `sessions.png` capture is a **fresh-db empty state** (**login
 required**, owner-scoped): **0 sessions**, a **live** auto-refresh toggle, and
@@ -41,7 +40,7 @@ enabled). This list shows only sessions you own.” Per-status filter chips
 sessions exist (and when the list is truncated). Journey capture keeps the list
 empty on purpose: it seeds the detail fixture *after* this PNG is taken.
 
-Mobile twin [`screenshots/mobile/sessions.png`](screenshots/mobile/sessions.png):
+Mobile twin internal reference omitted from source export:
 same empty-state chrome and owner-scoped copy; Django **five-tab** dock with
 Sessions active.
 
@@ -62,10 +61,9 @@ Sessions are listed newest-first.
 
 ## Session detail + delegation timeline
 
-![Session Explorer — detail view (seeded journey capture, Graph tab)](screenshots/session-detail.png)
 
 > **Screenshot honesty:** `session-detail.png` is produced by
-> [`scripts/capture_user_journey.py`](../scripts/capture_user_journey.py): after
+> `scripts/capture_user_journey.py`: after
 > the empty list capture, the script writes a minimal `hybrid_team`-shaped
 > record into an isolated `SWARM_RESPONSES_DIR` (`resp_journey_seed`, owned by
 > the throwaway `journey-admin` principal) and screenshots
@@ -80,7 +78,7 @@ Sessions are listed newest-first.
 > multi-model run.
 
 Mobile twin
-[`screenshots/mobile/session-detail.png`](screenshots/mobile/session-detail.png):
+internal reference omitted from source export:
 same seeded Graph tab and header stats; Django **five-tab** dock (Sessions
 active).
 
@@ -123,7 +121,7 @@ Foreign `user:…` owners and unowned legacy records stay hidden. REST
 unchanged.
 
 > List view: current `sessions.png` (+ `mobile/sessions.png`) from
-> [`scripts/capture_user_journey.py`](../scripts/capture_user_journey.py)
+> `scripts/capture_user_journey.py`
 > (`PAGES` stem `sessions` → `/sessions/`, empty isolated store).
 > Detail Graph tab: current `session-detail.png` (+ `mobile/session-detail.png`)
 > (`PAGES` stem `session-detail` → `/sessions/resp_journey_seed/` after mid-run

@@ -39,7 +39,7 @@ def get_agent_router_blueprint():
 
 
 def annotate_chat_models(rows: Any) -> Any:
-    """Mark which roster seats are real completions ``model`` ids (#426).
+    """Mark which roster seats are real completions ``model`` ids.
 
     ``GET /v1/agents/`` is the rail roster, and it reports ``agent_type`` per
     seat. An ``api`` row reads as "POST this to ``/v1/chat/completions``", but
@@ -399,12 +399,41 @@ def get_agent_info(request, agent_id):
         }, status=500)
 
 
+def _router_filter_seats(blueprint: Any) -> Any:
+    """The invocable seats a rig's filter seat can be driven through a router turn.
+
+    :func:`swarm.core.filter_dispatch.turn_filter_seats` is the one reader, and it
+    reads ``blueprint_instance.agents``. The router keeps its agents under
+    ``_agents``, so the shared reader returns ``None`` here and a rig that
+    declares a filter seat would resolve ``filter_not_bound`` — a refusal that
+    says "configured but unconsultable" when the handles were right there.
+
+    So this passes the router's **own** map when the shared reader finds nothing.
+    That is not a second index of what is invocable: it is the same map, read
+    under the attribute this blueprint happens to use.
+
+    Named, because it is a real gap and not this leaf's to close: the same
+    attribute name is why :func:`swarm.core.gate_dispatch.build_gate_session`
+    also sees no seat map on this blueprint, so the sibling ``gate`` role is
+    unreachable through the router too. Giving the router an ``agents`` property
+    would fix both at once, and would also start handing the router a gate seat —
+    an authority change that belongs to whoever owns gate reach, not to a filter
+    fix.
+    """
+    from swarm.core.filter_dispatch import turn_filter_seats
+
+    seats = turn_filter_seats(blueprint)
+    if seats is None:
+        seats = getattr(blueprint, "_agents", None)
+    return seats
+
+
 @enforce_api_auth  
 @require_http_methods(["POST"])
 def send_to_agent(request, agent_id):
     """
     Send a message directly to a specific agent.
-    
+
     Args:
         agent_id: The ID of the target agent
         
@@ -412,7 +441,8 @@ def send_to_agent(request, agent_id):
         {
             "message": "The message to send",
             "context": "Optional context",
-            "stream": false
+            "stream": false,
+            "conversation_id": "Optional existing thread to append to"
         }
         
     Returns:
@@ -420,8 +450,34 @@ def send_to_agent(request, agent_id):
             "status": "success",
             "agent": "...",
             "response": "...",
-            "agent_id": "..."
+            "agent_id": "...",
+            "persisted": true,
+            "conversation_id": "sess-16-dogfood-eng-1f0c...",
+            "message_ids": {"user": 123, "assistant": 124}
         }
+
+    Canonical history (#1772). A turn sent here is a real turn, so it lands in
+    canonical storage through the existing owner, ``ChatRepository``, exactly
+    like the websocket turn for the same seat -- that is what makes the operation
+    observable in the WebUI and through ``/chat/thread/`` under the same identity.
+
+    Three rules, all keyed on the **real** principal:
+
+    * ``ChatRepository.append_message`` writes under ``request.user``. A static
+      API token authenticates as ``AnonymousUser``, which owns no conversation,
+      so a token-only caller keeps the historical stateless behaviour and is told
+      so explicitly (``"persisted": false`` plus a reason). No principal is ever
+      derived from a caller-supplied id.
+    * A supplied ``conversation_id`` must already belong to that user; a thread
+      owned by somebody else is refused rather than appended to.
+    * The user row is written before the run and the assistant row only when the
+      seat produced content, so an interrupted or failed turn leaves an honest
+      transcript instead of a fabricated answer.
+
+    This route is deliberately **not** idempotent: a repeat call is a second turn,
+    and the returned ``message_ids`` are how a caller recognises its own write.
+    Durable receipt/idempotency for a backgrounded turn belongs to
+    ``/v1/chat/jobs/``, which already owns ``request_id`` and cancellation.
     """
     try:
         # Parse request body
@@ -429,12 +485,17 @@ def send_to_agent(request, agent_id):
         message = body.get("message", "")
         context = body.get("context", "")
         stream = body.get("stream", False)
+        conversation_id = str(body.get("conversation_id") or "").strip()
         
         if not message:
             return JsonResponse({
                 "status": "error", 
                 "error": "Message is required"
             }, status=400)
+
+        owner, owner_error = _canonical_turn_owner(request, conversation_id)
+        if owner_error is not None:
+            return owner_error
             
         blueprint = get_agent_router_blueprint()
         
@@ -447,6 +508,33 @@ def send_to_agent(request, agent_id):
                 "status": "error",
                 "error": f"Agent '{agent_id}' not found"
             }, status=404)
+
+        if "priority" in body and body["priority"] is False:
+            from swarm.core.quiet_notes import enqueue_quiet_note
+
+            sender = getattr(request.user, "username", "operator") or "operator"
+            note, pos = enqueue_quiet_note(
+                sender_id=sender,
+                recipient_id=agent_id,
+                content=message,
+            )
+            return JsonResponse({
+                "status": "held without waking",
+                "ok": True,
+                "note_id": note["id"],
+                "queue_position": pos,
+                "agent_id": agent_id,
+                "sender_id": sender,
+                "message": f"Held without waking (note id: {note['id']}, position: {pos}). Do not wait or poll for a reply.",
+            })
+
+        # Resolve the thread before the run so a refused write fails the call
+        # rather than running a turn whose answer cannot be stored.
+        thread = None
+        if owner is not None:
+            thread = _canonical_turn_thread(owner, agent_id, conversation_id)
+            if isinstance(thread, JsonResponse):
+                return thread
             
         # Set params to target this specific agent
         params = {"routing_strategy": "direct", "target_agent": agent_id}
@@ -467,6 +555,38 @@ def send_to_agent(request, agent_id):
         messages = [{"role": "user", "content": message}]
         if context:
             messages.insert(0, {"role": "system", "content": f"Context: {context}"})
+
+        # #1743: this path addresses a **named seat** -- ``agent_id`` is the seat
+        # that will answer, and it is the id the canonical rows below are written
+        # under -- so it runs the same filter seam as the websocket turn, the REST
+        # transports, durable jobs and the routine turn. Input is asked before the
+        # user row is written, so a withheld prompt costs no model call and leaves
+        # no half-written turn behind. ``run_coro_sync`` is this view's existing way
+        # to drive a coroutine from sync code, the same one that runs the turn below.
+        filter_seats = _router_filter_seats(blueprint)
+        from swarm.core.async_utils import run_coro_sync as _run_coro_sync
+        from swarm.core.filter_turn import gate_turn_input
+
+        refusal = _run_coro_sync(
+            gate_turn_input(
+                seat_id=agent_id, messages=messages, params=params, seats=filter_seats
+            )
+        )
+        if refusal is not None:
+            # 403 in this view's own wire format: it answers ``{"status": ...}``
+            # rather than DRF's error body, and a withheld prompt is a refusal,
+            # not a turn that produced nothing.
+            return JsonResponse(
+                {
+                    "status": "error",
+                    "error": refusal,
+                    "withheld_by": "filter_in",
+                    "persisted": False,
+                },
+                status=403,
+            )
+
+        user_message_id = _append_canonical_turn(owner, thread, agent_id, "user", message)
             
         # Run the blueprint
         collected_responses = []
@@ -483,7 +603,10 @@ def send_to_agent(request, agent_id):
         if not collected_responses:
             return JsonResponse({
                 "status": "error",
-                "error": "No response from agent"
+                "error": "No response from agent",
+                "persisted": bool(user_message_id),
+                "conversation_id": getattr(thread, "conversation_id", "") or "",
+                "message_ids": {"user": user_message_id} if user_message_id else {},
             }, status=500)
             
         # Prepare response
@@ -496,6 +619,60 @@ def send_to_agent(request, agent_id):
         
         if collected_responses and len(collected_responses) == 1:
             response_data["response"] = collected_responses[0].get("content", "")
+
+        # The text this turn will actually show and actually persist, derived
+        # once: a single chunk answers directly, several are joined. Gating the
+        # first chunk only would filter part of a reply, which is not the same
+        # thing as filtering the reply.
+        answer = str(response_data.get("response") or "")
+        if not answer.strip() and len(collected_responses) > 1:
+            answer = "\n\n".join(
+                str(chunk.get("content") or "") for chunk in collected_responses
+            ).strip()
+
+        # #1743: output is asked before the assistant row is appended and before
+        # the body is final, so a withheld reply reaches neither canonical
+        # history nor the caller. The filter's own notice is published in its
+        # place and the response names the filter, which is the truth about what
+        # happened to the turn -- the same shape the REST transports persist.
+        from swarm.core.filter_turn import gate_turn_output as _gate_turn_output
+
+        answer, _withheld = _run_coro_sync(
+            _gate_turn_output(
+                seat_id=agent_id, text=answer, seats=filter_seats
+            )
+        )
+        if _withheld:
+            collected_responses = [{"content": answer}]
+            response_data["responses"] = collected_responses
+            response_data["response"] = answer
+            response_data["withheld_by"] = "filter_out"
+
+        if owner is None:
+            response_data["persisted"] = False
+            response_data["persist_reason"] = (
+                "This request authenticated with a static API token, which the "
+                "service resolves to an anonymous principal. An anonymous "
+                "principal owns no conversation, so nothing was stored. Send "
+                "from a signed-in session to get canonical history."
+            )
+        else:
+            assistant_message_id = _append_canonical_turn(
+                owner, thread, agent_id, "assistant", answer
+            )
+            response_data["persisted"] = bool(assistant_message_id)
+            response_data["conversation_id"] = getattr(thread, "conversation_id", "") or ""
+            response_data["message_ids"] = {
+                key: value
+                for key, value in (("user", user_message_id),
+                                   ("assistant", assistant_message_id))
+                if value
+            }
+            if not assistant_message_id:
+                response_data["persist_reason"] = (
+                    "The thread refused the assistant row, so the transcript holds "
+                    "the question without an answer rather than a fabricated one."
+                )
             
         return JsonResponse(response_data)
         
@@ -510,6 +687,97 @@ def send_to_agent(request, agent_id):
             "error": str(e),
             "agent_id": agent_id
         }, status=500)
+
+
+def _canonical_turn_owner(request, conversation_id: str):
+    """``(owner, error_response)`` for a canonical write from this request.
+
+    The owner is the request's own authenticated user and nothing else. A static
+    API token resolves to ``AnonymousUser`` -- ``auth.StaticTokenAuthentication``
+    returns the credential as ``request.auth`` precisely so the two identities
+    stay distinguishable -- and an anonymous principal owns no conversation, so
+    it gets ``(None, None)`` and the caller keeps the historical stateless
+    behaviour, reported honestly in the response rather than faked.
+    """
+    user = getattr(request, "user", None)
+    if user is None or not getattr(user, "is_authenticated", False):
+        return None, None
+    if conversation_id:
+        from django.core.exceptions import ValidationError as DjangoValidationError
+        from rest_framework.exceptions import NotFound, PermissionDenied
+
+        from swarm.core.chat_jobs import owned_conversation
+
+        try:
+            owned_conversation(user, conversation_id)
+        except (NotFound, PermissionDenied, DjangoValidationError) as exc:
+            detail = str(getattr(exc, "detail", None) or exc)
+            return None, JsonResponse(
+                {
+                    "status": "error",
+                    "error": (
+                        f"Conversation {conversation_id!r} is not yours: {detail} "
+                        "Omit conversation_id to start a new thread."
+                    ),
+                },
+                status=404 if isinstance(exc, NotFound) else 403,
+            )
+    return user, None
+
+
+def _canonical_turn_thread(owner, agent_id: str, conversation_id: str):
+    """The conversation this turn appends to, or a refusal response.
+
+    A supplied id was already checked for ownership by
+    :func:`_canonical_turn_owner`. A conversation is bound to exactly one seat,
+    so the seat check is delegated to the write itself:
+    ``ChatRepository.append_message`` refuses a mismatched ``agent_id`` and this
+    turns that into an explicit conflict instead of a silently dropped turn. With
+    no id a fresh thread is minted for this user by the existing owner
+    ``agent_sessions.mint_user_session_id``, not by string construction here.
+    """
+    from swarm.core.agent_sessions import get_or_create_session, mint_user_session_id
+    from swarm.core.chat_db import conversation_agent_mismatch
+
+    cid = conversation_id or mint_user_session_id(owner, agent_id)
+    try:
+        row = get_or_create_session(owner, cid, agent_id=agent_id)
+    except PermissionError as exc:
+        return JsonResponse(
+            {
+                "status": "error",
+                "error": f"Conversation {cid!r} belongs to another user: {exc}",
+            },
+            status=403,
+        )
+    if conversation_agent_mismatch(row, agent_id):
+        return JsonResponse(
+            {
+                "status": "error",
+                "error": (
+                    f"Conversation {cid!r} belongs to seat "
+                    f"{str(getattr(row, 'agent_id', '') or '')!r}, not {agent_id!r}; "
+                    "a conversation is bound to one seat."
+                ),
+            },
+            status=409,
+        )
+    return row
+
+
+def _append_canonical_turn(owner, thread, agent_id: str, role: str, content: str):
+    """Insert one turn through ``ChatRepository``; the row id, or ``None``."""
+    if owner is None or thread is None:
+        return None
+    if not str(content or "").strip():
+        return None
+    from swarm.core.chat_repository import ChatRepository
+
+    created = ChatRepository.append_message(
+        owner, agent_id, getattr(thread, "conversation_id", ""),
+        {"role": role, "content": content},
+    )
+    return getattr(created, "pk", None)
 
 
 @require_http_methods(["GET"])
@@ -698,7 +966,7 @@ def generate_agent_quickstarts(request):
 @enforce_api_auth
 @require_http_methods(["POST"])
 def assist_draft_view(request):
-    """#932: AI-draft a system instruction from a short brief (+ current text).
+    """AI-draft a system instruction from a short brief (+ current text).
 
     Never errors on LLM outage — degrades to a heuristic template so the
     popup's overlay can always apply something.
@@ -749,7 +1017,7 @@ def launch_remote_framework(request):
 
 @require_http_methods(["GET"])
 def list_llm_profiles(request):
-    """Named LLM profiles from the #776 swarm_config SoT (never secrets)."""
+    """Named LLM profiles from the swarm_config SoT (never secrets)."""
     from swarm.core.remotes import load_raw_config
     from swarm.settings import ENABLE_API_AUTH
     from swarm.utils.env_utils import get_default_llm
@@ -817,6 +1085,7 @@ def list_cli_catalog(request):
     return JsonResponse({"status": "success", "clis": clis})
 
 
+@enforce_api_auth
 @require_http_methods(["GET"])
 def list_designed_agents(request):
     """Fast rail feed of designer-created agents.

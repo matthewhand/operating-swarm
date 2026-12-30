@@ -1,4 +1,4 @@
-"""#1264 — configurable timeout for openai-agents LLM runs.
+"""configurable timeout for openai-agents LLM runs.
 
 Agent Router / specialist / coordinator paths wrap ``Runner.run`` in
 ``asyncio.wait_for``. A hardcoded 25s killed slow gateway routes (the

@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest'
+import { VENDOR_CATALOG_FIXTURE } from './fixtures/vendorCatalog'
 import type { LlmProfilesSettings } from '../api'
 import {
   LLM_PROBE_HINTS,
-  LLM_PROFILE_PROVIDERS,
+  llmProfileProviders,
   SYSTEM1_API_KEY_ENV,
   SYSTEM1_BASE_URL_ENV,
   SYSTEM1_PROVIDER_ID,
-  buildLlmProfileEntry,
+  buildLlmProfileUpsert,
+  isConnectionEnabled,
+  parseModelIdList,
+  unavailableReason,
   defaultsForLlmProvider,
   effectiveTaskProfile,
   isKnownProfile,
@@ -68,11 +72,11 @@ describe('llmProfiles helpers', () => {
   })
 
   it('lists mistral in the add-profile provider dropdown', () => {
-    expect(LLM_PROFILE_PROVIDERS).toContain('mistral')
+    expect(llmProfileProviders(VENDOR_CATALOG_FIXTURE).map((v) => v.key)).toContain('mistral')
   })
 
   it('prefills mistral base URL and MISTRAL_API_KEY from shared defaults', () => {
-    expect(defaultsForLlmProvider('mistral')).toEqual({
+    expect(defaultsForLlmProvider('mistral', VENDOR_CATALOG_FIXTURE)).toEqual({
       baseUrl: 'https://api.mistral.ai/v1',
       apiKeyEnv: 'MISTRAL_API_KEY',
     })
@@ -80,25 +84,33 @@ describe('llmProfiles helpers', () => {
 
   it('builds a persistable llm upsert from the short add form', () => {
     expect(
-      buildLlmProfileEntry({
+      buildLlmProfileUpsert({
+        name: 'local',
         provider: 'groq',
         model: 'llama-3.1-8b',
         apiKeyEnv: 'GROQ_API_KEY',
         baseUrl: 'https://api.groq.com/openai/v1',
       }),
     ).toEqual({
+      // #1817: the named endpoint takes the record's name in the payload, so
+      // the client no longer wraps one in a `upsert.<name>` envelope.
+      id: 'local',
       provider: 'groq',
       model: 'llama-3.1-8b',
       // #1745: the model type is persisted with the profile, and a Groq chat
       // model is explicitly `chat` rather than left untyped.
       model_type: 'chat',
-      api_key: '${GROQ_API_KEY}',
+      // #1828: the reference crosses the wire as a variable *name*. `${NAME}` is
+      // the server's storage spelling, and the server validates the name rather
+      // than storing a credential that reads from nowhere.
+      api_key_env: 'GROQ_API_KEY',
       base_url: 'https://api.groq.com/openai/v1',
     })
   })
 
   it('persists a System1 gate as the categorizer type with env-name credentials (#1745)', () => {
-    const entry = buildLlmProfileEntry({
+    const entry = buildLlmProfileUpsert({
+        name: 'local',
       provider: SYSTEM1_PROVIDER_ID,
       model: 'system1-categorizer',
       modelType: 'categorizer',
@@ -106,13 +118,86 @@ describe('llmProfiles helpers', () => {
       baseUrl: `\${${SYSTEM1_BASE_URL_ENV}}`,
     })
     expect(entry.model_type).toBe('categorizer')
-    expect(entry.api_key).toBe('${SYSTEM1_API_KEY}')
+    expect(entry.api_key_env).toBe(SYSTEM1_API_KEY_ENV)
     expect(entry.base_url).toBe('${SYSTEM1_BASE_URL}')
     expect(JSON.stringify(entry)).not.toMatch(/sk-/)
   })
 
+  it('#1817 omits the connection fields a closed Advanced section never showed', () => {
+    // The property this protects: an edit through a form whose Advanced section
+    // was closed must not clear a stored prefix or allowlist. The client half is
+    // omission; the server half reads an omitted key as "unchanged".
+    const closed = buildLlmProfileUpsert({
+      name: 'local',
+      provider: 'openai',
+      model: 'gpt-4o',
+    })
+    expect(closed).not.toHaveProperty('prefix_id')
+    expect(closed).not.toHaveProperty('model_ids')
+    // The enable switch is the exception and is sent whenever the caller supplies
+    // one: a checkbox has no untouched state, so its value is the whole message.
+    expect(closed.enabled).toBeUndefined()
+
+    const opened = buildLlmProfileUpsert({
+      name: 'local',
+      provider: 'openai',
+      model: 'gpt-4o',
+      enabled: false,
+      prefixId: 'acme',
+      modelIds: 'gpt-4o\ngpt-4o-mini',
+    })
+    expect(opened.enabled).toBe(false)
+    expect(opened.prefix_id).toBe('acme')
+    expect(opened.model_ids).toEqual(['gpt-4o', 'gpt-4o-mini'])
+
+    // An emptied field, once supplied, is a *clear*, not an omission — otherwise
+    // there would be no way to remove a prefix at all.
+    const cleared = buildLlmProfileUpsert({
+      name: 'local',
+      provider: 'openai',
+      model: 'gpt-4o',
+      prefixId: '',
+      modelIds: '   \n  ',
+    })
+    expect(cleared.prefix_id).toBe('')
+    expect(cleared.model_ids).toEqual([])
+  })
+
+  it('#1817 splits an allowlist pasted as newlines or commas', () => {
+    // Both spellings are what an operator pastes, and storing the literal
+    // `"a, b"` as one model id would silently forbid every model on the host.
+    expect(parseModelIdList('a\nb')).toEqual(['a', 'b'])
+    expect(parseModelIdList('a, b')).toEqual(['a', 'b'])
+    expect(parseModelIdList(' a \n\n b ,c ')).toEqual(['a', 'b', 'c'])
+    expect(parseModelIdList('')).toEqual([])
+    expect(parseModelIdList(undefined)).toEqual([])
+  })
+
+  it('#1817 words an unavailable row from the code the server sent', () => {
+    expect(unavailableReason({ enabled: false })).toMatch(/Disabled/)
+    expect(unavailableReason({ enabled: false, unavailable_reason: 'disabled' })).toMatch(
+      /Disabled/,
+    )
+    // A row from a server older than the switch has no `enabled` at all, and it is
+    // on. Reading absent as off would switch off every connection on the fleet the
+    // day the field shipped.
+    expect(unavailableReason({})).toBe('')
+    expect(isConnectionEnabled(undefined)).toBe(true)
+    expect(isConnectionEnabled({ enabled: true })).toBe(true)
+    expect(isConnectionEnabled({ enabled: false })).toBe(false)
+    // Every code the server can send has copy. An unmapped one degrades to the
+    // sentence that is true rather than rendering an empty cell.
+    for (const code of ['disabled', 'missing', 'model_not_allowed', 'ambiguous']) {
+      expect(unavailableReason({ enabled: false, unavailable_reason: code })).not.toBe('')
+    }
+    expect(unavailableReason({ enabled: false, unavailable_reason: 'brand_new_code' })).not.toBe(
+      '',
+    )
+  })
+
   it('omits collapsed advanced fields until they have values', () => {
-    const core = buildLlmProfileEntry({
+    const core = buildLlmProfileUpsert({
+        name: 'local',
       provider: 'openai',
       model: 'gpt-4o-mini',
     })
@@ -120,7 +205,8 @@ describe('llmProfiles helpers', () => {
     expect(core).not.toHaveProperty('max_tokens')
     expect(core).not.toHaveProperty('timeout')
     expect(
-      buildLlmProfileEntry({
+      buildLlmProfileUpsert({
+        name: 'local',
         provider: 'openai',
         model: 'gpt-4o-mini',
         temperature: '0.2',
@@ -163,7 +249,7 @@ describe('llmProfiles helpers', () => {
   })
 
   it('offers Mistral as a first-class OpenAI-compatible API engine (#1325)', () => {
-    expect(LLM_PROFILE_PROVIDERS).toContain('mistral')
-    expect(LLM_PROFILE_PROVIDERS).toContain('openai')
+    expect(llmProfileProviders(VENDOR_CATALOG_FIXTURE).map((v) => v.key)).toContain('mistral')
+    expect(llmProfileProviders(VENDOR_CATALOG_FIXTURE).map((v) => v.key)).toContain('openai')
   })
 })

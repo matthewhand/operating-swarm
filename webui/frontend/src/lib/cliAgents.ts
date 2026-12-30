@@ -8,7 +8,7 @@
  * may still reappear as a suggestion). Pi absent on a host stays absent.
  */
 
-import type { CliAgentsInfo } from './api'
+import type { AcpProbeStatus, AcpSeatMode, CliAgentsInfo } from './api'
 
 /** Last native-select item — navigates to Settings → CLI agents. */
 export const ADD_CLI_VALUE = '__add_cli__'
@@ -76,6 +76,9 @@ export type CompactCliRow = {
   name: string
   status: CompactCliStatus
   cmd: string[]
+  acpStatus?: AcpProbeStatus
+  acpWarning?: string
+  acpMode?: AcpSeatMode
 }
 
 /** `cli:grok` → `grok`. Other provider ids return null. */
@@ -95,7 +98,7 @@ function asCmd(raw: unknown, fallback: string): string[] {
 /** Compact Settings list: configured, PATH-detected, then optional unavailable. */
 export function compactCliRows(
   info?: CliAgentsInfo | null,
-  configData: Record<string, { cmd?: string[] }> = {},
+  configData: Record<string, { cmd?: string[]; acp_mode?: string }> = {},
   opts: { showUnavailable?: boolean; focusName?: string | null } = {},
 ): CompactCliRow[] {
   const configured = new Set<string>([
@@ -133,7 +136,20 @@ export function compactCliRows(
       const fromConfig = configData[name]?.cmd
       const fromSuggest = (info?.suggestions?.[name] as { cmd?: string[] } | undefined)?.cmd
       const fromCatalog = (info?.catalog?.[name] as { cmd?: string[] } | undefined)?.cmd
-      return { name, status, cmd: asCmd(fromConfig ?? fromSuggest ?? fromCatalog, name) }
+      const acp = info?.acp?.[name]
+      const configuredMode = (configData[name] as { acp_mode?: string } | undefined)?.acp_mode
+      const acpMode: AcpSeatMode =
+        configuredMode === 'acp' || configuredMode === 'raw' || configuredMode === 'auto'
+          ? configuredMode
+          : 'auto'
+      return {
+        name,
+        status,
+        cmd: asCmd(fromConfig ?? fromSuggest ?? fromCatalog, name),
+        acpStatus: acp?.status,
+        acpWarning: acp?.warning || '',
+        acpMode,
+      }
     })
     .sort((a, b) => rank[a.status] - rank[b.status] || a.name.localeCompare(b.name))
 }

@@ -1,4 +1,4 @@
-"""#812 slice 5 — AnythingLLM impl bodies, moved verbatim out of
+"""slice 5 — AnythingLLM impl bodies, moved verbatim out of
 ``swarm.core.remotes``. References to other moved names go
 through ``R`` (the remotes module object) so monkeypatching on
 ``remotes`` still lands: behaviorally this is the same code.
@@ -7,12 +7,12 @@ through ``R`` (the remotes module object) so monkeypatching on
 from __future__ import annotations
 
 import importlib
+from http.client import IncompleteRead
 import json
 import logging
 import os
 import re
 import socket
-import time
 import urllib.error  # noqa: F401
 import urllib.request  # noqa: F401
 from pathlib import Path  # noqa: F401
@@ -68,7 +68,7 @@ def _anythingllm_fetch_threads(
 ) -> list[Any]:
     result = R.http_json(
         "GET",
-        f"{spec.base_url}/api/v1/workspace/{ws_slug}/threads",
+        f"{spec.base_url}/api/v1/workspace/{quote(ws_slug, safe='')}/threads",
         headers=R._auth_headers(spec),
         timeout=timeout,
     )
@@ -126,6 +126,8 @@ def _anythingllm_list(
         workspaces = body
     else:
         workspaces = []
+    if result.status not in R._UP or not isinstance(workspaces, list):
+        workspaces = []
     normalized: list[dict[str, Any]] = []
     seen: set[str] = set()
     for ws in workspaces:
@@ -146,7 +148,10 @@ def _anythingllm_list(
             seen.add(ws_slug)
             normalized.append(workspace_row)
         threads = ws.get("threads")
-        if not isinstance(threads, list) or not threads:
+        # An explicit [] is an authoritative empty roster in current
+        # AnythingLLM, whose native API has no /threads fallback endpoint.
+        # Keep compatibility for older responses that omit the field.
+        if not isinstance(threads, list):
             threads = _anythingllm_fetch_threads(spec, ws_slug, timeout)
         for thread in threads:
             if not isinstance(thread, dict):
@@ -173,7 +178,7 @@ def _anythingllm_list(
     data: dict[str, Any] = {"sessions": normalized, "source": "anythingllm"}
     if result.status in R._UP:
         return R.OperateResult(
-            remote="anythingllm",
+            remote=spec.id,
             op="list",
             ok=True,
             detail=(
@@ -185,7 +190,7 @@ def _anythingllm_list(
         )
     if result.status in R._AUTH:
         return R.OperateResult(
-            remote="anythingllm",
+            remote=spec.id,
             op="list",
             ok=False,
             detail=(
@@ -197,7 +202,7 @@ def _anythingllm_list(
             data=data,
         )
     return R.OperateResult(
-        remote="anythingllm",
+        remote=spec.id,
         op="list",
         ok=False,
         detail=result.error or f"AnythingLLM list failed (http {result.status})",
@@ -217,9 +222,9 @@ def _anythingllm_split_session(session_id: str) -> tuple[str, str]:
 def _anythingllm_resolve_session(
     spec: RemoteSpec, timeout: float
 ) -> tuple[str, str]:
-    """#1187: resolve a session automatically when the caller gave none.
+    """resolve a session automatically when the caller gave none.
 
-    Order: the remote's wired ``agent`` (Settings → Remotes, #1159 wiring —
+    Order: the remote's wired ``agent`` (Settings → Remotes, wiring —
     beats auto), else the first workspace GET /api/v1/workspaces exposes
     (the same list the UI would offer the user). Returns ``(sid, ws_name)``;
     ``("", "")`` when nothing is wired and no workspace is visible — the
@@ -234,6 +239,8 @@ def _anythingllm_resolve_session(
         headers=R._auth_headers(spec),
         timeout=timeout,
     )
+    if result.status not in R._UP:
+        return "", ""
     body = result.body
     if isinstance(body, dict):
         workspaces = body.get("workspaces") or body.get("data") or []
@@ -241,6 +248,8 @@ def _anythingllm_resolve_session(
         workspaces = body
     else:
         workspaces = []
+    if not isinstance(workspaces, list):
+        return "", ""
     for ws in workspaces:
         if not isinstance(ws, dict):
             continue
@@ -253,9 +262,11 @@ def _anythingllm_resolve_session(
 
 
 def _anythingllm_chat_urls(spec: RemoteSpec, ws_slug: str, thread_slug: str) -> tuple[str, str]:
-    base = f"{spec.base_url}/api/v1/workspace/{ws_slug}"
-    if thread_slug:
-        return f"{base}/thread/{thread_slug}/stream-chat", f"{base}/thread/{thread_slug}/chat"
+    ws_q = quote(ws_slug, safe="")
+    thread_q = quote(thread_slug, safe="") if thread_slug else ""
+    base = f"{spec.base_url}/api/v1/workspace/{ws_q}"
+    if thread_q:
+        return f"{base}/thread/{thread_q}/stream-chat", f"{base}/thread/{thread_q}/chat"
     return f"{base}/stream-chat", f"{base}/chat"
 
 
@@ -269,12 +280,14 @@ def _anythingllm_chat_body(prompt: str, ws_slug: str, thread_slug: str) -> dict[
 
 def _parse_sse_json_line(line: str) -> dict[str, Any] | None:
     text = (line or "").strip()
-    if not text or text == "[DONE]":
+    if not text:
         return None
     if text.startswith("data:"):
         text = text[5:].strip()
-        if not text or text == "[DONE]":
-            return None
+    if text == "[DONE]":
+        return {"close": True}
+    if not text:
+        return None
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError:
@@ -326,16 +339,32 @@ def iter_anythingllm_chat(
     stream_url, sync_url = _anythingllm_chat_urls(spec, ws_slug, thread_slug)
     body = _anythingllm_chat_body(prompt, ws_slug, thread_slug)
     assembled = ""
-    error = None
-    done = False
+    fallback = False
+    # A 2xx response or any upstream JSON error may already represent a
+    # dispatched turn, even before the first token. Never repeat the prompt
+    # unless the HTTP server definitively says this endpoint is unsupported.
     for event, http_status, fail in _anythingllm_post_events(
         spec, stream_url, body, chat_timeout, accept_sse=True
     ):
-        if fail:
-            error = fail
-            break
         if http_status in R._AUTH:
             yield ("", True, "AnythingLLM chat requires a valid API key (Settings → API keys).")
+            return
+        if fail:
+            if (
+                not assembled and event is None
+                and http_status in {404, 405, 501}
+                and fail == "stream endpoint unsupported"
+            ):
+                fallback = True
+                break
+            if event is not None:
+                detail = str(event.get("error") or event.get("message") or fail).strip()
+                yield ("", True, f"AnythingLLM upstream error: {http_status or ''} {detail}".strip())
+                return
+            if http_status is not None and 400 <= http_status < 500:
+                yield ("", True, f"AnythingLLM upstream error: {fail}")
+                return
+            yield ("", True, "AnythingLLM delivery status unknown. Check history before sending again; no automatic retry.")
             return
         if event is None:
             continue
@@ -344,52 +373,65 @@ def iter_anythingllm_chat(
             yield ("", True, f"AnythingLLM upstream error: {gateway_error}")
             return
         delta = _anythingllm_delta(event, assembled)
+        close = bool(event.get("close"))
         if delta:
             assembled += delta
-            close = bool(event.get("close"))
             yield (delta, close, None)
-            if close:
-                done = True
-                break
-        elif bool(event.get("close")):
-            done = True
-            yield ("", True, None)
-            break
-    if done:
+        elif close:
+            yield ("", True, None if assembled else "AnythingLLM delivery status unknown. Check history before sending again; no automatic retry.")
+        if close:
+            return
+    if not fallback:
+        # EOF without native completion, with or without a partial response,
+        # is not success and not permission to run another inference.
+        yield ("", True, "AnythingLLM delivery status unknown. Check history before sending again; no automatic retry.")
         return
-    if assembled and not error:
-        yield ("", True, None)
+
+    # Definitively unsupported streaming endpoint; same exact workspace or
+    # thread and identical body. This is not a retry of an accepted request.
+    try:
+        result = R.http_json(
+            "POST",
+            sync_url,
+            headers=R._auth_headers(spec),
+            body=body,
+            timeout=chat_timeout,
+        )
+    except (IncompleteRead, urllib.error.URLError, TimeoutError, OSError, ValueError):
+        yield ("", True, "AnythingLLM delivery status unknown. Check history before sending again; no automatic retry.")
         return
-    # stream-chat missing/empty → synchronous thread/workspace chat.
-    result = R.http_json(
-        "POST",
-        sync_url,
-        headers=R._auth_headers(spec),
-        body=body,
-        timeout=chat_timeout,
-    )
     payload = result.body if isinstance(result.body, dict) else {}
     text_response = str(payload.get("textResponse") or payload.get("text") or "").strip()
     gateway_error = str(payload.get("error") or "").strip()
-    if result.status in R._UP and text_response:
-        delta = text_response[len(assembled) :] if text_response.startswith(assembled) else text_response
-        if delta:
-            yield (delta, True, None)
-        else:
-            yield ("", True, None)
-        return
     if result.status in R._AUTH:
         yield ("", True, "AnythingLLM chat requires a valid API key (Settings → API keys).")
         return
-    if gateway_error:
+    if gateway_error and gateway_error.lower() not in ("false", "0"):
         yield ("", True, f"AnythingLLM upstream error: {gateway_error}")
         return
-    yield (
-        "",
-        True,
-        error or result.error or f"AnythingLLM send failed (http {result.status})",
-    )
+    if result.status in R._UP and text_response:
+        yield (text_response, True, None)
+        return
+    if result.status is None or result.status in R._UP or result.status >= 500:
+        yield ("", True, "AnythingLLM delivery status unknown. Check history before sending again; no automatic retry.")
+        return
+    yield ("", True, result.error or f"AnythingLLM send failed (http {result.status})")
 
+
+
+def _stream_error(raw: bytes, status: int, url: str):
+    text = raw.decode("utf-8", errors="replace").strip()
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        parsed = None
+    if isinstance(parsed, dict):
+        detail = str(parsed.get("error") or parsed.get("message") or "").strip()
+        return parsed, status, detail or f"http {status}"
+    missing = f"Cannot POST {urlparse(url).path}"
+    if status in {404, 405, 501} and text in {"no route", missing, f"<pre>{missing}</pre>"}:
+        return None, status, "stream endpoint unsupported"
+    return None, status, f"http {status}"
 
 
 def _anythingllm_post_events(
@@ -401,7 +443,6 @@ def _anythingllm_post_events(
     accept_sse: bool,
 ) -> Any:
     """Yield ``(event_dict|None, http_status, error)`` from stream-chat or JSON."""
-    started = time.monotonic()
     req_headers = dict(R._auth_headers(spec))
     req_headers.setdefault("Content-Type", "application/json")
     if accept_sse:
@@ -414,18 +455,7 @@ def _anythingllm_post_events(
             status = getattr(resp, "status", None) or resp.getcode()
             ctype = str(resp.headers.get("Content-Type") or "").lower()
             if status not in R._UP:
-                raw = resp.read()
-                text = raw.decode("utf-8", errors="replace") if raw else ""
-                parsed: Any = None
-                if text.strip():
-                    try:
-                        parsed = json.loads(text)
-                    except json.JSONDecodeError:
-                        parsed = None
-                err = ""
-                if isinstance(parsed, dict):
-                    err = str(parsed.get("error") or parsed.get("message") or "").strip()
-                yield (parsed if isinstance(parsed, dict) else None, status, err or f"http {status}")
+                yield _stream_error(resp.read(), status, url)
                 return
             if "event-stream" in ctype:
                 buf = b""
@@ -459,21 +489,12 @@ def _anythingllm_post_events(
             elif text.strip():
                 yield ({"textResponse": text.strip()}, status, "")
     except urllib.error.HTTPError as exc:
-        raw = exc.read() if hasattr(exc, "read") else b""
-        text = raw.decode("utf-8", errors="replace") if raw else ""
-        parsed = None
-        if text.strip():
-            try:
-                parsed = json.loads(text)
-            except json.JSONDecodeError:
-                parsed = None
-        err = ""
-        if isinstance(parsed, dict):
-            err = str(parsed.get("error") or parsed.get("message") or "").strip()
-        yield (parsed if isinstance(parsed, dict) else None, exc.code, err or f"http {exc.code}")
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-        _ = started
-        yield (None, None, f"{type(exc).__name__}: {exc}")
+        try:
+            yield _stream_error(exc.read(), exc.code, url)
+        except (IncompleteRead, OSError, ValueError) as err:
+            yield (None, None, type(err).__name__)
+    except (IncompleteRead, urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        yield (None, None, type(exc).__name__)
 
 
 def _anythingllm_send(
@@ -494,7 +515,7 @@ def _anythingllm_send(
     auto_selected = False
     ws_name = ""
     if not sid:
-        # #1187: no explicit session — resolve one automatically (wired agent
+        # no explicit session — resolve one automatically (wired agent
         # first, then the first listed workspace). Refuse honestly when neither
         # exists; never mint anything.
         sid, ws_name = _anythingllm_resolve_session(spec, timeout)
@@ -502,7 +523,7 @@ def _anythingllm_send(
     ws_slug, thread_slug = _anythingllm_split_session(sid)
     if not ws_slug:
         return R.OperateResult(
-            remote="anythingllm",
+            remote=spec.id,
             op="send",
             ok=False,
             detail=(
@@ -513,7 +534,7 @@ def _anythingllm_send(
             gap="anythingllm_thread_required",
         )
     if not prompt.strip():
-        return R.OperateResult(remote="anythingllm", op="send", ok=False, detail="prompt is required")
+        return R.OperateResult(remote=spec.id, op="send", ok=False, detail="prompt is required")
     assembled = ""
     error = None
     http_status: int | None = None
@@ -534,16 +555,22 @@ def _anythingllm_send(
         else:
             detail = f"AnythingLLM replied in {label}"
         return R.OperateResult(
-            remote="anythingllm",
+            remote=spec.id,
             op="send",
             ok=True,
             detail=detail,
             http_status=http_status or 200,
             data={"response": assembled, "thread": sid},
         )
+    if error and error.startswith("AnythingLLM delivery status unknown"):
+        return R.OperateResult(
+            remote=spec.id, op="send", ok=False, detail=error,
+            gap="anythingllm_delivery_unknown",
+            data={"error": error, "thread": sid, "delivery": "unknown", "retry_safe": False},
+        )
     if error and "API key" in error:
         return R.OperateResult(
-            remote="anythingllm",
+            remote=spec.id,
             op="send",
             ok=False,
             detail=error,
@@ -551,24 +578,24 @@ def _anythingllm_send(
         )
     if error and error.startswith("AnythingLLM upstream error:"):
         return R.OperateResult(
-            remote="anythingllm",
+            remote=spec.id,
             op="send",
             ok=False,
             detail=error,
             data={"error": error},
         )
     if error and error == "prompt is required":
-        return R.OperateResult(remote="anythingllm", op="send", ok=False, detail=error)
+        return R.OperateResult(remote=spec.id, op="send", ok=False, detail=error)
     if error and "does not mint" in error:
         return R.OperateResult(
-            remote="anythingllm",
+            remote=spec.id,
             op="send",
             ok=False,
             detail=error,
             gap="anythingllm_thread_required",
         )
     return R.OperateResult(
-        remote="anythingllm",
+        remote=spec.id,
         op="send",
         ok=False,
         detail=error or "AnythingLLM send failed",

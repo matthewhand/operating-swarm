@@ -102,6 +102,32 @@ def test_parse_remote_catalog_shapes():
     assert rakazo[0]["name"] == "Desk"
 
 
+@pytest.mark.parametrize("base_path", ["", "/v1"])
+@pytest.mark.parametrize("model_ids", [[], ["fixture-model"]], ids=["no-models", "with-model"])
+def test_hermes_discovery_uses_only_models(monkeypatch, base_path, model_ids):
+    from swarm.core import remote_teams as rt
+
+    origin = "http://127.0.0.1"
+    requested = []
+
+    def fake_get(url, *, api_key, framework):
+        requested.append(url)
+        assert api_key == "fixture-token"
+        assert framework == "hermes"
+        if url == origin + "/v1/models":
+            return {"data": [{"id": model_id, "object": "model"} for model_id in model_ids]}
+        if url == origin + "/api/sessions":
+            return {"sessions": [{"id": "session-1", "title": "Fixture conversation"}]}
+        raise AssertionError(f"Unexpected discovery request: {url}")
+
+    monkeypatch.setattr(rt, "_DISCOVERY_CACHE", {})
+    monkeypatch.setattr(rt, "_http_get_json", fake_get)
+    rows = rt.discover_http_members(origin + base_path, "hermes", api_key="fixture-token")
+
+    assert [row["id"] for row in rows] == model_ids
+    assert requested == [origin + "/v1/models"]
+
+
 def test_expand_http_children_from_catalog(monkeypatch):
     from swarm.core import remote_teams as rt
 

@@ -68,6 +68,7 @@ function renderChat(initialEntry = '/chat?blueprint=codey&session=sess-old') {
 }
 
 interface ThreadStub {
+  override?: Record<string, unknown>
   conversationId: string
   messages: { role: string; content: string }[]
 }
@@ -91,6 +92,7 @@ function stubFetch(threads: ThreadStub[]) {
             session_title: hit.conversationId,
             messages: hit.messages,
             summaries: [],
+            ...hit.override,
           }),
         } as Response
       }
@@ -160,6 +162,38 @@ describe('#1709 the main pane fully switches to the added chat', () => {
 
     // A brand new session has no rows, so the transcript alone cannot show
     // which chat is open — the restore notice names it.
+    expect(await screen.findByText('No history loaded for fresh-codey')).toBeInTheDocument()
+    expect(screen.queryByText(/Switched to session/)).toBeNull()
+  })
+
+  it.each([{session_missing:'false'}, {session_missing:'false',conversation_id:'other'}, {conversation_id:'other'}, {agent_id:'someone-else'}, {conversation_id:null}, {agent_id:null}])(
+    'never publishes a mismatched or unconfirmed transcript %o', async override => {
+      stubFetch([{conversationId:'sess-old', override,
+        messages:[{role:'user',content:'wrong transcript'}]}])
+      renderChat()
+      await openSocket()
+      expect((await screen.findAllByText(/Could not verify this session/)).length).toBeGreaterThan(0)
+      expect(screen.queryByText('wrong transcript')).toBeNull()
+      expect(screen.queryByText(/Switched to session/)).toBeNull()
+    },
+  )
+
+  it('does not count a status event as restored history', async () => {
+    stubFetch([{conversationId:'sess-old',messages:[{role:'status',content:'Connected'}]}])
+    renderChat()
+    await openSocket()
+    expect(await screen.findByText('No history loaded for sess-old')).toBeInTheDocument()
+    expect(screen.queryByText(/Switched to session/)).toBeNull()
+  })
+
+  it('confirms only the matching populated destination', async () => {
+    stubFetch([{conversationId:'sess-old',messages:[{role:'user',content:'first chat'}]},
+      {conversationId:'fresh-codey',messages:[{role:'user',content:'second chat'}]}])
+    renderChat()
+    await openSocket()
+    await screen.findByText('first chat')
+    fireEvent.click(screen.getByTestId('add-chat'))
+    expect(await screen.findByText('second chat')).toBeInTheDocument()
     expect(await screen.findByText('Switched to session fresh-codey')).toBeInTheDocument()
   })
 })

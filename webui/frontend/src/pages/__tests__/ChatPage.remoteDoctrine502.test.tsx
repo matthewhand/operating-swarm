@@ -8,7 +8,7 @@
  * behaviour.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, fireEvent, act, waitFor } from '@testing-library/react'
+import { render, screen, fireEvent, act, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import ChatPage from '../ChatPage'
@@ -88,18 +88,12 @@ describe('#502 — the two-axis doctrine in the navbar', () => {
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
-    await screen.findByTestId('navbar-routing-picker')
-
     const before = window.location.search
-    fireEvent.click(screen.getByTestId('routing-pill-agent'))
-    // #681: cross-kind pick resolves through the two-stage dialog — descend
-    // into the TrueForge provider, then accept its default.
-    await screen.findByTestId('composer-picker')
-    fireEvent.click(screen.getAllByTestId('composer-picker-row').find((el) =>
-      /TrueForge/.test(el.textContent || ''),
-    )!)
-    fireEvent.click(screen.getAllByTestId('composer-picker-row')[0])
-
+    fireEvent.click(await screen.findByRole('button',{name:'Expand agent panel'}))
+    fireEvent.click(await screen.findByRole('button',{name:'Settings'}))
+    const provider = await screen.findByRole('combobox',{name:'Remote provider'})
+    expect(within(provider).getByRole('option',{name:'TrueForge'})).toBeTruthy()
+    fireEvent.change(provider, {target:{value:'trueforge'}})
     // The binding is the only mutation: Herdr uses TrueForge.
     expect(loadAgentRemoteBinding('remote:herdr')).toEqual({
       id: 'trueforge',
@@ -120,22 +114,14 @@ describe('#502 — the two-axis doctrine in the navbar', () => {
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
-    await screen.findByTestId('navbar-routing-picker')
-
-    fireEvent.click(screen.getByTestId('routing-pill-agent'))
-    // #681: cross-kind pick through the two-stage dialog — descend, then
-    // accept the default.
-    await screen.findByTestId('composer-picker')
-    fireEvent.click(screen.getAllByTestId('composer-picker-row').find((el) =>
-      /TrueForge/.test(el.textContent || ''),
-    )!)
-    fireEvent.click(screen.getAllByTestId('composer-picker-row')[0])
-
-    // Identity change: the route follows (the existing, correct behaviour).
-    // MemoryRouter doesn't write window.location, so assert the picker's
-    // rendered selection — it is driven by the new `?remote=` param.
-    await waitFor(() => {
-      expect(screen.getByTestId('routing-pill-agent')).toHaveTextContent(/TrueForge/i)
-    })
+    fireEvent.click(await screen.findByRole('button',{name:'Expand agent panel'}))
+    fireEvent.click(await screen.findByRole('button',{name:'Settings'}))
+    const provider = await screen.findByRole('combobox',{name:'Remote provider'})
+    expect(within(provider).getByRole('option',{name:'TrueForge'})).toBeTruthy()
+    fireEvent.change(provider, {target:{value:'trueforge'}})
+    await waitFor(() => expect(screen.getByRole('button',{name:'Expand agent panel'})).toBeVisible())
+    fireEvent.click(await screen.findByRole('button',{name:'Expand agent panel'}))
+    fireEvent.click(await screen.findByRole('button',{name:'Settings'}))
+    expect(await screen.findByLabelText('Remote provider')).toHaveValue('trueforge')
   })
 })

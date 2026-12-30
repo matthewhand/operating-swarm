@@ -54,9 +54,9 @@ def test_shipped_defaults_path_surfaces_only_discovered_clis(monkeypatch):
     assert "pi" not in payload["discovered"]
     assert "pi" not in payload["suggestions"]
     assert "pi" in payload["known"]
-    assert payload["rail"][0]["cli"] == "grok"
-    assert payload["rail"][0]["installed"] is True
-    assert payload["default_cli"] == "grok"
+    assert payload["rail"][0]["cli"] == ""
+    assert payload["rail"][0]["installed"] is False
+    assert payload["default_cli"] == ""
 
 
 def test_absent_catalog_cli_is_not_invented(monkeypatch):
@@ -140,11 +140,14 @@ def test_cli_fusion_default_cli_honoured_when_configured(monkeypatch):
     }
     payload = cli_catalog.cli_agents_catalog_payload(cfg)
     assert payload["configured"] == ["agy", "opencode"]
-    assert payload["default_cli"] == "opencode"
+    assert payload["default_cli"] == ""
+    assert cfg["cli_fusion"]["default_cli"] == "opencode"  # preserved, not invoked
+    cfg["cli_fusion"]["default_cli"] = "agy"
+    assert cli_catalog.cli_agents_catalog_payload(cfg)["default_cli"] == "agy"
 
 
-def test_cli_fusion_default_cli_honoured_when_discovered(monkeypatch):
-    """The configured default is honoured for a discovered-only CLI too."""
+def test_cli_fusion_default_cli_requires_configured_discovered_adapter(monkeypatch):
+    """Discovery alone does not authorize an unverified saved native default."""
 
     def fake_which(exe, path=None):
         return f"/usr/bin/{exe}" if exe in {"agy", "opencode"} else None
@@ -154,10 +157,11 @@ def test_cli_fusion_default_cli_honoured_when_discovered(monkeypatch):
         {"cli_fusion": {"default_cli": "opencode"}}
     )
     assert payload["discovered"] == ["agy", "opencode"]
-    assert payload["default_cli"] == "opencode"
+    assert payload["default_cli"] == ""
+    assert cli_catalog.cli_agents_catalog_payload({"cli_fusion": {"default_cli": "agy"}})["default_cli"] == ""
 
 
-def test_cli_fusion_default_cli_ignored_when_absent(monkeypatch):
+def test_cli_fusion_default_cli_requires_reselection_when_absent(monkeypatch):
     """A default naming an absent CLI is ignored — never invented; falls back
     to the configured-first/discovered default."""
     monkeypatch.setattr(cli_catalog, "which_cli", _only_grok)
@@ -171,11 +175,11 @@ def test_cli_fusion_default_cli_ignored_when_absent(monkeypatch):
     payload = cli_catalog.cli_agents_catalog_payload(cfg)
     assert "pi" not in payload["discovered"]
     assert "pi" not in payload["configured"]
-    assert payload["default_cli"] == "agy"
+    assert payload["default_cli"] == ""
 
 
-def test_cli_fusion_default_cli_unset_falls_back_unchanged(monkeypatch):
-    """No cli_fusion block: configured-first, then discovered — untouched."""
+def test_cli_fusion_default_cli_unset_requires_selection(monkeypatch):
+    """No cli_fusion block: require a deliberate provider selection."""
     monkeypatch.setattr(cli_catalog, "which_cli", _only_grok)
     cfg = {
         "cli_agents": {
@@ -184,22 +188,27 @@ def test_cli_fusion_default_cli_unset_falls_back_unchanged(monkeypatch):
         }
     }
     payload = cli_catalog.cli_agents_catalog_payload(cfg)
-    assert payload["default_cli"] == "agy"
+    assert payload["default_cli"] == ""
     # Nothing configured: discovered fallback (SIDEBAR_CLIS order).
     monkeypatch.setattr(cli_catalog, "which_cli", lambda exe, path=None: "/x")
     empty = cli_catalog.cli_agents_catalog_payload({})
-    assert empty["default_cli"] == "grok"
+    assert empty["default_cli"] == ""
 
 
-def test_rail_cli_rows_unaffected_by_cli_fusion_default(monkeypatch):
-    """The rail CLI seed stays the discovered default; cli_fusion only
-    retargets the payload's default_cli."""
+def test_rail_cli_rows_share_explicit_default_not_discovered_grok(monkeypatch):
+    """The rail and payload use the same deliberate routing choice."""
     monkeypatch.setattr(cli_catalog, "which_cli", _only_grok)
     cfg = {
         "cli_agents": {"opencode": cli_catalog.catalog_entry("opencode")},
         "cli_fusion": {"default_cli": "opencode"},
     }
     payload = cli_catalog.cli_agents_catalog_payload(cfg)
-    assert payload["default_cli"] == "opencode"
+    assert payload["default_cli"] == ""
     rows = {row["id"]: row for row in payload["rail"]}
-    assert rows["cli_agent"]["cli"] == "grok"
+    assert rows["cli_agent"]["cli"] == ""
+    assert cfg["cli_fusion"]["default_cli"] == "opencode"
+    cfg["cli_agents"]["agy"] = cli_catalog.catalog_entry("agy")
+    cfg["cli_fusion"]["default_cli"] = "agy"
+    payload = cli_catalog.cli_agents_catalog_payload(cfg)
+    assert payload["default_cli"] == "agy"
+    assert {row["id"]: row for row in payload["rail"]}["cli_agent"]["cli"] == "agy"

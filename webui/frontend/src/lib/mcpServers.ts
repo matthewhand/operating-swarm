@@ -388,6 +388,34 @@ export const MCP_SERVER_TEMPLATES: Omit<McpServerEntry, 'id' | 'enabled' | 'tool
     provides: ['get_current_time', 'convert_timezone'],
     note: 'Non-auth time/timezone.',
   },
+  {
+    name: 'VNC Remote Desktop',
+    kind: 'local',
+    command: 'npx',
+    args: ['-y', '@hrrrsn/mcp-vnc'],
+    provides: ['screenshot', 'mouse_click', 'mouse_move', 'type_text', 'key_press'],
+    env: {
+      VNC_HOST: '${VNC_HOST}',
+      VNC_PORT: '5900',
+      VNC_PASSWORD: '${VNC_PASSWORD}',
+    },
+    note: 'Remote desktop control via VNC.',
+  },
+  {
+    name: 'RDP Remote Desktop',
+    kind: 'local',
+    command: 'python3',
+    args: ['-m', 'swarm.core.desktop_rdp_mcp'],
+    provides: ['screenshot', 'display_info', 'input_click', 'input_type', 'input_key', 'run_command'],
+    env: {
+      SWARM_RDP_HOST: '${SWARM_RDP_HOST}',
+      SWARM_RDP_PORT: '3389',
+      SWARM_RDP_USER: '${SWARM_RDP_USER}',
+      SWARM_RDP_PASSWORD: '${SWARM_RDP_PASSWORD}',
+      SWARM_RDP_ALLOW_INPUT: '1',
+    },
+    note: 'Remote desktop control via RDP.',
+  },
 ]
 
 export function newMcpServerId(name: string): string {

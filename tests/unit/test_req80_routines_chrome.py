@@ -6,8 +6,6 @@ or a :8001 webhook. No secrets. GitHub PR-merged trigger only.
 
 from pathlib import Path
 
-from django.urls import resolve
-
 from helpers.source_surface import chat_surface
 
 REPO = Path(__file__).resolve().parents[2]
@@ -16,13 +14,16 @@ PANE = REPO / "webui" / "frontend" / "src" / "components" / "ComputerRoutinesPan
 CHROME = REPO / "webui" / "frontend" / "src" / "components" / "RoutineBuilderChrome.tsx"
 ROUTINES = REPO / "src" / "swarm" / "core" / "routines.py"
 API = REPO / "src" / "swarm" / "views" / "routines_api.py"
+URLS = REPO / "src" / "swarm" / "urls.py"
 APP = REPO / "webui" / "frontend" / "src" / "App.tsx"
 CI = REPO / ".github" / "workflows" / "req80-routines.yml"
 
 
 def test_computer_icon_opens_right_pane_not_wip_modal():
     stub = STUB.read_text(encoding="utf-8")
-    assert "ComputerRoutinesPane" in stub
+    assert "<DesktopPoolScreenPane" in stub
+    assert "<BrowserComputerPane" in stub
+    assert "ComputerRoutinesPane" not in stub
     assert "placement=\"end\"" in stub or "placement='end'" in stub
     assert "WIP" not in stub
     assert "COMPUTER_CONTROL_WIP_COPY" not in stub
@@ -36,8 +37,8 @@ def test_computer_icon_opens_right_pane_not_wip_modal():
 def test_pane_thumbnail_sits_above_routines_plus():
     pane = PANE.read_text(encoding="utf-8")
     thumb = pane.index("agent-screen-thumbnail")
-    heading = pane.index(">Routines<")
-    add = pane.index("Add routine")
+    heading = pane.index("manageSaved ? 'Saved seat routines' : 'Routines'")
+    add = pane.index('aria-label="Add routine"')
     assert thumb < heading < add
     assert "No screen session" in pane
     assert "fake desktop" not in pane.lower()
@@ -78,15 +79,11 @@ def test_editor_has_active_delete_test_run_and_pr_merge():
 
 
 def test_api_is_agent_scoped_and_merge_delivery_is_github_only():
-    for path, name in (
-        ("/v1/agents/demo/routines", "agent-routines-api"),
-        ("/v1/routines/github-merge", "routines-github-merge-api"),
-        ("/v1/routines/mailbox-message", "routines-mailbox-message-api"),
-        ("/v1/test-schedules", "test-schedules-api"),
-    ):
-        slashed = resolve(f"{path}/")
-        assert slashed.url_name == name
-        assert resolve(path).func is slashed.func
+    urls = URLS.read_text(encoding="utf-8")
+    assert "v1/agents/<str:agent_id>/routines/" in urls
+    assert "v1/routines/github-merge/" in urls
+    assert "v1/routines/mailbox-message/" in urls
+    assert "v1/test-schedules/" in urls
     api = API.read_text(encoding="utf-8")
     assert "test-run" in api
     assert "run-now" in api

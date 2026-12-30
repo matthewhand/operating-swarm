@@ -32,12 +32,30 @@ describe('#1348 — the collapsed-rail affordance nudges the header identity', (
     expect(rule![1]).toMatch(/transform:\s*translateX\(2\.5rem\)/)
   })
 
-  it('never nudges on a narrow viewport where the rail is a fixed drawer', () => {
-    // Both nudge rules carry the :not([data-narrow-viewport='true']) guard.
-    const nudges = css.match(
-      /\[data-theme\][^\n]*:has\(\.os-(?:agent-sidebar--collapsed|rail-collapsed-expand:hover)\)[^\n]*\.os-chat-header__identity/g,
+  it('steps the identity the other way for a right-docked collapsed rail', () => {
+    // The affordance rides the rail's inner edge, so a right dock puts it to
+    // the right of the avatar and the nudge has to become negative or it shoves
+    // the identity into the control it exists to clear.
+    const collapsed = css.match(
+      /:has\(\.os-agent-sidebar--collapsed:not\(\.os-agent-sidebar--left\)\)\s+\.os-chat-header__identity\s*\{([^}]+)\}/,
     )
-    expect(nudges?.length).toBe(2)
+    expect(collapsed).toBeTruthy()
+    expect(collapsed![1]).toMatch(/transform:\s*translateX\(-2\.25rem\)/)
+
+    const hovered = css.match(
+      /:has\(\.os-agent-sidebar--collapsed:not\(\.os-agent-sidebar--left\)\s+\.os-rail-collapsed-expand:hover\)\s+\.os-chat-header__identity\s*\{([^}]+)\}/,
+    )
+    expect(hovered).toBeTruthy()
+    expect(hovered![1]).toMatch(/transform:\s*translateX\(-2\.5rem\)/)
+  })
+
+  it('never nudges on a narrow viewport where the rail is a fixed drawer', () => {
+    // Every nudge rule — left dock and right dock alike — carries the
+    // :not([data-narrow-viewport='true']) guard.
+    const nudges = css.match(
+      /\[data-theme\][^\n]*:has\(\.os-(?:agent-sidebar--collapsed|rail-collapsed-expand:hover)[^\n]*\)\s+\.os-chat-header__identity/g,
+    )
+    expect(nudges?.length).toBe(4)
     for (const selector of nudges!) {
       expect(selector).toContain(":not([data-narrow-viewport='true'])")
     }

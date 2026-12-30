@@ -12,21 +12,23 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { LlmProfile } from '../../lib/api'
+import { VENDOR_CATALOG_FIXTURE } from '../../lib/__tests__/fixtures/vendorCatalog'
+import { VendorCatalogProvider } from '../../lib/providerVendors'
 import { LlmProfilesPane } from '../settings/panes/LlmProfilesPane'
 import LlmProfileAddForm from '../LlmProfileAddForm'
 import { ToastProvider } from '../DaisyUI'
 import {
-  LLM_PROFILE_PROVIDERS,
   MODEL_TYPE_LABELS,
   SYSTEM1_API_KEY_ENV,
   SYSTEM1_BASE_URL_ENV,
   SYSTEM1_PROVIDER_ID,
-  buildLlmProfileEntry,
+  buildLlmProfileUpsert,
   categorizerProfiles,
   chatProfiles,
   chatSelectableProfiles,
   defaultsForLlmProvider,
   isCategorizerProfile,
+  llmProfileProviders,
   normalizeModelType,
   profileModelType,
 } from '../../lib/llmProfiles'
@@ -81,6 +83,55 @@ function catalogPayload(overrides: Record<string, unknown> = {}) {
   }
 }
 
+/**
+ * The add form reads its vendor axis from the backend catalogue (#1827), so it
+ * needs a QueryClient and an endpoint that answers for it. Callers
+ * `await screen.findByLabelText('Provider')` to let the catalogue land: until it
+ * does the form has no vendors to offer, and that is the honest state — a
+ * hardcoded fallback list would be a second source of truth for exactly as long
+ * as the network is slow.
+ */
+async function renderAddForm() {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const view = render(
+    <QueryClientProvider client={client}>
+      {/* #1827 — the add form's vendor axis comes from the catalogue, by context. */}
+      <VendorCatalogProvider>
+        <ToastProvider>
+          <LlmProfileAddForm onCancel={vi.fn()} onSaved={vi.fn()} />
+        </ToastProvider>
+      </VendorCatalogProvider>
+    </QueryClientProvider>,
+  )
+  // Wait for a rendered vendor option, not for the label: the label exists with
+  // zero options while the catalogue is still in flight.
+  await waitFor(() => {
+    expect(optionValues(screen.getByLabelText('Provider') as HTMLSelectElement)).toContain(
+      SYSTEM1_PROVIDER_ID,
+    )
+  })
+  return view
+}
+
+/** A fetch stub that answers the vendor catalogue, then delegates, then the rest. */
+function stubFetch(
+  extra?: (input: RequestInfo | URL, init?: RequestInit) => Response | Promise<Response> | null,
+) {
+  const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.includes('/v1/providers/catalog/')) {
+      return { ok: true, status: 200, json: async () => VENDOR_CATALOG_FIXTURE } as Response
+    }
+    if (extra) {
+      const answer = extra(input, init)
+      if (answer) return answer as Response
+    }
+    return { ok: true, status: 200, json: async () => catalogPayload() } as Response
+  })
+  vi.stubGlobal('fetch', fetchMock)
+  return fetchMock
+}
+
 function renderPane() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   return render(
@@ -124,20 +175,23 @@ describe('#1745 model type helpers', () => {
   })
 
   it('offers System1 as a first-class provider with env-name defaults', () => {
-    expect(LLM_PROFILE_PROVIDERS).toContain(SYSTEM1_PROVIDER_ID)
+    expect(llmProfileProviders(VENDOR_CATALOG_FIXTURE).map((v) => v.key)).toContain(
+      SYSTEM1_PROVIDER_ID,
+    )
     // A named env reference, never a live URL and never a key.
-    expect(defaultsForLlmProvider(SYSTEM1_PROVIDER_ID)).toEqual({
+    expect(defaultsForLlmProvider(SYSTEM1_PROVIDER_ID, VENDOR_CATALOG_FIXTURE)).toEqual({
       baseUrl: `\${${SYSTEM1_BASE_URL_ENV}}`,
       apiKeyEnv: SYSTEM1_API_KEY_ENV,
     })
-    expect(defaultsForLlmProvider('mistral')).toEqual({
+    expect(defaultsForLlmProvider('mistral', VENDOR_CATALOG_FIXTURE)).toEqual({
       baseUrl: 'https://api.mistral.ai/v1',
       apiKeyEnv: 'MISTRAL_API_KEY',
     })
   })
 
   it('writes the type and a ${ENV} credential into the persist payload', () => {
-    const entry = buildLlmProfileEntry({
+    const entry = buildLlmProfileUpsert({
+        name: 'local',
       provider: SYSTEM1_PROVIDER_ID,
       model: SYSTEM1_MODEL.id,
       modelType: 'categorizer',
@@ -145,16 +199,20 @@ describe('#1745 model type helpers', () => {
       baseUrl: `\${${SYSTEM1_BASE_URL_ENV}}`,
     })
     expect(entry).toEqual({
+      id: 'local',
       provider: SYSTEM1_PROVIDER_ID,
       model: SYSTEM1_MODEL.id,
       model_type: 'categorizer',
-      api_key: `\${${SYSTEM1_API_KEY_ENV}}`,
+      // #1817: a name, not a hand-written `${NAME}` placeholder. See
+      // `llm_profile_credentials.credential_env_name`.
+      api_key_env: SYSTEM1_API_KEY_ENV,
       base_url: `\${${SYSTEM1_BASE_URL_ENV}}`,
     })
     expect(JSON.stringify(entry)).not.toMatch(/sk-/)
     // A chat profile is recorded as chat rather than left untyped.
     expect(
-      buildLlmProfileEntry({ provider: 'openai', model: CHAT_MODEL.id }).model_type,
+      buildLlmProfileUpsert({
+        name: 'local', provider: 'openai', model: CHAT_MODEL.id }).model_type,
     ).toBe('chat')
   })
 })
@@ -186,7 +244,7 @@ describe('#1745 LLM profiles pane', () => {
       'System1 (categorizer / gate)',
     )
     // The gate is not in the chat list.
-    expect(screen.getByRole('list', { name: 'Configured LLM profiles' })).not.toHaveTextContent(
+    expect(screen.getByRole('list', { name: 'Provider connections and model catalogues' })).not.toHaveTextContent(
       'system1-filter',
     )
     expect((screen.getByTestId('chat-profile-badge'))).toHaveTextContent('Chat LLM')
@@ -249,7 +307,7 @@ describe('#1745 LLM profiles pane', () => {
       } as Response),
     )
     renderPane()
-    await screen.findByRole('list', { name: 'Configured LLM profiles' })
+    await screen.findByRole('list', { name: 'Provider connections and model catalogues' })
     expect(screen.queryByTestId('system1-categorizers')).not.toBeInTheDocument()
   })
 })
@@ -260,19 +318,8 @@ describe('#1745 add form', () => {
   })
 
   it('picking the categorizer type flips the provider and the env names', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        json: async () => catalogPayload(),
-      } as Response),
-    )
-    render(
-      <ToastProvider>
-        <LlmProfileAddForm onCancel={vi.fn()} onSaved={vi.fn()} />
-      </ToastProvider>,
-    )
+    stubFetch()
+    await renderAddForm()
 
     const modelType = screen.getByLabelText('Model type') as HTMLSelectElement
     expect(optionValues(modelType)).toEqual(['chat', 'categorizer'])
@@ -283,7 +330,7 @@ describe('#1745 add form', () => {
 
     fireEvent.change(modelType, { target: { value: 'categorizer' } })
     expect(provider.value).toBe(SYSTEM1_PROVIDER_ID)
-    expect((screen.getByLabelText('API key env') as HTMLInputElement).value).toBe(
+    expect((screen.getByLabelText('API key (from environment)') as HTMLInputElement).value).toBe(
       SYSTEM1_API_KEY_ENV,
     )
     expect((screen.getByLabelText('Base URL') as HTMLInputElement).value).toBe(
@@ -294,49 +341,45 @@ describe('#1745 add form', () => {
     // Back to chat: the System1 vendor must not linger.
     fireEvent.change(modelType, { target: { value: 'chat' } })
     expect(provider.value).toBe('openai')
-    expect((screen.getByLabelText('API key env') as HTMLInputElement).value).toBe(
+    expect((screen.getByLabelText('API key (from environment)') as HTMLInputElement).value).toBe(
       'OPENAI_API_KEY',
     )
   })
 
   it('picking the system1 provider marks the type as a categorizer', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({ ok: true, status: 200, json: async () => ({}) } as Response),
-    )
-    render(
-      <ToastProvider>
-        <LlmProfileAddForm onCancel={vi.fn()} onSaved={vi.fn()} />
-      </ToastProvider>,
-    )
+    stubFetch()
+    await renderAddForm()
     const provider = screen.getByLabelText('Provider') as HTMLSelectElement
     fireEvent.change(provider, { target: { value: SYSTEM1_PROVIDER_ID } })
     expect((screen.getByLabelText('Model type') as HTMLSelectElement).value).toBe('categorizer')
   })
 
   it('saves a System1 gate with its type and no live credential', async () => {
-    const patchMock = vi.fn().mockResolvedValue({
+    // #1817 — this used to pin `PATCH /v1/config/sections/llm/`, which was an
+    // implementation detail rather than the property: the same record had two
+    // endpoints with two merge rules, and this form used the one that owned
+    // neither credentials nor connection fields. It writes through the named
+    // endpoint now, and the property is unchanged — a gate is stored as a
+    // categorizer carrying a credential *reference* and no value.
+    const upsertMock = vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
-      json: async () => ({ object: 'config_section', section: 'llm', entries: {} }),
+      json: async () => ({
+        object: 'llm_profiles',
+        profiles: [],
+        disabled_profiles: [],
+      }),
     } as Response)
-    const fetchMock = vi.fn().mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (String(input).includes('/v1/config/sections/llm') && (init?.method || 'GET').toUpperCase() === 'PATCH') {
-        return patchMock(input, init)
+    stubFetch((input, init) => {
+      if (
+        String(input).includes('/v1/llm-profiles/') &&
+        (init?.method || 'GET').toUpperCase() === 'POST'
+      ) {
+        return upsertMock(input, init)
       }
-      return {
-        ok: true,
-        status: 200,
-        json: async () => catalogPayload(),
-      } as Response
+      return null
     })
-    vi.stubGlobal('fetch', fetchMock)
-
-    render(
-      <ToastProvider>
-        <LlmProfileAddForm onCancel={vi.fn()} onSaved={vi.fn()} />
-      </ToastProvider>,
-    )
+    await renderAddForm()
     fireEvent.change(screen.getByLabelText('Model type'), { target: { value: 'categorizer' } })
     fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'system1-filter' } })
     fireEvent.change(screen.getByLabelText('Model'), { target: { value: SYSTEM1_MODEL.id } })
@@ -345,12 +388,15 @@ describe('#1745 add form', () => {
     await waitFor(() => {
       expect(screen.getByText('System1 categorizer saved')).toBeInTheDocument()
     })
-    const body = JSON.parse(String(patchMock.mock.calls[0]?.[1]?.body || '{}'))
-    expect(body.upsert['system1-filter']).toMatchObject({
+    const body = JSON.parse(String(upsertMock.mock.calls[0]?.[1]?.body || '{}'))
+    expect(body).toMatchObject({
+      id: 'system1-filter',
       provider: SYSTEM1_PROVIDER_ID,
       model: SYSTEM1_MODEL.id,
       model_type: 'categorizer',
-      api_key: `\${${SYSTEM1_API_KEY_ENV}}`,
+      // The reference, as a variable *name*. `${NAME}` is the server's storage
+      // spelling and the client no longer hand-writes it.
+      api_key_env: SYSTEM1_API_KEY_ENV,
     })
     expect(JSON.stringify(body)).not.toMatch(/sk-/)
   })

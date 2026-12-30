@@ -63,10 +63,14 @@ def test_req861_right_sidepane_chevrons():
     assert "ChevronsRight" in conceal
     assert 'aria-label="Conceal sidepane"' in conceal
     assert "SidepaneConcealButton" in generations
-    for path in (SETTINGS, TEAMS, EDITOR, BLUEPRINTS):
+    settings = SETTINGS.read_text(encoding="utf-8")
+    assert 'placement="middle"' in settings
+    assert 'aria-label="Close settings"' in settings
+    assert 'settings-breadcrumb-back' in settings
+    for path in (TEAMS, EDITOR, BLUEPRINTS):
         src = path.read_text(encoding="utf-8")
         # The sheet opens opposite the rail dock (#816): a literal 'end' for
-        # the fixed-left surfaces, a computed placement for Settings.
+        # the fixed-left surfaces. Global settings is a centered modal.
         assert ('placement="end"' in src) or ("placement={loadRailSide()" in src), path.name
 
 

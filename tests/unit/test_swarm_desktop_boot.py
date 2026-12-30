@@ -88,8 +88,8 @@ def test_desktop_env_binds_loopback_and_durable_sqlite(tmp_path: Path):
 
 def test_path_merge_puts_interactive_dirs_first_and_does_not_vendor_clis():
     merged = merge_interactive_path(
-        current="/usr/bin:/bin",
-        extra="/home/os/.local/bin:/usr/bin",
+        current=os.pathsep.join(["/usr/bin", "/bin"]),
+        extra=os.pathsep.join(["/home/os/.local/bin", "/usr/bin"]),
     )
     parts = merged.split(os.pathsep)
     assert parts[0] == "/home/os/.local/bin"

@@ -174,7 +174,8 @@ def test_chat_thread_missing_selected_session_does_not_swap(client, user, tmp_pa
 @pytest.mark.django_db
 def test_chat_thread_requires_login():
     resp = Client().get("/chat/thread/?agent=jeeves")
-    assert resp.status_code == 302
+    assert resp.status_code == 401
+    assert resp.json()["error"] == "Please sign in and try again."
 
 
 @pytest.mark.django_db
@@ -220,7 +221,7 @@ def test_patch_cli_and_remote_threads_are_forbidden(client, user):
         content_type="application/json",
     )
     assert cli.status_code == 200
-    assert cli.json()["session_reset"] is True
+    assert not cli.json().get("session_reset")  # This fixture has no native binding to clear.
     cli_get = client.get("/chat/thread/?agent=cli:grok")
     assert cli_get.status_code == 200
     assert cli_get.json()["kind"] == "cli"
@@ -249,7 +250,7 @@ def test_patch_rejects_bad_index_and_unauthenticated():
         "/chat/thread/?agent=jeeves",
         data=json.dumps({"index": 0, "content": "x"}),
         content_type="application/json",
-    ).status_code == 302
+    ).status_code == 401
 
 
 @pytest.mark.django_db
@@ -513,3 +514,24 @@ def test_post_to_trashed_thread_does_not_insert(client, user):
     assert resp.status_code == 409
     assert ChatMessage.objects.filter(content="ghost").count() == 0
     assert ChatMessage.objects.count() == before
+
+
+@pytest.mark.django_db
+def test_failed_canonical_clear_does_not_report_success_or_empty_cache(client, user, monkeypatch):
+    from swarm.core import chat_repository
+
+    _seed_thread(user, "cli_agent", "keep this history")
+
+    def unavailable(*args, **kwargs):
+        raise OSError("storage unavailable")
+
+    monkeypatch.setattr(chat_repository, "clear_thread", unavailable)
+    response = client.post(
+        "/chat/thread/?agent=cli_agent",
+        data=json.dumps({"action": "clear"}),
+        content_type="application/json",
+    )
+    assert response.status_code == 503
+    assert "storage unavailable" not in response.content.decode()
+    history = client.get("/chat/thread/?agent=cli_agent").json()["messages"]
+    assert any("keep this history" in row["content"] for row in history)

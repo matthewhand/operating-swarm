@@ -354,6 +354,25 @@ def test_per_instance_api_key_env_outranks_kind_env(monkeypatch):
     assert spec_instance.api_key == "instance-key-8642"
 
 
+def test_named_hermes_explicit_missing_key_does_not_fall_back_to_other_profile(monkeypatch):
+    monkeypatch.setenv("HERMES_API_KEY", "other-profile")
+    monkeypatch.delenv("HERMES_OPERATINGSWARM_API_KEY", raising=False)
+    cfg = {"remotes": {"hermes-operatingswarm": {
+        "kind": "hermes", "base_url": "http://127.0.0.1:18642/p/operatingswarm",
+        "api_key_env": "HERMES_OPERATINGSWARM_API_KEY",
+    }, "hermes-worker": {
+        "kind": "hermes", "base_url": "http://127.0.0.1:18642/p/worker",
+        "api_key_env": "HERMES_API_KEY",
+    }}}
+    isolated = remotes_core.load_remote("hermes-operatingswarm", config=cfg)
+    shared = remotes_core.load_remote("hermes-worker", config=cfg)
+    assert isolated.api_key_env == "HERMES_OPERATINGSWARM_API_KEY"
+    assert not isolated.api_key
+    assert "Authorization" not in remotes_core._auth_headers(isolated)
+    assert shared.api_key == "other-profile"
+    assert shared.base_url.endswith("/p/worker")
+
+
 def test_refuse_fly_litellm_persist(tmp_path: Path):
     cfg = tmp_path / "swarm_config.json"
     cfg.write_text(json.dumps({"llm": {}}), encoding="utf-8")
@@ -411,17 +430,31 @@ def test_health_down_closed_port():
     assert "refused" in result.detail or "timed out" in result.detail
 
 
-def test_health_up_and_version(http_router):
+@pytest.mark.parametrize(
+    ("base_path", "gateway_path"),
+    [("", ""), ("/v1", ""), ("/gateway/v1/", "/gateway"), ("/gateway/v10", "/gateway/v10")],
+)
+def test_health_up_and_version(http_router, base_path, gateway_path):
     host, port, router = http_router
     router.routes = {
-        ("GET", "/health"): (200, {"status": "ok"}),
-        ("GET", "/v1/models"): (200, {"data": [{"id": "hermes-agent"}]}),
+        ("GET", f"{gateway_path}/health"): (200, {"version": "fixture"}),
+        ("GET", f"{gateway_path}/v1/models"): (200, {"data": [{"id": "hermes-agent"}]}),
     }
-    result = remotes_core.check_health("hermes", config=_cfg(host, port), timeout=2.0)
-    assert result.ok is True
-    assert result.state == "UP"
-    assert result.http_status == 200
-    assert result.version is not None
+    cfg = _cfg(host, port)
+    base_url = f"http://{host}:{port}{base_path}"
+    cfg["remotes"]["hermes"]["base_url"] = base_url
+    results = [
+        remotes_core.check_health("hermes", config=cfg, timeout=2.0),
+        remotes_core.probe_candidate_remote(
+            "hermes", base_url=base_url, api_key="hermes-secret", timeout=2.0
+        ),
+    ]
+    for result in results:
+        assert result.ok is True
+        assert result.state == "UP"
+        assert result.http_status == 200
+        assert result.version == {"version": "fixture"}
+        assert result.url == f"http://{host}:{port}{gateway_path}/health"
 
 
 def test_health_401_is_up_alive(http_router):
@@ -433,8 +466,17 @@ def test_health_401_is_up_alive(http_router):
     assert "auth required" in result.detail
 
 
-def test_hermes_list_and_send(http_router):
+@pytest.mark.parametrize("base_path", ["", "/v1"])
+def test_hermes_list_and_send(http_router, monkeypatch, base_path):
     host, port, router = http_router
+    http_json = remotes_core.http_json
+    requests = []
+
+    def authenticated_request(method, url, *, headers, **kwargs):
+        requests.append((method, url, headers.get("Authorization")))
+        return http_json(method, url, headers=headers, **kwargs)
+
+    monkeypatch.setattr(remotes_core, "http_json", authenticated_request)
     router.routes = {
         ("GET", "/v1/models"): (200, {"data": [{"id": "hermes-agent"}]}),
         ("GET", "/api/sessions"): (200, {"sessions": []}),
@@ -444,13 +486,25 @@ def test_hermes_list_and_send(http_router):
         ),
         ("POST", "/v1/runs"): (200, {"run_id": "run_1", "status": "started"}),
     }
-    listed = remotes_core.operate("hermes", "list", config=_cfg(host, port))
+    cfg = _cfg(host, port)
+    cfg["remotes"]["hermes"]["base_url"] += base_path
+    listed = remotes_core.operate("hermes", "list", config=cfg)
     assert listed.ok is True
-    sent = remotes_core.operate("hermes", "send", prompt="hello", config=_cfg(host, port))
+    list_request_count = len(requests)
+    sent = remotes_core.operate("hermes", "send", prompt="hello", config=cfg)
     assert sent.ok is True
     assert sent.data["run_id"] == "run_1"
     assert sent.data["text"] == "hermes-hello"
     assert "started Hermes run" not in sent.detail
+    assert requests
+    assert all(auth == "Bearer hermes-secret" for _, _, auth in requests)
+    assert any(method == "GET" and url.endswith("/api/jobs") for method, url, _ in requests[list_request_count:])
+
+    request_count = len(requests)
+    routines = remotes_core.operate("hermes", "routines", config=cfg)
+    assert not routines.ok
+    assert routines.data == {"routines": []}
+    assert len(requests) == request_count
 
 
 def test_omb_list_and_send_creates_bot(http_router, monkeypatch):
@@ -747,16 +801,76 @@ def test_rakazo_list_401_is_honest_gap(http_router):
     assert "Better Auth" in result.detail
 
 
+def _rk_receipt():
+    return 200, {"json": {"taskId": "t1", "runId": "r1", "seq": 1}}
+
+
+def _rk_message(run="r1", seq=3, bot="bot-9", thread="thread-9", role="bot", text="Real reply", message_id="message-3"):
+    return {"id": message_id, "threadId": thread, "botId": bot, "runId": run,
+            "seq": seq, "role": role, "blocks": [{"kind": "text", "text": text}]}
+
+
+def _rk_snapshot(messages=None, bot="bot-9", thread="thread-9", active=None, run=None):
+    return 200, {"json": {"botId": bot, "threadId": thread, "cursor": 4,
+            "messages": messages or [], "run": run, "activeRuns": active or []}}
+
+
 def test_rakazo_send_ok(http_router):
     host, port, router = http_router
+    calls = iter([
+        _rk_snapshot([_rk_message(seq=0, text="stale"), _rk_message(run="foreign", text="foreign"),
+                      _rk_message(message_id="progress:1", text="still working")],
+                     active=[{"id": "r1", "status": "running"}]),
+        _rk_snapshot([_rk_message(text="actual answer")]),
+    ])
     router.routes = {
-        ("POST", "/rpc/threads/send"): (200, {"json": {"taskId": "t1", "runId": "r1", "seq": 1}}),
+        ("POST", "/rpc/threads/send"): _rk_receipt(),
+        ("POST", "/rpc/threads/get"): lambda: next(calls),
     }
     result = remotes_core.operate(
-        "rakazo", "send", prompt="go", target="bot-9", config=_cfg(host, port)
+        "rakazo", "send", prompt="go", target="bot-9", config=_cfg(host, port), timeout=2
     )
     assert result.ok is True
-    assert "bot-9" in result.detail
+    assert result.data["text"] == "actual answer"
+    assert result.data["thread_id"] == "thread-9"
+    assert sum(path == "/rpc/threads/send" for path, _ in router.posted) == 1
+    assert all(json.loads(raw)["json"]["botId"] == "bot-9" for _, raw in router.posted)
+
+
+@pytest.mark.parametrize("bad_snapshot", [
+    _rk_snapshot(bot="bot-foreign", messages=[_rk_message(text="leak")]),
+    _rk_snapshot(messages=[_rk_message(run="other", text="foreign")]),
+    _rk_snapshot(messages=[_rk_message(bot="other", text="foreign")]),
+    _rk_snapshot(messages=[_rk_message(thread="other", text="foreign")]),
+    _rk_snapshot(messages=[_rk_message(seq=1, text="old")]),
+    _rk_snapshot(run={"id":"r1","status":"failed"}),
+    (401, {"error":"UNAUTHORIZED"}),
+])
+def test_rakazo_receipt_is_not_a_reply_and_send_is_never_repeated(http_router, bad_snapshot):
+    host, port, router = http_router
+    router.routes = {
+        ("POST", "/rpc/threads/send"): _rk_receipt(),
+        ("POST", "/rpc/threads/get"): bad_snapshot,
+    }
+    result = remotes_core.operate(
+        "rakazo", "send", prompt="go", target="bot-9", config=_cfg(host, port), timeout=0.3
+    )
+    assert result.ok is False
+    assert "accepted" in result.detail.lower()
+    assert "resend" in result.detail.lower()
+    assert "foreign" not in result.detail and "leak" not in result.detail
+    assert sum(path == "/rpc/threads/send" for path, _ in router.posted) == 1
+
+
+def test_rakazo_missing_receipt_is_unconfirmed_not_a_reply(http_router):
+    host, port, router = http_router
+    router.routes = {("POST", "/rpc/threads/send"): (200, {"json": {"ok": True}})}
+    result = remotes_core.operate(
+        "rakazo", "send", prompt="go", target="bot-9", config=_cfg(host, port), timeout=0.3
+    )
+    assert not result.ok
+    assert "resend" in result.detail.lower()
+    assert len(router.posted) == 1
 
 
 def test_operate_unknown_op():
@@ -935,3 +1049,19 @@ def test_persist_remote_ssh_target_bad_port_raises(tmp_path: Path):
             ssh_target="docs-host:notaport",
             config_path=cfg,
         )
+
+
+def test_named_rakazo_refuses_implicit_first_bot(http_router):
+    host, port, router = http_router
+    cfg = {"remotes": {"desk": {"kind": "rakazo", "base_url": f"http://{host}:{port}"}}}
+    router.routes = {
+        ("POST", "/rpc/bots/list"): (200, {"json": [{"id": "unselected"}]}),
+        ("POST", "/rpc/threads/send"): _rk_receipt(),
+        ("POST", "/rpc/threads/get"): _rk_snapshot(bot="chosen", messages=[_rk_message(bot="chosen")]),
+    }
+    result = remotes_core.operate("desk", "send", prompt="hi", config=cfg)
+    assert not result.ok and result.gap == "rakazo_bot_required" and result.remote == "desk"
+    selected = remotes_core.operate("desk", "send", prompt="hi", config=cfg, target="chosen")
+    assert selected.ok and selected.remote == "desk"
+    assert selected.data["text"] == "Real reply"
+    assert all(json.loads(raw)["json"]["botId"] == "chosen" for _, raw in router.posted)

@@ -1,4 +1,4 @@
-"""Support/CoS roster tools — create + archive + restore + purge (REQ-154 / #562).
+"""Support/CoS roster tools — create + archive + restore + purge (REQ-154).
 
 Support and Chief of Staff (API-kind) can grow or trim the rail via tools + NL.
 Ordinary roles do **not** get these tools. The create tool stamps
@@ -27,6 +27,7 @@ from swarm.core.agent_kind import AgentKind, classify_agent_kind
 from swarm.core.agent_roles import (
     can_manage_agent_lifecycle,
     normalize_agent_role,
+    seat_role_for_wiring,
 )
 from swarm.core.rail_seats import (
     ADD_AGENT_SOURCE,
@@ -75,6 +76,8 @@ ERROR_TEAM = "team_error"
 ERROR_COMPANY = "company_required"
 ERROR_COMPANY_NOT_FOUND = "company_not_found"
 ERROR_MODEL_DENIED = "model_denied"
+ERROR_MODEL_NOT_CONFIGURED = "model_not_configured"
+ERROR_MODEL_AMBIGUOUS = "model_ambiguous"
 
 StoreKind = Literal["custom", "remote"]
 
@@ -120,6 +123,119 @@ class LifecycleError(Exception):
     def as_dict(self) -> dict[str, Any]:
         return {"ok": False, "error": self.reason, "message": self.message}
 
+
+@dataclass(frozen=True)
+class ApiSeatModelBinding:
+    profile_id: str
+    provider: str
+    upstream_model: str
+    source: str
+
+    def stamp(self) -> dict[str, str]:
+        # The executable model id is the named profile id. The exact upstream
+        # slug is a separate public field, never sent as another profile's id.
+        return {
+            "model": self.profile_id,
+            "provider": self.provider,
+            "upstream_model": self.upstream_model,
+            "model_source": self.source,
+        }
+
+
+def _configured_api_default(config: dict[str, Any]) -> tuple[str, str]:
+    """Only operator-configured task/default bindings; never score or invent one."""
+    from swarm.core import llm_task_routing as routing
+
+    profiles = dict(routing.iter_llm_profiles(config))
+    if routing.override_per_task_enabled(config):
+        mapped = routing.stored_task_map(config).get(routing.TASK_CLASS_CHAT)
+        if mapped:
+            return mapped, "task"
+        if routing.TASK_CLASS_CHAT in profiles:
+            return routing.TASK_CLASS_CHAT, "task"
+    default = routing.stored_default_profile(config)
+    if default:
+        return default, "installation"
+    if "default" in profiles:
+        return "default", "installation"
+    return "", "unset"
+
+
+def _resolve_api_seat_model(
+    config: dict[str, Any], *, model: str, provider: str, source: str,
+) -> ApiSeatModelBinding:
+    """Resolve an executable named profile, never borrow another connection.
+
+    A bare upstream slug is exact only if one configured connection matches;
+    the requested provider may be its vendor or its exact connection id. A
+    list-only or custom model needs its own named profile for this API seat's
+    execution contract; substituting the connection's default would be wrong.
+    """
+    from swarm.core import llm_connection_policy as policy, llm_task_routing as routing
+    from swarm.core.config_loader import named_profile_model
+    from swarm.core.grok_route_policy import MESSAGE, known_grok_route
+    from swarm.core.llm_provider import is_openai_chat_provider, is_privategpt_provider, normalize_chat_provider
+
+    choose = str(model or "").strip()
+    wanted_provider = str(provider or "").strip()
+    profiles = dict(routing.iter_llm_profiles(config))
+    if not choose:
+        raise LifecycleError(ERROR_MODEL_NOT_CONFIGURED, "Configure an API model profile in Settings before creating this preset.")
+
+    if wanted_provider in profiles:
+        profiles = {wanted_provider: profiles[wanted_provider]}
+    elif wanted_provider:
+        vendor = normalize_chat_provider(wanted_provider)
+        # Compound provider spellings can be connection IDs. Never strip an
+        # unknown suffix and silently bind some other connection's vendor.
+        compound = any(separator in wanted_provider for separator in ("/", ":", "|"))
+        profiles = {
+            name: row for name, row in profiles.items()
+            if str(row.get("provider") or "").strip()
+            and (
+                str(row.get("provider")).strip() == wanted_provider
+                if compound else normalize_chat_provider(row.get("provider")) == vendor
+            )
+        }
+
+    if choose in profiles:
+        candidates = [(choose, profiles[choose])]
+    else:
+        candidates = [
+            (name, row) for name, row in profiles.items()
+            if named_profile_model(config, name) == choose
+            or policy.qualified_model_id(policy.display_prefix(row), named_profile_model(config, name) or "") == choose
+        ]
+    if len(candidates) > 1:
+        raise LifecycleError(
+            ERROR_MODEL_AMBIGUOUS,
+            "Several configured profiles match this model. Select the exact provider connection or named profile.",
+        )
+    if not candidates:
+        raise LifecycleError(
+            ERROR_MODEL_NOT_CONFIGURED,
+            "That API model/provider has no matching configured named profile. Configure its exact model ID in Settings; no other provider was selected.",
+        )
+    profile_id, profile = candidates[0]
+    vendor = str(profile.get("provider") or "").strip()
+    upstream = named_profile_model(config, profile_id) or ""
+    allowed = policy.allowlist(profile)
+    if (
+        not vendor or not upstream or not policy.connection_enabled(profile)
+        or not (is_openai_chat_provider(vendor) or is_privategpt_provider(vendor))
+        or (allowed and upstream not in allowed)
+        or routing.is_categorizer_model_type(routing.model_type_for_profile(profile))
+    ):
+        raise LifecycleError(
+            ERROR_MODEL_NOT_CONFIGURED,
+            "The selected named API profile is disabled, incomplete, outside its allowlist, or not a chat model. Repair it in Settings.",
+        )
+    if known_grok_route(profile_id, vendor, upstream, profile.get("base_url")):
+        raise LifecycleError(ERROR_MODEL_NOT_CONFIGURED, MESSAGE)
+    # A malformed model reference must not turn an environment secret into
+    # persisted/public model metadata.
+    refuse_secrets(profile_id, vendor, upstream)
+    return ApiSeatModelBinding(profile_id, vendor, upstream, source)
 
 def retention_days(raw: Any = None) -> int:
     """Days an archived seat stays recoverable. Default 30. ``<=0`` disables purge."""
@@ -238,7 +354,16 @@ def _save_library(library: dict[str, Any]) -> bool:
     try:
         from swarm.views.blueprint_library_views import save_user_blueprint_library
 
-        return bool(save_user_blueprint_library(library))
+        saved = bool(save_user_blueprint_library(library))
+        if saved:
+            # Lifecycle is a custom-seat writer too. A newly created preset
+            # must become dispatchable immediately, not only after a reload.
+            try:
+                from swarm.views.utils import invalidate_blueprint_meta_cache
+                invalidate_blueprint_meta_cache()
+            except Exception:
+                logger.warning("Could not invalidate blueprint discovery cache after library save", exc_info=True)
+        return saved
     except Exception:
         logger.debug("lifecycle library save unavailable", exc_info=True)
         return False
@@ -290,7 +415,7 @@ def default_session_company_route(
     companies: list[Mapping[str, Any]] | None = None,
     record: bool = True,
 ) -> tuple[str, dict[str, Any]]:
-    """Default a new session to the Company model route (#1317).
+    """Default a new session to the Company model route.
 
     The blueprint id is returned unchanged. Only routing params are filled.
     """
@@ -374,6 +499,8 @@ class LifecycleContext:
         model: str = "",
         plugins: Any = None,
         preset_id: str = "",
+        hide_in_sidebar: bool = False,
+        provider: str = "",
     ) -> dict[str, Any]:
         try:
             self.eligible()
@@ -385,8 +512,8 @@ class LifecycleContext:
                     kind = str(preset.get("kind") or "api")
                 if not str(description or "").strip():
                     description = str(preset.get("description") or "")
-                if not str(model or "").strip():
-                    model = str(preset.get("model") or "")
+                if str(kind).strip().lower() != str(preset.get("kind") or "api"):
+                    raise LifecycleError(ERROR_INVALID_KIND, "This API preset cannot be applied to a CLI or remote seat.")
             refuse_secrets(
                 name,
                 kind,
@@ -400,6 +527,7 @@ class LifecycleContext:
                 company_id,
                 company,
                 model,
+                provider,
                 preset_id,
             )
             ident, created = self._create(
@@ -414,8 +542,26 @@ class LifecycleContext:
                 team_id=team_id,
                 company_id=company_id or company,
                 model=model,
+                provider=provider,
                 preset=preset,
             )
+            hidden = False
+            if hide_in_sidebar:
+                from django.db import DatabaseError
+
+                from swarm.core.chat_db import user_from_key
+                from swarm.core.user_preferences import hide_agent_for_user
+
+                user = user_from_key(self.user_key)
+                if user is not None:
+                    rail_id = str(created.get("id") or ident)
+                    if str(kind).strip().lower() == "remote":
+                        rail_id = f"remote:{rail_id}"
+                    try:
+                        hide_agent_for_user(user, rail_id)
+                        hidden = True
+                    except DatabaseError:
+                        logger.warning("Agent created but its sidebar preference could not be saved: %s", ident)
             plugin_report = None
             if plugins in (None, "", [], {}) and preset is not None:
                 plugins = [
@@ -446,6 +592,8 @@ class LifecycleContext:
                 created.get("kind") or kind,
             )
             result = {"ok": True, "agent": created, "audit": f"Created agent {ident}"}
+            if hide_in_sidebar:
+                result["sidebar_hidden"] = hidden
             if plugin_report is not None:
                 result["plugins"] = plugin_report
             return result
@@ -460,7 +608,9 @@ class LifecycleContext:
             ident, row = self._archive(agent_id)
             self._audit(f"Archived agent {ident}")
             from swarm.core.activity_log import emit_activity
+            from swarm.core.quiet_notes import retire_held_notes
 
+            retired_notes = retire_held_notes(ident)
             emit_activity(
                 actor_type="user",
                 actor_id=self.user_key or self.caller_id,
@@ -469,12 +619,13 @@ class LifecycleContext:
                 entity_id=ident,
                 agent_id=ident,
             )
-            logger.info("lifecycle archive caller=%s id=%s", self.caller_id, ident)
+            logger.info("lifecycle archive caller=%s id=%s (retired_notes=%d)", self.caller_id, ident, len(retired_notes))
             return {
                 "ok": True,
                 "agent": _public_row(row),
                 "recoverable_until": row.get("archived_at"),
                 "retention_days": retention_days(),
+                "retired_quiet_notes": len(retired_notes),
                 "audit": f"Archived agent {ident}",
             }
         except LifecycleError as exc:
@@ -517,8 +668,14 @@ class LifecycleContext:
             model: str = "",
             plugins: Any = None,
             preset_id: str = "",
+            show_in_sidebar: bool = False,
+            provider: str = "",
         ) -> dict[str, Any]:
-            """Create a CLI, API, remote, or blueprint seat with safe defaults."""
+            """Create a persistent seat. It starts in the creating user's Hidden Bots.
+
+            Args:
+                show_in_sidebar: Set true only when the user asks for a visible new bot.
+            """
             return self.create_agent(
                 name=name,
                 kind=kind,
@@ -532,8 +689,10 @@ class LifecycleContext:
                 company_id=company_id,
                 company=company,
                 model=model,
+                provider=provider,
                 plugins=plugins,
                 preset_id=preset_id,
+                hide_in_sidebar=not show_in_sidebar,
             )
 
         def archive_agent(agent_id: str) -> dict[str, Any]:
@@ -589,8 +748,14 @@ class LifecycleContext:
             model: str = "",
             plugins: Any = None,
             preset_id: str = "",
+            show_in_sidebar: bool = False,
+            provider: str = "",
         ) -> dict[str, Any]:
-            """Create a CLI, API, remote, or blueprint seat with safe defaults."""
+            """Create a persistent seat. It starts in the creating user's Hidden Bots.
+
+            Args:
+                show_in_sidebar: Set true only when the user asks for a visible new bot.
+            """
             return self.create_agent(
                 name=name,
                 kind=kind,
@@ -604,8 +769,10 @@ class LifecycleContext:
                 company_id=company_id,
                 company=company,
                 model=model,
+                provider=provider,
                 plugins=plugins,
                 preset_id=preset_id,
+                hide_in_sidebar=not show_in_sidebar,
             )
 
         def archive_agent(agent_id: str) -> dict[str, Any]:
@@ -660,6 +827,7 @@ class LifecycleContext:
         team_id: str,
         company_id: str = "",
         model: str = "",
+        provider: str = "",
         preset: dict[str, Any] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         kind_key = str(kind or "").strip().lower()
@@ -681,12 +849,52 @@ class LifecycleContext:
         try:
             attach = attach_company_for_new_bot(
                 company_id,
-                model=model or None,
+                model=None,
                 companies=self.stores.companies if self.stores.companies else None,
             )
         except CompanyAttachError as exc:
             raise LifecycleError(exc.code, exc.message) from exc
         stamp = attach.stamp()
+        binding = None
+        if kind_key in ("api", "blueprint"):
+            # A Company default is a configured selection too. Generic seats
+            # with neither a chosen model nor a Company default remain
+            # unpinned; presets need a real executable route at creation.
+            choose = str(model or attach.model or "").strip()
+            source = "explicit" if str(model or "").strip() else "company"
+            if not choose and (preset or provider):
+                choose, source = _configured_api_default(self.stores.remotes_cfg or {})
+            if choose or preset or provider:
+                binding = _resolve_api_seat_model(
+                    self.stores.remotes_cfg or {}, model=choose, provider=provider, source=source,
+                )
+                # The Company guard must also authorize the exact profile id
+                # the runtime will dispatch, not merely a similarly named slug.
+                try:
+                    attach = attach_company_for_new_bot(
+                        company_id, model=binding.profile_id,
+                        companies=self.stores.companies if self.stores.companies else None,
+                    )
+                except CompanyAttachError as exc:
+                    raise LifecycleError(exc.code, exc.message) from exc
+                stamp = {**attach.stamp(), **binding.stamp()}
+        else:
+            # Native CLI/remote default belongs to that harness; an API
+            # Company model default must not be copied to a native seat.
+            if str(model or "").strip():
+                try:
+                    attach = attach_company_for_new_bot(
+                        company_id, model=model,
+                        companies=self.stores.companies if self.stores.companies else None,
+                    )
+                except CompanyAttachError as exc:
+                    raise LifecycleError(exc.code, exc.message) from exc
+                stamp = attach.stamp()
+                stamp["model_source"] = "explicit"
+            else:
+                stamp.pop("model", None)
+            if str(provider or "").strip():
+                stamp["provider"] = str(provider).strip()
         if kind_key == "remote":
             row = self._create_remote(
                 ident=ident,
@@ -706,6 +914,7 @@ class LifecycleContext:
                 blueprint_code=blueprint_code,
                 company_stamp=stamp,
                 preset=preset,
+                binding=binding,
             )
         if team_id:
             self._add_to_team(team_id, row)
@@ -724,6 +933,7 @@ class LifecycleContext:
         blueprint_code: str,
         company_stamp: dict[str, str] | None = None,
         preset: dict[str, Any] | None = None,
+        binding: ApiSeatModelBinding | None = None,
     ) -> dict[str, Any]:
         custom = self._custom_list()
         if any(row_id(item) == ident for item in custom):
@@ -775,8 +985,6 @@ class LifecycleContext:
         if preset:
             plugins = [str(name) for name in (preset.get("plugins") or []) if str(name).strip()]
             item["preset_id"] = str(preset.get("id") or "")
-            item["provider"] = str(preset.get("provider") or "")
-            item["model"] = str(preset.get("model") or "")
             item["plugins"] = plugins
             item["required_mcp_servers"] = list(plugins)
             if str(preset.get("role") or "").strip():
@@ -790,9 +998,29 @@ class LifecycleContext:
             item.update(company_stamp)
         custom.append(item)
         self.stores.library["custom"] = custom
-        if self.stores.persist_library and not _save_library(self.stores.library):
-            custom.pop()
-            raise LifecycleError(ERROR_PERSIST, "failed to persist the new seat.")
+        if self.stores.persist_library:
+            if binding is not None:
+                from swarm.core.agent_settings import initialize_agent_model_default
+
+                # Initialize before the new rail row becomes visible; a racing
+                # dispatch must not run the installation default in the gap.
+                # The canonical settings writer holds its lock through the
+                # short library save and rolls back only its new pair if that
+                # save fails.
+                try:
+                    initialize_agent_model_default(
+                        ident, binding.provider, binding.profile_id,
+                        commit=lambda: _save_library(self.stores.library),
+                    )
+                except (OSError, ValueError, RuntimeError) as exc:
+                    custom.remove(item)
+                    raise LifecycleError(
+                        ERROR_PERSIST,
+                        "Could not persist the new seat and its exact model binding without replacing existing settings.",
+                    ) from exc
+            elif not _save_library(self.stores.library):
+                custom.remove(item)
+                raise LifecycleError(ERROR_PERSIST, "failed to persist the new seat.")
         return item
 
     def _create_remote(
@@ -1043,6 +1271,9 @@ def _public_row(row: MappingLike, store: str | None = None) -> dict[str, Any]:
         payload["provider"] = item.get("provider")
     if item.get("model"):
         payload["model"] = item.get("model")
+    for key in ("upstream_model", "model_source"):
+        if item.get(key):
+            payload[key] = item[key]
     plugins = item.get("plugins") or item.get("required_mcp_servers") or []
     if plugins:
         payload["plugins"] = list(plugins)
@@ -1284,7 +1515,10 @@ def _preset_or_none(preset_id: str) -> dict[str, Any] | None:
     return preset
 
 
-def materialize_preset_bot(preset_id: str, *, stores: LifecycleStores | None = None) -> dict[str, Any]:
+def materialize_preset_bot(
+    preset_id: str, *, stores: LifecycleStores | None = None,
+    provider: str = "", model: str = "", company_id: str = "",
+) -> dict[str, Any]:
     """Create one rail seat from a shipped preset (New bot -> from preset)."""
     preset = _preset_or_none(preset_id)
     ctx = LifecycleContext(
@@ -1303,6 +1537,9 @@ def materialize_preset_bot(preset_id: str, *, stores: LifecycleStores | None = N
         kind=str((preset or {}).get("kind") or "api"),
         description=str((preset or {}).get("description") or ""),
         preset_id=str((preset or {}).get("id") or preset_id),
+        provider=provider,
+        model=model,
+        company_id=company_id,
         plugins=plugins,
     )
 
@@ -1329,7 +1566,12 @@ def context_from_runtime(
     role = role_of_member(caller_id, None, fallback=params.get("role"))
     meta = getattr(blueprint, "metadata", None) if blueprint is not None else None
     if (not role or role == "default") and isinstance(meta, dict) and meta.get("role"):
-        role = normalize_agent_role(meta.get("role"))
+        role = meta.get("role")
+    # Which tools this seat gets is decided from the canonical owner's answer, not
+    # from the roster/design declaration above: a Primary seat whose row says
+    # `default` used to resolve to `default` here and was handed no
+    # ``create_agent``. See `seat_role_for_wiring`.
+    role = seat_role_for_wiring(caller_id, declared=role)
 
     user_key = ""
     if user is not None and getattr(user, "is_authenticated", False):

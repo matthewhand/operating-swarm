@@ -1,4 +1,4 @@
-"""#812 — AnythingLLM adapter (slice 2). Workspace/thread list + send with
+"""AnythingLLM adapter (slice 2). Workspace/thread list + send with
 the legacy short-timeout floor (``_ANYTHINGLLM_SEND_TIMEOUT_S``).
 """
 

@@ -202,7 +202,7 @@ export function Routines1395Proof() {
 
   return (
     <QueryClientProvider client={client}>
-      <div className="min-h-screen bg-base-100 text-base-content" data-testid="routines-1395-proof">
+      <div className="os-app-viewport-min bg-base-100 text-base-content" data-testid="routines-1395-proof">
         <ProofAddressBar href={href} />
         <div className="mx-auto flex max-w-xl flex-col p-4" style={{ minHeight: '36rem' }}>
           <ComputerRoutinesPane agentId="codey" agentName="Codey" />

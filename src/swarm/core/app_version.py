@@ -1,6 +1,6 @@
 """Running Operating Swarm version (pyproject / installed package).
 
-Used by the chat websocket ``spa_hello`` advertise (REQ-78 / #423).
+Used by the chat websocket ``spa_hello`` advertise (REQ-78).
 No secrets. No GitHub tokens.
 """
 

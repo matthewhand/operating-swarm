@@ -90,7 +90,7 @@ beforeEach(() => {
 describe('AgentEditor MCP tool tree (#1313)', () => {
   it('pre-checks the grant, checks the rest on, then drops the cleared tool', async () => {
     renderEditor()
-    fireEvent.click(screen.getByRole('tab', { name: 'Advanced' }))
+    fireEvent.click(screen.getByRole('tab', { name: 'Connectors' }))
     const tool1 = await screen.findByTestId('agent-mcp-tool-serverA-tool1')
     await waitFor(() => expect(tool1).toBeChecked())
     const tool2 = screen.getByTestId('agent-mcp-tool-serverA-tool2')
@@ -123,7 +123,7 @@ describe('AgentEditor MCP tool tree (#1313)', () => {
 
   it('patches an explicit empty grant when the last checked tool is cleared', async () => {
     renderEditor()
-    fireEvent.click(screen.getByRole('tab', { name: 'Advanced' }))
+    fireEvent.click(screen.getByRole('tab', { name: 'Connectors' }))
     const tool1 = await screen.findByTestId('agent-mcp-tool-serverA-tool1')
     await waitFor(() => expect(tool1).toBeChecked())
     fireEvent.click(tool1)
@@ -186,7 +186,7 @@ describe('AgentEditor MCP tool tree (#1313)', () => {
     })
 
     renderEditor()
-    fireEvent.click(screen.getByRole('tab', { name: 'Advanced' }))
+    fireEvent.click(screen.getByRole('tab', { name: 'Connectors' }))
     const tool1 = await screen.findByTestId('agent-mcp-tool-serverA-tool1')
     await waitFor(() => expect(tool1).toBeChecked())
     fireEvent.click(tool1)

@@ -442,8 +442,7 @@ class TestAddBlueprintToLibrary:
         data = json.loads(response.content)
         assert data["error"] == "Failed to save library"
 
-    def test_add_blueprint_anonymous_redirects_to_login(self, request_factory):
-        """Anonymous mutators are redirected to login (not 200)."""
+    def test_add_blueprint_anonymous_gets_json_401(self, request_factory):
         from swarm.views.blueprint_library_views import add_blueprint_to_library
 
         request = request_factory.post("/blueprint-library/add/codey/")
@@ -451,8 +450,9 @@ class TestAddBlueprintToLibrary:
 
         response = add_blueprint_to_library(request, "codey")
 
-        assert response.status_code in (301, 302)
-        assert "/login" in response.url
+        assert response.status_code == 401
+        assert json.loads(response.content)["error"] == "Please sign in and try again."
+        assert "Location" not in response
 
 
 # =============================================================================
@@ -547,8 +547,7 @@ class TestRemoveBlueprintFromLibrary:
         data = json.loads(response.content)
         assert data["error"] == "Failed to save library"
 
-    def test_remove_blueprint_anonymous_redirects_to_login(self, request_factory):
-        """Anonymous remove is redirected to login (not 200)."""
+    def test_remove_blueprint_anonymous_gets_json_401(self, request_factory):
         from swarm.views.blueprint_library_views import remove_blueprint_from_library
 
         request = request_factory.post("/blueprint-library/remove/codey/")
@@ -556,8 +555,9 @@ class TestRemoveBlueprintFromLibrary:
 
         response = remove_blueprint_from_library(request, "codey")
 
-        assert response.status_code in (301, 302)
-        assert "/login" in response.url
+        assert response.status_code == 401
+        assert json.loads(response.content)["error"] == "Please sign in and try again."
+        assert "Location" not in response
 
 
 # =============================================================================
@@ -869,8 +869,7 @@ class TestGenerateAvatar:
         data = json.loads(response.content)
         assert "error" in data
 
-    def test_generate_avatar_anonymous_redirects_to_login(self, request_factory):
-        """Anonymous avatar generation is redirected to login (not 200)."""
+    def test_generate_avatar_anonymous_gets_json_401(self, request_factory):
         from swarm.views.blueprint_library_views import generate_avatar
 
         request = request_factory.post("/blueprint-library/generate-avatar/codey/")
@@ -878,8 +877,9 @@ class TestGenerateAvatar:
 
         response = generate_avatar(request, "codey")
 
-        assert response.status_code in (301, 302)
-        assert "/login" in response.url
+        assert response.status_code == 401
+        assert json.loads(response.content)["error"] == "Please sign in and try again."
+        assert "Location" not in response
 
 
 # =============================================================================

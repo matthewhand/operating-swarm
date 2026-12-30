@@ -95,10 +95,31 @@ def test_unavailable_company_model_falls_back_and_records_activity(tmp_path, mon
     assert route.activity["kind"] == "company_model_fallback"
     assert route.activity["requested_model"] == "missing-company-model"
     assert route.activity["model"] == "alpha-model"
-    stored = ActivityEventRow.objects.get()
+    # Scoped to this principal, not `ActivityEventRow.objects.get()`.
+    #
+    # `ActivityEventRow` is an append-only table that the whole suite writes to,
+    # and an `async def` test carrying a plain `@pytest.mark.django_db` commits
+    # for real -- its writes never reach the connection the atomic block wraps,
+    # so nothing rolls them back. Measured: such a test elsewhere in the tree
+    # leaves its rows behind, and an unfiltered `get()` here then raised
+    # `MultipleObjectsReturned: get() returned more than one ActivityEventRow --
+    # it returned 2!`. It passed in isolation, so in a whole-tree run it read as
+    # an order-dependent flake in an unrelated file -- and since the failing test
+    # and the leaking test share no code path, neither could explain the other.
+    #
+    # The claim being tested is "this fallback recorded this row", so the query
+    # asks for this actor's rows and still requires exactly one of them. An
+    # unfiltered `.get()` was not a stronger version of that claim; it was a
+    # claim about every other test in the suite.
+    stored_rows = list(ActivityEventRow.objects.filter(actor_id=PRINCIPAL))
+    assert len(stored_rows) == 1, (
+        f"expected this fallback to record exactly one activity row for "
+        f"{PRINCIPAL}, found {len(stored_rows)}: "
+        f"{[row.event_id for row in stored_rows]}"
+    )
+    stored = stored_rows[0]
     assert stored.action == "company_model_fallback"
     assert stored.entity_type == "company"
-    assert stored.actor_id == PRINCIPAL
     assert stored.detail["requested_model"] == "missing-company-model"
     assert stored.detail["model"] == "alpha-model"
     assert "sk-" not in str(stored.detail)
@@ -205,3 +226,75 @@ def test_company_route_api_returns_model_without_blueprint(authenticated_client,
     assert body["source"] == "company"
     assert "blueprint_id" not in body
     assert "blueprint" not in body
+
+
+def test_local_catalog_discovery_uses_configured_api_profiles_without_probing(monkeypatch):
+    from swarm.core import llm_task_routing, org_policy
+
+    monkeypatch.setattr(llm_task_routing, "load_swarm_config", lambda: {
+        "llm": {"sample": {"provider": "openai", "model": "sample-model", "api_key": "test-only"}}
+    })
+    rows = org_policy._discover_available_models()
+    assert any(row["id"] == "sample" for row in rows)
+
+
+@pytest.fixture
+def persisted_seat_model(tmp_path, monkeypatch):
+    from swarm.core import agent_settings
+    monkeypatch.setenv("SWARM_AGENT_SETTINGS_PATH", str(tmp_path / "agent_settings.json"))
+    agent_settings.reset_agent_settings_cache()
+    agent_settings.update_settings("preset-reviewer", {
+        "default_model_provider": "openai_compat", "default_model": "private-review",
+    })
+    yield
+    agent_settings.reset_agent_settings_cache()
+
+
+def test_allowed_persisted_agent_model_beats_company_default_and_keeps_provider(
+    persisted_seat_model, monkeypatch,
+):
+    from swarm.blueprints.chatbot.blueprint_chatbot import ChatbotBlueprint
+    from swarm.views import utils
+
+    available = AVAILABLE + [
+        {"id": "private-review", "provider": "openai_compat", "model": "private/exact"},
+    ]
+    config = {"llm": {
+        "private-review": {"provider": "openai_compat", "model": "private/exact",
+                           "base_url": "https://review.example.invalid/v1", "api_key": "test-only-key"},
+        "openai/gpt-4o": {"provider": "openai", "model": "gpt-example",
+                         "base_url": "https://ordinary.example.invalid/v1", "api_key": "test-only-key"},
+    }, "settings": {"default_llm_profile": "openai/gpt-4o"}}
+    kept, params = default_session_company_route(
+        PRINCIPAL, "preset-reviewer", available, {},
+        companies=[_company("openai/gpt-4o")], record=False,
+    )
+    assert kept == "preset-reviewer"
+    assert params == {}, "Company defaults must not replace an explicit persisted seat pick"
+    monkeypatch.setattr(utils, "_installation_default", lambda: "openai/gpt-4o")
+    monkeypatch.setattr(utils, "_known_models", lambda: {"private-review", "openai/gpt-4o"})
+    bp = ChatbotBlueprint(config=config, blueprint_id=kept)
+    receipt = utils.apply_seat_model_default(bp, kept, kept, params)
+    assert receipt["dispatch_model"] == "private-review"
+    assert receipt["default_model_provider"] == "openai_compat"
+    selected = bp._get_model_instance(bp.llm_profile_name)
+    assert selected.model == "private/exact"
+    assert str(selected._client.base_url).rstrip("/") == "https://review.example.invalid/v1"
+
+
+def test_denied_persisted_agent_model_does_not_bypass_company_default(persisted_seat_model):
+    params, _seat = apply_company_route(
+        {}, principal=PRINCIPAL, blueprint_id="preset-reviewer", available=AVAILABLE,
+        companies=[_company("openai/gpt-4o", denied=["private-review"])], record=False,
+    )
+    assert params["model"] == "openai/gpt-4o"
+    assert params["company_route"] == SOURCE_COMPANY
+
+
+def test_explicit_request_still_beats_persisted_agent_and_company(persisted_seat_model):
+    params, _seat = apply_company_route(
+        {"model": "operator-pick", "provider": "operator-provider"},
+        principal=PRINCIPAL, blueprint_id="preset-reviewer", available=AVAILABLE,
+        companies=[_company("openai/gpt-4o")], record=False,
+    )
+    assert params == {"model": "operator-pick", "provider": "operator-provider"}

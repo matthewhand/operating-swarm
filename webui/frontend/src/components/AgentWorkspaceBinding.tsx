@@ -31,6 +31,8 @@ export interface AgentWorkspaceBindingProps {
   onChange: (next: AgentWorkspaceFields) => void
   folderError?: string | null
   repoError?: string | null
+  /** Folder the agent inherits from its section; shown only while its own Folder is blank. */
+  inheritedFolder?: string
 }
 
 function ComingSoonBadge() {
@@ -53,6 +55,7 @@ export default function AgentWorkspaceBinding({
   onChange,
   folderError = null,
   repoError = null,
+  inheritedFolder = '',
 }: AgentWorkspaceBindingProps) {
   const [pickerOpen, setPickerOpen] = useState(false)
   const folderEnabled = kind === 'cli'
@@ -130,7 +133,12 @@ export default function AgentWorkspaceBinding({
         <span className="block text-[11px] text-base-content/60" data-testid="workspace-folder-hint">
           {FOLDER_HELP}
         </span>
-        {!value.folder.trim() && !folderError ? (
+        {!value.folder.trim() && inheritedFolder.trim() ? (
+          <p className="text-[11px] text-base-content/60" data-testid="workspace-folder-inherited">
+            Inherited from section: <span className="font-mono">{inheritedFolder.trim()}</span>
+          </p>
+        ) : null}
+        {!value.folder.trim() && !inheritedFolder.trim() && !folderError ? (
           <p className="text-[11px] text-base-content/50" data-testid="workspace-folder-empty">
             {FOLDER_EMPTY_STATE}
           </p>
@@ -142,86 +150,104 @@ export default function AgentWorkspaceBinding({
         ) : null}
       </div>
 
-      <div className="space-y-1">
-        <label
-          className="flex items-center gap-1.5 text-xs font-medium text-base-content/80"
-          htmlFor="agent-workspace-repo"
-        >
-          <GitBranch className="h-3.5 w-3.5 text-base-content/50" aria-hidden="true" />
-          {GITHUB_REPO_LABEL}
-          <ComingSoonBadge />
-        </label>
-        <input
-          id="agent-workspace-repo"
-          type="text"
-          className={`input input-sm input-bordered w-full font-mono text-xs ${
-            shownRepoError ? 'input-error' : ''
-          }`}
-          placeholder={GITHUB_REPO_PLACEHOLDER}
-          value={value.githubRepo}
-          onChange={(event) =>
-            onChange({
-              ...value,
-              githubRepo: event.target.value,
-              workspacesEnabled: false,
-            })
-          }
-          aria-label={GITHUB_REPO_LABEL}
-          aria-invalid={Boolean(shownRepoError)}
-          data-testid="input-github-repo"
-        />
-        <span className="block text-[11px] text-base-content/60" data-testid="workspace-repo-hint">
-          {GITHUB_REPO_HELP}
-        </span>
-        {!value.githubRepo.trim() && !shownRepoError ? (
-          <p className="text-[11px] text-base-content/50" data-testid="workspace-repo-empty">
-            {GITHUB_REPO_EMPTY_STATE}
-          </p>
-        ) : null}
-        {shownRepoError ? (
-          <span className="block text-xs text-error" data-testid="repo-error">
-            {shownRepoError}
+      <details
+        className="rounded-lg border border-base-300 bg-base-100/60 p-2.5 text-xs"
+        data-testid="workspace-future-disclosure"
+      >
+        <summary className="flex cursor-pointer items-center justify-between gap-2 font-medium text-base-content/75 hover:text-base-content select-none">
+          <span className="flex items-center gap-1.5">
+            <GitBranch className="h-3.5 w-3.5 text-base-content/50" aria-hidden="true" />
+            Repository & workspace settings
           </span>
-        ) : null}
-      </div>
+          <ComingSoonBadge />
+        </summary>
+        <div className="mt-2.5 space-y-3 border-t border-base-300/60 pt-2.5">
+          <p className="text-[11px] leading-relaxed text-base-content/60" data-testid="workspace-future-note">
+            Repository checkout and isolated worktree settings are planned for a future release and currently do not execute. Stored draft values are preserved.
+          </p>
 
-      <div className="space-y-1">
-        <div className="flex items-center justify-between gap-3 rounded-lg border border-base-300 bg-base-100/70 px-3 py-2">
-          <div className="min-w-0">
+          <div className="space-y-1">
             <label
-              htmlFor="agent-workspace-worktrees"
               className="flex items-center gap-1.5 text-xs font-medium text-base-content/80"
+              htmlFor="agent-workspace-repo"
             >
-              <Layers className="h-3.5 w-3.5 text-base-content/50" aria-hidden="true" />
-              {WORKSPACES_LABEL}
+              <GitBranch className="h-3.5 w-3.5 text-base-content/50" aria-hidden="true" />
+              {GITHUB_REPO_LABEL}
               <ComingSoonBadge />
             </label>
-            <p className="mt-0.5 text-[11px] leading-relaxed text-base-content/60" data-testid="workspace-worktrees-hint">
-              {WORKSPACES_HELP}
+            <input
+              id="agent-workspace-repo"
+              type="text"
+              className={`input input-sm input-bordered w-full font-mono text-xs ${
+                shownRepoError ? 'input-error' : ''
+              }`}
+              placeholder={GITHUB_REPO_PLACEHOLDER}
+              value={value.githubRepo}
+              onChange={(event) =>
+                onChange({
+                  ...value,
+                  githubRepo: event.target.value,
+                  workspacesEnabled: false,
+                })
+              }
+              aria-label={GITHUB_REPO_LABEL}
+              aria-invalid={Boolean(shownRepoError)}
+              data-testid="input-github-repo"
+            />
+            <span className="block text-[11px] text-base-content/60" data-testid="workspace-repo-hint">
+              {GITHUB_REPO_HELP}
+            </span>
+            {!value.githubRepo.trim() && !shownRepoError ? (
+              <p className="text-[11px] text-base-content/50" data-testid="workspace-repo-empty">
+                {GITHUB_REPO_EMPTY_STATE}
+              </p>
+            ) : null}
+            {shownRepoError ? (
+              <span className="block text-xs text-error" data-testid="repo-error">
+                {shownRepoError}
+              </span>
+            ) : null}
+          </div>
+
+          <div className="space-y-1">
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-base-300 bg-base-100/70 px-3 py-2">
+              <div className="min-w-0">
+                <label
+                  htmlFor="agent-workspace-worktrees"
+                  className="flex items-center gap-1.5 text-xs font-medium text-base-content/80"
+                >
+                  <Layers className="h-3.5 w-3.5 text-base-content/50" aria-hidden="true" />
+                  {WORKSPACES_LABEL}
+                  <ComingSoonBadge />
+                </label>
+                <p className="mt-0.5 text-[11px] leading-relaxed text-base-content/60" data-testid="workspace-worktrees-hint">
+                  {WORKSPACES_HELP}
+                </p>
+              </div>
+              <input
+                id="agent-workspace-worktrees"
+                type="checkbox"
+                className="toggle toggle-sm toggle-primary"
+                role="switch"
+                aria-label={WORKSPACES_LABEL}
+                checked={value.workspacesEnabled}
+                disabled
+                readOnly
+                data-testid="toggle-workspaces"
+              />
+            </div>
+            <p className="text-[11px] text-base-content/50" data-testid="workspace-worktrees-disabled">
+              {repoLooksValid ? COMING_SOON_LABEL : WORKSPACES_DISABLED_HINT}
             </p>
           </div>
-          <input
-            id="agent-workspace-worktrees"
-            type="checkbox"
-            className="toggle toggle-sm toggle-primary"
-            role="switch"
-            aria-label={WORKSPACES_LABEL}
-            checked={value.workspacesEnabled}
-            disabled
-            readOnly
-            data-testid="toggle-workspaces"
-          />
         </div>
-        <p className="text-[11px] text-base-content/50" data-testid="workspace-worktrees-disabled">
-          {repoLooksValid ? COMING_SOON_LABEL : WORKSPACES_DISABLED_HINT}
-        </p>
-      </div>
+      </details>
 
       {folderEnabled ? (
         <DirectoryPickerModal
           open={pickerOpen}
           onClose={() => setPickerOpen(false)}
-          initialPath={value.folder.trim()}
+          initialPath={value.folder.trim() || inheritedFolder.trim()}
           onSelect={(path) => {
             onChange({ ...value, folder: path })
             setPickerOpen(false)

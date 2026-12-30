@@ -131,7 +131,7 @@ describe('#1230 CLI seat offers no Compact', () => {
     })
   }
 
-  async function openPlusMenu() {
+  async function clickAttachment() {
     const plus = screen.getByTestId('composer-plus-button')
     await act(async () => {
       fireEvent.click(plus)
@@ -141,10 +141,10 @@ describe('#1230 CLI seat offers no Compact', () => {
   it('renders no Compact menu item on a CLI seat, even with a default API', async () => {
     renderChat()
     await openWebSocket()
-    await openPlusMenu()
+    await clickAttachment()
 
-    // The menu opens (Add files is present) …
-    expect(await screen.findByRole('menuitem', { name: 'Add files' })).toBeInTheDocument()
+    // Attachments never open an action menu.
+    expect(screen.queryByRole('menu', { name: 'Chat actions' })).toBeNull()
     // … but there is no Compact control at all — no disabled, no "not available".
     expect(screen.queryByTestId('composer-compact-button')).not.toBeInTheDocument()
     expect(screen.queryByRole('menuitem', { name: 'Compact' })).not.toBeInTheDocument()
@@ -153,7 +153,7 @@ describe('#1230 CLI seat offers no Compact', () => {
   it('never surfaces the "not available" compact copy on a CLI seat', async () => {
     renderChat()
     await openWebSocket()
-    await openPlusMenu()
+    await clickAttachment()
 
     await waitFor(() => {
       expect(screen.queryByText(/no api is configured/i)).not.toBeInTheDocument()

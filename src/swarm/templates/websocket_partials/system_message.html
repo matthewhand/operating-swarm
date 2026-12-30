@@ -1,4 +1,4 @@
 <div id="message-list" hx-swap-oob="beforeend">
-    <div id="{{ contents_div_id }}" class="assistant-message chatbot-text-system add-loading-dots mb-2">
+    <div id="{{ contents_div_id }}" class="assistant-message chatbot-text-system add-loading-dots mb-2"{% if link.parent %} data-message-id="{{ link.id }}" data-parent-id="{{ link.parent }}" data-root-id="{{ link.root }}"{% endif %}>
     </div>
 </div>

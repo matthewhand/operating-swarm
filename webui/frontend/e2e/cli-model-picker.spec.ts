@@ -90,7 +90,7 @@ async function stubApis(page: import('@playwright/test').Page) {
       }),
     }),
   )
-  await page.route('**/health**', (route) =>
+  await page.route(/\/health(?:\/|\?|$)/, (route) =>
     route.fulfill({
       status: 200,
       contentType: 'application/json',

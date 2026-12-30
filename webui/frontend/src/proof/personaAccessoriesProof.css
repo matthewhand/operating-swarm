@@ -1,0 +1,71 @@
+/*
+ * Page chrome for the persona-accessories layout proof surface only.
+ *
+ * Deliberately separate from `index.css`: this file styles the proof page, not a
+ * product surface, and a proof harness that edited the product stylesheet could
+ * make its own measurement pass by changing what it is measuring.
+ */
+
+.proof-page {
+  margin: 0 auto;
+  max-width: 1000px;
+  padding: 24px;
+}
+
+.proof-page h1 {
+  font-size: 1.25rem;
+  font-weight: 700;
+  margin: 0 0 6px;
+}
+
+.proof-page h2 {
+  font-size: 1rem;
+  font-weight: 600;
+  margin: 24px 0 8px;
+}
+
+.proof-note {
+  font-size: 0.85rem;
+  margin: 0 0 8px;
+  opacity: 0.8;
+}
+
+.proof-page table {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+.proof-page th,
+.proof-page td {
+  border: 1px solid var(--color-base-300, #334155);
+  padding: 10px;
+  text-align: center;
+  vertical-align: middle;
+}
+
+.proof-page td.proof-label {
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+}
+
+.proof-cell {
+  display: inline-flex;
+}
+
+.proof-history {
+  align-items: flex-start;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+
+.proof-history-row {
+  align-items: center;
+  display: flex;
+  gap: 8px;
+}
+
+.proof-picker {
+  max-width: 320px;
+}

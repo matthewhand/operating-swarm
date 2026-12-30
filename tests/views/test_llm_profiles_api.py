@@ -6,6 +6,9 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
+# #1828 — "no credential value in this payload", checked structurally.
+from tests.core.credential_payload_assertions import assert_no_credential_value
+
 import pytest
 from django.urls import resolve
 from rest_framework.test import APIClient
@@ -56,7 +59,8 @@ class TestLlmProfilesGet:
         assert data["default_llm_profile"] == "gpt-5.6-terra"
         assert data["override_per_task"] is False
         blob = json.dumps(data)
-        assert "api_key" not in blob
+        # #1828 — presence fields are expected here; a credential value is not.
+        assert_no_credential_value(data, "GET /v1/llm-profiles/")
         assert "sk-" not in blob
         assert "REQ-" not in blob
         assert not any("REQ-" in (w or "") for w in data.get("warnings") or [])
@@ -264,7 +268,9 @@ class TestLlmProfilesModelType:
         assert "categorizer" in data["model_types"]
         # The credential is a reference, never a value, and never echoed.
         blob = json.dumps(data)
-        assert "api_key" not in blob
+        # #1828 — the reference and presence are expected; a value is not. The
+        # placeholder form is a reference too, so it is asserted by name below.
+        assert_no_credential_value(data, "GET /v1/llm-profiles/ (system1)")
         assert "${SYSTEM1_API_KEY}" not in blob
         assert "sk-" not in blob
 

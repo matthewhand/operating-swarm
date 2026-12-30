@@ -462,6 +462,10 @@ def test_tool_objects_expose_a_usable_tool():
     assert schema["properties"]["operation"]["enum"] == list(store.MEMORIES_DOC_OPS)
     assert "content" in schema["properties"]
     assert "filename" not in schema["properties"]
+    # The schema is closed-world on purpose: the model is told exactly the keys it
+    # may send, and `memories_tool_callable` ignores anything else. Nothing pinned
+    # that key -- deleting it left this whole file green (#1708's #1381-#1387 row).
+    assert schema["additionalProperties"] is False
 
 
 def test_tool_objects_fall_back_to_a_swarm_tool(monkeypatch):

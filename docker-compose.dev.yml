@@ -70,7 +70,7 @@ services:
       # to PYTHONPATH makes edits the code that actually runs, so uvicorn's
       # reloader picks them up.
       # The pylibs tail carries optional heavy deps installed with
-      # `pip --target` (Daytona SDK, #253/REQ-863): the runtime python is
+      # `pip --target` (optional SDKs): the runtime python is
       # root-owned, so a plain `pip install` inside the container fails with
       # EACCES. The target dir lives on the mounted ~/.local/share/swarm
       # volume, so the install survives recreation.

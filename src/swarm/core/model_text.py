@@ -25,12 +25,8 @@ _ANSI = re.compile(
 _ALNUM = re.compile(r"[A-Za-z0-9]+")
 
 
-def sanitize_model_text(text: str | None, *, preserve_whitespace: bool = False) -> str:
-    """Strip leaked tokenizer leftovers and ANSI; keep real words.
-
-    Inline continuations can preserve spacing and indentation; transcript
-    sanitizing keeps its existing normalization by default.
-    """
+def sanitize_model_text(text: str | None, *, preserve_leading_whitespace: bool = False) -> str:
+    """Strip leaked tokenizer leftovers and ANSI; keep real words."""
     if not text:
         return ""
     cleaned = _LEAKED_SPECIAL.sub("", text)
@@ -40,11 +36,43 @@ def sanitize_model_text(text: str | None, *, preserve_whitespace: bool = False) 
             break
         cleaned = nxt
     cleaned = cleaned.replace("\x1b", "").replace("\x9b", "")
-    if preserve_whitespace:
-        return cleaned
     cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
-    return cleaned.strip()
+    return cleaned.rstrip() if preserve_leading_whitespace else cleaned.strip()
+
+
+def strip_terminal_sequences(text: str | None) -> str:
+    """Remove terminal-control sequences, leaving everything else byte-identical.
+
+    Same recognition as :func:`sanitize_model_text` (it shares ``_ANSI``, so
+    CSI, the C1 form, OSC with *either* terminator, two-char ESC and the
+    introducer-less leftovers are all handled, and a naive ``split("\\x1b[")``
+    that orphaned OSC bodies is not on this path).
+
+    The difference is what it refuses to do. ``sanitize_model_text`` also
+    rewrites whitespace — it strips the ends and collapses runs of blank lines
+    — because it is built for model completions, where leading and trailing
+    blank space is noise. In an imported transcript that whitespace is
+    structure: OpenCode emits its output as a TUI, so the blank lines and the
+    tabs are part of what the user actually saw. This function only removes
+    control bytes, and returns its input unchanged when there are none, so a
+    sanitiser that quietly ate something else is distinguishable from one that
+    works.
+
+    Transcript-specific: not for completions, not for error bodies.
+    """
+    if not text:
+        return ""
+    cleaned = _ANSI.sub("", text)
+    # A sub() pass can expose a sequence the previous one did not (an ESC
+    # revealed by removing its introducer), so repeat to a fixed point. Bounded
+    # because each pass strictly shrinks the string or the loop exits.
+    for _ in range(3):
+        nxt = _ANSI.sub("", cleaned)
+        if nxt == cleaned:
+            break
+        cleaned = nxt
+    return cleaned.replace("\x1b", "").replace("\x9b", "")
 
 
 def is_usable_model_text(text: str | None, *, min_alnum: int = 8) -> bool:

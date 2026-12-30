@@ -122,8 +122,6 @@ EXPECTED_RESUME_ARGV = {
         SID,
         "--mode",
         "text",
-        "--model",
-        "litellm-fly/orchestration",
     ],
     "qwen": [
         "qwen",

@@ -1,4 +1,4 @@
-# Merge the two 0021 leaves that both join Company (#1315) with chat extra (#1440).
+# Merge the two 0021 leaves that both join Company with chat extra.
 
 from django.db import migrations
 

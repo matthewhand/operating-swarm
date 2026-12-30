@@ -30,7 +30,7 @@ Wait-until
 ``wait_until(target, status)`` is ``herdr agent wait <TARGET> --until STATUS``
 for ``idle`` | ``working`` | ``blocked`` | ``done``.
 
-Query / interrogate (#1728)
+Query / interrogate
 ---------------------------
 The read-only half of the surface OS needs to *ask Herdr* rather than send to
 it. All of these are non-mutating verbs, and all are proven on ``herdr``
@@ -52,6 +52,7 @@ stdout for the rest, so nothing here invents a flag.
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -61,6 +62,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from swarm.services.secure_subprocess import execute_command_safe
+from swarm.utils.cli_path import host_cli_path, is_runnable_cli_binary
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +70,7 @@ WAIT_UNTIL_STATES = frozenset({"idle", "working", "blocked", "done"})
 
 # Herdr's own default match set (`herdr agent wait --help`): "Without --until,
 # matches idle, done, or blocked." A turn that finishes settles in ``done`` — it
-# never returns to ``idle`` — so waiting on ``idle`` alone can only expire (#470).
+# never returns to ``idle`` — so waiting on ``idle`` alone can only expire.
 WAIT_UNTIL_STOPPED: tuple[str, ...] = ("idle", "done", "blocked")
 _KNOWN_STATES = WAIT_UNTIL_STATES | {"unknown"}
 MEMBER_KIND = "herdr"
@@ -101,7 +103,7 @@ class HerdrBlockedError(HerdrError):
 
 
 class HerdrAgentMissingError(HerdrCLIError):
-    """The targeted pane/agent no longer exists (#1144).
+    """The targeted pane/agent no longer exists.
 
     The CLI answers ``{"error": {"code": "agent_not_found", ...}}`` —
     carried historically as an opaque CLIError whose message dumped raw JSON
@@ -116,13 +118,102 @@ class HerdrAgentMissingError(HerdrCLIError):
 Runner = Callable[..., subprocess.CompletedProcess]
 
 
+def _is_explicit_path(name: str) -> bool:
+    return os.path.sep in name or bool(os.path.altsep and os.path.altsep in name)
+
+
+def resolve_herdr_executable(binary: str = "herdr") -> str | None:
+    """Where ``herdr`` actually is on this host, or ``None``.
+
+    The bare ``PATH`` answers a question the product never asks: the OS
+    launches CLIs with ``PATH`` widened by
+    :func:`swarm.utils.cli_path.host_cli_path` (``SWARM_CLI_PATH_DIRS``, the
+    nvm version bins, a container image's own bins), and the server process
+    inherits whatever PATH ``manage.py``/cron handed it. Discovery here uses
+    the same widened PATH the real run does, so "available" and "runnable"
+    cannot disagree.
+
+    An explicit path (``HERDR_BIN=/opt/herdr/bin/herdr``) keeps its absolute
+    meaning: it is checked directly rather than searched for, and a Windows PE
+    mounted onto a Linux host is rejected as unrunnable instead of reported
+    installed.
+    """
+    name = (binary or "").strip()
+    if not name:
+        return None
+    if _is_explicit_path(name):
+        expanded = os.path.abspath(os.path.expanduser(name))
+        return expanded if is_runnable_cli_binary(expanded) else None
+
+    # A bare name is searched over the widened PATH one directory at a time
+    # rather than handed to a single ``shutil.which``: ``which`` stops at the
+    # first *existing* candidate, so a host-mounted Windows PE / exit-126 shim
+    # early on the PATH would be reported as installed even though this OS
+    # cannot exec it, hiding a valid Linux binary further along. Each directory
+    # still goes through ``which`` so platform suffix handling is unchanged.
+    for directory in host_cli_path().split(os.pathsep):
+        if not directory:
+            continue
+        candidate = shutil.which(name, path=directory)
+        if candidate and is_runnable_cli_binary(candidate):
+            return candidate
+    return None
+
+
+def herdr_child_environment() -> dict[str, str]:
+    """Copy of the environment with ``PATH`` widened for a Herdr child process.
+
+    Passed as ``env`` to the child rather than written to ``os.environ``, so a
+    Herdr call cannot change PATH for the server or any later subprocess.
+    """
+    env = dict(os.environ)
+    env["PATH"] = host_cli_path(env.get("PATH", ""))
+    return env
+
+
 def _default_runner(
     argv: list[str],
     *,
     timeout: int | None = None,
 ) -> subprocess.CompletedProcess:
-    """Run argv via ``execute_command_safe`` (shell=False)."""
-    return execute_command_safe(argv, timeout=timeout, capture_output=True, text=True, check=False)
+    """Run argv via ``execute_command_safe`` (shell=False).
+
+    The child sees ``herdr_child_environment()`` — the same widened PATH
+    :func:`resolve_herdr_executable` searches — so a binary discovered there
+    is also executable here.
+
+    A bare ``argv[0]`` is additionally pinned to the resolved absolute path:
+    handed to the OS as a bare name, the kernel's own PATH walk stops at the
+    first existing file, which may be the very PE shim
+    :func:`resolve_herdr_executable` rejects. The caller's argv is copied, not
+    mutated. A bare name that does not resolve gets an empty child ``PATH``
+    so that shim cannot be exec'd either; the missing-binary
+    ``FileNotFoundError`` still reaches ``_invoke``. An explicit path is left
+    alone (absolute-path semantics), except that a foreign binary is refused
+    before execution, even when the host has a foreign-format interpreter.
+    """
+    resolved = resolve_herdr_executable(argv[0]) if argv else None
+    if argv and resolved is None and _is_explicit_path(argv[0]):
+        from swarm.utils.cli_path import is_foreign_windows_binary
+
+        candidate = os.path.abspath(os.path.expanduser(argv[0]))
+        if os.access(candidate, os.X_OK) and is_foreign_windows_binary(candidate):
+            # Do not let a host's binfmt handler run a file discovery refused.
+            # Missing paths and permission failures keep their OS error types.
+            raise OSError(errno.ENOEXEC, "Foreign CLI binary", candidate)
+    env = herdr_child_environment()
+    if resolved and argv[0] != resolved:
+        argv = [resolved, *argv[1:]]
+    elif argv and resolved is None and not _is_explicit_path(argv[0]):
+        env["PATH"] = ""
+    return execute_command_safe(
+        argv,
+        timeout=timeout,
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
 
 
 def _looks_like_agent_blocked(payload: Any, stderr: str = "", stdout: str = "") -> bool:
@@ -139,7 +230,7 @@ def _looks_like_agent_blocked(payload: Any, stderr: str = "", stdout: str = "") 
 
 
 def _looks_like_agent_missing(payload: Any, stderr: str = "", stdout: str = "") -> bool:
-    """#1144: the CLI reports ``agent_not_found`` for deleted panes."""
+    """the CLI reports ``agent_not_found`` for deleted panes."""
     blob = " ".join(
         part
         for part in (
@@ -210,7 +301,7 @@ def members_from_agent_list(
 
     ``name`` stays the routing target (pane id like ``w3:p5``) that
     ``herdr agent prompt`` needs; ``display`` becomes the friendly
-    ``Agent (Workspace)`` label for the UI (#787). ``workspace_labels`` maps
+    ``Agent (Workspace)`` label for the UI. ``workspace_labels`` maps
     workspace ids to their human labels from ``herdr workspace list``.
     """
     labels = workspace_labels or {}
@@ -231,7 +322,7 @@ def members_from_agent_list(
             display = f"{agent_name.capitalize()} ({workspace})"
         else:
             display = agent_name.capitalize() if agent_name else ""
-        # #728: keep the human label when the CLI id is a pane id, so
+        # keep the human label when the CLI id is a pane id, so
         # ambiguity errors can say "w3:p1 (grok)" instead of two ids.
         # Case-insensitive compare: display 'Grok' for target 'grok' adds nothing.
         members.append(
@@ -280,7 +371,7 @@ def members_from_workspace_list(payload: Any, *, remote: str = "") -> list[dict[
 def extract_state_change_seq(payload: Any) -> int | None:
     """Best-effort ``state_change_seq`` from ``herdr agent get`` JSON.
 
-    Used as a turn-progress marker (#470): the counter advances when a pane
+    Used as a turn-progress marker: the counter advances when a pane
     changes state, so comparing it across a send distinguishes "the agent ran"
     from "nothing happened" without trusting stale pane text.
     """
@@ -325,7 +416,7 @@ def extract_agent_state(payload: Any) -> str | None:
     if not isinstance(payload, Mapping):
         return None
 
-    # #1189: the herdr CLI's own field is ``agent_status`` (agent get / agent
+    # the herdr CLI's own field is ``agent_status`` (agent get / agent
     # list JSON) — recognized alongside the looser aliases so best-effort
     # extraction actually sees the live payload's state.
     for key in ("state", "status", "agent_state", "agent_status"):
@@ -365,11 +456,13 @@ class HerdrClient:
         herdr_bin: str | None = None,
         runner: Runner | None = None,
         transport: Any = None,
+        machine: str = "",
     ) -> None:
         self.remote = (remote or "").strip()
         self.herdr_bin = herdr_bin or os.environ.get("HERDR_BIN") or "herdr"
         self._runner = runner or _default_runner
         self._transport = transport
+        self.machine = machine
 
     @classmethod
     def from_row(cls, row: Any, **kwargs: Any) -> HerdrClient:
@@ -396,6 +489,8 @@ class HerdrClient:
         argv = [self.herdr_bin]
         if self.remote:
             argv.extend(["--remote", self.remote])
+        if self.machine:
+            argv.extend(["--machine", self.machine])
         argv.extend(parts)
         return argv
 
@@ -405,7 +500,7 @@ class HerdrClient:
         *,
         timeout: int | None = _DEFAULT_PROCESS_TIMEOUT,
     ) -> tuple[subprocess.CompletedProcess, Any]:
-        logger.debug("herdr argv: %s", argv)
+        logger.debug("herdr argv: %s", argv[:argv.index("prompt")+2]+["[prompt omitted]"] if "prompt" in argv else argv)
         try:
             if self._transport is not None:
                 result = self._transport.run(argv, timeout=timeout)
@@ -413,8 +508,21 @@ class HerdrClient:
                 result = self._runner(argv, timeout=timeout)
         except FileNotFoundError as exc:
             raise HerdrCLIError(
-                "herdr CLI not found on PATH. Install Herdr or mock the client "
-                "in CI (cloud runners must not talk to a live TUI).",
+                "herdr CLI not found on PATH. Searched the host CLI path "
+                "(SWARM_CLI_PATH_DIRS and user bin dirs). Install Herdr or "
+                "mock the client in CI (cloud runners must not talk to a "
+                "live TUI).",
+                argv=argv,
+            ) from exc
+        except OSError as exc:
+            # An explicit path to a Windows PE on Linux raises ENOEXEC. Map it
+            # the same way as a missing binary so callers keep one CLI error.
+            if exc.errno != errno.ENOEXEC:
+                raise
+            raise HerdrCLIError(
+                "herdr CLI not found on PATH. The candidate is not runnable "
+                "on this host. Install Herdr or mock the client in CI "
+                "(cloud runners must not talk to a live TUI).",
                 argv=argv,
             ) from exc
         except subprocess.TimeoutExpired as exc:
@@ -446,6 +554,20 @@ class HerdrClient:
             raise HerdrCLIError(detail, argv=argv, result=result)
         return result, parsed
 
+    def machine_list(self) -> Any:
+        _, parsed = self._invoke(self.build_argv("machine", "list", "--json"))
+        return parsed
+
+    def for_machine(self, machine: str) -> HerdrClient:
+        # Native machine IDs must already have been resolved against machine_list.
+        return HerdrClient(remote=self.remote, herdr_bin=self.herdr_bin,
+                           runner=self._runner, transport=self._transport, machine=machine)
+
+    def pane_visible(self, pane_id: str) -> str:
+        result, _ = self._invoke(self.build_argv("pane", "read", pane_id,
+                                               "--source", "visible", "--format", "text"))
+        return result.stdout or ""
+
     def workspace_list(self) -> Any:
         """``herdr workspace list``."""
         _, parsed = self._invoke(self.build_argv("workspace", "list"))
@@ -463,11 +585,11 @@ class HerdrClient:
         _, parsed = self._invoke(self.build_argv("agent", "get", target))
         return parsed
 
-    # -- interrogate surface (#1728) ---------------------------------------
+    # -- interrogate surface -----------------------------------------------
     #
     # Everything above answers "what can I send?". These answer "what is
     # Herdr doing right now?" — the query half of the CLI, and the input the
-    # status-notification path (#1729) folds into unread / waiting. They are
+    # status-notification path folds into unread / waiting. They are
     # all read-only verbs, so none of them can move a pane.
 
     def server_status(self) -> Any:
@@ -549,14 +671,14 @@ class HerdrClient:
         wait may observe the current turn finishing rather than a new turn.
 
         ``until`` accepts one state or several; prefer :data:`WAIT_UNTIL_STOPPED`
-        so a turn that settles in ``done`` is matched instead of expiring (#470).
+        so a turn that settles in ``done`` is matched instead of expiring.
         """
         if not (target or "").strip():
             raise ValueError("agent target is required")
         if text is None:
             raise ValueError("prompt text is required")
         # A single state or several (herdr accepts repeated --until). Pass the
-        # stopped set to match a turn that ends in ``done`` as well (#470).
+        # stopped set to match a turn that ends in ``done`` as well.
         until_states: tuple[str, ...] = ()
         if isinstance(until, str):
             until_states = (until,) if until else ()
@@ -643,5 +765,9 @@ class HerdrClient:
         return parsed
 
     def herdr_available(self) -> bool:
-        """True when the ``herdr`` binary is on PATH (live hosts only)."""
-        return shutil.which(self.herdr_bin) is not None
+        """True when the ``herdr`` binary is runnable on the host (live hosts only).
+
+        Searches the widened host PATH (:func:`resolve_herdr_executable`), the
+        same PATH a real invocation would run under.
+        """
+        return resolve_herdr_executable(self.herdr_bin) is not None

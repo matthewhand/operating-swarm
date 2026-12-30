@@ -23,11 +23,13 @@ def test_save_server_config_success():
 def test_save_server_config_default_path():
     config = {"key": "value"}
 
+    import os
+
     with patch("os.getcwd", return_value="/current/dir"), \
          patch("builtins.open", mock_open()) as mock_file:
         save_server_config(config)
 
-        expected_path = "/current/dir/swarm_settings.json"
+        expected_path = os.path.join("/current/dir", "swarm_settings.json")
         mock_file.assert_called_once_with(expected_path, "w")
 
 
@@ -61,11 +63,13 @@ def test_load_server_config_success():
 def test_load_server_config_default_path():
     config = {"key": "value"}
 
+    import os
+
     with patch("os.getcwd", return_value="/current/dir"), \
          patch("builtins.open", mock_open(read_data=json.dumps(config))) as mock_file:
         result = load_server_config()
 
-        expected_path = "/current/dir/swarm_settings.json"
+        expected_path = os.path.join("/current/dir", "swarm_settings.json")
         mock_file.assert_called_once_with(expected_path)
         assert result == config
 

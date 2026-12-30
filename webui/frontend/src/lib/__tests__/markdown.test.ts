@@ -135,3 +135,13 @@ describe('renderSafeMarkdown', () => {
     expect(raw.toLowerCase()).not.toContain('<img')
   })
 })
+
+it('native text-only Markdown preserves code while omitting automatic media before HTML parsing', () => {
+  const rendered = renderSafeMarkdown('**word**\n\n```python\nprint(1)\n```\n\n![pixel](https://example.invalid/tracker) <img src="https://example.invalid/raw">', { textOnlyMedia: true })
+  expect(rendered).toContain('<strong>word</strong>')
+  expect(rendered).toContain('<pre')
+  expect(rendered).not.toContain('<img')
+  expect(rendered).toContain('[Media omitted]')
+  // Default shared chat renderer keeps its existing allowed attachment path.
+  expect(renderSafeMarkdown('![shot](/v1/chat/attachments/9/content)')).toContain('<img')
+})

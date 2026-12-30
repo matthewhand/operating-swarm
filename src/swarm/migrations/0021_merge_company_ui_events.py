@@ -1,4 +1,4 @@
-# Merge parallel 0020 leaves: Company (#1315) and chat restore fields (#1440).
+# Merge parallel 0020 leaves: Company and chat restore fields.
 
 from django.db import migrations
 

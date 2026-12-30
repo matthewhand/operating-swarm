@@ -11,6 +11,7 @@ import pytest
 
 from swarm.core import operator_plane as plane
 from swarm.core import routines
+from swarm.core import kind_bases
 from swarm.core.kind_bases import KindBase
 from swarm.core.operator_plane import (
     ApprovalError,
@@ -38,7 +39,27 @@ def _isolate(tmp_path, monkeypatch):
 
 
 def test_operator_plane_is_not_a_seat_kind():
-    assert "paperclip" not in REMOTE_IMPL_IDS
+    """Neither the control plane nor Paperclip may become a seat kind.
+
+    The property is about *seat kinds*, so it is asserted against the module that
+    declares them, and in both shapes a new kind could take: a ``KIND_*`` id and a
+    ``*KindBase`` class name. It used to be asserted as
+    ``"paperclip" not in REMOTE_IMPL_IDS``, which read the adapter registry instead --
+    an assertion that could only mean "the Paperclip bridge does not exist yet", while
+    #2119 requires it to exist as a remote *implementation*: a peer control plane
+    reached through the `remote` kind, never a fifth kind and never an inference
+    provider.
+
+    The first version of this rewrite compared the lowercase id against
+    ``KIND_BASE_NAMES``, which holds CamelCase class names, so it could not fail --
+    mutation M6 (adding a Paperclip base) left it green. Both shapes are checked now;
+    the exhaustive four-kind pin lives in ``tests/core/test_kind_bases.py``.
+    """
+    kind_id_values = {str(value).lower() for value in vars(kind_bases).values() if isinstance(value, str)}
+    assert "operator_plane" not in kind_id_values
+    assert not any("operator_plane" in name.lower() for name in kind_bases.KIND_BASE_NAMES)
+    assert "paperclip" not in kind_id_values
+    assert not any("paperclip" in name.lower() for name in kind_bases.KIND_BASE_NAMES)
     assert "operator_plane" not in REMOTE_IMPL_IDS
     for obj in vars(plane).values():
         if inspect.isclass(obj) and obj.__module__ == plane.__name__:

@@ -1,0 +1,64 @@
+{
+  "name": "Rover",
+  "version": 1,
+  "atlas": {
+    "file": "spritesheet.png",
+    "width": 1536,
+    "height": 2288,
+    "columns": 8,
+    "rows": 11,
+    "cellWidth": 192,
+    "cellHeight": 208,
+    "sha256": "f5d0556e285d2dc3754d3281009059322ead42d53ed6d6a611b648c2671adb0e"
+  },
+  "clips": {
+    "idle": {
+      "row": 0,
+      "frames": 6,
+      "poster": 0,
+      "duration": 1.2,
+      "repeat": false,
+      "label": "Idle"
+    },
+    "working": {
+      "row": 7,
+      "frames": 6,
+      "poster": 1,
+      "duration": 1.2,
+      "repeat": true,
+      "label": "Working"
+    },
+    "thinking": {
+      "row": 8,
+      "frames": 6,
+      "poster": 2,
+      "duration": 1.5,
+      "repeat": true,
+      "label": "Thinking"
+    },
+    "waiting": {
+      "row": 6,
+      "frames": 6,
+      "poster": 0,
+      "duration": 1.8,
+      "repeat": true,
+      "label": "Waiting for you"
+    },
+    "done": {
+      "row": 4,
+      "frames": 5,
+      "poster": 0,
+      "duration": 0.8,
+      "repeat": false,
+      "label": "Completed"
+    },
+    "failed": {
+      "row": 5,
+      "frames": 8,
+      "poster": 3,
+      "duration": 1.2,
+      "repeat": false,
+      "label": "Failed"
+    }
+  }
+}

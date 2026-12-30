@@ -52,6 +52,9 @@ describe('REQ-48 chat stays mounted under overlays', () => {
       'fetch',
       vi.fn().mockImplementation(async (input: RequestInfo) => {
         const url = String(input)
+        if (url.includes('/activity/?capability=1')) {
+          return { ok: true, status: 200, json: async () => ({ supported: true, computer_supported: true }) } as Response
+        }
         if (url.includes('/chat/thread/')) {
           return {
             ok: true,
@@ -60,6 +63,20 @@ describe('REQ-48 chat stays mounted under overlays', () => {
               agent_id: 'support',
               conversation_id: 'agt-req48',
               messages: [{ role: 'user', content: FIXTURE_MESSAGE }],
+            }),
+          } as Response
+        }
+        if (url.includes('/v1/preferences')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              object: 'user_preferences',
+              principal: 'session:test',
+              empty: true,
+              values: { settings_surface: 'operator' },
+              favourites: [],
+              hidden_agents: [],
             }),
           } as Response
         }
@@ -111,7 +128,7 @@ describe('REQ-48 chat stays mounted under overlays', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Open settings' }))
 
     const settings = await screen.findByRole('dialog', { name: 'Settings', hidden: true })
-    expect(settings).toHaveClass('modal-end')
+    expect(settings.className).not.toMatch(/modal-(start|end)/)
     expect(settings).toHaveClass('modal-open')
     expect(screen.getByText(FIXTURE_MESSAGE)).toBeInTheDocument()
     expect(screen.getByRole('textbox', { name: 'Chat message' })).toBeInTheDocument()
@@ -131,14 +148,14 @@ describe('REQ-48 chat stays mounted under overlays', () => {
   it('keeps the fixture message in the DOM while Teams is open, then restores the composer', async () => {
     const composer = await mountChatWithFixture()
 
-    // #182: the Group-chat affordance lives in the rail footer, not the navbar.
-    fireEvent.click(screen.getByRole('button', { name: 'Group chats' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Add agent' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Create group' }))
 
     // #1362: the composer dialog is the group-chat manager.
-    const teams = await screen.findByRole('dialog', { name: 'Group chats', hidden: true })
+    const teams = await screen.findByRole('dialog', { name: 'Groups', hidden: true })
     expect(teams).toHaveClass('modal-open')
     expect(screen.getByText(FIXTURE_MESSAGE)).toBeInTheDocument()
-    expect(screen.getByText(/Build a group chat/i)).toBeInTheDocument()
+    expect(screen.getByText(/Build a group/i)).toBeInTheDocument()
     expect(composer).toBeInTheDocument()
     await waitFor(() => {
       expect(composer).not.toBeDisabled()
@@ -178,19 +195,19 @@ describe('REQ-48 chat stays mounted under overlays', () => {
     })
     const computer = screen.getByRole('dialog', { name: 'Computer control', hidden: true })
     expect(computer).toHaveClass('modal-open')
-    expect(within(computer).getByRole('heading', { name: 'Routines' })).toBeInTheDocument()
+    expect(within(computer).getByRole('heading', { name: 'Desktop Pool' })).toBeInTheDocument()
     expect(screen.getByText(FIXTURE_MESSAGE)).toBeInTheDocument()
   })
 
-  it('Show LLM profiles overlay opens Settings on the profiles pane', async () => {
+  it('Model providers overlay opens Settings on the profiles pane', async () => {
     await mountChatWithFixture()
     await act(async () => {
       openChromeOverlay('llm-profiles')
     })
     const settings = await screen.findByRole('dialog', { name: 'Settings', hidden: true })
     expect(settings).toHaveClass('modal-open')
-    expect(await screen.findByRole('heading', { name: 'LLM profiles' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Show LLM profiles' })).toHaveAttribute(
+    expect(await screen.findByRole('heading', { name: 'Connections and model catalogues' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Model providers' })).toHaveAttribute(
       'aria-current',
       'page',
     )

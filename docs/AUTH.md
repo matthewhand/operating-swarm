@@ -10,7 +10,7 @@ Canonical code: [`src/swarm/auth.py`](../src/swarm/auth.py),
 [`src/swarm/core/blueprint_sandbox.py`](../src/swarm/core/blueprint_sandbox.py),
 workdir helpers under `swarm.core.workdir` / CLI fusion support.
 
-Related: [DEPLOYMENT.md](./DEPLOYMENT.md) · [CONFIGURATION.md](../CONFIGURATION.md) ·
+Related: [DEPLOYMENT.md](./DEPLOYMENT.md) · [CONFIGURATION.md](reference/configuration.md) ·
 [SESSION_EXPLORER.md](./SESSION_EXPLORER.md) · [websocket_chat.md](./websocket_chat.md) ·
 [FEATURE_STATUS.md](../FEATURE_STATUS.md) §10 Security.
 
@@ -81,14 +81,50 @@ Session users who hit REST with a cookie get `user:<username>` and the same stri
 | Surface | Gate |
 |---|---|
 | Teams admin / export, blueprint library (browse + mutators), settings, Session Explorer, agent/team creator **mutators** | `@login_required` |
-| Public without session | Landing SPA, `/teams/launch/`, `/profiles/`, agent-creator **GET**, login form |
+| Public without session | Landing SPA (default), `/teams/launch/`, `/profiles/`, agent-creator **GET**, login form |
 | Websocket chat `ws/ai-demo/<conversation_id>/` | Django **session cookie** via `AuthMiddlewareStack` only |
+
+Set `SWARM_WEB_REQUIRE_LOGIN=1` on the web service to send signed-out visitors
+to `/login/` before loading the SPA. This applies to GET and HEAD requests for
+`/`, `/chat`, `/agents` and routes served by the SPA fallback. Sign-in restores
+the requested path and query string, including after a failed attempt. The
+setting leaves API, asset and websocket behavior unchanged. LAN preview runs
+first and can supply a session. Set `SWARM_ALLOW_ANONYMOUS=0` as well if every
+visitor must sign in explicitly.
 
 Anonymous websocket connects are **accept-then-close** with code **4401** (`WS_AUTH_REQUIRED_CODE`) and reason `authentication required`, so the SPA can show a Sign-in CTA instead of an opaque failure. `receive()` also re-checks session auth so a frame that races the close cannot append to a transcript or invoke a blueprint/LLM.
 
 **Dev LAN exception (REQ-13):** when `DJANGO_DEBUG=true`, loopback and RFC1918/link-local clients are auto-logged as `swarm-anon-preview` (HTTP middleware + the same mint on the websocket if no cookie yet). Pytest does not get this implicit path. Force on with `SWARM_ALLOW_ANONYMOUS=1`; force off with `SWARM_ALLOW_ANONYMOUS=0`. Production stays 4401 / login-required.
 
 Login: `/login/` and `/accounts/login/` → `custom_login`. POST is **not** CSRF-exempt; `next` is open-redirect hardened (rooted relative paths only).
+
+### Trusted login
+
+Set `SWARM_TRUSTED_LOGIN_NETWORKS` in the web service's private `.env` to a
+comma-separated list of direct client CIDRs or individual IP addresses.
+Use exact VPN peer addresses for Tailscale. Update that list when devices
+join or leave. Restart the service after changing its environment.
+`SWARM_TRUSTED_LOGIN` defaults to on. An unset, empty or invalid list grants
+no trusted login. Set the switch to `0` to turn off the buttons.
+
+Only list networks whose members may share the same chat history and actions.
+Network membership does not establish personal identity. Forwarded requests
+use regular sign-in. The service must see the actual peer address. Never add
+a forwarding proxy or shared gateway to the allowlist.
+
+With `SWARM_WEB_REQUIRE_LOGIN=1`, signed-out browsers see the sign-in page.
+Setting the network list replaces automatic preview on HTTP and WebSockets,
+including in debug mode. The trusted button requires an explicit click.
+It uses the existing `swarm-anon-preview` account by default. For additional
+shared identities, set `SWARM_TRUSTED_LOGIN_USERS` to their comma-separated
+usernames. Only existing active accounts with an unusable password, no social
+identity, no groups, no direct permissions and no staff or superuser status
+qualify. The button never creates an account. Password and OAuth sign-in
+remain available. A shared account has its own history.
+
+Trusted sessions expire at browser close. Swarm checks the network and account
+again on HTTP requests and socket connections, including reconnects. Ordinary
+password and OAuth sessions keep their existing behavior.
 
 ### UI preferences (REQ-144 / REQ-168) — guest vs logged-in
 
@@ -101,6 +137,160 @@ Login: `/login/` and `/accounts/login/` → `custom_login`. POST is **not** CSRF
 | Unauthenticated guest | `session:<django-session-key>` | Same browser session only. A new browser without that cookie starts empty, then may **import-once** from `localStorage` if the server bag is still empty. Cross-device sync requires login. |
 
 SPA rail chrome loads prefs on session start and PATCHes on pin/hide/hostname change (debounced). After the first successful server write, **server wins** over a stale local cache. Extra knobs (theme, …) can join the same `values` JSON later without a new table.
+
+---
+
+## 2a. A CLI session credential
+
+`os-cli` reaches the same service over the same client (`swarm.tui.client`). Its
+static API token authenticates as `AnonymousUser`, so it owns no conversation and
+no user row: the conversation-owned resources refuse it. That refusal is the
+product's convention, not a gap — see §1 and assumption **A-081**. The CLI can
+carry the other credential the product already has, a **Django session cookie**,
+without any new authentication backend, no new route, and no way to mint a
+session.
+
+| Item | Detail |
+|---|---|
+| Selected by | `SWARM_SESSION_FILE`, naming a **file**. Never a command-line argument and never a literal cookie. |
+| Precedence | A configured session file **replaces** the bearer for that invocation. `StaticTokenAuthentication` is first in `DEFAULT_AUTHENTICATION_CLASSES` and returns `AnonymousUser`, so a bearer sent alongside a cookie would win and the request would act as the token principal while looking authenticated. Unsetting `SWARM_SESSION_FILE` is the whole way back. |
+| File format | One JSON object: `{"origin": "http://127.0.0.1:8000", "cookies": {"sessionid": "…"}}`. `csrftoken` is optional. |
+| File safety | Regular file, not a symlink (`lstat` **and** `O_NOFOLLOW`), owned by the caller, mode with no group/other bits (`0600`). Each refusal names its own reason; none of them ever contains a cookie value. |
+| Origin binding | The cookie is presented **only** to the origin recorded in the file. A `--base-url` elsewhere, or a redirect, is refused — and a session client never follows a redirect at all. |
+| CSRF | Safe methods (`GET`/`HEAD`/`OPTIONS`) carry no token and no `Referer`. Unsafe methods obtain the token from `GET /login/` — the same endpoint the WebUI's `ensureCsrfCookie` uses — and send it as `X-CSRFToken` with the `csrftoken` cookie and a `Referer` equal to the request's own origin, which is what Django's middleware requires. |
+| Unusable file | Reported, never downgraded. Falling back to the token would authenticate as somebody else. |
+| Existing behaviour | Token-only requests keep byte-identical headers, messages and exit classes. Two existing TUI messages changed wording only, because they asserted the client *had* no cookie jar; the failures they describe are unchanged. |
+| Reaches | Durable chat jobs, `/v1/preferences/`, routines, `/chat/thread/`, and the provider connections `llm-profiles list` / `test` / `create` / `delete`. Every one of them resolves the credential in the same four steps (`_resolve_credential` → `_transport_for` → `_request_headers` → `_perform`), so a family cannot quietly grow a second one — **A-095**. |
+| Not reached | `agent-settings` (`fetch` / `patch`) still sends the bearer only; measured, not assumed, and left to whoever owns that family rather than widened here. |
+
+### Exporting a session
+
+`scripts/export_cli_session.py` signs in as an **existing** user with Django's own
+`authenticate` and `login` — the two calls the browser form makes — and writes the
+resulting key to a new `0600` file. It creates no user, generates no password and
+refuses to overwrite an existing file. The password is read with `getpass`, so it
+never reaches `argv` or the shell history; the username is read from stdin for the
+same reason.
+
+```bash
+uv run python scripts/export_cli_session.py \
+  --origin "${SWARM_API_BASE}" \
+  --out ~/.config/os/session.json
+
+export SWARM_SESSION_FILE=~/.config/os/session.json
+```
+
+A browser works too: sign in to the WebUI, copy the `sessionid` cookie, and write
+the same JSON by hand. The `origin` you record must be the origin the CLI will
+talk to — the file is bound to it.
+
+**Revocation** is the product's own: sign out in the browser (`POST
+/accounts/logout/`) or delete the file. Nothing else has to be told.
+
+### The same choice in the browser
+
+A signed-in browser can also hold a saved bearer in `localStorage`. The service
+takes the token first, so such a request acts as the **anonymous token
+principal**, not as the account — which is right for the catalog and rail
+surfaces and wrong for anything whose records belong to a user. The shared
+transport therefore makes the choice explicit rather than implicit:
+`buildHeaders(hasBody, credential)` and `fetchWithAuth(path, init, credential)`
+take `'token'` (the default, so every existing surface is unchanged) or
+`'session'`, and `fetchAsOwner(path, init)` is the named wrapper for owner-scoped
+calls. The server's authenticator order is deliberately **not** changed:
+`CustomSessionAuthentication.enforce_csrf` skips CSRF when a valid static token is
+present, so putting session auth first would let a cookie-owned write skip CSRF.
+A static token is never mapped onto an operator or preview account.
+
+The shared **verb helpers** (`apiGet` / `apiPatch` / `apiPost`) take the same
+choice as one option, so an owner-scoped resource names its identity instead of
+growing a second fetch path. `'token'` remains the default and every caller that
+does not name an identity sends byte-identical headers to before.
+
+| Item | Detail |
+|---|---|
+| Converted | Durable chat jobs, the conversation directory and new conversation, `/v1/preferences/` (GET + PATCH), `/chat/thread/` (hydrate + edit + wipe + append). |
+| CSRF | A `'session'` request still carries `X-CSRFToken` whenever the `csrftoken` cookie is present. Dropping the bearer is only safe *because* the cookie-owned write keeps its cycle. |
+| Dedupe | #726 shares one in-flight GET per `(path, cache, headers, credential)` — the credential is part of the key, because a token-principal read and a session read are two different rows. |
+| Cancellation | An `AbortSignal` on `apiGet` is observed **per caller**: an aborted read stops waiting and rejects with an `AbortError`, while the shared request runs on for whoever asks next (an unmounting pane must not cancel four other surfaces' read). An already-aborted caller starts nothing. `apiPatch` / `apiPost` are not shared, so their signal reaches `fetch`. |
+| `/chat/thread/` specifically | A plain Django view, not DRF: nothing on that route reads `Authorization`, so the conversion there is defence in depth, **not** a repair. `docs/proofs/browser-owner-credential.md` carries the falsifier that says so. |
+| Named trade | A browser with a saved bearer but **no** session now reads a per-session `/v1/preferences/` row instead of the shared token bag. That bag was never this user's row. **A-092.** |
+
+Measured per header set, with the regression that holds each one:
+internal reference omitted from source export.
+
+### What it changes, measured
+
+Captured against a real service on a disposable database at
+`http://127.0.0.1:8941`, with `SWARM_API_BASE` set to that origin and
+`SWARM_SESSION_FILE` pointing at the file the script above produced. Reproduce with
+`python scripts/capture_cli_session_evidence.py --out <dir>`; the receipt is
+`<dir>/receipt.json`. Evidence and limits:
+internal reference omitted from source export.
+
+```console
+$ os-cli chat-jobs create --conversation-id capture-thread --agent-id capture-seat \
+    --model example_api_minimal --input 'summarise this thread' \
+    --request-id 55555555-5555-4555-8555-555555555555 --json
+{
+  "id": "0746a079-d69e-4610-a93c-530b7f2aa307",
+  "request_id": "55555555-5555-4555-8555-555555555555",
+  "conversation_id": "capture-thread",
+  "agent_id": "capture-seat",
+  "status": "queued",
+  "cancel_requested": false,
+  "output_text": "",
+  "error": "",
+  "kind": "api"
+}
+$ echo $?
+0
+```
+
+`status: queued` is **acceptance**, not completion. The same receipt read a moment
+later:
+
+```console
+$ os-cli chat-jobs show 0746a079-d69e-4610-a93c-530b7f2aa307
+job_id           0746a079-d69e-4610-a93c-530b7f2aa307
+status           failed
+request_id       55555555-5555-4555-8555-555555555555
+conversation_id  capture-thread
+agent_id         capture-seat
+cancel_requested false
+error:
+Internal server error during generation.
+```
+
+This disposable instance has no model profile for that recipe, so the turn failed
+honestly. What the transcript proves is the seam: with a session, the write was
+accepted, owned and readable back. Without one, the same command is refused:
+
+```console
+$ os-cli chat-jobs list --conversation-id capture-thread      # static API token only
+API auth failed (403) — the Bearer token sent is not accepted by the swarm-api. Set API_AUTH_TOKEN or SWARM_API_KEY to a token the API accepts (env-var names only). at http://127.0.0.1:8941/v1/chat/jobs/?conversation_id=capture-thread — server said: You do not have permission to perform this action. Durable chat work belongs to a signed-in user's conversation, so a static API token is refused here. Run this command with a session credential for the user who owns the conversation. (exit 3: auth: the server needs credentials, or rejected the ones sent)
+$ echo $?
+3
+```
+
+A session is also what separates two people. The same service, the same receipt, a
+second real user's session:
+
+```console
+$ os-cli chat-jobs show 0746a079-d69e-4610-a93c-530b7f2aa307   # as capture-stranger
+API error 404 at http://127.0.0.1:8941/v1/chat/jobs/0746a079-d69e-4610-a93c-530b7f2aa307/ — server said: Job not found. (exit 4: rejected: the server understood and refused the request)
+$ echo $?
+4
+```
+
+And the file's own safety gate fires before a request is made at all:
+
+```console
+$ os-cli chat-jobs list --conversation-id capture-thread      # session file is 0644
+SWARM_SESSION_FILE names /tmp/cli-session/state/loose.json, whose mode 0o644 is readable by other users. A session cookie is a bearer credential: run `chmod 600` on it. (exit 5: unavailable: the server could not answer at all)
+$ echo $?
+5
+```
 
 ---
 
@@ -148,7 +338,7 @@ tree that only exists on dev-worker-gpu (for example `~/chatty-commander`)
 unless `params.remote_workdir` or a remote-shaped `params.workdir`
 (`user@host:path` / `ssh://…`) plus SSH is configured. Identity is an
 env-var name for a key path — never a private key. See
-[ISSUE-148-software-dev-remote-workdir.md](./qa/ISSUE-148-software-dev-remote-workdir.md).
+internal reference omitted from source export.
 
 ---
 
@@ -184,7 +374,7 @@ Django operator page logic lives under `static/js/` (`{% static %}` + `data-acti
 
 ## 8. OAuth sign-in (GitHub / Google)
 
-Optional, and layered on top of §2 — it does **not** replace `custom_login` or `API_AUTH_TOKEN`. It needs the `oauth` extra (`pip install '.[oauth]'`, or `.[deploy]`, which also brings `wsgi`; the container image installs `.[deploy]`). Without the extra `social_django` is absent from `INSTALLED_APPS`, `/oauth/` is not routed, and `/login/` falls back to password-only without complaining.
+Optional, and layered on top of §2 — it does **not** replace `custom_login` or `API_AUTH_TOKEN`. It needs the `oauth` extra (`pip install '.[oauth]'`, or `.[deploy]`, which also brings `wsgi`; container builds need `--build-arg PYTHON_EXTRAS=oauth` or `PYTHON_EXTRAS=deploy`). Without the extra `social_django` is absent from `INSTALLED_APPS`, `/oauth/` is not routed, and `/login/` falls back to password-only without complaining.
 
 Both providers are wired — `social_core.backends.github.GithubOAuth2` and `social_core.backends.google.GoogleOAuth2`, registered in the `if SOCIAL_AUTH_AVAILABLE:` block of [`src/swarm/settings.py`](../src/swarm/settings.py). **GitHub is the simpler path**: one OAuth App, no console project, and no `email_verified` check on top of the allowlist.
 

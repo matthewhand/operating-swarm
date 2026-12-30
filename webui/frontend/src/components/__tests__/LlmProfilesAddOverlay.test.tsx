@@ -3,6 +3,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import SettingsSheet from '../SettingsSheet'
 import { ToastProvider } from '../DaisyUI'
+import { VENDOR_CATALOG_FIXTURE } from '../../lib/__tests__/fixtures/vendorCatalog'
+import { VendorCatalogProvider } from '../../lib/providerVendors'
 
 function catalogPayload(ids: string[]) {
   return {
@@ -24,15 +26,39 @@ function catalogPayload(ids: string[]) {
   }
 }
 
+/**
+ * #1827 — the add form reads its vendor axis from `GET /v1/providers/catalog/`,
+ * so the fetch stub has to answer that URL with the vendor catalogue rather than
+ * with the LLM-profiles payload. Everything else falls through to `answer`.
+ */
+function stubFetch(answer: () => unknown) {
+  const mock = vi.fn(async (input: RequestInfo | URL) => {
+    if (String(input).includes('/v1/providers/catalog/')) {
+      return { ok: true, status: 200, json: async () => VENDOR_CATALOG_FIXTURE } as Response
+    }
+    return { ok: true, status: 200, json: answer } as Response
+  })
+  vi.stubGlobal('fetch', mock)
+  return mock
+}
+
 function renderSheet() {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
   return render(
     <QueryClientProvider client={client}>
-      <ToastProvider>
-        <SettingsSheet isOpen={true} onClose={vi.fn()} initialSection="llm-profiles" />
-      </ToastProvider>
+      {/* #1827 — the add form's vendor axis comes from the catalogue, by context. */}
+      <VendorCatalogProvider>
+        <ToastProvider>
+          <SettingsSheet
+            isOpen={true}
+            onClose={vi.fn()}
+            initialSection="llm-profiles"
+            initialSurface="operator"
+          />
+        </ToastProvider>
+      </VendorCatalogProvider>
     </QueryClientProvider>,
   )
 }
@@ -43,16 +69,9 @@ describe('LLM profiles add overlay', () => {
   })
 
   it('uses opaque overlay chrome and keeps advanced collapsed on add', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        json: async () => catalogPayload(['gpt-4o-mini']),
-      } as Response),
-    )
+    stubFetch(async () => catalogPayload(['gpt-4o-mini']))
     renderSheet()
-    expect(await screen.findByRole('heading', { name: 'LLM profiles' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Connections and model catalogues' })).toBeInTheDocument()
 
     const sheet = screen.getByRole('dialog', { hidden: true })
     const chrome = within(sheet).getByTestId('os-overlay-chrome')
@@ -73,72 +92,99 @@ describe('LLM profiles add overlay', () => {
     expect(screen.getByLabelText('Name')).toBeInTheDocument()
     expect(screen.getByLabelText('Provider')).toBeInTheDocument()
     expect(screen.getByLabelText('Model')).toBeInTheDocument()
-    expect(screen.getByLabelText('API key env')).toBeInTheDocument()
-    expect(screen.getByLabelText('Base URL')).toBeInTheDocument()
+    // Under #1825, API key and Base URL are inside the Technical details disclosure
+    expect(screen.queryByLabelText('API key (from environment)')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('Base URL')).not.toBeInTheDocument()
     expect(screen.queryByLabelText('Temperature')).not.toBeInTheDocument()
     expect(screen.queryByLabelText('Max tokens')).not.toBeInTheDocument()
     expect(screen.queryByLabelText('Timeout (sec)')).not.toBeInTheDocument()
     expect(screen.queryByTestId('llm-profile-add-advanced')).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Advanced' })).toHaveAttribute(
-      'aria-expanded',
-      'false',
-    )
+    // #1829 renamed this disclosure "Technical details": "Advanced" names nothing
+    // about what is inside it, and the ticket's rule is one *labelled* disclosure
+    // per group. This test's premise is unchanged and every assertion in it is
+    // unchanged — collapsed on add, `aria-expanded="false"`, fields absent until
+    // it is opened. Only the label moved, so the control is addressed by its
+    // testid rather than by a label that is now different on purpose.
+    const technical = screen.getByTestId('llm-profile-technical-details-toggle')
+    expect(technical).toHaveTextContent('Technical details')
+    expect(technical).toHaveAttribute('aria-expanded', 'false')
 
-    fireEvent.click(screen.getByRole('button', { name: 'Advanced' }))
+    fireEvent.click(technical)
     expect(screen.getByTestId('llm-profile-add-advanced')).toBeInTheDocument()
+    expect(screen.getByLabelText('API key (from environment)')).toBeInTheDocument()
+    expect(screen.getByLabelText('Base URL')).toBeInTheDocument()
     expect(screen.getByLabelText('Temperature')).toBeInTheDocument()
   })
 
   it('offers mistral in the provider dropdown and prefills shared defaults', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        json: async () => catalogPayload(['gpt-4o-mini']),
-      } as Response),
-    )
+    stubFetch(async () => catalogPayload(['gpt-4o-mini']))
     renderSheet()
     fireEvent.click(await screen.findByRole('button', { name: 'Add LLM profile' }))
     const provider = screen.getByLabelText('Provider') as HTMLSelectElement
+    // Wait for a vendor option, not for the label: the label exists with zero
+    // options while the catalogue is still in flight.
+    await waitFor(() => {
+      expect(
+        Array.from(provider.querySelectorAll('option')).map((row) => row.value),
+      ).toContain('mistral')
+    })
     const optionValues = Array.from(provider.querySelectorAll('option')).map((row) => row.value)
     expect(optionValues).toContain('mistral')
 
     fireEvent.change(provider, { target: { value: 'mistral' } })
     expect(provider.value).toBe('mistral')
-    expect((screen.getByLabelText('API key env') as HTMLInputElement).value).toBe('MISTRAL_API_KEY')
+    fireEvent.click(screen.getByTestId('llm-profile-technical-details-toggle'))
+    expect((screen.getByLabelText('API key (from environment)') as HTMLInputElement).value).toBe('MISTRAL_API_KEY')
     expect((screen.getByLabelText('Base URL') as HTMLInputElement).value).toBe(
       'https://api.mistral.ai/v1',
     )
 
     fireEvent.change(provider, { target: { value: 'azure' } })
     expect(provider.value).toBe('azure')
-    expect((screen.getByLabelText('API key env') as HTMLInputElement).value).toBe('OPENAI_API_KEY')
+    // #1827: the hint is the *new* vendor's own env-var name, from the
+    // catalogue. This used to assert `OPENAI_API_KEY` — a hardcoded fallback
+    // that silently pointed an Azure profile at OpenAI's credential, which is
+    // the divergence the single registry exists to remove.
+    expect((screen.getByLabelText('API key (from environment)') as HTMLInputElement).value).toBe(
+      VENDOR_CATALOG_FIXTURE.vendors.find((row) => row.key === 'azure')?.api_key_env_hint,
+    )
+    expect((screen.getByLabelText('API key (from environment)') as HTMLInputElement).value).not.toBe(
+      'OPENAI_API_KEY',
+    )
     expect((screen.getByLabelText('Base URL') as HTMLInputElement).value).toBe('')
   })
 
   it('persists a saved profile and round-trips it after remount', async () => {
     const stored = catalogPayload(['gpt-4o-mini'])
     const fetchMock = vi.fn().mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes('/v1/providers/catalog/')) {
+        return { ok: true, status: 200, json: async () => VENDOR_CATALOG_FIXTURE } as Response
+      }
       const url = String(input)
       const method = (init?.method || 'GET').toUpperCase()
-      if (url.includes('/v1/config/sections/llm') && method === 'PATCH') {
+      // #1817 — this used to intercept `PATCH /v1/config/sections/llm/`. The
+      // form now writes through `POST /v1/llm-profiles/`, the endpoint that owns
+      // credentials and the connection fields. The property this test is about —
+      // a saved profile comes back in the list after a remount — is unchanged.
+      if (url.includes('/v1/llm-profiles/') && method === 'POST') {
         const body = JSON.parse(String(init?.body || '{}')) as {
-          upsert?: Record<string, { provider?: string }>
+          id?: string
+          provider?: string
         }
-        const name = Object.keys(body.upsert || {})[0]
+        const name = String(body.id || '')
         if (name && !stored.profiles.some((row) => row.id === name)) {
           stored.profiles.push({
             id: name,
             object: 'llm_profile',
             source: 'config',
-            owned_by: body.upsert?.[name]?.provider || 'openai',
-          })
+            owned_by: body.provider || 'openai',
+            connection_id: name,
+          } as (typeof stored.profiles)[number])
         }
         return {
           ok: true,
           status: 200,
-          json: async () => ({ object: 'config_section', section: 'llm', entries: body.upsert }),
+          json: async () => ({ ...stored, profiles: [...stored.profiles] }),
         } as Response
       }
       if (url.includes('/v1/llm-profiles')) {
@@ -159,9 +205,19 @@ describe('LLM profiles add overlay', () => {
     const first = renderSheet()
     fireEvent.click(await screen.findByRole('button', { name: 'Add LLM profile' }))
     fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'local-groq' } })
+    // The vendor options come from the catalogue (#1827); a select with none of
+    // them silently ignores the pick, so wait for the option to exist.
+    await waitFor(() => {
+      expect(
+        Array.from(
+          (screen.getByLabelText('Provider') as HTMLSelectElement).querySelectorAll('option'),
+        ).map((row) => row.value),
+      ).toContain('groq')
+    })
     fireEvent.change(screen.getByLabelText('Provider'), { target: { value: 'groq' } })
     fireEvent.change(screen.getByLabelText('Model'), { target: { value: 'llama-3.1-8b' } })
-    fireEvent.change(screen.getByLabelText('API key env'), { target: { value: 'GROQ_API_KEY' } })
+    fireEvent.click(screen.getByTestId('llm-profile-technical-details-toggle'))
+    fireEvent.change(screen.getByLabelText('API key (from environment)'), { target: { value: 'GROQ_API_KEY' } })
     fireEvent.change(screen.getByLabelText('Base URL'), {
       target: { value: 'https://api.groq.com/openai/v1' },
     })
@@ -171,29 +227,40 @@ describe('LLM profiles add overlay', () => {
       expect(screen.getByText('LLM profile saved')).toBeInTheDocument()
     })
     expect(
-      await screen.findByRole('list', { name: 'Configured LLM profiles' }),
+      await screen.findByRole('list', { name: 'Provider connections and model catalogues' }),
     ).toHaveTextContent('local-groq')
 
-    const patchCall = fetchMock.mock.calls.find(
-      (call) => String(call[0]).includes('/v1/config/sections/llm') && call[1]?.method === 'PATCH',
+    // #1817 — one write path. Asserted on the request the form actually makes:
+    // the named endpoint, with the credential as a variable *name* and the
+    // connection switch explicit. Previously this asserted the section PATCH's
+    // `upsert.<name>` envelope, which described the transport and not the record.
+    const upsertCall = fetchMock.mock.calls.find(
+      (call) =>
+        String(call[0]).includes('/v1/llm-profiles/') &&
+        (call[1]?.method || 'GET').toUpperCase() === 'POST',
     )
-    expect(JSON.parse(String(patchCall?.[1]?.body))).toEqual({
-      upsert: {
-        'local-groq': {
-          provider: 'groq',
-          model: 'llama-3.1-8b',
-          // #1745: the model type rides along, and a Groq chat profile is chat.
-          model_type: 'chat',
-          api_key: '${GROQ_API_KEY}',
-          base_url: 'https://api.groq.com/openai/v1',
-        },
-      },
+    expect(upsertCall).toBeTruthy()
+    expect(JSON.parse(String(upsertCall?.[1]?.body))).toEqual({
+      id: 'local-groq',
+      provider: 'groq',
+      model: 'llama-3.1-8b',
+      // #1745: the model type rides along, and a Groq chat profile is chat.
+      model_type: 'chat',
+      // #1828: the reference is a name. `${NAME}` is the server's storage
+      // spelling and this client never hand-writes it.
+      api_key_env: 'GROQ_API_KEY',
+      base_url: 'https://api.groq.com/openai/v1',
+      // #1817: an explicit switch, because a checkbox has no untouched state.
+      // Under #1825, opening technical details touches connection fields.
+      model_ids: [],
+      prefix_id: '',
+      enabled: true,
     })
 
     first.unmount()
     renderSheet()
     expect(
-      await screen.findByRole('list', { name: 'Configured LLM profiles' }),
+      await screen.findByRole('list', { name: 'Provider connections and model catalogues' }),
     ).toHaveTextContent('local-groq')
   })
 
@@ -203,6 +270,9 @@ describe('LLM profiles add overlay', () => {
       release = resolve
     })
     const fetchMock = vi.fn().mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes('/v1/providers/catalog/')) {
+        return { ok: true, status: 200, json: async () => VENDOR_CATALOG_FIXTURE } as Response
+      }
       const url = String(input)
       const method = (init?.method || 'GET').toUpperCase()
       if (url.includes('/v1/llm-profiles/test') && method === 'POST') {
@@ -221,6 +291,7 @@ describe('LLM profiles add overlay', () => {
     const testBtn = screen.getByRole('button', { name: 'Test connection' })
     expect(testBtn).toBeDisabled()
 
+    fireEvent.click(screen.getByTestId('llm-profile-technical-details-toggle'))
     fireEvent.change(screen.getByLabelText('Base URL'), {
       target: { value: 'http://198.51.100.30:4000/v1' },
     })
@@ -258,6 +329,9 @@ describe('LLM profiles add overlay', () => {
 
   it('shows classified error hints on auth / timeout failures', async () => {
     const fetchMock = vi.fn().mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes('/v1/providers/catalog/')) {
+        return { ok: true, status: 200, json: async () => VENDOR_CATALOG_FIXTURE } as Response
+      }
       const url = String(input)
       const method = (init?.method || 'GET').toUpperCase()
       if (url.includes('/v1/llm-profiles/test') && method === 'POST') {
@@ -297,6 +371,7 @@ describe('LLM profiles add overlay', () => {
 
     renderSheet()
     fireEvent.click(await screen.findByRole('button', { name: 'Add LLM profile' }))
+    fireEvent.click(screen.getByTestId('llm-profile-technical-details-toggle'))
     fireEvent.change(screen.getByLabelText('Base URL'), {
       target: { value: 'https://api.openai.com/v1' },
     })
@@ -345,6 +420,7 @@ describe('LLM profiles add overlay', () => {
 
     renderSheet()
     fireEvent.click(await screen.findByRole('button', { name: 'Add LLM profile' }))
+    fireEvent.click(screen.getByTestId('llm-profile-technical-details-toggle'))
     fireEvent.change(screen.getByLabelText('Base URL'), {
       target: { value: 'http://198.51.100.30:4000/v1' },
     })

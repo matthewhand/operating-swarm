@@ -57,6 +57,14 @@ def test_playwright_is_a_non_auth_browser_provider():
     assert tc.servers_for(tc.BROWSER)[0].name == "playwright"
 
 
+def test_vnc_is_a_known_desktop_provider():
+    vnc = tc.known_server("vnc")
+    assert vnc is not None and vnc.needs_auth
+    assert tc.DESKTOP_VNC in vnc.provides
+    assert "VNC_PASSWORD" in vnc.auth_env
+    assert tc.servers_for(tc.DESKTOP_VNC)[0].name == "vnc"
+
+
 def test_resolve_mcp_servers_uses_configured_provider():
     cfg = {"mcpServers": {"duckduckgo": {"command": "uvx", "args": ["duckduckgo-mcp-server"]}}}
     servers, res = tc.resolve_mcp_servers({"web_search": "mandatory"}, cfg, env={})

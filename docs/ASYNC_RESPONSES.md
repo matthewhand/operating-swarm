@@ -112,7 +112,7 @@ exposing the server on a network.
 terminal records with `swarm.core.responses_store.prune_expired(max_age_days=N)`
 (or set `SWARM_RESPONSES_MAX_AGE_DAYS` and call with no arg). Active
 `queued` / `in_progress` rows are never removed. See
-[CONFIGURATION.md](../CONFIGURATION.md) and [ORACLE_DEPLOY.md](./ORACLE_DEPLOY.md).
+[CONFIGURATION.md](reference/configuration.md) and ORACLE_DEPLOY.md.
 
 **Still missing (next)**
 - **TLS** — plain HTTP today (front with a reverse proxy for HTTPS).

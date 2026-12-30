@@ -1,4 +1,4 @@
-"""Issue #1256 — confined host directory browsing for the agent Folder picker.
+"""confined host directory browsing for the agent Folder picker.
 
 A CLI agent can bind a *Folder* as its process cwd, but the SPA Folder field
 was a raw text input. ``GET /v1/fs/directories`` now lists the child
@@ -89,7 +89,7 @@ def resolve_browse_path(raw: str | None) -> Path:
         candidate = root / candidate
     try:
         resolved = candidate.resolve()
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         raise FsBrowseError(f"Could not resolve path: {exc}") from exc
     if not _is_allowed(resolved):
         raise FsBrowseForbidden(

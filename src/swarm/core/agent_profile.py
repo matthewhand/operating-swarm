@@ -1,4 +1,4 @@
-"""Per-agent storefront / rail identity (#1388).
+"""Per-agent storefront / rail identity.
 
 Display name, short description, optional title/role, and avatar chrome
 live beside REQ-65 agent settings. This module is validation + pack
@@ -14,6 +14,7 @@ import re
 from typing import Any
 
 from swarm.core.agent_roles import ROLE_ALIASES, ROLE_DEFAULT
+from swarm.core.roles.adapters import PRIMARY_SEAT_NAME
 from swarm.core.roles.registry import ROLE_REGISTRY
 
 SCHEMA = 1
@@ -25,6 +26,7 @@ KEY_TITLE = "title"
 KEY_ROLE = "role"
 KEY_AVATAR_SHAPE = "avatar_shape"
 KEY_AVATAR_COLOR = "avatar_color"
+KEY_AVATAR_BODY_SHAPE = "avatar_body_shape"
 KEY_AVATAR_PATH = "avatar_path"
 
 PROFILE_FIELD_KEYS = (
@@ -34,6 +36,7 @@ PROFILE_FIELD_KEYS = (
     KEY_ROLE,
     KEY_AVATAR_SHAPE,
     KEY_AVATAR_COLOR,
+    KEY_AVATAR_BODY_SHAPE,
     KEY_AVATAR_PATH,
 )
 PROFILE_FIELD_KEY_SET = frozenset(PROFILE_FIELD_KEYS)
@@ -53,6 +56,10 @@ AVATAR_SHAPES = (
 )
 AVATAR_SHAPE_SET = frozenset(AVATAR_SHAPES)
 DEFAULT_AVATAR_SHAPE = AVATAR_SHAPE_CIRCLE
+
+AVATAR_BODY_SHAPES = ("sphere", "blob", "cube", "capsule", "star")
+AVATAR_BODY_SHAPE_SET = frozenset(AVATAR_BODY_SHAPES)
+DEFAULT_AVATAR_BODY_SHAPE = ""
 
 MAX_DISPLAY_NAME = 80
 MAX_DESCRIPTION = 200
@@ -86,6 +93,9 @@ PACK_SECRET_KEYS = frozenset(
         "tts_voice_instruction",
         "stt_base_url",
         "tts_base_url",
+        "tts_endpoint_breeze",
+        "tts_endpoint_primary",
+        "tts_endpoint_fallback",
         "stt_model",
         "tts_model",
         "auto_speak_replies",
@@ -102,6 +112,7 @@ DEFAULT_PROFILE: dict[str, Any] = {
     KEY_ROLE: "",
     KEY_AVATAR_SHAPE: DEFAULT_AVATAR_SHAPE,
     KEY_AVATAR_COLOR: "",
+    KEY_AVATAR_BODY_SHAPE: DEFAULT_AVATAR_BODY_SHAPE,
     KEY_AVATAR_PATH: None,
 }
 
@@ -135,6 +146,23 @@ def normalize_avatar_color(value: Any) -> str:
             f"{KEY_AVATAR_COLOR} must be a hex color (#RGB or #RRGGBB), or empty."
         )
     return _normalize_hex_color(text)
+
+
+def normalize_avatar_body_shape(value: Any) -> str:
+    """Accept a 3D body, or empty → auto. Raise ValueError otherwise.
+
+    Storefront chrome still uses ``avatar_shape`` (circle / hexagon / …).
+    This field is the animated body: sphere | blob | cube | capsule | star.
+    """
+    if value is None:
+        return DEFAULT_AVATAR_BODY_SHAPE
+    text = str(value).strip().lower()
+    if not text:
+        return DEFAULT_AVATAR_BODY_SHAPE
+    if text not in AVATAR_BODY_SHAPE_SET:
+        allowed = ", ".join(AVATAR_BODY_SHAPES)
+        raise ValueError(f"{KEY_AVATAR_BODY_SHAPE} must be one of {allowed}.")
+    return text
 
 
 def normalize_avatar_shape(value: Any) -> str:
@@ -309,6 +337,11 @@ def public_profile(raw: Any = None) -> dict[str, Any]:
             merged[key] = normalize_profile({key: incoming[key]})[key]
         except ValueError:
             continue
+    # Upgrade the former default name in the public projection. Reads stay
+    # side-effect free; the ordinary settings writer persists this projection
+    # on the next save. Custom names and retired Support assignments survive.
+    if merged[KEY_ROLE] == "primary" and merged[KEY_DISPLAY_NAME].casefold() == "support":
+        merged[KEY_DISPLAY_NAME] = PRIMARY_SEAT_NAME
     return merged
 
 
@@ -332,6 +365,8 @@ def normalize_profile(raw: Any = None) -> dict[str, Any]:
             merged[key] = normalize_avatar_shape(value)
         elif key == KEY_AVATAR_COLOR:
             merged[key] = normalize_avatar_color(value)
+        elif key == KEY_AVATAR_BODY_SHAPE:
+            merged[key] = normalize_avatar_body_shape(value)
         elif key == KEY_AVATAR_PATH:
             merged[key] = normalize_avatar_path(value)
     return {
@@ -341,6 +376,7 @@ def normalize_profile(raw: Any = None) -> dict[str, Any]:
         KEY_ROLE: str(merged[KEY_ROLE] or ""),
         KEY_AVATAR_SHAPE: merged[KEY_AVATAR_SHAPE] or DEFAULT_AVATAR_SHAPE,
         KEY_AVATAR_COLOR: str(merged[KEY_AVATAR_COLOR] or ""),
+        KEY_AVATAR_BODY_SHAPE: str(merged[KEY_AVATAR_BODY_SHAPE] or ""),
         KEY_AVATAR_PATH: merged[KEY_AVATAR_PATH] if merged[KEY_AVATAR_PATH] else None,
     }
 
@@ -393,6 +429,67 @@ def extract_profile_patch(body: dict[str, Any] | None) -> dict[str, Any] | None:
         if key in incoming:
             patch[key] = incoming[key]
     return patch or None
+
+
+def role_decision_from_row(raw_row: Any) -> str | None:
+    """What one stored ``agent_settings`` row has decided about the seat's role.
+
+    Three answers, and the difference between the last two is the whole reason
+    this function exists:
+
+    * a role slug — the seat holds that role;
+    * ``""`` — the seat **decided to hold no role**. That is an explicit clear
+      (``PATCH /v1/agents/<id>/profile/ {"role": ""}``), and it is not the same
+      answer as the next one;
+    * ``None`` — the seat has **never decided**, because its stored profile has
+      no ``role`` key at all.
+
+    ``None`` is the only answer for which a creation-time declaration may still
+    seed the role. A blank is authoritative: falling back to the declaration
+    after an operator empties the field is exactly how a cleared role comes back
+    from the dead.
+
+    The row is read **unnormalised** on purpose. :func:`public_profile` and
+    :func:`normalize_profile` both fill ``role: ""`` from
+    :func:`default_profile`, so a normalised row can never say "never decided" —
+    an unrelated settings save would manufacture a clear and hide the seat's
+    seeded role forever. ``agent_settings._record_for_disk`` is the other half of
+    this contract: it must not write a ``role`` key the operator did not write.
+
+    Lives here, beside :data:`KEY_ROLE`, because this module is the leaf that
+    decides what a role value *is* and is importable without the settings store,
+    the design store or the library store. Every reader of a seat's role — the
+    rail, the resolver and the cardinality check — asks here, so none of them can
+    re-derive the precedence.
+    """
+    if not isinstance(raw_row, dict):
+        return None
+    # Imported here, not at module scope: ``agent_settings`` imports this
+    # module for the patch/projection helpers, so a module-level import back
+    # would be a cycle. The key is read from its owner rather than re-spelled.
+    from swarm.core.agent_settings import KEY_PROFILE
+
+    profile = raw_row.get(KEY_PROFILE)
+    if not isinstance(profile, dict) or KEY_ROLE not in profile:
+        return None
+    return stored_profile_role(profile.get(KEY_ROLE))
+
+
+def canonical_seat_role(decision: str | None, declared: Any = None) -> str:
+    """The seat's one runtime role: the canonical owner's decision, else the seed.
+
+    Pure, so the precedence is decided once and unit-testable without a store.
+
+    ``decision`` is :func:`role_decision_from_row`'s answer and ``declared`` is a
+    creation-time role from the designer or the Add-agent library. A decision —
+    including an explicit clear — always wins. The declaration is consulted only
+    for a seat that has never decided, which is what keeps an install created
+    before the canonical owner existed showing the role it was created with,
+    with no write at read time.
+    """
+    if decision is not None:
+        return str(decision).strip()
+    return stored_profile_role(declared)
 
 
 def profile_section_for_pack(raw: Any = None) -> dict[str, Any]:
@@ -449,6 +546,7 @@ def rail_header_fields(profile: dict[str, Any] | None = None) -> dict[str, Any]:
         KEY_ROLE: public[KEY_ROLE],
         KEY_AVATAR_SHAPE: public[KEY_AVATAR_SHAPE],
         KEY_AVATAR_COLOR: public[KEY_AVATAR_COLOR],
+        KEY_AVATAR_BODY_SHAPE: public[KEY_AVATAR_BODY_SHAPE],
         KEY_AVATAR_PATH: public[KEY_AVATAR_PATH],
         "profile": public,
     }

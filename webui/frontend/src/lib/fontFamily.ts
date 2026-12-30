@@ -11,10 +11,10 @@
  * gracefully to the platform UI font elsewhere.
  */
 
-export type FontFamilyId = 'omarchy' | 'hack' | 'monospace' | 'sans' | 'serif' | 'custom'
+export type FontFamilyId = 'inter' | 'omarchy' | 'hack' | 'monospace' | 'sans' | 'serif' | 'custom'
 
 /** Ticket default — JetBrainsMono Nerd Font first, system sans fallback. */
-export const DEFAULT_FONT_FAMILY: FontFamilyId = 'omarchy'
+export const DEFAULT_FONT_FAMILY: FontFamilyId = 'inter'
 
 export const FONT_FAMILY_STORAGE_KEY = 'swarm_font_family'
 /** Operator-supplied stack backing the `custom` preset. */
@@ -28,6 +28,7 @@ export const OS_FONT_FAMILY_VAR = '--os-font-family'
 export const OS_FONT_FAMILY_ATTR = 'data-os-font'
 
 export const FONT_FAMILIES: FontFamilyId[] = [
+  'inter',
   'omarchy',
   'hack',
   'monospace',
@@ -37,7 +38,8 @@ export const FONT_FAMILIES: FontFamilyId[] = [
 ]
 
 export const FONT_FAMILY_LABELS: Record<FontFamilyId, string> = {
-  omarchy: 'Omarchy / System (default)',
+  inter: 'Inter (default)',
+  omarchy: 'Omarchy / JetBrains Mono',
   hack: 'Hack',
   monospace: 'Monospace',
   sans: 'Sans-Serif',
@@ -46,6 +48,8 @@ export const FONT_FAMILY_LABELS: Record<FontFamilyId, string> = {
 }
 
 export const FONT_FAMILY_STACKS: Record<Exclude<FontFamilyId, 'custom'>, string> = {
+  inter:
+    "'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
   omarchy:
     "'JetBrainsMono Nerd Font', 'JetBrains Mono', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
   hack: "'Hack', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace",

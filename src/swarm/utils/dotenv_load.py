@@ -48,7 +48,7 @@ def dotenv_disabled() -> bool:
       already relies on exactly that for its own ``TESTING`` flag. Without this
       branch the developer's real user-config ``.env`` is loaded into the
       test run: ~137 tests 403 locally while CI passes, and the suite runs
-      against live operator credentials. See issue #1335.
+      against live operator credentials.
 
     Set ``SWARM_ALLOW_DOTENV_IN_TESTS=1`` to load it anyway when debugging a
     dotenv-related failure.
@@ -77,7 +77,7 @@ def load_swarm_dotenv(project_root: Path | None = None) -> list[str]:
 
     # Copy a legacy tree before reading config_root()/.env. Otherwise the
     # first boot loads an empty new root and only the next process sees the
-    # secrets that migrate just wrote (#1434).
+    # secrets that migrate just wrote.
     from swarm.core.paths import migrate_legacy_config_root, startup_should_migrate_config
 
     if startup_should_migrate_config():
@@ -107,7 +107,7 @@ def load_swarm_dotenv(project_root: Path | None = None) -> list[str]:
 def upsert_swarm_env_secret(name: str, value: str) -> Path:
     """Persist one secret into the XDG swarm .env (the operator secret store).
 
-    The config layer refuses plaintext secrets (#460 doctrine): entries carry
+    The config layer refuses plaintext secrets (doctrine): entries carry
     ``${ENV}`` placeholders and the process env is the store. Writers need an
     idempotent, comment-preserving upsert so a re-pair replaces only its own
     key. Existing lines keep their position and inline comments; ``name``

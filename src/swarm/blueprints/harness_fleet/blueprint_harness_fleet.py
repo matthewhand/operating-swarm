@@ -17,78 +17,54 @@ Grammar (first word of the message, else ``status``):
     status|check        -> probe every registered harness
     check <name>        -> probe one harness by inventory name
     list                -> show the inventory without probing
-Structured params also work: ``{"op": "check", "name": "nemohermes-36"}``.
+Structured params also work: ``{"op": "check", "name": "my-remote"}``.
 
 Inventory
 ---------
-Built-in entries reflect a real discovered fleet; override/extend via the
-``harness_fleet.entries`` block of swarm_config.json (same shape as the
-built-ins). Entries with ``"endpoint_tbd": true`` are placeholders that report
-as UNKNOWN until you fill in their ports.
+Inventory comes from explicitly configured remotes and optional operator
+entries in ``harness_fleet.entries``. Registration without a real endpoint is
+UNKNOWN, not a failed network probe. There are no built-in host addresses.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import logging
-import os
 import socket
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 from typing import Any, ClassVar
 
 from swarm.blueprints.common import cli_fusion_support as support
 from swarm.core.blueprint_base import BlueprintBase
+from swarm.core import remotes
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT_S = 3.0
 
-# name -> probe spec. kind is descriptive only.
-# auth_expected: service answers 401/403 when alive (token-gated APIs).
-_BUILTIN_FLEET: dict[str, dict[str, Any]] = {
-    "nemohermes-36": {
-        "host": "198.51.100.36", "port": 8642, "kind": "hermes gateway",
-        "note": "systemd nemohermes.service on this box",
-    },
-    "hermes-webui-36": {
-        "host": "198.51.100.36", "port": 9119, "kind": "hermes webui",
-        "note": "docker container; localhost forwarder must be running",
-    },
-    "nemohermes-30": {
-        "host": "198.51.100.30", "port": 8642, "kind": "hermes gateway",
-        "note": "aiohttp confirmed on .30",
-    },
-    "home-assistant-111": {
-        "host": "198.51.100.111", "port": 8123, "kind": "home assistant",
-        "health_path": "/",  # frontend answers unauthenticated; /api/ hangs
-    },
-    "ollama-30": {"host": "198.51.100.30", "port": 11434, "kind": "ollama"},
-    "ollama-32": {"host": "198.51.100.32", "port": 11434, "kind": "ollama"},
-    "codeproject-ai-32": {
-        "host": "198.51.100.32", "port": 5000, "kind": "codeproject ai server",
-    },
-    "rakazo-32": {
-        "host": "198.51.100.32", "port": 3100, "kind": "rakazo api",
-        "health_path": "/health",
-        "note": "Windows2 C:\\rakazo — UI :5173; operate via remotes.rakazo / remote_harness",
-    },
-    "rakoza-32": {
-        "host": "198.51.100.32", "port": 3100, "kind": "rakazo api",
-        "health_path": "/health",
-        "note": "alias of rakazo-32 (legacy misspelling)",
-    },
-    "omb-32": {
-        "host": "198.51.100.32", "port": 8802, "kind": "openmausbot",
-        "health_path": "/api/health",
-        "note": "Windows2 OpenMausBot — operate via remotes.omb / remote_harness",
-    },
-    "openmousbot-32": {
-        "host": "198.51.100.32", "port": 8802, "kind": "openmausbot",
-        "health_path": "/api/health",
-        "note": "alias of omb-32 (legacy misspelling)",
-    },
-}
+# Test/documentation IPs are never service discovery. Keep them UNKNOWN.
+_DOCUMENTATION_IPV4 = tuple(ipaddress.ip_network(net) for net in (
+    "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24",
+))
+
+
+def _placeholder_host(host: str) -> bool:
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return not host
+    return address.is_unspecified or any(address in net for net in _DOCUMENTATION_IPV4)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    # A status probe must not follow a configured server's redirect to another
+    # host. The 3xx response itself already proves reachability.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
 
 _UP = frozenset({200, 201, 202, 204, 301, 302, 307, 308})
 _AUTH = frozenset({401, 403})
@@ -124,31 +100,68 @@ class HarnessFleetBlueprint(BlueprintBase):
     # ------------------------------------------------------------------ #
 
     def _fleet(self) -> dict[str, dict[str, Any]]:
-        """Built-ins merged with config overrides (config wins per entry).
+        """Use the configured remote source of truth, never catalog defaults.
 
-        Set ``harness_fleet.builtins: false`` to start from an empty inventory
-        (useful for tests or a fully config-defined fleet).
+        Explicit fleet entries can extend or override registrations. The old
+        ``builtins: false`` remains a compatibility opt-out of automatic remote
+        registration. Neither ``builtins: true`` nor an absent flag can resurrect
+        a deployment-specific host table.
         """
-        cfg_fleet = {}
-        if isinstance(self._config, dict):
-            cfg_fleet = self._config.get("harness_fleet") or {}
-        include_builtins = True
-        entries_cfg: dict[str, Any] = {}
-        if isinstance(cfg_fleet, dict):
-            include_builtins = cfg_fleet.get("builtins", True) is not False
-            entries_cfg = cfg_fleet.get("entries") or {}
-        # Hermetic: never TCP/HTTP-probe the baked-in LAN inventory under tests.
-        if os.environ.get("SWARM_TEST_MODE"):
-            include_builtins = False
-
-        fleet: dict[str, dict[str, Any]] = (
-            {k: dict(v) for k, v in _BUILTIN_FLEET.items()} if include_builtins else {}
-        )
-        for name, spec in (entries_cfg or {}).items():
-            if isinstance(spec, dict):
-                merged = fleet.get(name, {})
-                merged.update(spec)
-                fleet[name] = merged
+        config = self._config if isinstance(self._config, dict) else {}
+        cfg_fleet = config.get("harness_fleet") or {}
+        if not isinstance(cfg_fleet, dict):
+            cfg_fleet = {}
+        include_remotes = cfg_fleet.get("include_configured_remotes", cfg_fleet.get("builtins", True)) is not False
+        fleet: dict[str, dict[str, Any]] = {}
+        if include_remotes:
+            for rid in remotes.configured_remote_ids(config):
+                try:
+                    spec = remotes.load_remote(rid, config)
+                    evidence = spec.provenance.get("base_url", {})
+                    parsed = urlsplit(spec.base_url)
+                    host = parsed.hostname or ""
+                    valid = (
+                        evidence.get("kind") in {"from_env", "forced", "overrides_env", "from_config"}
+                        and parsed.scheme in {"http", "https"}
+                        and not parsed.username and not parsed.password
+                        and not parsed.query and not parsed.fragment
+                        and not _placeholder_host(host)
+                        and not remotes.is_placeholder_base_url(spec.base_url)
+                    )
+                    if not valid:
+                        fleet[rid] = {"kind": spec.kind, "endpoint_tbd": True}
+                        continue
+                    health_path = spec.health_path
+                    if (
+                        not isinstance(health_path, str)
+                        or not health_path.startswith("/")
+                        or health_path.startswith("//")
+                        or "?" in health_path or "#" in health_path
+                    ):
+                        fleet[rid] = {"kind": spec.kind, "endpoint_tbd": True}
+                        continue
+                    # Do not log/expose auth data. This is unauthenticated reachability,
+                    # not a claim about the remote's actual ability to execute tasks.
+                    fleet[rid] = {
+                        "kind": spec.kind,
+                        "host": host,
+                        "port": parsed.port or (443 if parsed.scheme == "https" else 80),
+                        "scheme": parsed.scheme,
+                        "health_path": parsed.path.rstrip("/") + health_path,
+                        "auth_expected": bool(spec.api_key_env or spec.session_cookie_env),
+                    }
+                except (remotes.RemoteError, TypeError, ValueError):
+                    fleet[rid] = {"kind": "remote", "endpoint_tbd": True}
+        entries_cfg = cfg_fleet.get("entries") or {}
+        if isinstance(entries_cfg, dict):
+            for name, spec in entries_cfg.items():
+                if isinstance(spec, dict):
+                    # An explicit full endpoint replaces any derived unknown.
+                    merged = dict(fleet.get(name, {}))
+                    merged.update(spec)
+                    if spec.get("host") and spec.get("port") and "endpoint_tbd" not in spec:
+                        merged.pop("endpoint_tbd", None)
+                    fleet[name] = merged
         return fleet
 
     @staticmethod
@@ -185,13 +198,14 @@ class HarnessFleetBlueprint(BlueprintBase):
         except OSError:
             return None
 
-    def _http_status(self, host: str, port: int, path: str, timeout: float) -> int | None:
-        url = f"http://{host}:{port}{path}"
+    def _http_status(self, host: str, port: int, path: str, timeout: float, scheme: str = "http") -> int | None:
+        address = f"[{host}]" if ":" in host else host
+        url = f"{scheme}://{address}:{port}{path}"
         try:
             req = urllib.request.Request(url, method="GET")
             # Bypass proxy env vars (http_proxy etc.) — fleet hosts are LAN
             # endpoints that proxies on this box may refuse or mangle.
-            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
             with opener.open(req, timeout=timeout) as resp:
                 return resp.status
         except urllib.error.HTTPError as e:
@@ -203,9 +217,12 @@ class HarnessFleetBlueprint(BlueprintBase):
         if entry.get("endpoint_tbd"):
             return "UNKNOWN", str(entry.get("note") or "endpoint not configured yet")
 
-        host, port = str(entry.get("host")), int(entry.get("port") or 0)
-        if not host or not port:
-            return "UNKNOWN", "entry missing host/port"
+        host, port = str(entry.get("host") or ""), int(entry.get("port") or 0)
+        if _placeholder_host(host) or not 0 < port <= 65535:
+            return "UNKNOWN", "entry missing real host/port"
+        scheme = str(entry.get("scheme") or "http")
+        if scheme not in {"http", "https"}:
+            return "UNKNOWN", "unsupported endpoint scheme"
 
         latency = self._tcp_probe(host, port, timeout)
         if latency is None:
@@ -216,7 +233,7 @@ class HarnessFleetBlueprint(BlueprintBase):
         if not health_path:
             return "UP", detail
 
-        code = self._http_status(host, port, str(health_path), timeout)
+        code = self._http_status(host, port, str(health_path), timeout, scheme=scheme)
         if code in _UP:
             return "UP", f"{detail} · http {code} on {health_path}"
         if code in _AUTH and entry.get("auth_expected"):
@@ -232,6 +249,8 @@ class HarnessFleetBlueprint(BlueprintBase):
     def _render_list(self, fleet: dict[str, dict[str, Any]]) -> str:
         lines = ["Harness fleet inventory:", ""]
         width = max((len(n) for n in fleet), default=4)
+        if not fleet:
+            return "Harness fleet inventory:\n\nNo configured harnesses. Add an explicit remote or fleet entry."
         for name, entry in sorted(fleet.items()):
             where = (
                 "endpoint TBD"
@@ -248,6 +267,8 @@ class HarnessFleetBlueprint(BlueprintBase):
         results: list[tuple[str, str, str]],
         elapsed_ms: int,
     ) -> str:
+        if not results:
+            return "No configured harnesses. Add an explicit remote or fleet entry."
         order = {"UP": 0, "DEGRADED": 1, "DOWN": 2, "UNKNOWN": 3}
         icon = {"UP": "✓", "DEGRADED": "~", "DOWN": "✗", "UNKNOWN": "?"}
         rows = sorted(results, key=lambda r: (order[r[1]], r[0]))

@@ -22,16 +22,11 @@ The original test 1 was ``remotes.py <= 2300 lines``, against the
 6334-line monolith #812 was filed against.  That target is unreachable,
 and the reason is worth recording rather than working around:
 
-* ``remotes.py`` measures **2988** lines today.  Reaching 2300 means
-  shedding **688**.
-* The per-harness *bodies* still in the kernel are exactly the 7 defs in
-  :data:`RESIDUAL_HARNESS_BODIES` — **235 lines** (trueforge's catalog /
-  turn-state cluster, ``_apply_herdr_persist``, ``is_trueforge_remote``).
-  Moving *all* of them still leaves 2753, i.e. **453** over the ceiling.
-* That 453 only comes out of the kernel itself: ``load_remote`` (189),
+* ``remotes.py`` measures **2930** lines today.
+* The kernel's own identity — ``load_remote`` (189),
   ``persist_remote`` (167), ``operate`` (138), ``RemoteSpec`` (136),
   ``probe_candidate_remote`` (77), ``configured_remote_ids`` (41) — **748**
-  lines, i.e. the module's identity, against a 453 gap.  Relocating those
+  lines is what a 2300 ceiling would have to eat.  Relocating those
   re-creates precisely the bare-``Name`` / import-cycle hazard that tests 3
   and 4 exist to catch, in a module whose entire public API is a PEP-562
   lazy re-export.
@@ -89,7 +84,28 @@ _HARNESS_TOKEN = re.compile(
 # assertion guards nothing; pinning the real size restores an alarm that
 # actually fires.  Moving the 235 lines in RESIDUAL_HARNESS_BODIES out is the
 # next slice and should lower this number.
-KERNEL_HIGH_WATER_LINES = 2988
+#
+# Raised to 3011 for #1876: `check_health` now stamps the harness kind it
+# already resolved onto every `HealthResult` it returns (a `resolved_kind` line,
+# a four-line `_stamped` closure, and two call sites re-wrapped), so a surface
+# holding only a kind stops guessing the id→kind mapping. It is health
+# *plumbing* on the existing path, not a per-harness body — no impl moved in and
+# none is planned here. The alternative was to resolve the kind a second time in
+# `seat_health._probe_remote`, which would be more kernel logic in a worse place.
+#
+# UNCHANGED by the Paperclip bridge (#2119/#2165). A first attempt carried the
+# mark to 3118 for a 107-line raise; that was rejected, and the honest reading
+# of this alarm is that adding a harness must not cost kernel lines. Two things
+# moved out instead, both through the seams the header note already names:
+#   * the task-verb dispatcher (`HARNESS_TASK_OPS`, `_unknown_operate_detail`,
+#     `_harness_task_operate`) now lives with the `register_harness` calls in
+#     remote_impls/_wiring.py, because a task harness is a declared capability
+#     plus an impl method, not a branch `operate()` has to learn;
+#   * the TrueForge navbar catalog cluster (`_normalize_trueforge_catalog_*`,
+#     `_trueforge_catalog_payload`, `trueforge_catalog`) left the kernel, which
+#     is the residual slice this file's own note named.
+# Herdr persistence now lives alongside its adapter. Keep the original ceiling.
+KERNEL_HIGH_WATER_LINES = 3011
 
 # ── The frozen residual ────────────────────────────────────────────────────
 # #812 could not move these without dismantling the kernel (see the header
@@ -100,19 +116,14 @@ KERNEL_HIGH_WATER_LINES = 2988
 #: def/class in remotes.py whose *name* is tagged with a harness id.
 RESIDUAL_HARNESS_BODIES: frozenset[str] = frozenset(
     {
-        # trueforge — the catalog + latest-session cluster derives the
-        # TrueForge agent/session shapes. ``trueforge_catalog`` is public API
-        # (the Settings view calls it), so it cannot hide behind a lazy
-        # re-export without a caller change.
+        # trueforge — the "is this a trueforge instance" predicate, plus the
+        # latest-session helper `operate()` still calls. The catalog cluster it
+        # used to feed (``_normalize_trueforge_catalog_*``,
+        # ``_trueforge_catalog_payload``, ``trueforge_catalog``) MOVED OUT in
+        # #2165 and is no longer residual; ``trueforge_catalog`` still resolves
+        # on ``remotes`` through the lazy re-export.
         "is_trueforge_remote",
         "_latest_trueforge_session",
-        "_normalize_trueforge_catalog_agents",
-        "_normalize_trueforge_catalog_sessions",
-        "_trueforge_catalog_payload",
-        "trueforge_catalog",
-        # herdr — SSH-vs-local config persistence, called from inside
-        # persist_remote's transaction.
-        "_apply_herdr_persist",
     }
 )
 
@@ -138,9 +149,6 @@ RESIDUAL_HARNESS_DISPATCH: frozenset[str] = frozenset(
         "_auth_headers",
         # herdr/trueforge — per-kind send timeout and resume shape.
         "operate",
-        # trueforge catalog (public view API).
-        "_trueforge_catalog_payload",
-        "trueforge_catalog",
         # RemoteSpec.public_dict publishes the herdr ssh target.
         "RemoteSpec.public_dict",
     }

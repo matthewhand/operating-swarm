@@ -73,7 +73,7 @@ describe('REQ-174: Codeblock copy control (top-right, reveal on hover/focus)', (
     const copyBtn = screen.getByTestId('code-copy')
     expect(copyBtn.textContent).toBe('Copy')
 
-    fireEvent.click(copyBtn)
+    await act(async () => { fireEvent.click(copyBtn) })
     expect(copySpy).toHaveBeenCalledTimes(1)
     expect(copySpy.mock.calls[0][0]).toContain('function hello()')
     expect(copySpy.mock.calls[0][0]).toContain('\n')
@@ -86,5 +86,39 @@ describe('REQ-174: Codeblock copy control (top-right, reveal on hover/focus)', (
 
     expect(copyBtn.textContent).toBe('Copy')
     vi.useRealTimers()
+    copySpy.mockRestore()
   })
+  it.each([
+    ["copied", "Copied!"],
+    ["empty", "Nothing to copy"],
+    ["failed", "Copy failed"],
+  ] as const)("waits for clipboard result %s before announcing %s", async (result, label) => {
+    let settle!: (value: clipboard.CopyTextResult) => void
+    const copySpy = vi.spyOn(clipboard, "copyTextToClipboard").mockImplementation(
+      () => new Promise(resolve => { settle = resolve }),
+    )
+    try {
+      render(
+        <ChatMessageBubble
+          role="assistant"
+          agentName="Codey"
+          text={codeSnippet}
+          streaming={false}
+          editing={false}
+          onCancelEdit={() => {}}
+          onSaveEdit={() => {}}
+        />,
+      )
+      const copyBtn = screen.getByTestId("code-copy")
+      fireEvent.click(copyBtn)
+      expect(copySpy).toHaveBeenCalledTimes(1)
+      expect(copyBtn.textContent).toBe("Copy")
+      expect(copyBtn).not.toHaveTextContent("Copied!")
+      await act(async () => { settle(result) })
+      expect(copyBtn.textContent).toBe(label)
+    } finally {
+      copySpy.mockRestore()
+    }
+  })
+
 })

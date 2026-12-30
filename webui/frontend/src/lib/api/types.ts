@@ -14,6 +14,8 @@ export interface ListResponse<T> {
 export type AgentRole =
   | 'default'
   | 'admin'
+  /** The one day-to-day operator seat — OS Bot, `primary@rig`. Singleton. */
+  | 'primary'
   | 'support'
   | 'gate'
   | 'belay'
@@ -22,6 +24,9 @@ export type AgentRole =
   | 'chief_of_staff'
   | 'engineer'
   | 'suggestions'
+  /** #1743 — `filter_in@rig` / `filter_out@rig`: boolean gates around a turn. */
+  | 'filter_in'
+  | 'filter_out'
   | (string & {})
 /** Optional openai-agents workflow hint on a blueprint (REQ-75). */
 export type BlueprintWorkflow = 'handoff' | 'as_tool'
@@ -64,6 +69,8 @@ export interface Blueprint {
   command?: string | null
   cli?: string | null
   source?: string | null
+  recipe_origin?: string | null
+  recipe_id?: string | null
   user_created?: boolean | null
   urls_module?: string | null
   url_prefix?: string | null
@@ -112,10 +119,42 @@ export interface SeatManageLink {
 }
 
 /**
- * The seat kinds `swarm.core.vanilla_seats` resolves. Mirrors
- * `kind_bases.KIND_*` plus the `blueprint` recipe identity from `agent_kind`.
+ * The seat vocabulary — the ONE definition, and the runtime list the type is
+ * derived from, so a union and the strings it admits cannot drift apart.
+ *
+ * A **seat** is one executable address a chat turn can land on, and these four
+ * are the first-class kinds the backend declares in `kind_bases.KIND_*`
+ * (`ApiKindBase` / `CliKindBase` / `RemoteKindBase` / `TeamKindBase`), which
+ * `core.seat_kind.SEAT_KINDS` re-derives and `core.seat_kind_for_agent`
+ * resolves ids to.
+ *
+ * This is the *routing* vocabulary, which is why the stored authoring labels
+ * are not members: `blueprint`, `personality`, `swarm`, `builtin` and `llm`
+ * are persistence tags that collapse onto `api`, and `herdr` collapses onto
+ * `remote`. `seat_kind.normalize_seat_kind` rejects all of them, so accepting
+ * one here would type a value the backend refuses to route.
  */
-export type SeatKindName = 'api' | 'cli' | 'remote' | 'team' | 'blueprint'
+export const SEAT_KINDS = ['api', 'cli', 'remote', 'team'] as const
+export type SeatKind = (typeof SEAT_KINDS)[number]
+
+/** Narrow an untrusted wire string to a seat kind without a cast. */
+export function isSeatKind(value: unknown): value is SeatKind {
+  return (
+    typeof value === 'string' && (SEAT_KINDS as readonly string[]).includes(value)
+  )
+}
+
+/**
+ * What a *catalog row* publishes as `Blueprint.seat_kind`: every seat kind,
+ * plus `blueprint` for the recipe identity a turn runs on as an `api` seat
+ * (`vanilla_seats.KIND_BLUEPRINT`).
+ *
+ * Derived from {@link SeatKind} rather than spelled out again: `blueprint` is a
+ * row label the admission gate emits, never a fifth seat, and a hand-written
+ * five-member union is exactly how `team` went missing from the health store.
+ */
+export const SEAT_KIND_NAMES = [...SEAT_KINDS, 'blueprint'] as const
+export type SeatKindName = (typeof SEAT_KIND_NAMES)[number]
 
 /** #1699 / #1700 — the host facts the gate resolved, published once per listing. */
 export interface BlueprintHostFacts {
@@ -278,6 +317,19 @@ export interface PresetRailSeat {
  * must never appear on a chat surface.
  */
 export type LlmModelType = 'chat' | 'categorizer'
+/**
+ * #1830 — one stored reference to an LLM profile. The backend enumerates
+ * these; the client must not re-derive them (the #642 lock precedent: a count
+ * computed in two places is two truths).
+ */
+export interface LlmProfileDependent {
+  /** `default` / `task_class` / `blueprint` / `installation` / `seat`. */
+  kind: string
+  /** The record the reference names (a task class, a blueprint id, a seat id). */
+  ref: string
+  /** Human name for the same thing — never a secret, never a key value. */
+  label: string
+}
 export interface LlmProfile {
   id: string
   object: 'llm_profile'
@@ -296,6 +348,126 @@ export interface LlmProfile {
   context_length?: number
   context_window?: number
   max_context?: number
+  /**
+   * #1830 — a stored profile record exists behind this id and can be removed.
+   * Absent/false for the extra catalog rows the backend publishes per profile
+   * (a profile's model id), which have no record behind them. The backend is
+   * the only thing that knows which is which, so the client renders no Remove
+   * control for a row it cannot delete.
+   */
+  removable?: boolean
+  /** #1830 present only while something still names this profile. */
+  dependents?: LlmProfileDependent[]
+  /**
+   * #1828 write-only credential presence: `api_key_env` is the environment
+   * variable's **name**, `api_key_set` is whether that variable is set in the
+   * server's environment, and `api_key_set_at` is when the operator last set or
+   * rotated the reference. There is deliberately no field here that can carry a
+   * value; adding one would be the bug this ticket is about.
+   */
+  api_key_env?: string
+  api_key_set?: boolean
+  api_key_set_at?: string
+  /**
+   * #1817 — the operator's enable switch. Absent on a CLI / remote / discovered
+   * row, because "switched off" is a fact about a *stored connection* and no other
+   * row kind has one. `false` means still editable, still listed, not offered to
+   * the catalog and not dispatched to.
+   */
+  enabled?: boolean
+  /** #1817 the stored connection record this row belongs to (`llm.<id>`). */
+  connection_id?: string
+  /**
+   * #1817 `<connection_id>::<upstream model>` — stable across a prefix rename and
+   * unique across connections serving one upstream model. Never an upstream id
+   * and never sent to a provider; `model` carries that.
+   */
+  connection_identity?: string
+  /**
+   * #1817 the display/catalog prefix, normalised to `"<label>/"` or absent.
+   * A label only: it does not travel to the provider and is not part of the
+   * connection identity.
+   */
+  prefix?: string
+  /**
+   * #1817 machine-readable "not available for new work", or absent. Sent as a
+   * code rather than a sentence so the client can word it per surface; the
+   * label table is `UNAVAILABLE_REASON_LABELS` in `lib/llmProfiles`.
+   */
+  unavailable_reason?: string
+  /**
+   * #1817 the upstream model ids this connection is allowed to serve. Absent or
+   * empty ⇒ no restriction. Upstream ids, never prefixed catalog ids.
+   */
+  model_ids?: string[]
+  /**
+   * #1831 — what the last check of *this connection* found, resolved by the
+   * server against the configuration as it stands now. Present on the record row
+   * of a stored connection and absent on the extra catalog rows the backend
+   * publishes per model id, because one check of a connection says nothing about
+   * whether a particular upstream model id is served.
+   *
+   * It is always present once the row is rendered, including as `not_checked`:
+   * a row that omits the field would read as "nothing to say", which is the same
+   * silence as a green pill. A `state` of `ok` is a statement about a past
+   * moment, not about now — `checked_at` is there so the UI can say so.
+   */
+  health?: LlmProfileHealth
+  /**
+   * #1833 — whether `intelligence` / `speed` / `cost` are a **declaration** or an
+   * inference. The backend infers a vector from a substring of the model id, and
+   * when nothing matches, from a neutral 0.5 fallback; those answers are fine for
+   * routing and are not measurements, so the catalog must not draw a percentage
+   * from them. Absent means an older server, which only ever published declared
+   * values — so absence is *not* read as "unknown".
+   */
+  traits_declared?: boolean
+  /** #1833 which backend table produced the vector (`profile` / `catalog` / …). */
+  traits_source?: string
+  /**
+   * #1833 — the operator's per-model capability declaration. A key that is absent
+   * is unknown about that axis; `false` is a real "no". Never inferred from the
+   * provider's brand or from the model id.
+   */
+  capabilities?: { vision?: boolean; tools?: boolean; citations?: boolean }
+  /**
+   * #1833 — "did anyone declare anything about this model". Always present on a
+   * #1833 server, because "nobody told us" and "told us nothing is supported" are
+   * different answers and the row has to be able to tell them apart.
+   */
+  capabilities_declared?: boolean
+  /**
+   * #1833 — the operator withdrew this model from every picker. Only ever present
+   * on the rows in `hidden_models`, so this flag is a reason to display, never a
+   * filter to apply: a picker must not be filtering, `collect_catalog` must not be
+   * publishing.
+   */
+  hidden?: boolean
+}
+/**
+ * #1831 — the persisted connection verdict, in five states that are deliberately
+ * not collapsible into "up / down":
+ *
+ * - `not_checked` — never checked. Not a fault, and not a fault's absence either.
+ * - `ok` — the last check succeeded.
+ * - `warn` — the host answered and the configured model is not on it.
+ * - `error` — the last check failed. `reason` is a machine code, never text.
+ * - `stale` — a verdict exists but the connection has been edited since, so it
+ *   describes a configuration that no longer exists. Carries `checked_at` and
+ *   deliberately **not** `reason`: the code belonged to the old configuration.
+ *
+ * The client adds a sixth, `checking`, while a check is in flight. That one is
+ * ephemeral by nature and lives in component state; every other state comes
+ * from the server.
+ */
+export type LlmProfileHealthState = 'not_checked' | 'ok' | 'warn' | 'error' | 'stale'
+
+export interface LlmProfileHealth {
+  state: LlmProfileHealthState
+  /** The server's clock, epoch ms. Absent when `state` is `not_checked`. */
+  checked_at?: number
+  /** A code from the probe's taxonomy, safe to map to a sentence. Never text. */
+  reason?: string
 }
 export interface LlmTaskRoute {
   profile: string
@@ -307,10 +479,69 @@ export interface LlmTaskRoute {
   /** #1745 the resolved profile's model type, so a gate is never read as chat. */
   model_type?: LlmModelType
 }
+
+/**
+ * #1827 — one vendor, from `GET /v1/providers/catalog/`.
+ *
+ * Declared here, beside the other wire types; `lib/providerVendors.ts` owns the
+ * derived accessors. `api_key_env_hint` is an environment variable **name** — the
+ * credential reference OpenRig stores. Never a value, and never returned as one.
+ */
+export interface ProviderVendor {
+  /** Canonical id; also the value a profile's `provider` field holds. */
+  key: string
+  /** Human name. Settings labels use this, never the slug. */
+  label: string
+  /** Glyph key; the catalogue's `icon_fallback` when the vendor has no mark. */
+  icon_key: string
+  group: 'cloud' | 'local'
+  needs_key: boolean
+  openai_chat: boolean
+  model_types: LlmModelType[]
+  default_base_url: string
+  api_key_env_hint: string
+  model_prefixes: string[]
+  aliases: string[]
+  /** Palette heading position; absent means "after the ordered vendors". */
+  palette_order?: number | null
+  enabled: boolean
+}
+
+/** GET /v1/providers/catalog/ — the vendor list, served by the backend. */
+export interface ProviderVendorCatalog {
+  object: 'provider_vendor_catalog'
+  vendors: ProviderVendor[]
+  /** Rendered for a slug with no glyph. A real icon, never a broken image. */
+  icon_fallback: string
+  groups: Array<'cloud' | 'local'>
+  model_types: LlmModelType[]
+}
+
 /** GET/POST/PUT/PATCH /v1/llm-profiles/ — named profiles + settings.default_llm_profile SoT. */
 export interface LlmProfilesSettings {
   object: 'llm_profiles'
   profiles: LlmProfile[]
+  /**
+   * #1817 — stored connections the operator has switched off.
+   *
+   * A **separate key**, not rows appended to `profiles`, and that is the whole
+   * design: `profiles` is the pickable set, and every consumer of it is a picker
+   * somewhere (Default, the per-task map, the composer, the agent editor). An
+   * unavailable row mixed in there would have to be filtered by all of them, and
+   * the one that forgets does not fail — it quietly offers a connection nothing
+   * dispatches to. Keeping them apart makes "not pickable" structural; only the
+   * settings pane reads this key, and it reads it to let the operator switch the
+   * connection back on and edit it.
+   */
+  disabled_profiles?: LlmProfile[]
+  /**
+   * #1833 — the per-model mirror of `disabled_profiles`: models an operator
+   * withdrew from every picker, with `hidden: true` and an `unavailable_reason`.
+   * Kept out of `profiles` for the same structural reason, and published rather
+   * than write-only so the settings pane can say what is hidden and offer to put
+   * it back.
+   */
+  hidden_models?: LlmProfile[]
   default_llm_profile: string
   default_is_auto: boolean
   override_per_task: boolean
@@ -345,12 +576,46 @@ export interface UpsertLlmProfileRequest {
   provider?: string
   /** #1745 omit ⇒ `chat`; `categorizer` registers a System1 gate. */
   model_type?: LlmModelType
-  api_key?: string
+  /**
+   * #1828 the credential **reference**: the environment variable's name. The
+   * `${NAME}` placeholder syntax stays on the server, so a client cannot store
+   * `${}` or a bare word by misspelling it. Omit it to keep whatever is stored —
+   * an absent key is never a clear.
+   */
+  api_key_env?: string
+  /**
+   * #1817 the enable switch. Omit to keep what is stored — the record is replaced
+   * wholesale, so an absent key means "not touched", never "off".
+   */
+  enabled?: boolean
+  /**
+   * #1817 the upstream model ids this connection may serve. Omit for "no
+   * restriction"; send `[]` to clear a stored allowlist. Upstream ids, not
+   * prefixed catalog ids.
+   */
+  model_ids?: string[]
+  /**
+   * #1817 the display/catalog prefix as the operator typed it. A label, not an
+   * identity: renaming it changes the catalog row ids and nothing else. Omit to
+   * keep what is stored; send `""` to clear it.
+   */
+  prefix_id?: string
+  /** #1817 request knobs the named endpoint forwards to the stored record. */
+  temperature?: number
+  max_tokens?: number
+  timeout?: number
   set_default?: boolean
 }
 export type LlmProfileProbeAction = 'test' | 'list_models'
 export interface LlmProfileProbeRequest {
-  base_url: string
+  /**
+   * #1817 probe a *stored* connection by id instead of spelling its endpoint
+   * out. The row's Test control and the form's Test button then run identical
+   * code against identical inputs, and a client that half-remembers a stored
+   * connection probes what is actually stored.
+   */
+  profile_id?: string
+  base_url?: string
   api_key_env?: string
   api_key_ref?: string
   model?: string
@@ -365,6 +630,22 @@ export interface LlmProfileProbeResult {
   state?: 'ok' | 'warn' | 'error'
   action?: string
   models?: string[]
+  /** #1817 when the measurement was taken, epoch ms — `seat_health`'s field. */
+  checked_at?: number
+  /**
+   * #1817 `true` only for a hard error. `state: 'warn'` is
+   * reachable-but-model-missing and is emphatically not broken; a broken verdict
+   * and a missing model are different facts and a red badge for the second would
+   * train the operator to ignore the first.
+   */
+  broken?: boolean
+  /**
+   * #1831 — whether the verdict was written onto the stored record. `false` for a
+   * check of an unsaved connection (which writes nothing by design) and `false`
+   * when the config file refused the write. Either way the operator needs to know
+   * that the answer they are looking at will not survive a reload.
+   */
+  health_persisted?: boolean
 }
 /** GET/PATCH /v1/rate-limits/ — user-defined provider caps (local config, not Neon). */
 export type RateLimitRuleKey =
@@ -420,6 +701,8 @@ export interface TeamRosterRecord {
   personas?: Array<{ name: string }>
   chief_of_staff_id?: string | null
   chief_of_staff_instructions?: string
+  /** One member at a time in roster order. Absent/false = concurrent fan-out. */
+  sequential?: boolean
 }
 export interface RoleDescriptor {
   name: string
@@ -448,6 +731,8 @@ export interface CreateTeamRosterRequest {
   blueprint_id?: string
   chief_of_staff_id?: string | null
   chief_of_staff_instructions?: string
+  /** One member at a time in roster order. Omit to keep the stored value. */
+  sequential?: boolean
 }
 /** GET /v1/team-agents/ — designer palette (REQ-20 / REQ-107). */
 export type TeamMemberRole =
@@ -481,7 +766,6 @@ export type RemoteKindId =
   | 'herdr'
   | 'open-swarm'
   | 'swarm'
-  | 'os-peer'
 export interface RemoteKind {
   id: string
   label: string
@@ -504,7 +788,7 @@ export interface RemoteCapabilities {
   send?: boolean
   health?: boolean
   /**
-   * #1672: there is deliberately no `operate` here. The backend classified
+   * There is deliberately no `operate` here. The backend classified
    * OMB / Rakazo with it but never published anything a client could do with
    * it — the computer verb answers `computer_operate_unwired` for every
    * remote (ADR-007 Phase 3 is parked). A key the SPA cannot act on is a
@@ -514,11 +798,21 @@ export interface RemoteCapabilities {
   interrogate?: boolean
   routines?: boolean
   sessions?: boolean
+  tasks?: boolean
+  native_queue?: boolean
+  /**
+   * The impl exposes a nested agent roster a navbar picker can offer. Declared
+   * `false` by a sessions-only harness whose list rows are conversations, so
+   * the SPA unmounts the Agents control instead of offering the operator a list
+   * of their own prompt strings. Published, so the client can act on it.
+   */
+  agents?: boolean
   transport?: string
   server_managed_context?: boolean
   serverManagedContext?: boolean
 }
 export interface RemoteConnection {
+  assigned_chats?: string[]
   id: string
   kind?: string
   label?: string
@@ -539,6 +833,7 @@ export interface RemoteConnection {
   version_path?: string
   notes?: string
   source?: string
+  config_removable?: boolean
   added?: boolean
   capabilities?: RemoteCapabilities
   herdr_mode?: 'local' | 'ssh' | string
@@ -563,6 +858,10 @@ export interface RemoteConnection {
 }
 export interface RemotesListResponse {
   object: 'list'
+  /** Server-attested named browser owner; absent on guest/token-only reads. */
+  rail_cache_scope?: string
+  openrig_setup_allowed?: boolean
+  hermes_server_disconnect_allowed?: boolean
   data?: RemoteConnection[]
   kinds?: RemoteKind[]
   configured?: RemoteConnection[]
@@ -571,6 +870,10 @@ export interface RemotesListResponse {
 }
 export interface AddRemoteRequest {
   kind: string
+  openrig_rig?: string
+  openrig_sender?: string
+  openrig_native_inbox?: boolean
+  openrig_person?: string
   id?: string
   title?: string
   base_url?: string
@@ -605,11 +908,6 @@ export interface RemoteHealthResult {
    * instance to reach, so it must read as *not configured*, never as offline.
    */
   gap?: string
-  /**
-   * OS-peer compatibility note (e.g. major-version mismatch, or a child that
-   * advertised no version). Advisory: an UP probe stays UP.
-   */
-  warning?: string
 }
 export interface RemoteOperateResult {
   remote: string
@@ -643,6 +941,7 @@ export interface TestRemoteCandidateParams {
 }
 export interface OperateRemoteOptions {
   timeoutMs?: number
+  signal?: AbortSignal
 }
 export interface RemoteRoutineLastRun {
   id?: string
@@ -835,6 +1134,44 @@ export interface LocalStoreFacts {
   message_count: number
 }
 /**
+ * GET /v1/system/build/ — the existing install-profile owner
+ * (swarm.core.build_info). `source_revision` is null when the process is not
+ * running from a checkout; `frontend` is null when nothing is built. Both are
+ * absent-able facts rather than invented defaults, so the panel can say "not
+ * built" instead of printing a revision it does not have.
+ */
+export interface BuildProfile {
+  distribution: string
+  version: string | null
+  python: string
+  extras: string[]
+  missing_required: string[]
+  source_revision?: string | null
+  frontend?: BuildFingerprint | null
+  manifest?: ReleaseManifest | null
+}
+export interface BuildFingerprint {
+  index_sha256: string | null
+  assets: string[]
+}
+export interface ReleaseLockRecord {
+  name: string
+  present: boolean
+  sha256: string | null
+}
+export interface ReleaseManifest {
+  contract: string
+  source_revision?: string | null
+  source_revision_full?: string | null
+  revision_state: 'known' | 'unknown'
+  locks: Record<string, ReleaseLockRecord>
+  installed_code: { sha256: string | null; origin: 'checkout' | 'distribution' | 'unknown' }
+  frontend?: BuildFingerprint | null
+  distribution_version?: string | null
+  dist?: { status: 'compatible' | 'mismatch' | 'unknown'; sha256: string | null; payload?: string; files: number }
+  coherence?: { status: 'compatible' | 'mismatch' | 'unknown'; reasons: string[] }
+}
+/**
  * GET/PATCH /v1/image-gen/ and POST /v1/agents/<id>/avatar/generate/
  * (swarm/views/image_gen_api.py). Opt-in OpenAI-compat image endpoint.
  * Auth is an env-var *name* only; never send a live token.
@@ -879,8 +1216,18 @@ export interface SpeechEndpointSettings {
   status?: string
   detail?: string
 }
+/** Optional server inventory. Configuration alone never proves service health. */
+export interface SpeechRealtimeService {
+  provider: 'pipecat'
+  configured: boolean
+  status: 'off' | 'unknown' | 'invalid'
+}
+export interface SpeechServices {
+  realtime: SpeechRealtimeService
+}
 export interface SpeechSettings {
   object?: 'speech'
+  services?: SpeechServices
   stt: SpeechEndpointSettings
   tts: SpeechEndpointSettings
 }
@@ -900,6 +1247,7 @@ export interface SpeechTranscription {
   path: 'custom'
 }
 export type SpeakSpeechOpts = {
+  signal?: AbortSignal
   voice?: string
   instruction?: string
   agentId?: string
@@ -965,15 +1313,15 @@ export interface CliAgentsInfo {
   /** Argv table for list-models probes — not live model ids. */
   list_models?: Record<string, string[]>
   list_sessions?: Record<string, unknown>
-  /** #641: per-CLI provider-declared native slash commands. */
+  /** Per-CLI provider-declared native slash commands. */
   slash_commands?: Record<string, CliSlashCommandSpec[]>
-  /** #636: per-CLI provider-native compact hooks (argv templates). */
+  /** Per-CLI provider-native compact hooks (argv templates). */
   cli_compact?: Record<string, string>
-  /** #551 / #1374: per-kind seat capability declarations — the gate
+  /** Per-kind seat capability declarations — the gate
    * channel for attach/compact/plugins/routines/parallel_fan_out.
    * Absent capability = not offered. */
   seat_capabilities?: Record<string, Record<string, { enabled: boolean; reason: string }>>
-  /** Issue #180: per-CLI remote/headless capability (serve / ssh / api / none). */
+  /** Per-CLI remote/headless capability (serve / ssh / api / none). */
   remote?: Record<string, {
     capability?: string
     how?: string
@@ -992,6 +1340,26 @@ export interface CliAgentsInfo {
     password_env?: string
     box?: string
   }>
+  /** Per-CLI ACP probe: acp / raw / adapter_missing. */
+  acp?: Record<string, AcpProbeRow>
+  acpx?: {
+    installed?: boolean
+    version?: string
+    install?: string
+  }
+}
+export type AcpProbeStatus = 'acp' | 'raw' | 'adapter_missing'
+export type AcpSeatMode = 'auto' | 'acp' | 'raw'
+export interface AcpProbeRow {
+  name?: string
+  status: AcpProbeStatus
+  launch?: string[] | null
+  reason?: string
+  warning?: string
+  loadSession?: boolean | null
+  mcpCapabilities?: Record<string, boolean>
+  sessionCapabilities?: Record<string, unknown>
+  probed?: boolean
 }
 export interface CliCandidatesResult {
   name: string

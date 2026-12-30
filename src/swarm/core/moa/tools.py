@@ -27,7 +27,10 @@ async def consult_moa(
     Designed as the single entry an orchestrator agent should use for MoA.
     Never performs writes; call a separate act path if impact is required.
     """
-    names = list(participants or (["grok"] if backend == "grok" else ["analyst", "critic"]))
+    # This is a model-facing callable, not a direct human CLI confirmation.
+    from swarm.core.grok_route_policy import refuse_grok_api_route
+    refuse_grok_api_route(backend)
+    names = list(participants or ["analyst", "critic"])
     if backend == "fake" and not fake_responses:
         fake_responses = {
             n: f"(stub opinion from {n} — provide fake_responses or use backend=grok)"

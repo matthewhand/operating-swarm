@@ -177,6 +177,7 @@ function useTheme(theme: string) {
 
 beforeEach(() => {
   localStorage.clear()
+  localStorage.setItem('os.animatedAvatars', 'off')
   useAgentStore.setState({ avatarThemeByAgent: {}, agents: [] } as never)
   vi.stubGlobal(
     'fetch',

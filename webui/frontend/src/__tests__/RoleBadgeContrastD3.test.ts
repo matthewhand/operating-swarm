@@ -172,6 +172,11 @@ describe('D3: role-badge contrast (WCAG AA, small text)', () => {
     'chief_of_staff',
     'suggestions',
     'engineer',
+    // #1743 — the two boolean filter seats. Held to the same 4.5:1 budget and
+    // the same per-theme distinctness as every other role, so a filter badge is
+    // as readable and as tellable-apart as the roles beside it.
+    'filter_in',
+    'filter_out',
   ] as const
   const kinds = ['team', 'remote'] as const
 

@@ -1,46 +1,26 @@
 import { useEffect, useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { apiGet, apiPost, apiPut } from '../lib/api'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { apiPut } from '../lib/api'
+import { useSettingsUnsavedDraft } from './settings/unsavedEdits'
+// #2059: the sandbox payload, its query key and the probe endpoint live in
+// `lib/sandboxSettings` so this pane and the edit-agent pane's chooser read ONE
+// fetch. A second inline `useQuery` for the same payload is how two surfaces
+// start disagreeing about what is configured.
+import {
+  probeSandboxProvider,
+  useSandboxSettings,
+  type SandboxSettings,
+} from '../lib/sandboxSettings'
 
-export interface SandboxProviderDescriptor {
-  id: string
-  label: string
-  description: string
-  dangerous?: boolean
-  requires?: string[]
-}
-
-export interface SandboxSettings {
-  provider: string
-  enable_sandbox_tools: boolean
-  timeout_seconds: number
-  work_dir: string
-  daytona_api_key_env: string
-  daytona_api_url: string
-  dangerous_confirmed: boolean
-  inherit_env?: boolean
-  auto_stop_interval?: number
-  sync_workspace?: boolean
-  providers: SandboxProviderDescriptor[]
-  secrets: { daytona_api_key_env: string | null; daytona_api_url: string | null }
-}
-
-export interface SandboxProbeResult {
-  ok: boolean
-  provider: string
-  detail: string
-  /** Server returns `latency_ms`; `duration_ms` kept for older payloads. */
-  latency_ms?: number
-  duration_ms?: number
-  /** #1201: failure class + copyable server-side operator path. */
-  classification?: string
-  operator_hint?: string
-}
+export type {
+  SandboxProbeResult,
+  SandboxProviderDescriptor,
+  SandboxSettings,
+} from '../lib/sandboxSettings'
 
 const PROVIDER_HELP: Record<string, string> = {
   none: 'Execution tools are not attached to any agent. Safe default.',
   bare_metal: 'Agents execute Python/Bash directly on this host with no isolation.',
-  daytona: 'Agents execute inside isolated Daytona microVMs (cloud).',
 }
 
 function errorMessage(error: unknown): string {
@@ -48,23 +28,29 @@ function errorMessage(error: unknown): string {
   return 'Could not load sandbox settings.'
 }
 
+const SANDBOXES_SECTION = 'sandboxes'
+
 export default function SandboxesSettingsPane() {
   const queryClient = useQueryClient()
-  const settingsQuery = useQuery({
-    queryKey: ['settings-sandbox'],
-    queryFn: () => apiGet<SandboxSettings>('/v1/settings/sandbox/'),
-    retry: 1,
-  })
+  const settingsQuery = useSandboxSettings()
 
   const [provider, setProvider] = useState<string>('none')
   const [timeoutSeconds, setTimeoutSeconds] = useState<number>(30)
-  const [apiKeyEnv, setApiKeyEnv] = useState<string>('')
-  const [apiUrl, setApiUrl] = useState<string>('')
   const [inheritEnv, setInheritEnv] = useState<boolean>(true)
   const [confirmDangerous, setConfirmDangerous] = useState<boolean>(false)
-  const [autoStopInterval, setAutoStopInterval] = useState<number>(15)
-  const [syncWorkspace, setSyncWorkspace] = useState<boolean>(false)
   const [dirty, setDirty] = useState<boolean>(false)
+  const [providerChosen, setProviderChosen] = useState(false)
+
+  // #2194 — this pane ALREADY had a `dirty` flag and an explicit "Unsaved changes"
+  // hint, which is why the audit listed it as handled. The flag is local and dies
+  // with the pane, so the sheet never heard about it and the work was still thrown
+  // away on a section switch. Reusing the flag rather than diffing the fields is
+  // deliberate: the pane already owns the definition, and a second definition here
+  // is the thing that would drift from it.
+  useSettingsUnsavedDraft(
+    SANDBOXES_SECTION,
+    dirty ? 'The sandbox settings have not been saved.' : null,
+  )
 
   // Sync local state from the server payload whenever it arrives.
   useEffect(() => {
@@ -72,13 +58,10 @@ export default function SandboxesSettingsPane() {
     if (!data) return
     setProvider(data.provider)
     setTimeoutSeconds(data.timeout_seconds ?? 30)
-    setApiKeyEnv(data.daytona_api_key_env ?? '')
-    setApiUrl(data.daytona_api_url ?? '')
     setInheritEnv(data.inherit_env ?? data.provider === 'bare_metal')
     setConfirmDangerous(Boolean(data.dangerous_confirmed))
-    setAutoStopInterval(data.auto_stop_interval ?? 15)
-    setSyncWorkspace(Boolean(data.sync_workspace))
     setDirty(false)
+    setProviderChosen(false)
   }, [settingsQuery.data])
 
   const save = useMutation({
@@ -88,19 +71,17 @@ export default function SandboxesSettingsPane() {
       queryClient.setQueryData(['settings-sandbox'], saved)
       setProvider(saved.provider)
       setTimeoutSeconds(saved.timeout_seconds ?? 30)
-      setApiKeyEnv(saved.daytona_api_key_env ?? '')
-      setApiUrl(saved.daytona_api_url ?? '')
       setInheritEnv(saved.inherit_env ?? saved.provider === 'bare_metal')
       setConfirmDangerous(Boolean(saved.dangerous_confirmed))
-      setAutoStopInterval(saved.auto_stop_interval ?? 15)
-      setSyncWorkspace(Boolean(saved.sync_workspace))
       setDirty(false)
+      setProviderChosen(false)
     },
   })
 
   const probe = useMutation({
-    mutationFn: (target: string) =>
-      apiPost<SandboxProbeResult>('/v1/settings/sandbox/test', { provider: target }),
+    // #2059: the shared probe helper, so "how do we ask the server" has one
+    // answer for both surfaces that ask it.
+    mutationFn: (target: string) => probeSandboxProvider(target),
   })
 
   if (settingsQuery.isPending) {
@@ -119,6 +100,8 @@ export default function SandboxesSettingsPane() {
     )
   }
 
+  const readOnly = settingsQuery.data.read_only === true
+  const blocked = settingsQuery.data.unavailable_provider
   const providers = settingsQuery.data.providers ?? []
   const selected = providers.find((p) => p.id === provider)
   const saveError = save.error ? errorMessage(save.error) : null
@@ -127,10 +110,20 @@ export default function SandboxesSettingsPane() {
     <div className="space-y-4" data-testid="settings-sandboxes-pane">
       <p className="text-xs text-base-content/60">
         Sandbox provider for agent code-execution tools. The default (None) attaches no
-        execution tools. Secrets are stored as environment-variable <em>names</em> — never
-        values.
+        execution tools.
       </p>
 
+      {readOnly && (
+        <p role="status" className="text-sm">Shared login is read-only. Sign in with a personal account to change or test sandbox settings.</p>
+      )}
+      {blocked && (
+        <section role="status" className="rounded-xl border border-warning/40 p-3 text-sm" data-testid="sandbox-unavailable-provider">
+          <strong>{blocked.label} unavailable</strong>
+          <p>{blocked.detail}</p>
+          <p className="mt-1 text-xs text-base-content/70">{blocked.operator_hint}</p>
+          <p className="mt-1 text-xs">Choose None to clear the unavailable setting.</p>
+        </section>
+      )}
       <div className="grid gap-2" role="radiogroup" aria-label="Sandbox provider">
         {providers.map((p) => {
           const active = p.id === provider
@@ -138,11 +131,13 @@ export default function SandboxesSettingsPane() {
             <button
               key={p.id}
               type="button"
+              disabled={readOnly}
               role="radio"
               aria-checked={active}
               data-testid={`sandbox-provider-${p.id}`}
               onClick={() => {
                 setProvider(p.id)
+                setProviderChosen(true)
                 if (p.id === 'bare_metal') {
                   setInheritEnv(true)
                 }
@@ -184,7 +179,7 @@ export default function SandboxesSettingsPane() {
 
       {provider === 'none' ? (
         <p className="text-xs text-base-content/50" data-testid="sandbox-tools-off-note">
-          No execution tools are attached. Pick Bare metal host or Daytona to equip
+          No execution tools are attached. Pick Bare metal host to equip
           agents with sandbox_run_bash / sandbox_run_python / file tools.
         </p>
       ) : (
@@ -199,6 +194,7 @@ export default function SandboxesSettingsPane() {
           Timeout (seconds)
         </span>
         <input
+          disabled={readOnly}
           type="number"
           min={1}
           max={600}
@@ -212,82 +208,11 @@ export default function SandboxesSettingsPane() {
         />
       </label>
 
-      {provider === 'daytona' ? (
-        <div className="space-y-2 rounded-xl border border-base-300 p-3" data-testid="daytona-options">
-          <label className="block text-sm">
-            <span className="text-xs font-semibold uppercase tracking-wide text-base-content/50">
-              Daytona API key — env var NAME
-            </span>
-            <input
-              type="text"
-              className="input input-bordered mt-1 w-full font-mono"
-              placeholder="DAYTONA_API_KEY"
-              value={apiKeyEnv}
-              data-testid="daytona-key-env-input"
-              onChange={(e) => {
-                setApiKeyEnv(e.target.value)
-                setDirty(true)
-              }}
-            />
-          </label>
-          <label className="block text-sm">
-            <span className="text-xs font-semibold uppercase tracking-wide text-base-content/50">
-              Daytona API URL (optional)
-            </span>
-            <input
-              type="text"
-              className="input input-bordered mt-1 w-full font-mono"
-              placeholder="https://app.daytona.io/api"
-              value={apiUrl}
-              data-testid="daytona-url-input"
-              onChange={(e) => {
-                setApiUrl(e.target.value)
-                setDirty(true)
-              }}
-            />
-          </label>
-          {settingsQuery.data.secrets?.daytona_api_key_env ? (
-            <p className="text-xs text-base-content/50">
-              Key env name on file: <code>{settingsQuery.data.secrets.daytona_api_key_env}</code>{' '}
-              (value stays in the environment).
-            </p>
-          ) : null}
-          <label className="block text-sm">
-            <span className="text-xs font-semibold uppercase tracking-wide text-base-content/50">
-              Auto-stop idle microVMs (minutes, 0 = never)
-            </span>
-            <input
-              type="number"
-              min={0}
-              max={1440}
-              className="input input-bordered mt-1 w-32"
-              value={autoStopInterval}
-              data-testid="daytona-autostop-input"
-              onChange={(e) => {
-                setAutoStopInterval(Number(e.target.value) || 0)
-                setDirty(true)
-              }}
-            />
-          </label>
-          <label className="flex items-start gap-2 text-sm" data-testid="daytona-sync-workspace">
-            <input
-              type="checkbox"
-              className="checkbox checkbox-sm mt-0.5"
-              checked={syncWorkspace}
-              onChange={(e) => {
-                setSyncWorkspace(e.target.checked)
-                setDirty(true)
-              }}
-            />
-            <span>Upload this project into the sandbox after it is created.</span>
-          </label>
-        </div>
-      ) : null}
-
       {provider === 'bare_metal' ? (
         <div className="space-y-2 rounded-xl border border-error/40 p-3" data-testid="bare-metal-options">
           <label className="flex items-start gap-2 text-sm" data-testid="sandbox-confirm-dangerous">
             <input
+              disabled={readOnly}
               type="checkbox"
               className="checkbox checkbox-sm checkbox-error mt-0.5"
               checked={confirmDangerous}
@@ -303,6 +228,7 @@ export default function SandboxesSettingsPane() {
           </label>
           <label className="flex items-start gap-2 text-sm" data-testid="sandbox-inherit-env">
             <input
+              disabled={readOnly}
               type="checkbox"
               className="checkbox checkbox-sm mt-0.5"
               checked={inheritEnv}
@@ -324,7 +250,9 @@ export default function SandboxesSettingsPane() {
           type="button"
           className="btn btn-primary btn-sm"
           disabled={
+            readOnly ||
             !dirty ||
+            (Boolean(blocked) && !providerChosen) ||
             save.isPending ||
             (provider === 'bare_metal' && !confirmDangerous)
           }
@@ -334,12 +262,8 @@ export default function SandboxesSettingsPane() {
               provider,
               enable_sandbox_tools: provider !== 'none',
               timeout_seconds: timeoutSeconds,
-              daytona_api_key_env: apiKeyEnv.trim(),
-              daytona_api_url: apiUrl.trim(),
               confirm_dangerous: provider === 'bare_metal' && confirmDangerous,
               inherit_env: inheritEnv,
-              auto_stop_interval: autoStopInterval,
-              sync_workspace: syncWorkspace,
             })
           }
         >
@@ -348,9 +272,9 @@ export default function SandboxesSettingsPane() {
         <button
           type="button"
           className="btn btn-outline btn-sm"
-          disabled={probe.isPending}
+          disabled={readOnly || probe.isPending}
           data-testid="sandbox-test"
-          onClick={() => probe.mutate(provider)}
+          onClick={() => probe.mutate(blocked && !providerChosen ? blocked.id : provider)}
         >
           {probe.isPending ? 'Testing…' : 'Test provider'}
         </button>
@@ -391,8 +315,7 @@ export default function SandboxesSettingsPane() {
               ({Math.round(probe.data.latency_ms ?? probe.data.duration_ms ?? 0)} ms)
             </span>
           ) : null}
-          {/* #1201: a failed Daytona probe names its failure class and the
-              exact operator path (env name + copyable server-side snippet). */}
+          {/* A failed probe names its failure class and the operator path. */}
           {!probe.data.ok && probe.data.classification ? (
             <span
               className="ml-1 font-mono text-xs"

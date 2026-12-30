@@ -1,4 +1,4 @@
-"""REST surface for marketplace scan (#179) and catalog (#292 / REQ-887).
+"""REST surface for marketplace scan and catalog (REQ-887).
 
 GET  /v1/marketplace/?kind=teams|plugins
     GitHub topic scan (precursor). Community/external; honest warnings.
@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 
 def _catalog_error(exc: Exception) -> Response:
     if isinstance(exc, MarketplaceCatalogError):
-        # #1327: a stalled source that already assembled items must not hide
+        # a stalled source that already assembled items must not hide
         # them behind an error status — return the partial catalog with 200.
         partial = getattr(exc, "partial", None)
         if isinstance(partial, dict) and partial.get("items"):
@@ -55,7 +55,7 @@ def _catalog_error(exc: Exception) -> Response:
 
 
 class MarketplaceScanView(APIView):
-    """GET /v1/marketplace/?kind=teams|plugins — GitHub topic scan (#179)."""
+    """GET /v1/marketplace/?kind=teams|plugins — GitHub topic scan."""
 
     def get_permissions(self):
         return [perm() for perm in api_permission_classes()]

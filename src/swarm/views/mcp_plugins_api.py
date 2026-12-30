@@ -1,4 +1,4 @@
-"""REST surface for Plugins MCP manage (#502 / #750).
+"""REST surface for Plugins MCP manage.
 
 GET    /v1/mcp-plugins/           redacted server list + discovered tools
 POST   /v1/mcp-plugins/           upsert one local/remote/OpenAPI server

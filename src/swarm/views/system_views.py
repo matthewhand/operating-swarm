@@ -35,7 +35,13 @@ class BuildInfoView(APIView):
             "Version, Python level, the extras active in this process, and any "
             "required module that failed to import. 'missing_required' should "
             "always be empty; a non-empty list means the image was built "
-            "against a different dependency set than the running code."
+            "against a different dependency set than the running code. "
+            "'source_revision' is the revision of the checkout this process "
+            "imported and 'frontend' fingerprints the built bundle it would "
+            "serve; both are null outside a source checkout, which is a fact "
+            "about the deployment rather than an error. 'manifest' is the same "
+            "snapshot's lock digests, installed-code digest and coherence. "
+            "A missing revision stays unknown. It is not a manufactured SHA."
         ),
         responses={200: OpenApiTypes.OBJECT},
     )
@@ -46,7 +52,7 @@ class BuildInfoView(APIView):
                 "Install profile is missing required modules: %s",
                 ", ".join(profile["missing_required"]),
             )
-        return Response(profile)
+        return Response(profile, headers={"Cache-Control": "no-store"})
 
 
 class LocalStoreView(APIView):

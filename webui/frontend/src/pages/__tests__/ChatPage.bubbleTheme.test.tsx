@@ -12,6 +12,24 @@ import {
 } from '../../lib/bubbleTheme'
 import { resetConversationThreads } from '../../lib/chatMeter'
 
+/**
+ * #1874: a plain progress notice now follows a per-tier presentation mode and
+ * ships `none` on every tier. The assertions in this file are about notice
+ * CHROME — that IRC paints a gutter line where other themes paint a status
+ * row — not about which mode is selected, so this suite pins the mode to
+ * `inline`, the behaviour these assertions were written against, and asserts
+ * exactly what it always asserted. All three modes, including the shipped
+ * default, are covered in
+ * `features/chat/__tests__/ChatMessageList.noticeRouting.test.tsx`.
+ */
+vi.mock('../../lib/responsivePrefs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../lib/responsivePrefs')>()
+  return {
+    ...actual,
+    loadNotificationModes: () => ({ mobile: 'inline', tablet: 'inline', desktop: 'inline' }),
+  }
+})
+
 class MockWebSocket {
   static OPEN = 1
   static CONNECTING = 0
@@ -150,7 +168,7 @@ describe('REQ-810: Chat right-click bubble theme select', () => {
   })
 
   it('registers every theme id for the rail-menu picker contract', () => {
-    expect([...BUBBLE_THEMES]).toEqual(['speech', 'simple', 'irc']) // #808
+    expect([...BUBBLE_THEMES]).toEqual(['speech', 'simple', 'irc', 'trajectory']) // #808
     for (const id of BUBBLE_THEMES) {
       expect(BUBBLE_THEME_LABELS[id]).toBeTruthy()
     }

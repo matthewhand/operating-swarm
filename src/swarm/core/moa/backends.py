@@ -225,8 +225,10 @@ class GrokParticipantBackend:
         )
         full = READ_ONLY_PARTICIPANT_PREAMBLE + (seat_prompt or "")
         argv = self.build_command(full, cwd=cwd)
+        from swarm.core.proc import create_subprocess_exec
+
         try:
-            proc = await asyncio.create_subprocess_exec(
+            proc = await create_subprocess_exec(
                 *argv,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
@@ -344,8 +346,10 @@ class AcpxParticipantBackend:
         argv = self.build_command(
             agent, full_prompt, cwd=cwd, permission=mode, timeout=timeout
         )
+        from swarm.core.proc import create_subprocess_exec
+
         try:
-            proc = await asyncio.create_subprocess_exec(
+            proc = await create_subprocess_exec(
                 *argv,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,

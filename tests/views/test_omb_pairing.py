@@ -98,16 +98,18 @@ def _harness_exchange(result):
 def test_pair_exchanges_code_and_persists_cookie(client, omb_config):
     """Good code → cookie into the XDG env store; config records ${ENV}."""
 
-    def fake_http_json(method, url, **kwargs):
+    def fake_http_json(method, url, *, headers=None, body=None, timeout=5.0):
         assert method == "POST"
         assert url.endswith("/api/auth/pair")
-        assert kwargs["json"]["code"] == "AB12CD"
-        assert kwargs["json"]["label"] == "operating-swarm"
+        assert isinstance(body, dict)
+        assert body["code"] == "AB12CD"
+        assert body["label"] == "operating-swarm"
+        assert body["cookie"] is True
         return _harness_exchange("ok")
 
     with (
         mock.patch("swarm.core.remotes.resolve_config_path", return_value=omb_config),
-        mock.patch("swarm.core.remotes.http_json", side_effect=fake_http_json),
+        mock.patch("swarm.core.remotes.http_json", side_effect=fake_http_json, autospec=True),
         mock.patch.object(remotes_core, "load_remote") as load_remote,
     ):
         spec = mock.Mock(base_url=OMB_BASE, id="omb", kind="omb", session_cookie_env="")

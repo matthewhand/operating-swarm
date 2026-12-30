@@ -1,0 +1,237 @@
+/* The sheet owns its available height; navigation is not a capped picker list.
+   Theme tokens preserve the operator's palette and typography choices. */
+.os-settings-sheet {
+  --os-settings-accent: color-mix(in oklab, var(--color-warning) 70%, var(--color-base-content));
+  padding: 1.25rem;
+}
+.os-settings-sheet > .modal-content {
+  display: flex; flex: 1; flex-direction: column; min-height: 0; overflow: hidden;
+}
+.os-settings-shell {
+  display: flex; flex: 1; min-height: 0; overflow: hidden;
+  border: 1px solid var(--color-base-300); border-radius: var(--radius-box);
+}
+.os-settings-nav {
+  display: flex; flex-direction: column; flex-shrink: 0; width: 14.5rem; min-height: 0;
+  background: var(--color-base-200); border-inline-end: 1px solid var(--color-base-300);
+}
+.os-settings-nav__body {
+  flex: 1; min-height: 0; min-width: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain;
+}
+.os-settings-nav__brand { display: flex; gap: .6rem; align-items: center; padding: 1rem .85rem; flex-shrink: 0; }
+.os-settings-nav__brand strong { display: block; font-size: .85rem; letter-spacing: -.025em; }
+.os-settings-nav__brand span { display: block; font-size: .7rem; opacity: .65; margin-top: .2rem; }
+.os-settings-nav__picker { display: none; flex-shrink: 0; }
+.os-settings-nav__search {
+  flex-shrink: 0; display: flex; align-items: center; gap: .45rem; margin: 0 .75rem .5rem; padding-inline: .65rem;
+  border: 1px solid var(--color-base-300); border-radius: var(--radius-field); background: var(--color-base-100);
+}
+.os-settings-nav__search input {
+  width: 100%; min-width: 0; min-height: 2.75rem; color: inherit;
+  background: transparent; font: inherit; font-size: .85rem; border: 0;
+}
+.os-settings-nav__search:focus-within { outline: 2px solid var(--os-settings-accent); outline-offset: 2px; }
+.os-settings-nav__search input:focus { outline: none; }
+/* The filter scrolls with the destinations so the search box can stay
+   visible even when a short landscape view only has room for one row. */
+.os-settings-nav__surface { margin: 0 .75rem .6rem; }
+.os-settings-nav__surface-label {
+  display: block; margin-bottom: .3rem; font-size: .7rem; font-weight: 600;
+  letter-spacing: .01em; text-transform: uppercase; opacity: .7;
+}
+.os-settings-nav__surface .select { min-height: 2.75rem; font-size: .9rem; }
+.os-settings-nav__surface-help { margin-top: .35rem; font-size: .75rem; line-height: 1.35; opacity: .65; }
+/* The pane's off-list note, so a deep-linked operator section explains itself.
+   Same type scale as `.os-settings-pane__header > p:last-child`, one step
+   quieter, because it is context rather than the pane's description. */
+.os-settings-pane__surface-note {
+  margin-top: .7rem; padding: .5rem .7rem; font-size: .8rem; line-height: 1.45;
+  border-inline-start: 3px solid var(--os-settings-accent);
+  background: color-mix(in oklab, var(--os-settings-accent) 8%, transparent);
+  opacity: .9;
+}
+.os-settings-nav__scroll { flex-shrink: 0; min-width: 0; min-height: 0; }
+.os-settings-nav__list { list-style: none; padding: 0 .5rem .85rem; margin: 0; width: 100%; }
+.os-settings-nav__list > .menu-title {
+  padding: 1.1rem .65rem .35rem; font-size: .7rem; font-weight: 600; letter-spacing: .075em; text-transform: uppercase;
+  color: color-mix(in srgb, var(--color-base-content) 65%, transparent);
+}
+.os-settings-nav__tab {
+  display: block; width: 100%; min-height: 2.75rem; padding: .6rem .65rem; border-radius: var(--radius-field);
+  text-align: start; font-size: .85rem; line-height: 1.35; color: inherit; overflow-wrap: anywhere; cursor: pointer;
+}
+.os-settings-nav__tab:hover { background: color-mix(in srgb, var(--color-base-content) 6%, transparent); }
+.os-settings-nav__tab[aria-current='page'] {
+  font-weight: 600; color: var(--os-settings-accent);
+  background: color-mix(in srgb, var(--os-settings-accent) 12%, transparent);
+  box-shadow: inset 3px 0 0 var(--os-settings-accent);
+}
+.os-settings-nav__tab:focus-visible, .os-settings-nav__picker:focus-visible {
+  outline: 2px solid var(--os-settings-accent); outline-offset: -2px;
+}
+.os-settings-nav__empty { padding: 1rem .65rem; font-size: .85rem; overflow-wrap: anywhere; }
+.os-settings-nav__empty span { display: block; opacity: .7; margin-top: .6rem; }
+.os-settings-nav__count { padding: .5rem 1.15rem; font-size: .75rem; opacity: .7; }
+.os-settings-pane {
+  flex: 1; min-width: 0; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; background: var(--color-base-100);
+}
+.os-settings-pane :is(.label, .label-text) { white-space: normal; }
+.os-settings-pane__header { padding: 1.6rem 1.5rem 1.3rem; border-bottom: 1px solid var(--color-base-300); }
+/* #2190 — the breadcrumb trail. Two levels (sheet → pane) per #1832's depth cap,
+   list markers removed because a trail is a path, not a bulleted list, and the
+   separator is a real character so it is read out as one. The crumb button keeps
+   the pane's type scale down a step so it cannot be mistaken for the title. */
+.os-settings-pane__crumbs {
+  display: flex;
+  align-items: center;
+  gap: .4rem;
+  list-style: none;
+  margin: 0 0 .45rem;
+  padding: 0;
+  font-size: .78rem;
+  color: color-mix(in oklab, var(--color-base-content) 60%, transparent);
+}
+.os-settings-pane__crumbs > li { display: flex; align-items: center; gap: .4rem; min-width: 0; }
+.os-settings-pane__crumbs > li:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.os-settings-pane__crumbs .link { font-size: inherit; color: inherit; }
+/* 44px on the crumb so it stays a touch target; the pane is scrollable, so the
+   inline size is unconstrained and does not fight the reading column. */
+.os-settings-pane__crumbs button { min-height: 2.75rem; padding-inline: .1rem; }
+.os-settings-pane__category { color: var(--os-settings-accent); font-size: .75rem; font-weight: 600; margin-bottom: .45rem; }
+.os-settings-pane__title { font-size: 1.5rem; line-height: 1.2; font-weight: 600; letter-spacing: -.035em; margin-bottom: .6rem; }
+.os-settings-pane__title:focus { outline: none; }
+.os-settings-pane__header > p:last-child { font-size: .85rem; opacity: .7; line-height: 1.5; }
+.os-settings-pane__body { padding: 1.5rem; overflow-wrap: anywhere; }
+.os-settings-pane__body > * { max-width: 48rem; margin-inline: auto; }
+/* #2192 — `flex-end`, not `space-between`: the footer held an "Operator dump"
+   link opposite Close, and that link is now a labelled link inside the System
+   pane. Left as `space-between` the single remaining button would sit at the far
+   left of the sheet, where the dump link used to be. */
+.os-settings-footer { margin-top: .75rem; display: flex; justify-content: flex-end; gap: .5rem; }
+.os-settings-footer .btn { min-height: 2.75rem; height: auto; white-space: normal; }
+
+/* One navigation tree; the layout switch changes presentation, not selection. */
+.os-settings-layout-switch {
+  display: inline-flex; gap: .2rem; flex: none;
+  padding: .15rem; border: 1px solid var(--color-base-300); border-radius: var(--radius-field);
+}
+.os-settings-layout-switch button {
+  display: grid; place-items: center; min-width: 2.75rem; min-height: 2.75rem;
+  border-radius: var(--radius-field); cursor: pointer;
+}
+.os-settings-layout-switch button[aria-pressed='true'] {
+  background: var(--color-base-300); color: var(--color-base-content);
+}
+.os-settings-layout-switch button:focus-visible { outline: 2px solid var(--os-settings-accent); }
+.os-settings-shell[data-settings-layout='grid'] .os-settings-nav { width: min(44%, 23rem); }
+.os-settings-shell[data-settings-layout='grid'] .os-settings-nav__list {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 8.25rem), 1fr));
+  gap: .45rem; padding: .1rem .65rem .8rem;
+}
+.os-settings-shell[data-settings-layout='grid'] .os-settings-nav__list > :is(.menu-title, .os-settings-nav__empty) {
+  grid-column: 1 / -1;
+}
+.os-settings-shell[data-settings-layout='grid'] .os-settings-nav__list > .menu-title {
+  display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; column-gap: .55rem;
+  padding: .55rem .25rem .1rem; font-size: .85rem; letter-spacing: 0; text-transform: none;
+  color: var(--color-base-content); overflow-wrap: anywhere;
+}
+.os-settings-nav__category-icon { grid-row: span 2; color: var(--os-category-color); }
+.os-settings-nav__list [data-category='operator'] { --os-category-color: var(--color-primary); }
+.os-settings-nav__list [data-category='seats'] { --os-category-color: var(--color-info); }
+.os-settings-nav__list [data-category='host'] { --os-category-color: var(--color-success); }
+.os-settings-nav__list [data-category='advanced'] { --os-category-color: var(--color-warning); }
+.os-settings-shell[data-settings-layout='grid'] .os-settings-nav__tab {
+  height: 100%; padding: .52rem .6rem; border: 1px solid var(--color-base-300);
+  border-inline-start: 2px solid var(--os-category-color); background-color: var(--color-base-100);
+}
+.os-settings-shell[data-settings-layout='grid'] .os-settings-nav__tab:hover {
+  background: color-mix(in oklab, var(--os-category-color) 9%, var(--color-base-100));
+}
+.os-settings-shell[data-settings-layout='grid'] .os-settings-nav__tab[aria-current='page'] {
+  background: color-mix(in oklab, var(--os-settings-accent) 12%, var(--color-base-100)); box-shadow: none;
+}
+.os-settings-nav__tab small,
+.os-settings-shell[data-settings-layout='grid'] .os-settings-nav__list .menu-title small {
+  display: block; margin-top: .2rem; color: var(--color-base-content); opacity: .75;
+  font-size: .72rem; font-weight: 400; line-height: 1.3;
+}
+
+/* The mobile band. 639px is `MOBILE_MAX_PX` in `lib/responsivePrefs.ts` — the
+   app's ONE tier, the same constant `viewportTierFromWidth` reads and the same
+   one the shell stamps as `data-viewport` on `<html>`. It used to be Tailwind's
+   `md`, less a pixel (767px), which made this pane the owner of a second
+   breakpoint scheme: from 640 to 767 the shell reported the mobile tier while
+   the settings sheet still stacked its rail as though the viewport were a
+   desktop's. Nothing here may restate the width — `SETTINGS_STRIP_MAX_PX` in
+   `lib/settingsTabStrip.ts` aliases the same constant, so the stylesheet and the
+   test that guards this band read one number. */
+@media (max-width: 639px) {
+  /* Preserve the touch floor and let the header spacing follow the
+     available width throughout the mobile tier, including enlarged text. */
+  .os-settings-sheet { padding: .75rem min(.75rem, 3.75vw); border-radius: 0; }
+  .os-settings-sheet > :has(> .os-settings-layout-switch) { gap: .25rem; margin-bottom: .5rem; }
+  .os-settings-layout-switch { gap: 0; }
+  .os-settings-layout-switch button {
+    min-inline-size: clamp(44px, 12vw, 2.75rem);
+    min-block-size: clamp(44px, 12vw, 2.75rem);
+  }
+  .os-settings-shell { flex-direction: column; }
+  .os-settings-nav { width: 100%; border-inline-end: 0; border-bottom: 1px solid var(--color-base-300); }
+  /* At enlarged text sizes, the collapsed chooser's search and surface filter
+     can otherwise consume the entire sheet. Keep them scrollable without taking
+     away the content pane or covering its form actions with the fixed footer.
+     The expanded index still owns the full shell through its existing rule. */
+  .os-settings-shell[data-navigation-open='false'] .os-settings-nav {
+    max-height: 50%; overflow-y: auto;
+  }
+  /* With the index closed the outer nav is the only scroll owner. Allow
+     the filter to keep its natural height even under a large text setting. */
+  .os-settings-shell[data-navigation-open='false'] .os-settings-nav__body {
+    flex: 0 0 auto;
+    overflow: visible;
+  }
+  .os-settings-nav__brand { display: none; }
+  .os-settings-nav__picker {
+    display: flex; width: 100%; align-items: center; justify-content: space-between;
+    gap: .5rem; padding: .35rem .85rem; cursor: pointer; text-align: start;
+  }
+  .os-settings-nav__picker small { display: block; font-size: .7rem; opacity: .65; }
+  .os-settings-nav__picker strong { display: block; font-size: .9rem; margin-top: .2rem; }
+  .os-settings-nav__search { margin: 0 .65rem .35rem; }
+  /* #1882 — the toggle keeps the phone layout's margins rather than the rail's,
+     and drops the help line to one line so it cannot push the section list off
+     the 900px-tall viewport the phone band is measured at. */
+  .os-settings-nav__surface { margin: 0 .65rem .6rem; }
+  .os-settings-nav__surface-help { font-size: .7rem; }
+  .os-settings-nav__scroll { display: none; }
+  .os-settings-nav__scroll[data-open='true'] { display: block; }
+  .os-settings-shell[data-navigation-open='true'] .os-settings-nav { flex: 1; }
+  .os-settings-shell[data-navigation-open='true'] .os-settings-pane { display: none; }
+  .os-settings-pane__header { padding: 1rem; }
+  .os-settings-pane__title { font-size: 1.2rem; }
+  .os-settings-pane__body { padding: 1rem; }
+  .os-settings-pane :is(.input, .select, .textarea) { max-width: 100%; }
+  .os-settings-pane :is(.input, .select) { min-height: 2.75rem; font-size: 1rem; }
+  .os-settings-pane .btn { min-height: 2.75rem; height: auto; white-space: normal; }
+  .os-settings-shell[data-settings-layout='grid'] .os-settings-nav { width: 100%; }
+  .os-settings-shell[data-settings-layout='grid'] .os-settings-nav__list { padding-inline: .45rem; }
+}
+
+/* The index and the form share one viewport at every width. Keep form
+   state mounted without leaving hidden controls in the keyboard order. */
+.os-settings-shell[data-navigation-open='false'] > .os-settings-nav,
+.os-settings-shell[data-navigation-open='true'] > .os-settings-pane { display: none; }
+.os-settings-shell[data-navigation-open='true'] > .os-settings-nav {
+  width: 100%; border: 0; flex: 1;
+}
+.os-settings-shell[data-navigation-open='true'] .os-settings-nav__scroll { display: block; }
+.os-settings-pane__crumbs button { min-height: 44px; }
+@media (max-height: 500px) {
+  .modal .modal-box.os-settings-sheet { height: 100dvh; max-height: 100dvh; padding-block: .5rem; }
+  .os-settings-nav__brand { display: none; }
+}

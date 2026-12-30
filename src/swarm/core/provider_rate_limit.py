@@ -1,4 +1,4 @@
-"""REQ-88 / #445 — provider-level rate limits (shared queue, no vendor defaults).
+"""REQ-88 — provider-level rate limits (shared queue, no vendor defaults).
 
 User-defined rules live on the provider row in local ``swarm_config.json``
 (not Neon, not per-agent). Empty / omitted = unlimited. Several agents that
@@ -6,7 +6,7 @@ send through the same provider share one in-process queue. Different
 providers never block each other.
 
 Countdown / delay copy is UI chrome (``role=info``, ``kind=rate_limit``) and
-must stay out of the model prompt (REQ-70 / #407).
+must stay out of the model prompt (REQ-70).
 """
 
 from __future__ import annotations

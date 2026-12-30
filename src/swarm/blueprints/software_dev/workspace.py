@@ -132,7 +132,7 @@ def quote_remote_ssh_argv(remote: list[str]) -> list[str]:
     then parses that string. A multiline ``python3 -c`` helper without
     quotes becomes ``python3 -c import os, sys…`` and fails with
     ``Argument expected for the -c option``. Stub runners that exec the
-    argv list after ``--`` hide this (Issue #148 / fleet pattern #157).
+    argv list after ``--`` hide this (fleet pattern).
     """
     return [shlex.quote(part) for part in remote]
 
@@ -469,9 +469,9 @@ class SSHWorkspaceBackend:
                 stdout="",
                 stderr="ESCAPE\n",
             )
-        remote = quote_remote_ssh_argv(
-            ["python3", "-c", REMOTE_HELPER, op, self.spec.path, rel]
-        )
+        # SSHTransport.build_ssh_argv quotes every token for OpenSSH's remote
+        # shell; passing pre-quoted tokens here would double-quote them.
+        remote = ["python3", "-c", REMOTE_HELPER, op, self.spec.path, rel]
         ssh_argv = self._transport.build_ssh_argv(remote)
         if self._runner is not None:
             return self._runner(ssh_argv, timeout=_DEFAULT_SSH_TIMEOUT, input=content)

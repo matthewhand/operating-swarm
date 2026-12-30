@@ -1,9 +1,12 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import App from '../App'
+import { openAgentEditor } from '../lib/agentSettings'
+import { ROLE_ASSIGNMENTS_CACHE_KEY } from '../lib/roleConsumers'
 
 async function renderApp() {
+  window.history.replaceState({}, '', '/chat')
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -32,6 +35,7 @@ describe('SPA + team composer entry', () => {
   })
 
   afterEach(() => {
+    window.history.replaceState({}, '', '/')
     vi.unstubAllGlobals()
   })
 
@@ -45,9 +49,10 @@ describe('SPA + team composer entry', () => {
       screen.queryByRole('link', { name: 'Teams' }),
     ).toBeNull()
 
-    fireEvent.click(screen.getByTestId('os-teams-button'))
+    fireEvent.click(screen.getByRole('button', { name: 'Add agent' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Create group' }))
     // #1222: the dialog is the Rigs composer now.
-    expect(await screen.findByRole('dialog', { name: /group chats/i })).toBeInTheDocument()
+    expect(await screen.findByRole('dialog', { name: /groups/i })).toBeInTheDocument()
     expect(screen.getByTestId('team-drop-zone')).toHaveTextContent(/drop agents here/i)
     expect(screen.getByTestId('team-cos-select')).toBeDisabled()
     expect(screen.getAllByText(/add agents first/i).length).toBeGreaterThan(0)
@@ -59,4 +64,48 @@ describe('SPA + team composer entry', () => {
     // Overlay — Chat route stays mounted (REQ-364 / #364).
     expect(screen.getByRole('textbox', { name: 'Chat message' })).toBeInTheDocument()
   })
+  it('opens Edit OMP and starts a separate unsaved group with the chosen provider', async () => {
+    const relationships = { followups: { suggestions: ['omp_agent'] } }
+    localStorage.setItem(ROLE_ASSIGNMENTS_CACHE_KEY, JSON.stringify(relationships))
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+      const url = String(input)
+      let body: unknown = { object: 'list', data: [] }
+      if (url.includes('/v1/team-agents')) {
+        body = {
+          object: 'list',
+          data: [
+            { id: 'omp', name: 'OMP', kind: 'cli', source: 'cli:omp' },
+            { id: 'followups', name: 'Follow-up specialist', kind: 'api', source: 'blueprint:followups' },
+            { id: 'extra', name: 'An unrelated bot', kind: 'api', source: 'blueprint:extra' },
+          ],
+        }
+      } else if (url.includes('/v1/preferences/')) {
+        body = { object: 'user_preferences', role_assignments: relationships, values: {} }
+      }
+      return { ok: true, status: 200, json: async () => body } as Response
+    })
+    vi.stubGlobal('fetch', mockFetch)
+    try {
+      await renderApp()
+      await act(async () => {
+        openAgentEditor({ agentId: 'omp_agent', agentName: 'OMP', section: 'role' })
+      })
+      const editor = await screen.findByRole('dialog', { name: 'Edit OMP' })
+      const group = await within(editor).findByRole('button', { name: 'Group chat with followups' })
+      fireEvent.click(group)
+      const composer = await screen.findByRole('dialog', { name: /groups/i })
+      const roster = within(composer).getByTestId('team-drop-zone')
+      const members = await within(roster).findAllByTestId('roster-member')
+      expect(members.map((member) => member.textContent)).toEqual([
+        expect.stringContaining('OMP'),
+        expect.stringContaining('Follow-up specialist'),
+      ])
+      expect(mockFetch.mock.calls.some(([input, init]) =>
+        String(input).includes('/v1/team-rosters') && init?.method === 'POST',
+      )).toBe(false)
+    } finally {
+      localStorage.removeItem(ROLE_ASSIGNMENTS_CACHE_KEY)
+    }
+  })
+
 })

@@ -2,6 +2,8 @@
 
 interface ImportMetaEnv {
   readonly VITE_SPA_VERSION: string
+  /** Full source SHA from `git rev-parse HEAD` at bundle time. Empty outside a checkout. */
+  readonly VITE_SOURCE_REVISION?: string
   readonly VITE_SWARM_GITHUB_REPO?: string
   readonly VITE_DEMO_MODE?: string
   /** #1447 — set only on the Playwright capture build. Production leaves it unset. */

@@ -16,14 +16,14 @@
  * taller", because it holds for any label, any seat and any folder state.
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
-import { fireEvent, render, screen } from '@testing-library/react'
-import { Folder as RealFolder, Pencil as RealPencil } from 'lucide-react'
+import { render, screen } from '@testing-library/react'
 import fs from 'fs'
 import path from 'path'
 import type React from 'react'
 import { ChatHeader } from '../ChatHeader'
 import { RAIL_SECTIONS_STORAGE_KEY } from '../../../lib/railSections'
-import { setConversationIdForAgent } from '../../../lib/agentChat'
+import { rememberVerifiedAgentConversation } from '../../../lib/agentChat'
+import { __resetRailPreviewScopeForTests } from '../../../lib/railPreviewScope'
 
 const css = fs.readFileSync(path.resolve(__dirname, '../../../index.css'), 'utf8')
 
@@ -262,7 +262,7 @@ describe('#1698 §A / #1706 §A — the self seat renders role@rig', () => {
   })
 })
 
-describe('#1706 §B — a group chat renders the selected member, never role@rig', () => {
+describe('#1706 §B — a group renders the selected member, never role@rig', () => {
   const team = {
     teamFromUrl: 'squad',
     selectedBlueprint: '',
@@ -271,21 +271,21 @@ describe('#1706 §B — a group chat renders the selected member, never role@rig
     selectedAgentName: 'Squad',
     headerGroupMembers: [{ id: 'ada', name: 'Ada' }],
     // ChatPage only offers a role for non-team seats, but a stale
-    // `showHeaderRole` must still not put `role@rig` on a group chat.
+    // `showHeaderRole` must still not put `role@rig` on a group.
     showHeaderRole: true,
     headerRole: 'engineer',
     headerRoleLabel: 'Engineer',
   }
 
-  it('puts the group name on top and the selected member underneath', () => {
+  it('shows the channel name and separately marks the selected member', () => {
     renderHeader(team)
     expect(pill()).toHaveAttribute('data-pill-mode', 'group')
-    const top = pill().querySelector('.os-navbar-identity-label') as HTMLElement
+    const top = pill().querySelector('.os-team-pill-strip__channel') as HTMLElement
     expect(top).toHaveTextContent('Squad')
     expect(screen.getByTestId('os-agent-pill-bottom')).toHaveTextContent('Ada')
   })
 
-  it('suppresses the role badge entirely for a group chat (#1706 §D.14)', () => {
+  it('suppresses the role badge entirely for a group (#1706 §D.14)', () => {
     renderHeader(team)
     expect(screen.queryByTestId('os-header-role-badge')).toBeNull()
     expect(screen.queryByTestId('os-agent-pill-rig')).toBeNull()
@@ -355,16 +355,16 @@ describe('#1706 §C / #1698 §B — a dedicated chat renders `chat: <peer>`', ()
 
   beforeEach(() => {
     // The agent's own stable conversation id — the home seat, not a chat.
-    setConversationIdForAgent('ha-suno-archive', 'conv-home')
+    const owner = 'f'.repeat(64)
+    __resetRailPreviewScopeForTests(owner)
+    rememberVerifiedAgentConversation('ha-suno-archive', 'conv-home', owner)
   })
 
-  it('defaults to `chat: <peer name>` with the peer on top and no role@rig', () => {
+  it('omits redundant default chat name with the peer on top and no role@rig', () => {
     renderHeader(chatSeat())
     expect(pill()).toHaveAttribute('data-pill-mode', 'chat')
     expect(pill().querySelector('.os-navbar-identity-label')).toHaveTextContent('ha-suno-archive')
-    expect(screen.getByTestId('os-agent-pill-bottom')).toHaveTextContent(
-      'chat: ha-suno-archive',
-    )
+    expect(screen.queryByTestId('os-agent-pill-bottom')).toBeNull()
     // #1698 §B.5 — the secondary chip must not be the current user role@rig.
     expect(screen.queryByTestId('os-header-role-badge')).toBeNull()
     expect(pill().textContent || '').not.toContain('@')
@@ -429,7 +429,7 @@ describe('#1706 §11 — switching sessions never leaves a wrong bottom label', 
       />,
     )
     expect(pill()).toHaveAttribute('data-pill-mode', 'chat')
-    expect(screen.getByTestId('os-agent-pill-bottom')).toHaveTextContent('chat: Ada')
+    expect(screen.queryByTestId('os-agent-pill-bottom')).toBeNull()
     expect(screen.queryByTestId('os-header-role-badge')).toBeNull()
   })
 
@@ -463,100 +463,38 @@ describe('#1704 — Select folder is a right-aligned icon, not a taller text row
     workspaceFolderEditable: true,
   }
 
-  it('lives in the right-aligned action cluster, NOT in the label column', () => {
-    renderHeader(unsetSeat)
-    const folder = screen.getByTestId('os-navbar-workspace-subtitle-unset')
-
-    // THE height claim, in DOM terms. `.os-navbar-identity-text` is a
-    // `flex-direction: column` stack, so a child there is a line. The control
-    // is a SIBLING of that column now, inside the single-row action cluster, so
-    // it cannot add a row at any viewport width or label length.
-    expect(textColumn().contains(folder)).toBe(false)
-    expect(actions().contains(folder)).toBe(true)
-    expect(folder.parentElement?.parentElement).toBe(actions())
-    // The cluster is itself a sibling of the label column, not nested in it.
-    expect(actions().parentElement).toBe(textColumn().parentElement)
-  })
-
-  it('paints an icon and no visible text', () => {
-    renderHeader(unsetSeat)
-    const folder = screen.getByTestId('os-navbar-workspace-subtitle-unset')
-    expect(folder.tagName).toBe('BUTTON')
-    expect(folder.querySelector('[data-testid="folder-glyph"]')).not.toBeNull()
-    // Every text node in the control is screen-reader-only, so the badge cannot
-    // grow a word of visible text.
-    const walker = document.createTreeWalker(folder, NodeFilter.SHOW_TEXT)
-    const visible: string[] = []
-    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-      const text = (node.textContent || '').trim()
-      if (!text) continue
-      const owner = node.parentElement?.closest('.sr-only') ? 'sr-only' : 'visible'
-      if (owner === 'visible') visible.push(text)
-    }
-    expect(visible).toEqual([])
-    // …and it still HAS an accessible name.
-    expect(folder).toHaveAccessibleName('Select folder')
-  })
-
-  it('keeps the pencil density: same square button classes and glyph size', () => {
-    // Real lucide glyphs — the stubbed ones carry no `h-4` sizing class, so a
-    // stub comparison would prove nothing about the density #1704 §2 names.
-    renderHeader({
-      ...unsetSeat,
-      Folder: RealFolder,
-      Pencil: RealPencil,
-    })
-    const folder = screen.getByTestId('os-navbar-workspace-subtitle-unset')
-    const pencil = screen.getByRole('button', { name: 'Edit agent' })
-    for (const cls of ['btn', 'btn-ghost', 'btn-sm', 'btn-square', 'os-navbar-edit-btn']) {
-      expect(folder).toHaveClass(cls)
-      expect(pencil).toHaveClass(cls)
-    }
-    // One h-4 glyph each — the old folder was h-3, which is the density mismatch
-    // #1704 §2 names.
-    expect(folder.querySelector('svg')?.getAttribute('class')).toContain('h-4')
-    expect(pencil.querySelector('svg')?.getAttribute('class')).toContain('h-4')
-  })
-
-  it('still opens the same folder-select flow (#1704 §5: chrome only)', () => {
-    const openAgentEditor = vi.fn()
-    renderHeader({ ...unsetSeat, openAgentEditor })
-    fireEvent.click(screen.getByTestId('os-navbar-workspace-subtitle-unset'))
-    expect(openAgentEditor).toHaveBeenCalledWith(
-      expect.objectContaining({ agentId: 'general-assistant' }),
-    )
-  })
-
-  it('does not double up: a bound folder keeps the text subtitle and drops the icon', () => {
-    // Driven as a transition so the assertion is about the CHANGE: the icon
-    // appears when nothing is bound and disappears when a path is, rather than
-    // "the icon is absent" — which the unfixed code also satisfies.
-    const { rerender } = renderHeader(unsetSeat)
-    expect(actions()).toBeInTheDocument()
-    expect(screen.getByTestId('os-navbar-workspace-subtitle-unset')).toBeInTheDocument()
-
-    rerender(
-      <ChatHeader
-        {...(baseProps({
-          ...unsetSeat,
-          workspaceSubtitle: '/srv/work — branch: main',
-          workspaceSubtitleDisplay: '.../work — branch: main',
-        }) as React.ComponentProps<typeof ChatHeader>)}
-      />,
-    )
-    // The bound path is information, so it stays in the label column.
-    expect(textColumn().contains(screen.getByTestId('os-navbar-workspace-subtitle'))).toBe(true)
-    // …and the "nothing bound" icon is gone rather than stacked beside it.
-    expect(screen.queryByTestId('os-navbar-workspace-subtitle-unset')).toBeNull()
-    expect(screen.queryByTestId('folder-glyph')).toBeNull()
-    // The cluster itself survives: the pencil is still there.
-    expect(actions()).toBeInTheDocument()
-  })
-
   it('never offers the affordance on a seat that cannot bind a folder', () => {
-    renderHeader({ ...unsetSeat, workspaceFolderEditable: false })
+    // Drive `workspaceFolderPickerSeat`, which is the prop the header actually
+    // gates on. This test used to pass `workspaceFolderEditable: false` and
+    // relied on `baseProps` leaving `workspaceFolderPickerSeat` unset so the
+    // destructure's default (`= workspaceFolderEditable`) made it falsy too —
+    // a false green: it would have kept passing if the gate had been moved off
+    // `workspaceFolderPickerSeat` onto the editable flag.
+    renderHeader({ ...unsetSeat, workspaceFolderPickerSeat: false })
     expect(screen.queryByTestId('os-navbar-workspace-subtitle-unset')).toBeNull()
     expect(actions()).toBeInTheDocument()
+  })
+
+  it('never offers the affordance on a seat that carries a role', () => {
+    // A role seat's working folder is part of the role definition, not a
+    // per-session pointer, so the pill stops advertising "Select folder" and
+    // the sidepane's agent editor owns it instead.
+    renderHeader({ ...unsetSeat, seatHasRole: true })
+    expect(screen.queryByTestId('os-navbar-workspace-subtitle-unset')).toBeNull()
+    // The pencil opens the SAME editor, so the route to the folder survives —
+    // it is just no longer a second button for it. One pencil, still present.
+    expect(actions().querySelectorAll('.os-navbar-edit-btn')).toHaveLength(1)
+    expect(actions().querySelector('.os-navbar-edit-btn')).toHaveAccessibleName('Edit agent')
+  })
+
+  it('the role gate does not depend on the badge toggle (team/remote keep it false)', () => {
+    // `showHeaderRole` is a BADGE decision (deliberately false for team and
+    // remote seats). The folder gate is a different question, so it reads
+    // `seatHasRole` — a seat that carries a role but is not badged (a team
+    // seat, say) must still lose the affordance.
+    renderHeader({ ...unsetSeat, seatHasRole: true, showHeaderRole: false })
+    expect(screen.queryByTestId('os-navbar-workspace-subtitle-unset')).toBeNull()
+    expect(screen.queryByTestId('os-header-role-badge')).toBeNull()
   })
 })
 

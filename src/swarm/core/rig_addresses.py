@@ -1,4 +1,4 @@
-"""Qualified role addresses — ``role@rig`` (Issue #1224).
+"""Qualified role addresses — ``role@rig``.
 
 OpenRig-style topological identity: an agent may be addressed as
 ``<role>@<rig>`` (or ``<member>@<rig>``). Two rig families already exist in

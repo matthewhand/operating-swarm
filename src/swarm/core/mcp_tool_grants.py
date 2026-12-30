@@ -1,7 +1,7 @@
-"""Persistent per-bot MCP / connector tool grants (#1313).
+"""Persistent per-bot MCP / connector tool grants.
 
 Operator On/Off toggles for connector tools are a capability of the **bot**,
-not the conversation. #516 already re-keyed the SPA store by agent id; this
+not the conversation. already re-keyed the SPA store by agent id; this
 module is the server-side source of truth so grants:
 
 * survive restarts and a different browser
@@ -16,7 +16,7 @@ Semantics (security-critical):
 
 * **Unset → inactive.** No persisted grant policy (``mcp_tool_grants_set`` is
   false). Chat still honours a per-turn ``params.enabled_tools`` list when the
-  SPA sends one (#805). Bots that never opened Plugins keep pre-#1313 behaviour.
+  SPA sends one. Bots that never opened Plugins keep pre- behaviour.
 * **Saved list → enforced, including an explicit empty list.** Saving ``[]``
   means the operator turned every connector tool Off (deny-all). A turn list
   cannot add tools back, and another browser must not migrate a stale local
@@ -31,7 +31,7 @@ Semantics (security-critical):
 
 ``resolve_enabled_tools`` returns ``None`` when neither a turn list nor an
 active grant policy is present, so callers can skip the allowlist entirely
-and keep pre-#1313 attachment behaviour for bots that never used Plugins.
+and keep pre- attachment behaviour for bots that never used Plugins.
 """
 
 from __future__ import annotations

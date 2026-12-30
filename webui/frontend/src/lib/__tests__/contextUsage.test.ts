@@ -19,9 +19,9 @@ describe('contextUsage', () => {
     expect(formatUsageTokens(12)).toBe('12')
     expect(formatUsageTokens(12300)).toBe('12.3k')
     expect(formatContextUsageLabel({ tokens: 12300, window: null })).toBe(
-      '~12.3k tokens, window unknown',
+      '12.3k tokens, window unknown',
     )
-    expect(formatContextUsageLabel({ tokens: 12300, window: 128000 })).toBe('~12.3k / 128k')
+    expect(formatContextUsageLabel({ tokens: 12300, window: 128000 })).toBe('12.3k / 128k')
   })
 
   it('parses a usage endpoint / ws payload', () => {
@@ -65,13 +65,13 @@ describe('contextUsage', () => {
       breakdown: { messages: 15000, summaries: 0, system: 700, tools: 300 },
     })
     expect(parsed?.last_output).toBe(0)
-    expect(formatUsageBadgeLabel(parsed!)).toBe('in ~16k / 128k tok')
+    expect(formatUsageBadgeLabel(parsed!)).toBe('16k / 128k tok')
     expect(
       formatUsageBadgeLabel({ ...parsed!, last_output: 320, estimate: false }),
-    ).toBe('in 16k / 128k tok · out 320')
+    ).toBe('16k / 128k tok')
     expect(
       formatUsageBadgeLabel({ ...parsed!, window: null }),
-    ).toBe('in ~16k tok')
+    ).toBe('16k tok · limit unknown')
   })
 
   it('records a sparkline of context growth', () => {

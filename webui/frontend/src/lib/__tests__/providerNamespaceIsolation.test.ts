@@ -18,6 +18,7 @@ import {
   composerOptionsForProvider,
   type ComposerSources,
 } from '../composerSources'
+import { VENDOR_CATALOG_FIXTURE } from './fixtures/vendorCatalog'
 import { providerIconKey } from '../providerIcons'
 
 const sources: ComposerSources = {
@@ -124,5 +125,44 @@ describe('provider icon namespace', () => {
       providerIconKey({ seatKind: 'cli', providerId: '', modelId: 'claude-3-5-sonnet' }),
     ).toBe('cli')
     expect(providerIconKey({ seatKind: 'cli', providerId: 'codex' })).toBe('cli')
+    // #1827 / #1813: with the catalogue in hand the refusal is absolute. The
+    // resolver no longer has a model-string path at all, so this is now a
+    // property of the shape rather than of the seat kind — a CLI seat, an API
+    // seat and an agent avatar all get the fallback from a model string.
+    for (const seatKind of ['api', 'cli', 'remote', 'team'] as const) {
+      expect(
+        providerIconKey({
+          seatKind,
+          providerId: '',
+          modelId: 'gpt-4o',
+          catalog: VENDOR_CATALOG_FIXTURE,
+        }),
+        seatKind,
+      ).toBe(seatKind === 'team' ? 'team' : seatKind === 'cli' ? 'cli' : VENDOR_CATALOG_FIXTURE.icon_fallback)
+    }
+  })
+
+  it('an agent avatar never resolves a provider brand from a model string', () => {
+    // #1813's half of the boundary, which #1827 enforces structurally: the
+    // brand resolver needs a provider id or a catalogue row, and a model string
+    // is neither. The agent-avatar surface is asserted in
+    // `components/AgentAvatar.providerGlyphGate.test.tsx`; this is the
+    // half that lives in the resolver every surface shares.
+    expect(
+      providerIconKey({
+        seatKind: 'api',
+        providerId: '',
+        modelId: 'claude-opus-5-5',
+        catalog: VENDOR_CATALOG_FIXTURE,
+      }),
+    ).toBe(VENDOR_CATALOG_FIXTURE.icon_fallback)
+    expect(
+      providerIconKey({
+        seatKind: 'api',
+        providerId: '',
+        modelId: 'gemini-3.5-flash',
+        catalog: VENDOR_CATALOG_FIXTURE,
+      }),
+    ).toBe(VENDOR_CATALOG_FIXTURE.icon_fallback)
   })
 })

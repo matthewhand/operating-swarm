@@ -12,6 +12,7 @@ from django.contrib.auth.decorators import login_required
 from django.http import Http404, JsonResponse
 from django.shortcuts import render
 
+from swarm.auth import session_json_required
 from swarm.auth import explorer_owner_allows
 from swarm.core import responses_store
 
@@ -79,7 +80,7 @@ def session_detail(request, response_id: str):
     })
 
 
-@login_required
+@session_json_required
 def session_list_api(request):
     """JSON feed of session summaries (live refresh).
 

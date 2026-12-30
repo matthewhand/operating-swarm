@@ -1,11 +1,11 @@
 /**
- * Seat health across all three seat kinds (#1658 follow-up).
+ * Seat health across every seat kind.
  *
  * The operator's complaint was "many agents aren't responding", and the UI had
  * no way to say so: a broken seat looked exactly like a working one. This
  * store is the one place that knows, and it follows the existing
- * `remoteHealth.ts` pattern (#1196) — a module-level map, a poll interval, and
- * a CustomEvent so consumers re-render without a context provider.
+ * `remoteHealth.ts` pattern — a module-level map, a poll interval, and a
+ * CustomEvent so consumers re-render without a context provider.
  *
  * Two tiers, because they answer different questions:
  *   - `probe` asks the backend whether a seat is reachable (a remote's health,
@@ -14,6 +14,15 @@
  *     path can promote a seat to `broken` via `noteTurnFailure` — and a later
  *     success or probe clears it. Nothing is renamed by hand, so a seat that
  *     recovers gets its real name back on its own.
+ *
+ * Only some kinds have a probe, and the gap is declared rather than implied.
+ * `POST /v1/seats/health` answers `unknown seat kind 'team'` for a team,
+ * because a roster has no address of its own to reach — it is other seats.
+ * So a team seat is *representable and keyable* here (its turn can genuinely
+ * fail, and that verdict must be showable) but is never *asked about*. Keeping
+ * the two apart is why this used to be wrong: a narrower `SeatKind` that
+ * omitted `team` meant no health path written against it could ever fire for
+ * a team, and the omission read as a deliberate decision.
  *
  * Names are decorated in exactly one place: `seatDisplayName`, which
  * `agentLabel` (the funnel every agent name in the UI flows through) calls.
@@ -24,19 +33,46 @@
  * call turned each rebuild into a burst. Both are what put 190k requests on
  * this endpoint in a day.
  *
- * #1783: a 429 from that same throttle shuts the poll until the server's
+ * A 429 from that same throttle shuts the poll until the server's
  * `Retry-After` is up. This store is a recurring writer, so retrying into a
  * closed window is how one write per minute became a toast per minute.
  */
 import { probeSeatHealthBatch, type SeatHealthRow } from './api/seatHealth'
 import { isThrottleError } from './api'
+import type { SeatKind } from './api/types'
 import { createThrottleGate } from './healthThrottle'
 
-export type SeatKind = 'api' | 'cli' | 'remote'
+/** The one seat vocabulary, re-exported: re-export, not a second definition. */
+export type { SeatKind }
 export type SeatHealthState = 'unknown' | 'ok' | 'broken'
+
+/**
+ * Which kinds the backend can probe — mirrors `seat_health.VALID_KINDS`.
+ *
+ * Keyed on the canonical union on purpose: a `Set` or a `default:` branch would
+ * let a newly added seat kind fall through to "probably probe it", which is
+ * how a team ends up asking a question the endpoint cannot answer. `Record`
+ * makes the compiler demand a decision instead.
+ */
+const PROBE_SUPPORTED: Record<SeatKind, boolean> = {
+  api: true,
+  cli: true,
+  remote: true,
+  team: false,
+}
+
+/** True when `POST /v1/seats/health` has a probe for this kind. */
+export function isProbeableSeatKind(kind: SeatKind): boolean {
+  return PROBE_SUPPORTED[kind]
+}
 
 /** The minimum a verdict is keyed by — what every read helper takes. */
 export interface SeatKey {
+  /**
+   * Deliberately `string`, not `SeatKind`: a verdict can be read back from a
+   * server row, and a store that could not be asked about an unknown kind
+   * could not hold one. `SeatRef.kind` is where the union is enforced.
+   */
   kind: string
   seatId: string
 }
@@ -58,8 +94,6 @@ export interface SeatHealth {
 
 export const SEAT_HEALTH_CHANGED_EVENT = 'swarm:seat-health-changed'
 export const SEAT_HEALTH_POLL_MS = 60_000
-/** Marks a broken seat. Plain text so it is readable, and glyph-agnostic. */
-export const BROKEN_SUFFIX = '⚠ broken'
 
 const health = new Map<string, SeatHealth>()
 const listeners = new Set<() => void>()
@@ -168,22 +202,9 @@ export function seatBrokenReason(ref: SeatKey | null | undefined): string {
   return row.state === 'broken' ? row.reason : ''
 }
 
-/**
- * The name an operator actually sees.
- *
- * Unchanged when healthy or unknown — only a seat with an explicit `broken`
- * verdict is decorated, so a transient probe failure can never rename a
- * working agent in the UI.
- */
-export function seatDisplayName(
-  name: string,
-  ref: SeatKey | null | undefined,
-): string {
-  const base = (name || '').trim()
-  if (!base || !ref) return base
-  const row = seatHealth(ref)
-  if (row.state !== 'broken') return base
-  return `${base} ${BROKEN_SUFFIX}`
+/** Connectivity is a separate indicator, never part of a seat's name. */
+export function seatDisplayName(name: string, _ref: SeatKey | null | undefined): string {
+  return (name || '').trim()
 }
 
 /** Mark a seat broken because a real turn failed. Clears on a later success. */
@@ -337,11 +358,23 @@ function probeTracked(): void {
  * this list on every `remotes` / agent poll, and re-probing per call turned each
  * rebuild into a burst of one request per seat. A pure reorder, or a fresh array
  * with identical contents, now costs nothing; a genuinely new seat still gets an
- * immediate verdict (unless the throttle gate is shut, #1783 — then it gets the
+ * immediate verdict (unless the throttle gate is shut — then it gets the
  * next tick), which is the whole point of the feature.
+ *
+ * Seats the backend cannot probe are dropped *here*, at the one choke point,
+ * rather than inside the prober: the request batch then never contains a kind
+ * the endpoint answers `unknown` for, and the poll signature never changes just
+ * because a team appeared in the rail — which would otherwise look like a new
+ * seat worth traffic. Dropping them costs nothing that was ever available: a
+ * team's reachability is its members' reachability, and those are tracked.
  */
 export function trackSeatHealth(seats: SeatRef[]): void {
-  const next = dedupe((seats || []).filter((s) => s && s.kind && s.seatId))
+  const next = dedupe(
+    (seats || []).filter(
+      (s): s is SeatRef =>
+        Boolean(s) && Boolean(s.kind) && Boolean(s.seatId) && isProbeableSeatKind(s.kind),
+    ),
+  )
   const signature = seatSetSignature(next)
   if (trackedSignature !== null && signature === trackedSignature) {
     // Same seats, new array. Keep the newest refs for the payload, spend no

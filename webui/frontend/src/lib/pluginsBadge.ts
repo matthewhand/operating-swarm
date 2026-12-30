@@ -33,9 +33,9 @@ function nameFor(toolId: string, tools: readonly PluginTool[]): string {
  * same key `enabledToolsParam` reads on send (#516). Re-resolves on seat
  * change and on every toggle so the badge can never drift from the send path.
  */
-export function useEnabledPluginTools(): { agentId: string; ids: string[] } {
+export function useEnabledPluginTools(localSeat?: string): { agentId: string; ids: string[] } {
   const agent = useCurrentAgent()
-  const agentId = agent?.id ?? ''
+  const agentId = localSeat ?? agent?.id ?? ''
   const [ids, setIds] = useState<string[]>(() => loadEnabledPluginToolIds(agentId))
 
   const refresh = useCallback(() => {
@@ -66,7 +66,9 @@ export function pluginsBadgeLabel(ids: readonly string[], tools: readonly Plugin
  * reading (#551's declared-capability channel) instead of a second kind check.
  * Unknown/unresolved selection stays allowed so a transient load state cannot
  * hide an operator's real plugin state. */
-export function usePluginsBadgeAllowed(): boolean {
+export function usePluginsBadgeAllowed(localApiSeat?: string): boolean {
   const agent = useCurrentAgent()
+  // Only the API composer passes a local id. Its render gate is tab-local.
+  if (localApiSeat) return isSwarmOwnedSeat({ id: localApiSeat, kind: 'api' })
   return agent === null || isSwarmOwnedSeat(agent)
 }

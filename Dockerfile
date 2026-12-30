@@ -7,6 +7,22 @@ RUN npm ci --no-audit --no-fund --legacy-peer-deps
 COPY webui/frontend/ ./
 RUN npm run build && test -f dist/index.html
 
+# Optional ACP runtime. The empty bundle is copied for a default build, so
+# neither Node nor acpx/npm packages enter the final image unless requested.
+# Keep the acpx pin in lockstep with swarm.core.acp_launch.
+FROM node:24-bookworm-slim AS acpx
+ARG INSTALL_ACPX=false
+RUN case "$INSTALL_ACPX" in true|false) ;; *) echo "INSTALL_ACPX must be true or false" >&2; exit 2 ;; esac \
+ && mkdir -p /opt/runtime-tools \
+ && if [ "$INSTALL_ACPX" = true ]; then \
+      npm install -g acpx@0.20.0 \
+      && ln -sfn ../lib/node_modules/acpx/dist/cli.js /usr/local/bin/acpx \
+      && acpx --help >/dev/null \
+      && mkdir -p /opt/runtime-tools/bin /opt/runtime-tools/lib/node_modules \
+      && cp -a /usr/local/bin/node /usr/local/bin/acpx /opt/runtime-tools/bin/ \
+      && cp -a /usr/local/lib/node_modules/acpx /opt/runtime-tools/lib/node_modules/; \
+    fi
+
 FROM python:3.12-slim
 
 # Build-time argument for runtime port (default: 8000)
@@ -27,36 +43,48 @@ RUN apt-get update && apt-get install -y \
     sqlite3 \
     curl \
     ca-certificates \
- && curl -fsSL https://opencode.ai/install | bash -s -- --no-modify-path \
- && install -m 755 /root/.opencode/bin/opencode /usr/local/bin/opencode \
- && /usr/local/bin/opencode --version \
- && rm -rf /root/.opencode \
  && rm -rf /var/lib/apt/lists/*
 
-# #1718: Linux opencode is baked at /usr/local/bin for Docker dogfood
-# (Windows Docker Desktop host mounts are PE / exit-126 shims). Discovery
-# prefers /usr/local/bin over $HOME bins when /.dockerenv is present.
+# OpenCode is an explicit build-time opt-in, never a startup installation.
+# Download first so a failed curl cannot be hidden by a successful pipe shell.
+ARG INSTALL_OPENCODE=false
+RUN case "$INSTALL_OPENCODE" in true|false) ;; *) echo "INSTALL_OPENCODE must be true or false" >&2; exit 2 ;; esac \
+ && if [ "$INSTALL_OPENCODE" = true ]; then \
+      curl -fsSL https://opencode.ai/install -o /tmp/install-opencode.sh \
+      && bash /tmp/install-opencode.sh --no-modify-path \
+      && install -m 755 /root/.opencode/bin/opencode /usr/local/bin/opencode \
+      && /usr/local/bin/opencode --version \
+      && rm -rf /root/.opencode /tmp/install-opencode.sh; \
+    fi
+
+# Contains only Node + acpx when INSTALL_ACPX=true; otherwise empty.
+COPY --from=acpx /opt/runtime-tools/ /usr/local/
+ARG INSTALL_ACPX=false
+RUN if [ "$INSTALL_ACPX" = true ]; then acpx --help >/dev/null; fi
 
 WORKDIR /app
 
 # Copy all project files first (consider .dockerignore for efficiency)
 COPY . .
 # .dockerignore excludes webui/frontend/dist; copy the built SPA from the
-# frontend stage so Path("webui/frontend/dist") resolves at runtime.
+# frontend stage. Point wheel and source installations at the same UI.
 COPY --from=frontend /frontend/dist /app/webui/frontend/dist
+ENV SWARM_FRONTEND_DIST=/app/webui/frontend/dist
+# Archive exports can inherit a restrictive umask. Compose uses a non-root
+# UID, so the immutable runtime inputs need read and directory search access.
+RUN chmod a+rx /app && chmod -R a+rX manage.py scripts src assets webui
 
 # Upgrade pip
-RUN pip install --upgrade pip setuptools wheel
+RUN pip install --no-cache-dir --upgrade pip setuptools wheel
 
 # Install BLIS (if still needed, uncomment)
 # ENV BLIS_ARCH="generic"
 # RUN pip install --no-cache-dir --no-binary=blis blis==1.2.0
 
-# Install the project
-# The `deploy` profile: core + gunicorn + the oauth extra. The server is the
-# only place these are needed, so local checkouts stay on the barebones
-# core (see the extras note in pyproject.toml).
-RUN pip install '.[deploy]'
+# Core includes the ASGI server and database clients. OAuth, gunicorn and
+# other Python extras are opt-in, e.g. --build-arg PYTHON_EXTRAS=oauth.
+ARG PYTHON_EXTRAS=""
+RUN python scripts/container_install.py --extras "$PYTHON_EXTRAS"
 
 # Expose the specified port
 EXPOSE ${PORT}

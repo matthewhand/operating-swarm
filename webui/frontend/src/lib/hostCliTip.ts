@@ -1,6 +1,6 @@
 /**
- * #1703 — dismissable chat-pane tip for a host CLI that OpenRig detected on
- * PATH but the user has not wired up yet ("opencode detected").
+ * #1703 — dismissable chat-pane tip for a CLI that Operating Swarm detected on
+ * the server/container PATH but the user has not wired up yet ("opencode detected").
  *
  * Reuses the existing `/v1/cli-agents/` discovery payload (`discovered` =
  * PATH-seeded catalog CLIs, `configured` = opt-in names) rather than adding a
@@ -44,7 +44,7 @@ export function hostCliTipTitle(cliName: string): string {
 }
 
 export function hostCliTipBody(cliName: string): string {
-  return `OpenRig found ${cliName} on this host's PATH. Add it as a provider to chat with it — or dismiss this and keep using your API models.`
+  return `Operating Swarm found ${cliName} in its server or container environment. Add it as a provider to chat with it — or dismiss this and keep using your API models.`
 }
 
 export interface HostCliTipOptions {

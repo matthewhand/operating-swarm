@@ -21,8 +21,11 @@ export interface FsDirectoryListing {
  * GET /v1/fs/directories/ — child directories of a server path.
  * Omitting `path` defaults to the user's home directory.
  */
-export function fetchDirectories(path?: string): Promise<FsDirectoryListing> {
+export function fetchDirectories(path?: string, host?: string): Promise<FsDirectoryListing> {
   const trimmed = (path || '').trim()
-  const query = trimmed ? `?${new URLSearchParams({ path: trimmed }).toString()}` : ''
+  const params = new URLSearchParams()
+  if (trimmed) params.set('path', trimmed)
+  if (host) params.set('host', host)
+  const query = params.size ? `?${params}` : ''
   return apiGet<FsDirectoryListing>(`/v1/fs/directories/${query}`)
 }

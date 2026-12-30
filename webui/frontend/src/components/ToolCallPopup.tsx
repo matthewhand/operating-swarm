@@ -1,5 +1,23 @@
 import { Badge, Button } from './DaisyUI'
+import { FileText, PenLine, Search, Terminal } from 'lucide-react'
 import type { ToolCallState, ToolCallStatus } from '../lib/safety'
+import { resolveToolStatus, type ToolStatusIcon } from '../lib/toolCallStatus'
+
+function renderToolStatusIcon(icon?: ToolStatusIcon) {
+  if (icon === 'pen') {
+    return <PenLine className="h-3 w-3 text-purple-400 shrink-0" aria-hidden="true" data-testid="tool-status-icon" />
+  }
+  if (icon === 'search') {
+    return <Search className="h-3 w-3 text-sky-400 shrink-0" aria-hidden="true" data-testid="tool-status-icon" />
+  }
+  if (icon === 'terminal') {
+    return <Terminal className="h-3 w-3 text-amber-400 shrink-0" aria-hidden="true" data-testid="tool-status-icon" />
+  }
+  if (icon === 'file') {
+    return <FileText className="h-3 w-3 text-emerald-400 shrink-0" aria-hidden="true" data-testid="tool-status-icon" />
+  }
+  return null
+}
 
 export type ToolDecision = 'allow' | 'always' | 'deny'
 
@@ -9,16 +27,46 @@ const STATUS_LABEL: Record<ToolCallStatus, string> = {
   done: 'Done',
   denied: 'Denied',
   error: 'Error',
+  backgrounded: 'Backgrounded',
 }
 
 function badgeType(status: ToolCallStatus): 'info' | 'success' | 'error' {
-  if (status === 'running') return 'info'
+  if (status === 'running' || status === 'backgrounded') return 'info'
   if (status === 'denied' || status === 'error') return 'error'
   return 'success'
 }
 
-export function ToolStatusBadge({ status }: { status: ToolCallStatus }) {
+export interface ToolStatusBadgeProps {
+  status: ToolCallStatus
+  toolName?: string | null
+  designation?: string | null
+}
+
+export function ToolStatusBadge({ status, toolName, designation }: ToolStatusBadgeProps) {
   const running = status === 'running'
+  const custom = running && toolName ? resolveToolStatus(toolName, designation) : null
+  const isCustom = Boolean(custom?.hasCustomStatus)
+
+  if (running && isCustom && custom) {
+    return (
+      <Badge
+        size="sm"
+        className={`os-tool-badge-running ${custom.badgeClass || 'os-tool-status--memory'}`}
+      >
+        <span
+          data-testid="tool-status-badge"
+          data-status={status}
+          data-tool-family={custom.family}
+          data-custom-status="true"
+          className="flex items-center gap-1"
+        >
+          {renderToolStatusIcon(custom.icon)}
+          <span className="os-tool-status-text">{custom.label}</span>
+        </span>
+      </Badge>
+    )
+  }
+
   return (
     <Badge
       type={badgeType(status)}
@@ -35,6 +83,7 @@ export function ToolStatusBadge({ status }: { status: ToolCallStatus }) {
 export interface ToolCallPopupProps {
   tool: ToolCallState
   onDecision?: (decision: ToolDecision) => void
+  onDetach?: (toolId: string) => void
   /**
    * #1764: when the under-message RunningStopBadge already names this call
    * (`Running · <tool>`), hide the in-bubble status badge so one tool never
@@ -45,13 +94,27 @@ export interface ToolCallPopupProps {
 }
 
 /** Assistant-message tool popup: coloured badge + Safety approval card. */
-export function ToolCallPopup({ tool, onDecision, hideRunningBadge = false }: ToolCallPopupProps) {
+export function ToolCallPopup({ tool, onDecision, onDetach, hideRunningBadge = false }: ToolCallPopupProps) {
   const showStatusBadge = !(hideRunningBadge && tool.status === 'running')
   return (
     <div className="os-tool-popup mt-2" data-tool-name={tool.name} data-tool-status={tool.status}>
       <div className="flex items-center gap-2">
         <span className="font-mono text-xs">{tool.name}</span>
-        {showStatusBadge ? <ToolStatusBadge status={tool.status} /> : null}
+        {showStatusBadge ? <ToolStatusBadge status={tool.status} toolName={tool.name} /> : null}
+        {tool.status === 'running' && tool.backgroundable === true && onDetach ? (
+          <Button
+            type="button"
+            size="xs"
+            color="ghost"
+            className="border border-base-300 text-xs px-2 h-6 min-h-0"
+            aria-label="Move tool execution to background (Ctrl-B)"
+            title="Move tool execution to background (Ctrl-B)"
+            data-testid="tool-detach-button"
+            onClick={() => onDetach(tool.id)}
+          >
+            Background
+          </Button>
+        ) : null}
       </div>
       {tool.needsApproval ? (
         <div

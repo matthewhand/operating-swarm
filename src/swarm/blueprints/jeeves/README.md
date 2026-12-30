@@ -21,7 +21,7 @@ swarm-cli run jeeves --instruction "Turn off the living room lights and search f
 
 ## Test
 ```sh
-uv run pytest -v tests/blueprints/test_jeeves_spinner_and_box.py tests/integration/test_cli_jeeves.py
+uv run pytest -v tests/unit/blueprints/test_jeeves_spinner_and_box.py tests/integration/test_cli_jeeves.py
 ```
 
 ## Compliance

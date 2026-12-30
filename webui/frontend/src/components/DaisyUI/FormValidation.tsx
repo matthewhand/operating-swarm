@@ -71,14 +71,13 @@ export const useFormValidation = <T extends Record<string, unknown>>(
   };
 
   // Validate entire form
-  const validateForm = (overrideValues?: T) => {
+  const validateForm = () => {
     const newErrors: FormErrors<T> = {};
     let valid = true;
-    const targetValues = overrideValues ?? values;
 
     Object.keys(validationRules).forEach((key) => {
       const fieldKey = key as keyof T;
-      const error = validateField(fieldKey, targetValues[fieldKey]);
+      const error = validateField(fieldKey, values[fieldKey]);
       if (error) {
         newErrors[fieldKey] = error;
         valid = false;
@@ -102,12 +101,11 @@ export const useFormValidation = <T extends Record<string, unknown>>(
   };
 
   // Handle blur (mark as touched)
-  const handleBlur = (name: keyof T, value?: T[keyof T]) => {
+  const handleBlur = (name: keyof T) => {
     setTouched(prev => ({ ...prev, [name]: true }));
     
     // Validate field when touched
-    const val = value !== undefined ? (value as T[typeof name]) : values[name];
-    const error = validateField(name, val);
+    const error = validateField(name, values[name]);
     setErrors(prev => ({ ...prev, [name]: error }));
   };
 
@@ -152,8 +150,6 @@ export const useFormValidation = <T extends Record<string, unknown>>(
     resetForm,
     setValues,
     setErrors,
-    validateForm,
-    validateField,
   };
 };
 
@@ -173,7 +169,7 @@ export interface ValidatedInputProps {
   inputProps?: Omit<React.InputHTMLAttributes<HTMLInputElement>, 'size' | 'color'>;
 }
 
-export const ValidatedInput = React.forwardRef<HTMLInputElement, ValidatedInputProps>(({
+export const ValidatedInput = ({
   name,
   label,
   type = 'text',
@@ -184,10 +180,9 @@ export const ValidatedInput = React.forwardRef<HTMLInputElement, ValidatedInputP
   onChange,
   onBlur,
   inputProps,
-}, ref) => {
+}: ValidatedInputProps) => {
   return (
     <Input
-      ref={ref}
       label={label}
       type={type}
       placeholder={placeholder}
@@ -198,8 +193,7 @@ export const ValidatedInput = React.forwardRef<HTMLInputElement, ValidatedInputP
       {...inputProps}
     />
   );
-});
-ValidatedInput.displayName = 'ValidatedInput';
+};
 
 /**
  * Validated Select component
@@ -217,7 +211,7 @@ export interface ValidatedSelectProps {
   selectProps?: Omit<React.SelectHTMLAttributes<HTMLSelectElement>, 'size' | 'color'>;
 }
 
-export const ValidatedSelect = React.forwardRef<HTMLSelectElement, ValidatedSelectProps>(({
+export const ValidatedSelect = ({
   name,
   label,
   placeholder,
@@ -228,10 +222,9 @@ export const ValidatedSelect = React.forwardRef<HTMLSelectElement, ValidatedSele
   onBlur,
   options,
   selectProps,
-}, ref) => {
+}: ValidatedSelectProps) => {
   return (
     <Select
-      ref={ref}
       label={label}
       value={value}
       error={touched && error ? error : undefined}
@@ -247,8 +240,7 @@ export const ValidatedSelect = React.forwardRef<HTMLSelectElement, ValidatedSele
       ))}
     </Select>
   );
-});
-ValidatedSelect.displayName = 'ValidatedSelect';
+};
 
 /**
  * Validated Textarea component
@@ -265,7 +257,7 @@ export interface ValidatedTextareaProps {
   textareaProps?: Omit<React.TextareaHTMLAttributes<HTMLTextAreaElement>, 'color'>;
 }
 
-export const ValidatedTextarea = React.forwardRef<HTMLTextAreaElement, ValidatedTextareaProps>(({
+export const ValidatedTextarea = ({
   name,
   label,
   placeholder,
@@ -275,10 +267,9 @@ export const ValidatedTextarea = React.forwardRef<HTMLTextAreaElement, Validated
   onChange,
   onBlur,
   textareaProps,
-}, ref) => {
+}: ValidatedTextareaProps) => {
   return (
     <Textarea
-      ref={ref}
       label={label}
       placeholder={placeholder}
       value={value}
@@ -288,8 +279,7 @@ export const ValidatedTextarea = React.forwardRef<HTMLTextAreaElement, Validated
       {...textareaProps}
     />
   );
-});
-ValidatedTextarea.displayName = 'ValidatedTextarea';
+};
 
 /**
  * Form component with validation

@@ -23,7 +23,7 @@ _generated_testuser_password: str | None = None
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent  # Points to src/
 
-# NOTE (kept deliberately, does NOT delegate to env_flag -- #1344): DJANGO_DEBUG
+# NOTE (kept deliberately, does NOT delegate to env_flag -): DJANGO_DEBUG
 # gates every production requirement (secret key, ALLOWED_HOSTS, secure cookies,
 # CSP, X_FRAME_OPTIONS). Widening its affirmative set would mean an operator
 # writing DJANGO_DEBUG=on silently turned *off* the requirement that a secret
@@ -34,7 +34,7 @@ _DJANGO_DEBUG_ON = ('true', '1', 't')
 
 
 # ---------------------------------------------------------------------------
-# #1344: the one truthiness parser
+# the one truthiness parser
 # ---------------------------------------------------------------------------
 # This codebase once parsed boolean env flags with a dozen-plus hand-rolled
 # parsers across six distinct spelling sets, and they did not agree: ``on``
@@ -116,7 +116,7 @@ def flag_value(
     return str(value).strip().lower() in truthy
 
 
-# #1345: deployment signal for "TLS is terminated by a proxy in front of me".
+# deployment signal for "TLS is terminated by a proxy in front of me".
 # Unset means "no proxy", so a direct bind (docker-compose publishing 8000,
 # systemd units, `manage.py runserver`) does not honour a client-supplied
 # X-Forwarded-Proto. See the SECURE_PROXY_SSL_HEADER block in settings.py for
@@ -298,7 +298,7 @@ def get_django_csrf_trusted_origins() -> list[str]:
 
     ``DJANGO_CSRF_TRUST_LAN`` (comma list of CIDRs or bare IPs) expands into
     concrete origins — https offloading proxies on the LAN without hand-
-    listing every origin (#1193). Explicit ``DJANGO_CSRF_TRUSTED_ORIGINS``
+    listing every origin. Explicit ``DJANGO_CSRF_TRUSTED_ORIGINS``
     entries always pass through first.
 
     In debug, also synthesize http://<host>:<port> for each concrete allowed
@@ -411,7 +411,7 @@ def get_api_auth_tokens() -> list[str]:
     Returns an empty list when ``SWARM_ALLOW_NO_AUTH`` is truthy (built-in
     auth intentionally disabled).
 
-    Narrowed to :data:`NARROW_TRUE_SPELLINGS` on purpose (#1344). This flag
+    Narrowed to :data:`NARROW_TRUE_SPELLINGS` on purpose. This flag
     *disables* authentication, so it must not gain affirmative spellings --
     ``SWARM_ALLOW_NO_AUTH=t`` used to be read as false here while being read
     as true by :func:`get_enforced_api_auth_token` further down. One parser,
@@ -487,11 +487,39 @@ def get_litellm_base_url() -> str | None:
 
 
 def get_llm_base_url() -> str | None:
-    """Prefer LiteLLM proxy URL, then OPENAI_BASE_URL."""
+    """Generic connection first; otherwise preserve legacy env-only routing."""
+    from swarm.core.llm_environment import (
+        openai_compat_env_configured,
+        openai_compat_env_profile,
+    )
+
+    if openai_compat_env_configured():
+        return openai_compat_env_profile()["base_url"] or None
     return get_litellm_base_url() or get_openai_base_url()
 
 
-# #1154: optional secondary LLM gateway. When the primary gateway's streaming
+def get_llm_model() -> str | None:
+    """Model for the default environment-only client."""
+    from swarm.core.llm_environment import openai_compat_env_configured, openai_compat_env_profile
+
+    if openai_compat_env_configured():
+        return openai_compat_env_profile()["model"] or None
+    return get_litellm_model() or os.getenv("DEFAULT_LLM") or get_openai_model()
+
+
+def get_chat_llm_model(*, skip_blank: bool = False) -> str | None:
+    """Keep the legacy chat model order after considering the generic connection."""
+    from swarm.core.llm_environment import openai_compat_env_configured, openai_compat_env_profile
+
+    if openai_compat_env_configured():
+        return openai_compat_env_profile()["model"] or None
+    models = (get_litellm_model(), get_openai_model(), os.getenv("DEFAULT_LLM"))
+    if skip_blank:
+        models = tuple(model.strip() if model else None for model in models)
+    return next((model for model in models if model), None)
+
+
+# optional secondary LLM gateway. When the primary gateway's streaming
 # route never sends response headers (bounded by
 # ``SWARM_LLM_STREAM_HEADER_TIMEOUT_S``), retry the stream once against this
 # address before degrading to non-streaming. Unset/blank disables the retry.
@@ -499,17 +527,26 @@ SWARM_LLM_FALLBACK_BASE_URL_ENV = "SWARM_LLM_FALLBACK_BASE_URL"
 
 
 def get_llm_fallback_base_url() -> str | None:
-    """Secondary LLM base URL for header-phase stream retries (#1154).
+    """Secondary LLM base URL for header-phase stream retries.
 
     Read from ``SWARM_LLM_FALLBACK_BASE_URL`` (e.g.
     ``https://open-litellm.fly.dev/v1``). Returns ``None`` when unset or
     blank so callers can skip the retry entirely.
     """
-    return (os.getenv(SWARM_LLM_FALLBACK_BASE_URL_ENV) or "").strip() or None
+    from swarm.core.grok_route_policy import known_grok_route
+    value = (os.getenv(SWARM_LLM_FALLBACK_BASE_URL_ENV) or "").strip() or None
+    return None if known_grok_route(value) else value
 
 
 def get_llm_api_key() -> str | None:
-    """Client key for the proxy (master key), then a raw OpenAI key."""
+    """Keep generic credentials separate from the legacy default client."""
+    from swarm.core.llm_environment import (
+        openai_compat_env_configured,
+        openai_compat_env_profile,
+    )
+
+    if openai_compat_env_configured():
+        return openai_compat_env_profile()["api_key"] or None
     return (
         os.getenv("LITELLM_API_KEY")
         or os.getenv("LITELLM_MASTER_KEY")
@@ -518,27 +555,38 @@ def get_llm_api_key() -> str | None:
 
 
 def openai_client_kwargs() -> dict:
-    """Kwargs for ``AsyncOpenAI`` / ``OpenAI`` that honor the LiteLLM proxy.
+    """Environment-only client kwargs; named profiles use their own resolver."""
+    from swarm.core.llm_environment import (
+        openai_compat_env_configured,
+        openai_compat_env_profile,
+    )
+    from swarm.core.grok_route_policy import refuse_grok_api_route
 
-    Clients must send the master key to ``LITELLM_BASE_URL`` /
-    ``OPENAI_BASE_URL``. Raw ``sk-proj-`` keys belong only on the proxy.
-    """
+    if openai_compat_env_configured():
+        from swarm.core.llm_provider import openai_compat_client_kwargs
+
+        profile = openai_compat_env_profile(validate=True)
+        refuse_grok_api_route(profile.get("provider"), profile.get("model"), profile.get("base_url"))
+        kwargs = openai_compat_client_kwargs(profile["base_url"], profile["api_key"])
+        kwargs["timeout"] = llm_http_timeout()
+        return kwargs
     kwargs: dict = {}
-    api_key = get_llm_api_key()
     base_url = get_llm_base_url()
+    refuse_grok_api_route(base_url, get_llm_model(), get_chat_llm_model())
+    api_key = get_llm_api_key()
     if api_key:
         kwargs["api_key"] = api_key
     if base_url:
         kwargs["base_url"] = base_url
-    # #1155: a stream whose headers never arrive (stalled gateway route, see
-    # #1154) must fail honestly instead of hanging the turn coroutine forever.
+    # A stream whose headers never arrive (a stalled gateway route) must fail
+    # honestly instead of hanging the turn coroutine forever.
     # Bounded connect/pool + bounded read (header wait / per-chunk gap); no
     # total cap — a healthy slow generation still completes.
     kwargs["timeout"] = llm_http_timeout()
     return kwargs
 
 
-# #1155: default read-phase deadline for LLM HTTP calls. Bounds the wait for
+# default read-phase deadline for LLM HTTP calls. Bounds the wait for
 # response headers and the gap between stream chunks; never bounds the total.
 LLM_READ_TIMEOUT_DEFAULT_S = 45.0
 LLM_READ_TIMEOUT_ENV = "SWARM_LLM_READ_TIMEOUT_S"
@@ -569,8 +617,8 @@ def get_llm_read_timeout_s() -> float:
     return LLM_READ_TIMEOUT_DEFAULT_S
 
 
-# #1154: dedicated first-byte / response-header deadline for streaming calls.
-# Distinct from the per-chunk read deadline (#1155): the read bound governs the
+# dedicated first-byte / response-header deadline for streaming calls.
+# Distinct from the per-chunk read deadline: the read bound governs the
 # gap *between* chunks, but applies equally to the header wait, so a gateway
 # route that accepts ``stream=True`` yet never sends headers would otherwise
 # consume the whole read deadline before falling back. This shorter, separately
@@ -718,7 +766,7 @@ def is_enable_webui() -> bool:
     ``ENABLE_WEBUI=false`` to hide them.
 
     This and ``settings.ENABLE_WEBUI`` were the same flag parsed two
-    different ways; they are now one ``env_flag`` call each (#1344), so
+    different ways; they are now one ``env_flag`` call each, so
     ``ENABLE_WEBUI=on`` can no longer mean true in one place and false in the
     other. An unrecognised value is false either way.
     """
@@ -872,7 +920,7 @@ def get_csv_env(name: str, default: str = '') -> list[str]:
 def is_truthy(value: str) -> bool:
     """Check if a string value is truthy.
 
-    Value-level shim over :data:`TRUTHY` (#1344); the name-reading path is
+    Value-level shim over :data:`TRUTHY`; the name-reading path is
     :func:`env_flag`.
     """
     return flag_value(value)
@@ -886,7 +934,7 @@ def get_enforced_api_auth_token() -> str | None:
         return token
     # Same narrowed affirmative set as get_api_auth_tokens() -- these two used
     # to disagree, which let SWARM_ALLOW_NO_AUTH=t skip the production token
-    # requirement here while still populating a token list over there (#1344).
+    # requirement here while still populating a token list over there.
     allow_no_auth = env_flag(
         'SWARM_ALLOW_NO_AUTH', truthy=NARROW_TRUE_SPELLINGS
     )

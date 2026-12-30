@@ -1,4 +1,4 @@
-"""SSH transport for remote Herdr (REQ-100 / #463).
+"""SSH transport for remote Herdr (REQ-100).
 
 Hop model
 ---------
@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import getpass
 import os
+import shlex
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -210,9 +211,29 @@ class SSHTransport:
                 "key path) or ssh_agent=true. Never paste a private key. "
                 "Refusing to guess a host."
             )
-        argv.append(target.destination())
+        if (
+            not target.host
+            or target.host.startswith("-")
+            or target.user.startswith("-")
+            or any(ch.isspace() or ord(ch) < 32 for ch in target.host)
+            or any(ch.isspace() or ord(ch) < 32 for ch in target.user)
+            or "@" in target.host
+            or "@" in target.user
+        ):
+            raise SSHNotConfiguredError(f"Invalid SSH destination '{target.destination()}'.")
+        destination = target.destination()
+        if (
+            not destination
+            or destination.startswith("-")
+            or any(ch.isspace() or ord(ch) < 32 for ch in destination)
+        ):
+            raise SSHNotConfiguredError(f"Invalid SSH destination '{destination}'.")
+        argv.append(destination)
         argv.append("--")
-        argv.extend(list(remote_command))
+        # OpenSSH joins command arguments with spaces and runs them through a
+        # remote shell (`sh -c`). Quote every token so multi-word prompts keep
+        # their boundaries and shell metacharacters cannot execute remotely.
+        argv.extend(shlex.quote(str(tok)) for tok in remote_command)
         return argv
 
     def run(
@@ -265,7 +286,7 @@ def stub_ssh_transport(
 
 
 def parse_ssh_target(raw: str, default_user: str = "") -> SSHTarget:
-    """Parse a flexible remote-target string into an :class:`SSHTarget` (#849).
+    """Parse a flexible remote-target string into an :class:`SSHTarget`.
 
     Accepted shapes:
 
@@ -298,7 +319,10 @@ def parse_ssh_target(raw: str, default_user: str = "") -> SSHTarget:
             )
         user = parts.username or ""
         host = parts.hostname or ""
-        port = parts.port if parts.port else 22
+        try:
+            port = parts.port if parts.port else 22
+        except ValueError as exc:
+            raise SSHNotConfiguredError(f"Invalid port in SSH URI '{text}'.") from exc
     elif "@" in text:
         user, _, hostpart = text.partition("@")
         # user@host:port — one colon after the user is a port, not IPv6.

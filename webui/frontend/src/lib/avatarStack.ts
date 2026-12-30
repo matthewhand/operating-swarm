@@ -30,14 +30,26 @@ export const PIN_STACK_STEP_PX = 6
 export type StackOrderPreference = 'first' | 'last'
 
 /**
- * #523: order the pin's faces most-recently-active first. With no activity
- * (every `startedAt` at/below 0) fall back to the chat stacking preference:
+ * #523: order faces by activity and recency (#2369).
+ * Active workers (`working: true`) sort ahead of idle members. Concurrently
+ * active workers sort most-recently-active (`startedAt`) first. With no activity
+ * (every `startedAt` at/below 0 and idle) fall back to the chat stacking preference:
  * `first` keeps roster order, `last` reverses it. Non-mutating.
  */
 export function orderedFacesByRecency<T extends StackFace>(
   faces: readonly T[],
   preference: StackOrderPreference = 'first',
 ): T[] {
+  const hasWorking = faces.some((face) => Boolean(face.working))
+  if (hasWorking) {
+    return [...faces].sort((a, b) => {
+      const aWork = Boolean(a.working)
+      const bWork = Boolean(b.working)
+      if (aWork !== bWork) return aWork ? -1 : 1
+      if (b.startedAt !== a.startedAt) return b.startedAt - a.startedAt
+      return a.id.localeCompare(b.id)
+    })
+  }
   const hasActivity = faces.some((face) => face.startedAt > 0)
   if (!hasActivity) {
     return preference === 'last' ? [...faces].reverse() : [...faces]
@@ -76,8 +88,11 @@ export function teamSidepaneStack<T extends StackFace>(
   const all = [...faces]
   const ordered = isWorking
     ? all.sort((a, b) => {
+        const aWork = Boolean(a.working)
+        const bWork = Boolean(b.working)
+        if (aWork !== bWork) return aWork ? -1 : 1
         if (b.startedAt !== a.startedAt) return b.startedAt - a.startedAt
-        return 0
+        return a.id.localeCompare(b.id)
       })
     : all
   return {
@@ -108,6 +123,18 @@ export function teamChatFaceStack<T extends StackFace>(
   faces: readonly T[],
   chatTargetId?: string | null,
 ): { face: T | null; remainder: number } {
+  // #2369: If any member is actively working, the active worker leads —
+  // active-agent identity follows the worker producing output, not page-level selection or roster position.
+  const workingFaces = faces.filter((f) => Boolean(f.working))
+  if (workingFaces.length > 0) {
+    const target = (chatTargetId ?? '').trim()
+    const targetWorking = target
+      ? workingFaces.find((item) => item.id === target || item.agentId === target)
+      : undefined
+    const activeFace = targetWorking ?? orderedFacesByRecency(workingFaces)[0] ?? workingFaces[0]
+    return { face: activeFace, remainder: Math.max(0, faces.length - 1) }
+  }
+
   const target = (chatTargetId ?? '').trim()
   const face =
     (target ? faces.find((item) => item.id === target || item.agentId === target) : undefined) ??
@@ -205,6 +232,9 @@ export function selectStackedFaces<T extends StackFace>(
 ): StackSelection<T> {
   const cap = Math.max(0, maxFaces)
   const sorted = [...faces].sort((a, b) => {
+    const aWork = Boolean(a.working)
+    const bWork = Boolean(b.working)
+    if (aWork !== bWork) return aWork ? -1 : 1
     if (b.startedAt !== a.startedAt) return b.startedAt - a.startedAt
     return a.id.localeCompare(b.id)
   })

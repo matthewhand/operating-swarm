@@ -21,7 +21,7 @@ function agent(id: string): Agent {
 }
 
 describe('starter agents', () => {
-  it('prepends Support, CLI, API, and one remote starter', () => {
+  it('prepends Primary, CLI, API, and one remote starter', () => {
     const merged = mergeStarters([agent('coder'), agent('researcher')])
     expect(merged.map((a) => a.agent_id).slice(0, 4)).toEqual([
       STARTER_SUPPORT_ID,
@@ -29,7 +29,9 @@ describe('starter agents', () => {
       STARTER_API_ID,
       STARTER_REMOTE_ID,
     ])
-    expect(merged.find((a) => a.agent_id === STARTER_SUPPORT_ID)?.role).toBe('support')
+    // The role moved from `support` to `primary`; the seat id did not (#2096).
+    expect(merged.find((a) => a.agent_id === STARTER_SUPPORT_ID)?.role).toBe('primary')
+    expect(merged.find((a) => a.agent_id === STARTER_SUPPORT_ID)?.name).toBe('OS Bot')
     expect(merged.find((a) => a.agent_id === STARTER_CLI_ID)?.agent_type).toBe('cli')
     expect(merged.find((a) => a.agent_id === STARTER_API_ID)?.agent_type).toBe('api')
     expect(merged.find((a) => a.agent_id === STARTER_REMOTE_ID)?.framework).toBe('openmausbot')

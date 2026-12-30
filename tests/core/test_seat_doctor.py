@@ -29,6 +29,7 @@ from pathlib import Path
 
 import pytest
 
+from swarm.core import cli_catalog as seat_doctor_cli_catalog
 from swarm.core import seat_doctor
 from swarm.core.seat_doctor import (
     BUCKET_AUTH,
@@ -214,7 +215,7 @@ def _stub_cli_liveness(monkeypatch, state: str, reason: str = "", latency_ms: in
     monkeypatch.setattr(
         seat_health, "probe_seat", lambda *_a, **_k: _verdict(state, reason, latency_ms)
     )
-    monkeypatch.setattr(seat_doctor.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(seat_doctor, "resolve_cli_executable", lambda exe: f"/usr/bin/{exe}")
 
 
 # ---------------------------------------------------------------------------
@@ -425,7 +426,7 @@ def test_a_configured_cli_with_no_binary_is_not_installed(monkeypatch):
     monkeypatch.setattr(
         seat_health, "probe_seat", lambda *_a, **_k: _verdict("broken", "ocr is not installed on this host")
     )
-    monkeypatch.setattr(seat_doctor.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(seat_doctor, "resolve_cli_executable", lambda _exe: None)
     finding = seat_doctor._probe_cli_seat(
         SeatSpec(kind="cli", seat_id="ocr_agent", cli="ocr", origin="cli_agents"),
         deep=False,
@@ -437,7 +438,7 @@ def test_a_configured_cli_with_no_binary_is_not_installed(monkeypatch):
 
 
 def test_a_binary_on_path_that_is_not_wired_is_misconfigured(monkeypatch):
-    monkeypatch.setattr(seat_doctor.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(seat_doctor, "resolve_cli_executable", lambda exe: f"/usr/bin/{exe}")
     finding = seat_doctor._probe_cli_seat(
         SeatSpec(kind="cli", seat_id="kilocode_agent", cli="kilocode", origin="discovered_on_path"),
         deep=False,
@@ -458,7 +459,7 @@ def test_a_wedged_binary_that_never_answers_version_is_a_timeout(monkeypatch):
         "probe_seat",
         lambda *_a, **_k: _verdict("broken", "claude did not answer --version in 12s"),
     )
-    monkeypatch.setattr(seat_doctor.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(seat_doctor, "resolve_cli_executable", lambda exe: f"/usr/bin/{exe}")
     finding = seat_doctor._probe_cli_seat(
         SeatSpec(kind="cli", seat_id="claude_agent", cli="claude", origin="cli_agents"),
         deep=False,
@@ -829,16 +830,26 @@ def test_enumerate_seats_spans_all_three_kinds_and_wires_delegates():
 
 
 def test_a_composition_block_reaches_its_delegates_real_seat(monkeypatch):
-    """Regression: the block says ``planner: "grok"`` but the seat is
-    ``grok_agent``. Unresolved, a broken ``grok`` would have produced an
+    """Regression: the block says ``planner: "gemini"`` but the seat is
+    ``gemini_agent``. Unresolved, a broken ``gemini`` would have produced an
     ``unverified`` ``cli_map`` instead of its real quota bucket."""
     config = {
-        "llm": {"grok_gate": {"provider": "openai", "model": "auxiliary", "base_url": "http://127.0.0.1:1/v1"}},
-        "cli_agents": {"grok": {"cmd": ["grok"]}},
-        "cli_map": {"planner": "grok", "workers": ["grok"]},
-        "cli_fusion": {"default_cli": "grok"},
-        "agent_team": {"members": ["grok"]},
+        "llm": {"gemini_gate": {"provider": "openai", "model": "auxiliary", "base_url": "http://127.0.0.1:1/v1"}},
+        "cli_agents": {"gemini": {"cmd": ["gemini", "-p={prompt}"]}},
+        "cli_map": {"planner": "gemini", "workers": ["gemini"]},
+        "cli_fusion": {"default_cli": "gemini"},
+        "agent_team": {"members": ["gemini"]},
     }
+    # Pin host CLI discovery to the one CLI this config declares, so the seats
+    # under test are the ones the config produces. Measured, not assumed: the
+    # `cli_agent` row this test reads is produced by TWO different spec origins
+    # -- the rail row that delegates to `gemini_agent`, and any PATH-discovered
+    # CLI literally named `cli`, which has no delegate edge at all. On a host
+    # with `/usr/bin/cli` installed, the discovered seat wins the id and the
+    # composition block's inherited verdict is never observed, so the test was
+    # asserting on whatever the machine happened to have installed. Discovery
+    # owns the answer; stubbing it keeps the assertion about the wiring.
+    monkeypatch.setattr(seat_doctor_cli_catalog, "discover_host_clis", lambda: ["gemini"])
     monkeypatch.setattr(
         seat_doctor,
         "_probe_api_seat",
@@ -855,7 +866,7 @@ def test_a_composition_block_reaches_its_delegates_real_seat(monkeypatch):
     )
 
     def _cli(spec, **_kwargs):
-        broken = spec.seat_id == "grok_agent"
+        broken = spec.seat_id == "gemini_agent"
         return SeatFinding(
             kind=spec.kind,
             seat_id=spec.seat_id,
@@ -871,7 +882,7 @@ def test_a_composition_block_reaches_its_delegates_real_seat(monkeypatch):
         row = rows[("cli", seat)]
         assert row.verdict == VERDICT_BROKEN, seat
         assert row.bucket == BUCKET_QUOTA, seat
-        assert row.evidence["via"] == "grok_agent", seat
+        assert row.evidence["via"] == "gemini_agent", seat
 
 
 def test_a_cli_shares_a_profile_verdict_only_when_endpoint_and_model_both_match():
@@ -965,7 +976,7 @@ def test_a_binary_that_will_not_execute_is_not_reported_as_missing(monkeypatch):
         "probe_seat",
         lambda *_a, **_k: _verdict("broken", "agy could not be executed: FileNotFoundError"),
     )
-    monkeypatch.setattr(seat_doctor.shutil, "which", lambda _name: "/opt/bin/agy")
+    monkeypatch.setattr(seat_doctor, "resolve_cli_executable", lambda _exe: "/opt/bin/agy")
     finding = seat_doctor._probe_cli_seat(
         SeatSpec(kind="cli", seat_id="agy_agent", cli="agy", origin="cli_agents"),
         deep=False,
@@ -1044,6 +1055,24 @@ def test_diagnose_is_bounded_by_limit(monkeypatch):
     assert len(diagnose(config, limit=3)) == 3
 
 
+def test_diagnose_does_not_report_delegates_outside_the_selected_roster(monkeypatch):
+    specs = [
+        SeatSpec(
+            kind="cli", seat_id="wrapper", origin="config_block",
+            delegates_to=["worker", "remote"], delegate_kinds={"remote": "remote"},
+        ),
+        SeatSpec(kind="cli", seat_id="worker"),
+        SeatSpec(kind="remote", seat_id="remote"),
+    ]
+    monkeypatch.setattr(seat_doctor, "enumerate_seats", lambda _config: specs)
+
+    rows = diagnose({}, limit=1, kinds=["cli"])
+
+    assert [(row.kind, row.seat_id, row.verdict) for row in rows] == [
+        ("cli", "wrapper", VERDICT_UNVERIFIED)
+    ]
+
+
 def test_diagnose_filters_by_kind(monkeypatch):
     config = {
         "llm": {"p": {"provider": "openai", "model": "m", "base_url": "http://127.0.0.1:1/v1"}},
@@ -1115,7 +1144,15 @@ def test_report_payload_shape():
     assert payload["object"] == "seat_doctor_report"
     assert payload["read_only"] is True
     assert payload["deep"] is False
-    assert set(payload["totals"]) == {"seats", "broken", "unverified", "ok"}
+    assert set(payload["totals"]) == {
+        "seats",
+        "broken",
+        "not_configured",
+        "unverified",
+        "ok",
+    }
+    # The setup-gap count is the bucket, not a second opinion about `broken`.
+    assert payload["totals"]["not_configured"] == payload["buckets"].get("not_configured", 0)
     assert isinstance(payload["buckets"], dict)
     for row in payload["results"]:
         for key in (
@@ -1152,6 +1189,44 @@ def test_format_report_lists_broken_first_and_hides_the_rest_by_default():
     assert "mystery" not in text
     assert "--all" in text
     assert "mystery" in format_report(payload, show_all=True)
+
+
+def test_not_configured_count_stays_distinct_from_broken(monkeypatch):
+    """A setup gap stays inside ``broken`` and is also its own headline count.
+
+    An unconfigured seat cannot do its job, so it remains ``broken``. Reporting
+    only that total makes a missing delegate look like an operational fault.
+    """
+    findings = [
+        SeatFinding(
+            kind="cli",
+            seat_id="planner",
+            verdict=VERDICT_BROKEN,
+            bucket=BUCKET_NOT_CONFIGURED,
+            remediation="name a delegate CLI",
+        ),
+        SeatFinding(
+            kind="api",
+            seat_id="paid",
+            verdict=VERDICT_BROKEN,
+            bucket=BUCKET_QUOTA,
+            remediation="top up",
+        ),
+        SeatFinding(kind="cli", seat_id="present", verdict=VERDICT_UNVERIFIED),
+        SeatFinding(kind="api", seat_id="proved", verdict=VERDICT_OK),
+    ]
+    monkeypatch.setattr(seat_doctor, "diagnose", lambda *_args, **_kwargs: findings)
+    payload = report_payload({})
+    totals = payload["totals"]
+    assert totals["seats"] == 4
+    assert totals["broken"] == 2
+    assert totals["not_configured"] == 1
+    assert totals["unverified"] == 1
+    assert totals["ok"] == 1
+    assert totals["not_configured"] < totals["broken"]
+    text = format_report(payload, show_all=True)
+    assert "broken 2" in text
+    assert "not_configured 1" in text
 
 
 # ---------------------------------------------------------------------------
@@ -1205,6 +1280,7 @@ def test_seat_doctor_command_emits_json_and_writes_nothing(monkeypatch, tmp_path
     assert payload["object"] == "seat_doctor_report"
     assert payload["totals"]["broken"] >= 1
     assert payload["buckets"]["quota"] >= 1
+    assert payload["totals"]["not_configured"] == payload["buckets"].get("not_configured", 0)
     # The rail API seat runs the broken profile, so it inherits the bucket.
     inherited = [r for r in payload["results"] if r["seat_id"] == "api_agent"]
     assert inherited, [r["seat_id"] for r in payload["results"]]
@@ -1259,3 +1335,59 @@ def test_seat_doctor_command_reports_no_rows_when_nothing_is_broken(monkeypatch)
     text = out.getvalue()
     assert "No broken seat found." in text
     assert "broken 0" in text
+    assert "not_configured 0" in text
+
+
+def test_enumerate_seats_skips_unconfigured_opt_in_remotes():
+    """Unconfigured opt-in remotes are not added to seats as broken catalog entries."""
+    from swarm.core import remotes
+
+    specs = seat_doctor.enumerate_seats({})
+    remote_ids = {s.seat_id for s in specs if s.kind == "remote"}
+    for opt_in in remotes.OPT_IN_REMOTE_IDS:
+        assert opt_in not in remote_ids
+
+
+def test_enumerate_seats_chat_profile_fallback_to_available_profile():
+    """When configured chat profile is missing, fallback to default or first available profile."""
+    cfg = {
+        "llm": {
+            "my_custom_model": {"model": "test-model", "base_url": "http://127.0.0.1:11434"}
+        },
+        "settings": {"chat_profile": "non_existent_profile"},
+    }
+    specs = seat_doctor.enumerate_seats(cfg)
+    default_api_seat = next(s for s in specs if s.seat_id == "api_agent")
+    assert "my_custom_model" in default_api_seat.delegates_to
+    assert default_api_seat.delegate_kinds["my_custom_model"] == "api"
+
+
+def test_seat_doctor_command_names_setup_gaps_apart_from_broken(monkeypatch):
+    """The closing line keeps a setup gap from reading as the whole fault count."""
+    from io import StringIO
+
+    from django.core.management import call_command
+
+    findings = [
+        SeatFinding(
+            kind="cli",
+            seat_id="planner",
+            verdict=VERDICT_BROKEN,
+            bucket=BUCKET_NOT_CONFIGURED,
+            remediation="name a delegate CLI",
+        ),
+        SeatFinding(
+            kind="api",
+            seat_id="paid",
+            verdict=VERDICT_BROKEN,
+            bucket=BUCKET_QUOTA,
+            remediation="top up",
+        ),
+    ]
+    monkeypatch.setattr(seat_doctor, "diagnose", lambda *_args, **_kwargs: findings)
+    out = StringIO()
+    call_command("seat_doctor", stdout=out)
+    text = out.getvalue()
+    assert "2 broken seat(s), 1 not configured" in text
+    assert "not_configured 1" in text
+    assert "broken 2" in text

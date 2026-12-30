@@ -1,4 +1,4 @@
-import { marked } from 'marked'
+import { marked, type Tokens } from 'marked'
 import markedKatex from 'marked-katex-extension'
 import 'katex/dist/katex.min.css'
 import { escapeAttr, escapeHtml, sanitizeMarkdownHtml } from './htmlSafe'
@@ -80,11 +80,27 @@ marked.use({
 })
 
 /** Parse markdown then allowlist-sanitize for safe innerHTML. */
-export function renderSafeMarkdown(source: string): string {
+export function renderSafeMarkdown(source: string, options?: { textOnlyMedia?: boolean }): string {
   const text = String(source ?? '')
   if (!text) return ''
   try {
-    const parsed = marked.parse(text, { async: false })
+    const parsed = marked.parse(text, {
+      async: false,
+      ...(options?.textOnlyMedia ? { walkTokens(token) {
+        // Native read-only transcripts do not provide authorized media.
+        // Strip media tokens before even the sanitizer's detached document
+        // parses markup, and render raw HTML literally instead of loading it.
+        const writable = token as Tokens.Generic
+        if (token.type === 'html') {
+          writable.text = escapeHtml(writable.text)
+        } else if (token.type === 'image' || token.type === 'dataImage') {
+          writable.type = 'text'
+          writable.text = '[Media omitted]'
+          writable.raw = '[Media omitted]'
+          delete writable.tokens
+        }
+      } } : {}),
+    })
     return sanitizeMarkdownHtml(typeof parsed === 'string' ? parsed : String(parsed))
   } catch {
     return escapeHtml(text)

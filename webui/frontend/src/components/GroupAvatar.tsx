@@ -4,9 +4,9 @@ import { seatAvatarSrc } from '../lib/seatAvatar'
 import type { AgentStatus } from '../types/agent'
 
 /**
- * #1362 — group-chat avatar.
+ * Group avatar.
  *
- * A group chat is a chat you add agents to, so its face is the *membership*
+ * A group is a set of agents you add together, so its face is the *membership*
  * rather than one seat. Up to {@link GROUP_AVATAR_MAX_FACES} member avatars
  * are arranged on a circle (1 centred, 2 on a diagonal, 3 in a triangle);
  * any remaining members collapse to a `+N` badge in the middle of the ring.
@@ -17,7 +17,7 @@ import type { AgentStatus } from '../types/agent'
  * face is positioned inside it. Colours are theme tokens only.
  */
 
-/** A group chat never fans more than this many member faces; the rest → `+N`. */
+/** A group never fans more than this many member faces; the rest → `+N`. */
 export const GROUP_AVATAR_MAX_FACES = 3
 
 export type GroupAvatarSize = 'xs' | 'sm' | 'md' | 'lg'
@@ -48,8 +48,10 @@ export interface GroupAvatarPlan<T extends GroupAvatarMember = GroupAvatarMember
 }
 
 /**
- * Select the faces for a group avatar. Deterministic: roster order is kept, the
- * first `maxFaces` render, the rest become the remainder. Never mutates input.
+ * Select the faces for a group avatar (#2369).
+ * Working members (`working: true`) are prioritized to ensure live workers are visible
+ * on the ring rather than hidden in the remainder chip.
+ * When idle, deterministic roster order is kept. Never mutates input.
  */
 export function groupAvatarPlan<T extends GroupAvatarMember>(
   members: readonly T[],
@@ -57,7 +59,16 @@ export function groupAvatarPlan<T extends GroupAvatarMember>(
 ): GroupAvatarPlan<T> {
   const list = Array.isArray(members) ? members.filter(Boolean) : []
   const cap = Math.max(0, Math.floor(maxFaces))
-  const faces = list.slice(0, cap)
+  const anyWorking = list.some((m) => Boolean(m.working))
+  const sorted = anyWorking
+    ? [...list].sort((a, b) => {
+        const aWork = Boolean(a.working)
+        const bWork = Boolean(b.working)
+        if (aWork !== bWork) return aWork ? -1 : 1
+        return 0
+      })
+    : list
+  const faces = sorted.slice(0, cap)
   return { faces, remainder: Math.max(0, list.length - faces.length), total: list.length }
 }
 
@@ -107,6 +118,8 @@ export default function GroupAvatar({
           data-testid="os-group-avatar-face"
           data-face-index={String(index)}
           data-face-id={face.id}
+          data-agent-id={face.agentId || face.id}
+          data-working={face.working ? 'true' : 'false'}
         >
           <AgentAvatar
             agentId={face.agentId || face.markId || face.id}

@@ -1,12 +1,11 @@
 import { describe, it, expect } from 'vitest'
+import * as chatWs from '../chatWs'
 import {
   buildChatWsUrl,
   buildChatWsFrame,
   buildQuestionAnswerFrame,
   buildToolDecisionFrame,
   buildCancelTurnFrame,
-  buildChatWsReactionFrame,
-  canPersistReactionFrame,
   cliAgentChatParams,
   mergeChatSendParams,
   parseChatWsMessage,
@@ -67,18 +66,13 @@ describe('turn bookends (ADR-017 PR-2)', () => {
   })
 })
 
-describe('reaction frames (#1411)', () => {
-  it('builds a reaction toggle frame', () => {
-    expect(buildChatWsReactionFrame(2, '👍')).toBe(
-      '{"reaction":{"index":2,"emoji":"👍"}}',
-    )
+describe('reaction frames (#1411 / #2276)', () => {
+  it('exports client reaction frame builder and persister', () => {
+    expect(chatWs.buildChatWsReactionFrame(0, '👍')).toBe('{"reaction":{"index":0,"emoji":"👍"}}')
+    expect(chatWs.canPersistReactionFrame(1)).toBe(true)
+    expect(chatWs.canPersistReactionFrame(0)).toBe(false)
   })
 
-  it('persists a reaction only on an open socket', () => {
-    expect(canPersistReactionFrame(1)).toBe(true)
-    expect(canPersistReactionFrame(0)).toBe(false)
-    expect(canPersistReactionFrame(undefined)).toBe(false)
-  })
 
   it('parses a server reaction event', () => {
     const event = parseChatWsMessage(
@@ -377,6 +371,30 @@ describe('parseChatWsMessage', () => {
     })
   })
 
+  it('parses a subagent_lifecycle harness frame (#2559)', () => {
+    expect(
+      parseChatWsMessage(
+        JSON.stringify({
+          type: 'subagent_lifecycle',
+          phase: 'started',
+          names: ['Research', 'Critique', 'Summary'],
+          ids: ['a', 'b', 'c'],
+        }),
+      ),
+    ).toEqual({
+      kind: 'subagent_lifecycle',
+      event: {
+        type: 'subagent_lifecycle',
+        phase: 'started',
+        names: ['Research', 'Critique', 'Summary'],
+        ids: ['a', 'b', 'c'],
+        text: 'Research, Critique and Summary started working',
+        parentId: undefined,
+        toolSummary: undefined,
+      },
+    })
+  })
+
   it('parses JSON tool_status and tool_approval frames', () => {
     expect(
       parseChatWsMessage(
@@ -446,14 +464,37 @@ describe('parseChatWsMessage', () => {
   })
 
   it('parses a suggestions frame (REQ-85)', () => {
+    // The fixture is a contract-valid frame: #1742 moved the boundary to
+    // exactly 3 or 4 chips in BOTH owners (src/swarm/core/suggestions.py and
+    // lib/suggestions.ts), so a two-chip frame is no longer a frame this rig
+    // emits. The wrong-count case is asserted below rather than dropped.
+    expect(
+      parseChatWsMessage(
+        JSON.stringify({
+          type: 'suggestions',
+          suggestions: ['Ask about setup', 'Try a demo', 'Read the runbook'],
+        }),
+      ),
+    ).toEqual({
+      kind: 'suggestions',
+      suggestions: ['Ask about setup', 'Try a demo', 'Read the runbook'],
+    })
+    // Two chips is below the floor, five is above the ceiling: both are an
+    // honest omission at the transport boundary, never a truncated or padded
+    // chip row.
     expect(
       parseChatWsMessage(
         JSON.stringify({ type: 'suggestions', suggestions: ['Ask about setup', 'Try a demo'] }),
       ),
-    ).toEqual({
-      kind: 'suggestions',
-      suggestions: ['Ask about setup', 'Try a demo'],
-    })
+    ).toEqual({ kind: 'suggestions', suggestions: [] })
+    expect(
+      parseChatWsMessage(
+        JSON.stringify({
+          type: 'suggestions',
+          suggestions: ['a', 'b', 'c', 'd', 'e'],
+        }),
+      ),
+    ).toEqual({ kind: 'suggestions', suggestions: ['a', 'b', 'c', 'd'] })
     expect(parseChatWsMessage(JSON.stringify({ type: 'suggestions', suggestions: [] }))).toEqual({
       kind: 'suggestions',
       suggestions: [],
@@ -510,3 +551,9 @@ describe('parseChatWsMessage', () => {
   })
 })
 
+
+it('retains an explicit final-frame event timestamp rather than inventing one', () => {
+  const eventAt = '2026-12-28T21:00:00Z'
+  const raw = '<div id="message-response-abc" hx-swap-oob="true" data-timestamp="' + eventAt + '">done</div>'
+  expect(parseChatWsMessage(raw)).toMatchObject({ kind: 'assistant_final', eventAt, text: 'done' })
+})

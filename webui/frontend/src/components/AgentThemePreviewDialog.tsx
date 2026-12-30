@@ -1,3 +1,5 @@
+import {agentRole} from '../lib/agentRoles'
+import {useRoleAvatarPolicy,resolveRoleAvatarTheme,roleTheme} from '../lib/roleAvatarDefaults'
 import { useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
 import AgentAvatar from './AgentAvatar'
@@ -8,7 +10,6 @@ import {
   avatarsForFamily,
   familyForAvatarTheme,
   uniqueAvatarFamilies,
-  resolveAvatarTheme,
   type AvatarThemeFamily,
 } from '../lib/avatarTheme'
 import { useAvatarTheme, useEnabledAvatarThemes } from '../lib/useAvatarTheme'
@@ -16,6 +17,7 @@ import type { AvatarTheme } from '../types/agent'
 
 export interface AgentThemePreviewDialogProps {
   agentId: string
+  role?: string
   isOpen: boolean
   onClose: () => void
 }
@@ -23,6 +25,7 @@ export interface AgentThemePreviewDialogProps {
 /** Theme family + avatar suite (REQ-840). Select an avatar to apply and close. */
 export default function AgentThemePreviewDialog({
   agentId,
+  role: suppliedRole,
   isOpen,
   onClose,
 }: AgentThemePreviewDialogProps) {
@@ -30,7 +33,11 @@ export default function AgentThemePreviewDialog({
   const global = useAvatarTheme()
   const perAgent = useAgentStore((s) => s.avatarThemeByAgent[agentId])
   const setAgentAvatarTheme = useAgentStore((s) => s.setAgentAvatarTheme)
-  const current = resolveAvatarTheme(perAgent, enabled, global)
+  const policy=useRoleAvatarPolicy()
+  const seat=useAgentStore(s=>s.agents.find(agent=>agent.agent_id===agentId))
+  const role=suppliedRole??agentRole({id:agentId,name:seat?.name,role:seat?.role})
+  const mapped=roleTheme(role,policy)
+  const current=resolveRoleAvatarTheme(agentId,role,perAgent,enabled,global,policy)
   const families = uniqueAvatarFamilies(enabled)
   const currentFamily = familyForAvatarTheme(current)
   const [family, setFamily] = useState<AvatarThemeFamily>(currentFamily)
@@ -53,6 +60,7 @@ export default function AgentThemePreviewDialog({
         </p>
       ) : (
         <div className="flex flex-col gap-3" data-testid="agent-theme-preview">
+          {policy.enabled && mapped && enabled.includes(mapped) && <button className="btn btn-sm min-h-11" type="button" onClick={()=>{setAgentAvatarTheme(agentId,null);onClose()}}>Use role default</button>}
           {families.length >= 2 ? (
             <div
               role="tablist"

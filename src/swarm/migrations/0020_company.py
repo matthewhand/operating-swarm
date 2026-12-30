@@ -1,4 +1,4 @@
-# #1315: Company row with a model policy. Bot-create attach is #1317.
+# Company row with a model policy.
 
 import uuid
 

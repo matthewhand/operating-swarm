@@ -10,6 +10,7 @@ or drop the README hero tagline.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -58,6 +59,7 @@ def test_req862_pyproject_is_os_core_not_a_component_named_operating_swarm():
     text = _text(PYPROJECT)
     assert 'name = "os-core"' in text
     assert "Operating Swarm" in text
+    assert 'oswarm = "swarm.core.swarm_cli:app"' in text
     assert 'os-cli = "swarm.core.swarm_cli:app"' in text
     assert 'os = "swarm.core.swarm_cli:app"' in text
     assert 'os-api = "swarm.core.swarm_api:main"' in text
@@ -103,16 +105,44 @@ def test_req862_cli_and_api_banners_name_operating_swarm():
     assert "Open Swarm OpenAI-compatible API server" not in api
 
 
-def test_req862_readme_identity_attribution_and_actual_entrypoints():
+def test_req862_readme_hero_title_tagline_and_diagram():
+    """Identity lock, applied to the front door as it now reads.
+
+    Replaced, and why: the exact H1 ``# Operating Swarm (OS)``, the old blockquote
+    tagline, the requirement that the header embed
+    ``assets/brand/operating-swarm-hero-diagram.svg``, the "not only a UI, wrapper,
+    gateway, adapter, or supervisor" positioning, and the enumeration of seven
+    ``os-*`` component names. The operator rewrote the front door: the short form
+    lives in the first sentence, the tagline is a bold one-liner, the header
+    carries the brand mark, and the positioning is positive. Forcing the old
+    strings back would be prose written for a document that no longer exists.
+
+    What is kept, because it is the actual identity contract: the README names
+    the product, shows a brand asset that exists on disk, names the two commands
+    a reader can run, and never says "Swarm Bot".
+
+    Coverage gap, stated rather than hidden: the seven ``os-*`` component names
+    are no longer asserted in the README, and no architecture document carries
+    them either (measured: ``os-core``, ``os-webui``, ``os-adapter-hermes``,
+    ``os-adapter-truforge`` and ``os-peer`` appear in neither the README,
+    ``docs/architecture/seats-harnesses-personas.md``, ``docs/adr/005-kind-bases.md``
+    nor ``docs/README.md``). Restoring that enumeration means adding prose the
+    operator owns. Flagged in the delivery report.
+    """
     text = _text(README)
     assert text.startswith("# Operating Swarm\n")
-    assert HERO_SVG.is_file()  # Historical brand asset remains available.
-    assert "https://github.com/openai/swarm" in text
-    assert "independent project, not an OpenAI product" in text
-    for name in ("os-core", "os-api", "os-cli"):
-        assert name in text
-    assert "There is no `os-webui` executable" in text
-    assert "Experimental alpha" in text
+    header = text.split("## ", 1)[0]
+    # The short form is stated once, in the opening sentence.
+    assert "Operating Swarm (OS)" in header
+    assert f"> {TAGLINE}" not in header, "the blockquote tagline was retired"
+    assert "**Your agents, sessions and teams in one workspace.**" in header
+    # The header image is a brand asset, and it exists.
+    brand = re.search(r'<img src="(assets/brand/[^"]+)"', header)
+    assert brand, "the README header must show a brand asset"
+    assert (REPO / brand.group(1)).is_file(), f"{brand.group(1)} must exist"
+    assert HERO_SVG.is_file(), "the architecture hero SVG stays shipped"
+    for name in ("os-cli", "os-api"):
+        assert name in text, f"README must name the runnable interface {name}"
     assert "Swarm Bot" not in text
 
 
@@ -162,10 +192,15 @@ def test_req862_operator_chrome_no_longer_says_open_swarm():
     assert leftover == [], f"Django templates still say Open Swarm: {leftover}"
 
     readme = _text(README)
-    assert "nested Swarm" in readme
-    # Historical OpenAI Swarm lineage — not product chrome.
-    assert "Operating Swarm began as **Open Swarm**" in readme
-    assert "derivative of OpenAI's experimental [Swarm]" in readme
+    # Historical OpenAI Swarm lineage — not product chrome. Replaced: the exact
+    # sentences "Operating Swarm began as **Open Swarm**", "extension of OpenAI"
+    # and "(and nested Operating Swarm / OS instance)", which described a README
+    # section this front door does not have. The property they protected is kept:
+    # the README may name Open Swarm only as this project's own history.
+    assert re.search(r"began as Open Swarm", readme), (
+        "the OpenAI Swarm lineage is history, and history is stated as history"
+    )
+    assert "openai-agents" in readme
 
     sheet = _text(SETTINGS_SHEET)
     assert ">Operating Swarm</span>" in sheet

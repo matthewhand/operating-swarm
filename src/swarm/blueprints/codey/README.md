@@ -20,7 +20,7 @@ swarm-cli run codey --instruction "/codesearch recursion . 5"
 
 ## Test
 ```sh
-uv run pytest -v tests/blueprints/test_codey.py
+uv run pytest -v tests/unit/blueprints/test_codey_basic.py
 ```
 
 ## Compliance
@@ -54,7 +54,7 @@ Codey is an agentic coding assistant blueprint for Operating Swarm, inspired by 
 - **Dynamic Prompt Construction**: User requests, history, and tool descriptions included in LLM prompt.
 - **Basic ANSI/Emoji Output**: Some CLI output uses boxes/emojis for better UX.
 - **Rich Syntax Highlighting**: Code fences in assistant responses are colorized via Rich.
-- **Slash Commands**: Built-in `/help`, `/compact`, `/model`, `/approval`, `/history`, `/clear`, and `/clearhistory` available.
+- **Slash-command registry**: `/help`, `/compact` and `/model` are registered. `/approval` and `/history` remain unimplemented; `/clear` and `/clearhistory` do not mutate state and explicitly report that limitation. CLI-native command support is provider-specific.
 - **Testable via CLI**: Supports test-driven development and CLI-based interaction.
 
 ---
@@ -81,7 +81,7 @@ Codey is an agentic coding assistant blueprint for Operating Swarm, inspired by 
 
 - Try `/codesearch <keyword> <path> <max_results>` (e.g. `/codesearch recursion . 5`)
 - Try `/semanticsearch <keyword>` for semantic code search with rich result boxes, result counts, and spinner
-- Use `/help` for slash commands, `/model` to switch models, `/approval` for approval mode
+- Use `/help` to inspect registered commands and `/model` for supported profile overrides. The Operating Swarm `/approval` registry command does not implement approval policy changes.
 - Use arrow keys for history, Ctrl+C to quit, Esc to interrupt
 - See the main README for advanced onboarding and blueprint discovery
 

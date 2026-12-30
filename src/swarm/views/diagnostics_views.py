@@ -1,4 +1,4 @@
-"""#905 — read-only diagnostics endpoint for the WebUI (#906/#907 consume it)."""
+"""read-only diagnostics endpoint for the WebUI (consume it)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from swarm.core.diagnostics import tech_support_dump
 
 logger = logging.getLogger(__name__)
 
-#: Query-param clamp bounds (#905). Default matches tech_support_dump's own.
+#: Query-param clamp bounds. Default matches tech_support_dump's own.
 DEFAULT_LINES = 100
 MAX_LINES = 500
 

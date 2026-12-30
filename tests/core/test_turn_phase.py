@@ -10,6 +10,7 @@ change with it — that is the point of pinning it here.
 from __future__ import annotations
 
 import json
+import copy
 from typing import Any
 
 import pytest
@@ -48,7 +49,7 @@ from swarm.tool_executor import (
 
 #: The exact literal set `parseToolJsonFrame` will accept. Anything outside it
 #: is downgraded to `{kind: 'unknown'}` and the tool row is never created.
-CLIENT_TOOL_STATUSES = frozenset({"running", "allowed", "done", "denied", "error"})
+CLIENT_TOOL_STATUSES = frozenset({"running", "allowed", "done", "denied", "error", "backgrounded"})
 
 
 def read_file(path: str) -> str:
@@ -67,11 +68,26 @@ class Recorder:
     def __call__(self, payload: dict[str, Any]) -> None:
         self.frames.append(payload)
 
+    def tool_frames(self) -> list[dict[str, Any]]:
+        """Only the ``tool_status`` frames.
+
+        ``emit_fn`` carries more than one frame kind: the participant
+        announcement (``seat_running``) rides it too, because the whole point is
+        one wire rather than a parallel event stream. These assertions are about
+        tool calls, so they read the tool frames explicitly — which makes them
+        say *which* frames they are counting rather than assuming every frame on
+        the session is a tool call.
+        """
+        return [f for f in self.frames if f.get("type") == "tool_status"]
+
     def statuses(self) -> list[str]:
-        return [str(f.get("status")) for f in self.frames]
+        return [str(f.get("status")) for f in self.tool_frames()]
 
     def by_status(self, status: str) -> list[dict[str, Any]]:
-        return [f for f in self.frames if f.get("status") == status]
+        return [f for f in self.tool_frames() if f.get("status") == status]
+
+    def of_type(self, type_: str) -> list[dict[str, Any]]:
+        return [f for f in self.frames if f.get("type") == type_]
 
 
 def make_session(
@@ -112,8 +128,10 @@ class TestOnToolStart:
         session = make_session(agent_id="codey", emit=rec)
         token = install_safety_session(session)
         try:
+            eligible = copy.copy(READ_FILE_TOOL)
+            eligible._os_background_wrapped = True
             await ToolPhaseHooks().on_tool_start(
-                make_context(), Agent(name="codey"), READ_FILE_TOOL
+                make_context(), Agent(name="codey"), eligible
             )
         finally:
             reset_safety_session(token)
@@ -121,6 +139,7 @@ class TestOnToolStart:
         assert len(rec.frames) == 1
         frame = rec.frames[0]
         assert frame["type"] == "tool_status"
+        assert frame["id"] == "call_abc"  # same ID used for exact SDK detach
         assert frame["name"] == "read_file"
         assert frame["status"] == "running"
         assert frame["agent_id"] == "codey"
@@ -567,6 +586,7 @@ class TestClientParserContract:
             "done",
             "denied",
             "error",
+            "backgrounded",
         } == CLIENT_TOOL_STATUSES
 
     def test_the_sdk_actually_fires_agent_hooks_on_tool_start_and_end(self):
@@ -706,9 +726,10 @@ class TestRunnerIntegration:
         assert chunks[-1]["messages"][0]["content"] == "done"
         assert rec.statuses() == ["running", "running", "done", "done"]
         # Two same-named calls, two distinct rows — the whole point.
-        assert len({f["id"] for f in rec.frames}) == 2
-        assert {f["name"] for f in rec.frames} == {"read_file"}
-        assert {f["agent_id"] for f in rec.frames} == {"probe"}
+        tool = rec.tool_frames()
+        assert len({f["id"] for f in tool}) == 2
+        assert {f["name"] for f in tool} == {"read_file"}
+        assert {f["agent_id"] for f in tool} == {"probe"}
         assert set(rec.statuses()) <= CLIENT_TOOL_STATUSES
 
     async def test_hooks_do_not_stack_across_repeated_runs(self):
@@ -724,8 +745,12 @@ class TestRunnerIntegration:
                     pass
         finally:
             reset_safety_session(token)
-        # 4 frames per turn, not 8 — a stacked hook would emit 8 per turn.
-        assert len(rec.frames) == 8
+        # 4 tool frames per turn, not 8 — a stacked hook would emit 8 per turn.
+        assert len(rec.tool_frames()) == 8
+        # …and exactly one participant announcement per turn, from the single
+        # hook the SDK calls before that turn's first model call. A stacked
+        # hook would announce the same participant twice.
+        assert len(rec.of_type("seat_running")) == 2
         assert rec.statuses() == ["running", "running", "done", "done"] * 2
 
     async def test_ids_are_scoped_to_one_turn_not_the_process(self):
@@ -747,9 +772,119 @@ class TestRunnerIntegration:
                     pass
         finally:
             reset_safety_session(token)
-        assert [f["id"] for f in rec.frames] == [
+        assert [f["id"] for f in rec.tool_frames()] == [
             "probe:read_file:0",
             "probe:read_file:1",
             "probe:read_file:0",
             "probe:read_file:1",
         ] * 2
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_parallel_sdk_batch_detaches_only_exact_admitted_tool():
+    """A real SDK Runner with scripted model frames, not a fake tool scheduler."""
+    import asyncio
+    from agents import Runner
+    from channels.db import database_sync_to_async
+    from django.contrib.auth import get_user_model
+    from swarm.models import BackgroundToolReceipt, ChatConversation
+    from swarm.core.coordination import direct_turn
+    from swarm.core.background_jobs import (
+        BackgroundJobManager, attach_background_jobs_to_agent, set_job_manager,
+        get_job_manager, job_wait,
+    )
+    started = set()
+    all_started = asyncio.Event()
+    release = {name: asyncio.Event() for name in ("a.txt", "b.txt", "unsupported")}
+    rec = Recorder()
+
+    @database_sync_to_async
+    def make_owner():
+        user = get_user_model().objects.create_user("mixed-batch-owner")
+        other = get_user_model().objects.create_user("mixed-batch-other")
+        ChatConversation.objects.create(pk="batch-main", student=user, agent_id="probe")
+        ChatConversation.objects.create(pk="batch-sibling", student=user, agent_id="probe")
+        return f"u{user.pk}", f"u{other.pk}"
+
+    owner, other = await make_owner()
+
+    async def work(path):
+        started.add(path)
+        if len(started) == 3:
+            all_started.set()
+        await release[path].wait()
+        return f"{path}-OK"
+
+    @function_tool(name_override="read_file")
+    async def read(path: str) -> str:
+        return await work(path)
+
+    @function_tool
+    async def unsupported() -> str:
+        return await work("unsupported")
+
+    read.backgroundable = True
+
+    class MixedBatch(_OneShotToolCallModel):
+        seen = None
+        async def get_response(self, *args, **kwargs):
+            # SDK passes input as keyword for this callable.
+            response = await super().get_response(*args, **kwargs)
+            if self.calls == 1:
+                response.output.append(ResponseFunctionToolCall(
+                    call_id="call_C", name="unsupported", arguments="{}", type="function_call"))
+            else:
+                self.seen = kwargs.get("input", args[1] if len(args) > 1 else None)
+            return response
+
+    manager = BackgroundJobManager(durable=True)
+    previous = get_job_manager()
+    set_job_manager(manager)
+    token = install_safety_session(make_session(agent_id="probe", emit=rec))
+    try:
+        with direct_turn(owner, "probe", "batch-main"):
+            model = MixedBatch()
+            agent = Agent(name="probe", model=model, tools=[read, unsupported])
+            attach_turn_phase_hooks(agent)
+            attach_background_jobs_to_agent(agent, agent_id="probe")
+            task = asyncio.create_task(Runner.run(agent, "run the batch"))
+            await asyncio.wait_for(all_started.wait(), 5)
+            assert {f["id"] for f in rec.tool_frames() if f.get("backgroundable")} == {"call_A", "call_B"}
+            assert {f["id"] for f in rec.tool_frames() if f["name"] == "read_file"} == {"call_A", "call_B"}
+            # Same-name calls differ by native ID; unsupported foreground remains non-detachable.
+            assert manager.detach(None) is None
+            assert manager.detach("call_C") is None
+            for key, cid in ((other, "batch-main"), (owner, "batch-sibling")):
+                with direct_turn(key, "probe", cid):
+                    assert manager.detach("call_A") is None
+            job = manager.detach("call_A")
+            assert job and manager.detach("call_A") is None
+            release["b.txt"].set()
+            assert not task.done()  # still waiting for other foreground tool
+            release["unsupported"].set()
+            result = await asyncio.wait_for(task, 5)
+            assert result.final_output == "done" and model.calls == 2
+            assert job.backgrounded and not job.completed_event.is_set()
+            assert "b.txt-OK" in str(model.seen) and "unsupported-OK" in str(model.seen)
+            assert job.job_id in str(model.seen) and "a.txt-OK" not in str(model.seen)
+            release["a.txt"].set()
+            assert json.loads(await job_wait(job.job_id))["status"] == "finished"
+            assert len(started) == 3
+            from agents.run import CallModelData, ModelInputData
+            from swarm.core.tool_completion_delivery import ToolCompletionDelivery
+            delivery = ToolCompletionDelivery((owner,"probe","batch-main"))
+            data = CallModelData(ModelInputData([], ""), None, None)
+            assert job.job_id in (await delivery.filter(data)).instructions
+            await delivery.acknowledge()
+            await delivery.close()
+            next_delivery = ToolCompletionDelivery((owner,"probe","batch-main"))
+            assert job.job_id not in (await next_delivery.filter(data)).instructions
+            await next_delivery.close()
+            rows = await database_sync_to_async(list)(BackgroundToolReceipt.objects.order_by("tool_call_id"))
+            assert [(r.tool_call_id, r.backgrounded, r.status) for r in rows] == [
+                ("call_A", True, "finished"), ("call_B", False, "finished")]
+    finally:
+        for event in release.values():
+            event.set()
+        reset_safety_session(token)
+        set_job_manager(previous)

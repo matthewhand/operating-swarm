@@ -9,3 +9,125 @@ e2e-screenshots/
 # vite-builds a probe page in here so it can hit-test the real compiled
 # stylesheet in Chromium; the output is a build artefact, never source.
 .chat-chrome-probe/
+# Scratch build of `scripts/measure-viewport-height.mjs` (#1948). Same shape:
+# the harness vite-builds a probe page here so the compiled stylesheet's
+# viewport-unit cascade can be measured in Chromium.
+.viewport-height-probe/
+# Scratch build of `scripts/measure-navbar-edge-tint.mjs` (#2004). Same shape
+# again: the harness vite-builds a probe mounting the live `ChatHeader` so the
+# band's measured cluster extent and its composited contrast can be read in
+# Chromium rather than jsdom.
+.navbar-edge-tint-probe/
+# Scratch build of `scripts/measure-mobile-chrome-1913.mjs`. Same shape as the
+# other probe harnesses, and the output is a build artefact, never source.
+.mobile-chrome-probe/
+# Scratch build of `scripts/measure-mobile-rail-overflow.mjs`. Same shape:
+# the harness vite-builds a probe page here that mounts the real `AgentSidebar`
+# with a rail full of pins, so the pinned grid's containment in the list's
+# scrollport is measured in Chromium instead of inferred from a class name.
+.mobile-rail-probe/
+# Scratch build of `scripts/measure-side-pane-bottom-layout.mjs`.
+.side-pane-bottom-app/
+.side-pane-bottom-probe/
+# Scratch build of `scripts/measure-add-bot-menu.mjs`. Same shape: a probe page
+# that mounts the real Add agent menu so dock geometry, row reveal and caret
+# keys are measured in Chromium against the compiled stylesheet.
+.add-bot-menu-probe/
+# Scratch build of `scripts/measure-blueprint-chooser-2325.mjs`. The harness
+# vite-builds a probe page here that mounts the real blueprint chooser so
+# duplicate labels, hit targets and Escape are measured in Chromium.
+.blueprint-chooser-probe/
+# Scratch build of `scripts/measure-pinned-role-row.mjs`. Same shape: the
+# harness vite-builds a probe page here that mounts the real `AgentSidebar` with
+# pinned seats that carry roles — a short built-in one, a long custom one, a
+# role-free pin, a team pin and an approval-wait pin — so where the role sits
+# inside its cell is measured in Chromium instead of asserted in jsdom.
+.pinned-role-probe/
+# Scratch build of `scripts/measure-agent-identity-2096.mjs`. Same shape as the
+# other probe harnesses: the harness vite-builds a probe page here that mounts
+# BOTH hosts of the agent form, so their popups' containing blocks and their
+# disclosure's keyboard behaviour can be measured in Chromium.
+.agent-identity-probe/
+# Scratch build of `scripts/measure-routines-editor-1754.mjs`. Same shape as the
+# other probe harnesses: the harness vite-builds a probe page here that mounts
+# the real `AgentCalendarView` and opens the real routine editor through the
+# calendar's own entry, so the editor's layering, containment and hit-testing
+# are measured in Chromium instead of asserted from a class name.
+.routines-editor-probe/
+# Scratch build of `scripts/measure-picker-geometry-2092.mjs`. Same shape as the
+# other probe harnesses: the harness vite-builds a probe page here that mounts the
+# real `ChatHeader` for a CLI seat and an API seat, so the three centred pickers'
+# frames, scroll regions, focus path and unmount behaviour can be measured in
+# Chromium against the compiled stylesheet.
+.picker-geometry-probe/
+# Scratch build of `scripts/measure-settings-navigation-2190.mjs`. Same shape as
+# the other probe harnesses: the harness vite-builds a probe page here that mounts
+# the real `SettingsSheet` over a stubbed `window.fetch` — nav, debounced search,
+# breadcrumb, section URL parameter, refusal dialog — so the sheet's own chrome can
+# be measured in Chromium against the compiled stylesheet. `dist/` is never
+# written: another agent may own the served build.
+.settings-navigation-probe/
+# Scratch build of `scripts/measure-remote-instance-label-1752.mjs`. Same shape as
+# the other probe harnesses: the harness vite-builds a probe page here that mounts
+# the real `RemotesCatalogPane` over a two-remote payload, so the operator's own
+# per-instance name — and the suffix in it — can be measured in Chromium against
+# the compiled stylesheet.
+.remote-label-probe/
+# The dark-mode captures that same harness writes. A sibling of the probe scratch
+# rather than a child of it, because the probe directory is removed on the way out
+# and a capture deleted by the run that asserted it existed is not evidence.
+.remote-label-shots/
+# Scratch build of `scripts/measure-chat-structured-bubbles-2174.mjs`. Same shape as
+# the other probe harnesses: the harness vite-builds a probe page here that mounts
+# the real `ChatMessageList` — with the real bubble, question card, tool popup and
+# response-slot reducers — so the reported "empty response above questions" can be
+# measured as PAINT, not read out of a jsdom tree.
+.chat-structured-probe/
+# The captures that same harness writes, one per case. A sibling of the probe
+# scratch for the same reason the remote-label ones are: the probe directory is
+# removed on the way out, and a capture deleted by the run that asserted it existed
+# is not evidence.
+.chat-structured-shots/
+# Scratch build of `scripts/debug-chat-structured-probe.mjs`, the triage tool that
+# loads the same probe once and prints the page errors instead of asserting. Same
+# shape as the gate's own scratch, kept out of the tree so a diagnosis cannot dirty
+# a checkout.
+.chat-structured-debug/
+# Scratch build of `scripts/measure-chrome-breakpoints.mjs`. Same shape as the
+# other probe harnesses: it vite-builds a probe page here that mounts the live
+# `ChatHeader`, the live `SettingsSheet` and the live `AgentSidebar` in the two
+# rail configurations, so the navbar fade, the settings breakpoint, the footer
+# popout and the ultra-compact section dividers are measured in Chromium against
+# the compiled stylesheet rather than asserted from a class name.
+.chrome-breakpoint-probe/
+# Scratch OUTDIR for the application build. Not a probe: this is the real
+# `vite.config.ts` and the real `npm run build` pipeline with `--outDir` pointed
+# somewhere else, used when `dist` is being served by a live front and must not be
+# replaced under it. `scripts/bundle-budget.mjs --dist <dir>` reads it.
+.app-build-probe/
+
+# Scratch build of `scripts/measure-remote-option-labels-1752.mjs`. Same shape as
+# the other probe harnesses: it vite-builds a probe page here that mounts the real
+# `RemoteSelect` under the product's own settings host classes, so a dual-remote
+# install's option labels -- two distinct names, one carrying the operator's own
+# `(dev)` suffix -- are measured in Chromium against the compiled stylesheet.
+# `OS_PROBE_EVIDENCE_DIR=<dir>` sends the captures somewhere durable instead.
+.remote-option-probe/
+# Captures from `scripts/measure-remote-option-labels-1752.mjs` (#1752). A sibling
+# of the probe scratch, and deliberately outside it: the probe directory is removed
+# on the way out, so images written inside it would be deleted by the same run that
+# asserted they existed.
+.remote-option-shots/
+
+# Scratch build of `scripts/measure-remote-rail-row-1752.mjs`. Same shape as the
+# other probe harnesses: it vite-builds a probe page here that mounts the real
+# `AgentSidebar`, so a dual-remote install's rail-row names -- the THIRD surface
+# that paints a remote's name, and the only one whose element is declared to cut
+# its own tail -- are measured in Chromium at each rail width, theme and text
+# scale. `OS_PROBE_EVIDENCE_DIR=<dir>` sends the captures somewhere durable.
+.remote-rail-row-probe/
+# Captures from `scripts/measure-remote-rail-row-1752.mjs` (#1752). A sibling of
+# the probe scratch, and deliberately outside it: the probe directory is removed
+# on the way out, so images written inside it would be deleted by the same run
+# that asserted they existed.
+.remote-rail-row-shots/

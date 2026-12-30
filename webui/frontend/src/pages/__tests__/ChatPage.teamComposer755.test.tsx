@@ -15,6 +15,7 @@ import ChatPage from '../ChatPage'
 import { ToastProvider } from '../../components/DaisyUI'
 import { resetConversationThreads } from '../../lib/chatMeter'
 import { clearAllQueuedSends } from '../../lib/chatQueue'
+import { rememberProfile, resetAgentProfileCache } from '../../lib/agentProfile'
 
 type WsHandler = ((ev?: Event) => void) | null
 
@@ -81,7 +82,7 @@ function renderTeamChat(initialEntry = '/chat?team=demo-team') {
   )
 }
 
-function stubTeamFetch() {
+function stubTeamFetch(rosters = DEMO_ROSTER, blueprints: unknown[] = []) {
   vi.stubGlobal(
     'fetch',
     vi.fn().mockImplementation(async (input: RequestInfo) => {
@@ -90,8 +91,11 @@ function stubTeamFetch() {
         return {
           ok: true,
           status: 200,
-          json: async () => DEMO_ROSTER,
+          json: async () => rosters,
         } as Response
+      }
+      if (url.includes('/v1/blueprints')) {
+        return { ok: true, status: 200, json: async () => ({ data: blueprints }) } as Response
       }
       if (url.includes('/chat/thread/')) {
         return {
@@ -127,6 +131,7 @@ async function openPalette() {
 
 describe('#755 team routing in the composer picker', () => {
   beforeEach(() => {
+    resetAgentProfileCache()
     MockWebSocket.instances = []
     Element.prototype.scrollIntoView = vi.fn()
     clearAllQueuedSends()
@@ -136,6 +141,7 @@ describe('#755 team routing in the composer picker', () => {
   })
 
   afterEach(() => {
+    resetAgentProfileCache()
     vi.unstubAllGlobals()
     clearAllQueuedSends()
     resetConversationThreads()
@@ -184,18 +190,105 @@ describe('#755 team routing in the composer picker', () => {
     expect(screen.getByTestId('search-probe').textContent).not.toContain('session=')
   })
 
+  it('tints the actual page target without replacing the team thread or draft', async () => {
+    rememberProfile('codey', { avatar_color: '#f59e0b' })
+    rememberProfile('stewie', { avatar_color: '#10b981' })
+    rememberProfile('team:demo-team', { avatar_color: '#3b82f6' })
+    renderTeamChat('/chat?team=demo-team&session=codey')
+    const ws = await openSocket()
+    const original = await screen.findByRole('textbox', { name: 'Chat message' }) as HTMLTextAreaElement
+    await act(async () => {
+      original.closest('.os-composer')?.setAttribute('style', 'background-color: rgb(38, 38, 38)')
+    })
+    await waitFor(() => expect(original.style.color).not.toBe(''))
+    const firstColour = original.style.color
+    fireEvent.change(original, { target: { value: 'Keep this unsent team draft' } })
+    const threadRequests = () => vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes('/chat/thread/')).length
+    await waitFor(() => expect(threadRequests()).toBeGreaterThan(0))
+
+    await openPalette()
+    fireEvent.click(await screen.findByTestId('os-model-row-stewie'))
+    await waitFor(() => {
+      // The default seat stays selected: a second row joins the subset.
+      // There is no single seat colour for a pair, so the tint clears.
+      expect(screen.getByTestId('search-probe')).toHaveTextContent('session=codey%2Cstewie')
+      const current = screen.getByRole('textbox', { name: 'Chat message' }) as HTMLTextAreaElement
+      expect(current).toBe(original)
+      expect(current.value).toBe('Keep this unsent team draft')
+      expect(current.style.color).toBe('')
+      expect(current.style.color).not.toBe(firstColour)
+      expect(current.style.caretColor).toBe('')
+    })
+
+    await openPalette()
+    fireEvent.click(await screen.findByTestId('os-model-row-all'))
+    await waitFor(() => {
+      expect(screen.getByTestId('search-probe')).toHaveTextContent('members=all')
+      const current = screen.getByRole('textbox', { name: 'Chat message' }) as HTMLTextAreaElement
+      expect(current).toBe(original)
+      expect(current.value).toBe('Keep this unsent team draft')
+      expect(current.style.color).toBe('')
+      expect(current.style.caretColor).toBe('')
+    })
+    // History owners may re-read the same thread; routing must never select
+    // a member-specific conversation or replace this team's draft.
+    for (const [request] of vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes('/chat/thread/'))) {
+      const params = new URL(String(request), window.location.origin).searchParams
+      expect(params.get('agent')).toBe('team-demo-team')
+      expect(params.get('conversation_id')).toBe('team-demo-team')
+    }
+    expect(ws.send.mock.calls.filter(([frame]) => !String(frame).includes('"kind":"subscribe"'))).toHaveLength(0)
+  })
+
+  it.each([true, false])('renders only saved channel members with an assigned blueprint (has member %s)', async (hasMember) => {
+    const roster = { ...DEMO_ROSTER.data[0], blueprint_id: 'legacy_blueprint',
+      members: hasMember ? [{ id: 'fresh', name: 'New member', kind: 'agent', role: 'coder' }] : [] }
+    stubTeamFetch({ data: [roster], object: 'list' }, [{
+      id: 'legacy_blueprint', name: 'Legacy', installed: true, compiled: true, rail: true,
+      persona_count: 1, personas: [{ name: 'Unbound persona' }],
+    }])
+    renderTeamChat()
+    const channel = await screen.findByRole('group', { name: 'Channel: Demo Team' })
+    expect(channel).not.toHaveTextContent('Unbound persona')
+    if (hasMember) expect(screen.getByRole('button', { name: 'Inspect New member' })).toBeVisible()
+    else expect(screen.queryByTestId('header-team-member-pill')).toBeNull()
+  })
+
+  it('keeps the draft and route when the addressed member has left', async () => {
+    renderTeamChat('/chat?team=demo-team&session=departed')
+    const ws = await openSocket()
+    const composer = await screen.findByRole('textbox', { name: 'Chat message' })
+    fireEvent.change(composer, { target: { value: 'Keep this draft' } })
+    fireEvent.click(screen.getByRole('button', { name: /^Send$/i }))
+    expect(composer).toHaveValue('Keep this draft')
+    expect(screen.getByTestId('search-probe')).toHaveTextContent('session=departed')
+    expect(ws.send.mock.calls.filter(([frame]) => !String(frame).includes('"kind":"subscribe"'))).toHaveLength(0)
+  })
+
+  it('inspects another channel member without retargeting the draft', async () => {
+    renderTeamChat('/chat?team=demo-team&session=codey')
+    await openSocket()
+    const composer = await screen.findByRole('textbox', { name: 'Chat message' })
+    fireEvent.change(composer, { target: { value: 'Still for Codey' } })
+    fireEvent.click(await screen.findByRole('button', { name: 'Inspect Stewie' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Collapse agent panel' })).toBeVisible())
+    expect(screen.getByTestId('search-probe')).toHaveTextContent('session=codey')
+    expect(screen.getByRole('textbox', { name: 'Chat message' })).toHaveValue('Still for Codey')
+  })
+
   it('sends to the picked member as target', async () => {
     renderTeamChat()
     const ws = await openSocket()
     await openPalette()
 
+    // The chat defaults to the first member. Clicking another adds them.
     fireEvent.click(await screen.findByTestId('os-model-row-stewie'))
     await waitFor(() => {
-      expect(screen.getByTestId('search-probe')).toHaveTextContent('session=stewie')
+      expect(screen.getByTestId('search-probe')).toHaveTextContent('session=codey%2Cstewie')
     })
 
     const composer = await screen.findByRole('textbox', { name: 'Chat message' })
-    fireEvent.change(composer, { target: { value: 'ping stewie' } })
+    fireEvent.change(composer, { target: { value: 'ping both' } })
     fireEvent.click(screen.getByRole('button', { name: /^Send$/i }))
     await waitFor(() => {
       expect(ws.send).toHaveBeenCalled()
@@ -203,9 +296,30 @@ describe('#755 team routing in the composer picker', () => {
     const raw = String(ws.send.mock.calls.map((c) => String(c[0])).find((s) => !s.includes('"kind":"subscribe"')))
     const { kind: _k, conversationId: _c, ...inner } = JSON.parse(raw) as Record<string, unknown>
     expect(inner).toEqual({
-      message: 'ping stewie',
-      params: { team: 'demo-team', target: 'stewie', enabled_tools: [] },
+      message: 'ping both',
+      params: { team: 'demo-team', target: 'codey,stewie', enabled_tools: [] },
     })
+  })
+
+  it('addresses one member after All members, and will not uncheck the last one into everyone', async () => {
+    renderTeamChat('/chat?team=demo-team&session=stewie')
+    await openSocket()
+    await openPalette()
+
+    fireEvent.click(await screen.findByTestId('os-model-row-stewie'))
+    expect(screen.getByTestId('search-probe')).toHaveTextContent('session=stewie')
+    expect(screen.getByTestId('search-probe').textContent).not.toContain('members=')
+    expect(screen.getByTestId('os-model-row-stewie')).toHaveAttribute('data-current', 'true')
+
+    fireEvent.click(await screen.findByTestId('os-model-row-all'))
+    await waitFor(() => {
+      expect(screen.getByTestId('search-probe')).toHaveTextContent('members=all')
+    })
+    fireEvent.click(await screen.findByTestId('os-model-row-codey'))
+    await waitFor(() => {
+      expect(screen.getByTestId('search-probe')).toHaveTextContent('session=codey')
+    })
+    expect(screen.getByTestId('search-probe').textContent).not.toContain('members=')
   })
 
   it('Manage Team navigates to /teams/#team_id and never sends', async () => {

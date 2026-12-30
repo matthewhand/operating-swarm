@@ -133,6 +133,7 @@ export function activeRailIdFromParams(params?: URLSearchParams | null): string 
  * or a legacy `<name>_agent` id), yields ''.
  */
 export function activeCliRailAgentId(params?: URLSearchParams | null): string {
+  if ((params?.get('team') ?? '').trim() || (params?.get('remote') ?? '').trim()) return ''
   const cli = (params?.get('cli') ?? '').trim()
   if (!cli) return ''
   const blueprint = (params?.get('blueprint') ?? '').trim()

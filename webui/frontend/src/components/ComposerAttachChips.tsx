@@ -1,4 +1,4 @@
-import { AlertCircle, File, FileCode, FileSpreadsheet, FileText, Loader2, Music, X } from 'lucide-react'
+import { AlertCircle, File, FileCode, FileSpreadsheet, FileText, Loader2, Music, RotateCw, X } from 'lucide-react'
 import {
   attachmentCategory,
   formatFileSize,
@@ -7,9 +7,11 @@ import {
   type PendingAttachment,
 } from '../lib/chatAttachments'
 
-interface ComposerAttachChipsProps {
+export interface ComposerAttachChipsProps {
   attachments: PendingAttachment[]
   onRemove: (localId: string) => void
+  onRetry?: (localId: string) => void
+  missing?: () => void
 }
 
 function AttachmentIcon({ category }: { category: AttachmentCategory }) {
@@ -30,11 +32,27 @@ function AttachmentIcon({ category }: { category: AttachmentCategory }) {
 export default function ComposerAttachChips({
   attachments,
   onRemove,
+  onRetry,
+  missing,
 }: ComposerAttachChipsProps) {
-  if (attachments.length === 0) return null
+  if (attachments.length === 0 && !missing) return null
 
   return (
     <ul className="os-attach-chips" aria-label="Attached files">
+      {missing && (
+        <li className="os-attach-chip os-attach-chip--file">
+          <div className="os-attach-chip__content">
+            <div className="os-attach-chip__file-info">
+              <AlertCircle className="h-5 w-5 shrink-0" aria-hidden="true" />
+              <span className="os-attach-chip__name" role="status">Reattach the draft files.</span>
+            </div>
+          </div>
+          <button type="button" className="os-attach-chip__remove"
+            aria-label="Remove unavailable draft files" onClick={missing}>
+            <X className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        </li>
+      )}
       {attachments.map((item) => {
         const isImage = isImageFile(item) && Boolean(item.previewUrl)
         const category = attachmentCategory(item)
@@ -82,9 +100,33 @@ export default function ComposerAttachChips({
                   className="os-attach-chip__overlay os-attach-chip__overlay--error"
                   data-testid="attachment-error"
                 >
-                  <AlertCircle className="h-4 w-4 text-error shrink-0" aria-hidden="true" />
+                  <AlertCircle className="h-3.5 w-3.5 text-error shrink-0" aria-hidden="true" />
                   <span className="os-attach-chip__error-label">Failed</span>
-                  <span className="sr-only">Upload failed for {item.name}</span>
+                  {item.error && item.error !== 'Failed' ? (
+                    <span
+                      className="os-attach-chip__error-reason text-[10px] text-error/90 line-clamp-1 max-w-full px-1"
+                      title={item.error}
+                      data-testid={`attachment-error-reason-${item.localId}`}
+                    >
+                      {item.error}
+                    </span>
+                  ) : null}
+                  <span className="sr-only">Upload failed for {item.name}: {item.error || 'Failed'}</span>
+                  {onRetry ? (
+                    <button
+                      type="button"
+                      className="os-attach-chip__retry"
+                      aria-label={`Retry upload for ${item.name}`}
+                      data-testid={`attachment-retry-${item.localId}`}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onRetry(item.localId)
+                      }}
+                    >
+                      <RotateCw className="h-3 w-3 inline mr-0.5" aria-hidden="true" />
+                      Retry
+                    </button>
+                  ) : null}
                 </div>
               )}
             </div>

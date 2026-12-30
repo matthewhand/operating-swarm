@@ -1,4 +1,4 @@
-"""Process-local FIFO of inbound inter-agent messages keyed by target agent (#1255).
+"""Process-local FIFO of inbound inter-agent messages keyed by target agent.
 
 An API agent that is mid-turn cannot accept a new user turn without
 interleaving. While a target agent's turn is live, the peer mailbox

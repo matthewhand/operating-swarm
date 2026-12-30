@@ -51,6 +51,14 @@ describe('#1322 voice note helpers', () => {
     expect(stripVoiceNoteMarkdown(md)).toBe('')
   })
 
+  it('preserves Markdown code indentation while trimming ordinary prose', () => {
+    const command = 'Call spawn_subagents for one temporary worker'
+    expect(composeOutboundDisplayText('    ' + command + '  ')).toBe('    ' + command)
+    expect(composeOutboundDisplayText('\n\n\t' + command)).toBe('\t' + command)
+    expect(composeOutboundDisplayText('  ordinary text  ')).toBe('ordinary text')
+    expect(composeOutboundDisplayText('  \t ')).toBe('')
+  })
+
   it('composeOutboundDisplayText turns ready audio into voice-note markdown', () => {
     const id = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
     expect(

@@ -68,9 +68,16 @@ describe('#520.2 simple — no avatar, no speaker label', () => {
     expect(screen.queryByTestId('avatar-child')).not.toBeInTheDocument()
   })
 
-  it('keeps the timestamp inline and drops the speaker prefix in CSS', () => {
+  it('keeps the inline placement declared and drops the speaker prefix in CSS', () => {
+    // The premise this replaces asserted a clock on every simple message, which
+    // is exactly what the operator asked to stop: simple exists to be the
+    // minimal theme. What is left of the #753 contract is the placement, which
+    // is still declared and still what the stylesheet honours — there is just
+    // nothing placed in it. The CSS half is unchanged and is the reason the
+    // speaker prefix stays gone.
     renderBubble('simple')
-    expect(screen.getAllByTestId('bubble-time-slot').length).toBeGreaterThan(0)
+    expect(screen.queryByTestId('bubble-time')).toBeNull()
+    expect(screen.queryByTestId('bubble-time-slot')).toBeNull()
     const css = cssText()
     expect(css).toMatch(
       /\[data-bubble-theme="simple"\] \.chat\[data-speaker\]::before\s*\{[\s\S]*content:\s*none/,
@@ -86,7 +93,13 @@ describe('#753 regression — simple user row hugs the right edge', () => {
   // stylesheet keys off (`chat-end` + role/timestamp attributes) together with
   // the explicit grid-column contract that keeps the inline clock from
   // shoving the user bubble off the right edge.
-  it('user rows carry the end-role + inline-clock hooks the CSS aligns on', () => {
+  it('user rows carry the end-role + placement hooks the CSS aligns on', () => {
+    // CSS grid layout is not computable in jsdom, so we pin the DOM hooks the
+    // stylesheet keys off (`chat-end` + role/timestamp attributes) together with
+    // the explicit grid-column contract that keeps the inline clock from
+    // shoving the user bubble off the right edge. Simple renders no clock, so
+    // the clock cell is absent — what the grid contract still has to survive on
+    // is the `chat-end` + `inline` pairing the columns are declared against.
     render(
       <ToastProvider>
         <ChatMessageBubble
@@ -106,7 +119,7 @@ describe('#753 regression — simple user row hugs the right edge', () => {
     expect(row).toHaveClass('chat-end')
     expect(row).toHaveAttribute('data-message-role', 'user')
     expect(row).toHaveAttribute('data-timestamp-placement', 'inline')
-    expect(screen.getByTestId('bubble-time-slot')).toHaveClass('os-bubble-time-inline')
+    expect(screen.queryByTestId('bubble-time-slot')).toBeNull()
   })
 
   it('CSS pins the simple clock to column 1 and the user bubble to column 2', () => {

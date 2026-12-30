@@ -33,7 +33,12 @@ Deliberately NOT modelled: ``/api/files/:id/content`` and
 ``/api/browsers/:id/(preview|console)`` authenticate with a signed
 ``?owner=&expires=&signature=`` HMAC query (15 min), not a bearer. This
 impl never sends the session token to those routes, and does not touch
-``/api/browsers*`` or ``/api/computer*`` at all.
+``/api/browsers*`` or ``/api/computer*`` at all. So there is nothing
+here to break when the browser surfaces go missing on one host — and the
+one thing that *is* reported is the instance's own verdict:
+``browserConfigured: false`` reaches the operator in the health detail,
+because a seat that says UP and says nothing about the browser is a seat
+that implies a capability it does not have.
 
 Auth is declared the way every other remote declares it: an env-var
 *name* (``OPENMUSE_ACCESS_KEY`` → ``api_key_env``), never a literal
@@ -41,7 +46,7 @@ secret. The value is read from the process env, used once to mint a
 session token, then dropped: it is never returned, logged, or written
 into any payload this module produces.
 
-``/api/health`` cannot tell you the configured model is usable (#1660)
+``/api/health`` cannot tell you the configured model is usable
 ------------------------------------------------------------------------
 ``/api/health`` answers ``{ok, mode, agentConfigured, browserConfigured}``
 and ``agentConfigured`` is ``config.model && <a provider key>`` — an
@@ -68,6 +73,8 @@ ever started to find out — a health probe stays a cheap liveness GET. See
 from __future__ import annotations
 
 import importlib
+import hashlib
+import json
 import logging
 import re
 import threading
@@ -337,7 +344,7 @@ def _fail(
 def openmuse_clear_token_cache() -> None:
     """Drop every cached session token (test hook; also a sign-out).
 
-    Also drops the latched model rejection (#1660): both are per-remote
+    Also drops the latched model rejection: both are per-remote
     process state, and a caller that resets the remote must not inherit the
     previous one's verdict.
     """
@@ -351,7 +358,7 @@ def _token_cache_key(spec: Any) -> str:
 
 
 # ---------------------------------------------------------------------------
-# MODEL rejection latch (#1660)
+# MODEL rejection latch
 # ---------------------------------------------------------------------------
 # `/api/health` cannot see the model, and the instance mounts no route that
 # can (see the module docstring for the live route inventory). The only
@@ -835,6 +842,10 @@ def openmuse_pending_question(
     """
     if not isinstance(detail, dict):
         return None
+    # Providers may leave answered question metadata on a completed task.
+    # A terminal task must never re-open an obsolete card.
+    if _task_state(detail) in _TERMINAL_STATES:
+        return None
     # `question` lives on the task, not on the envelope.
     raw = _task_of(detail).get("question")
     if raw in (None, "", {}, []):
@@ -927,7 +938,7 @@ def _openmuse_health(spec: Any, timeout: float = R._DEFAULT_TIMEOUT_S) -> Any:
     (`/api/agent/tasks` is genuinely 404, and `/api/agent/` is a 404 by
     routing, not by absence — see the session-list fallback.)
 
-    Two verdicts on top of the route's own, both #1660:
+    Two verdicts on top of the route's own, both:
 
     * ``agentConfigured: false`` is the instance saying it has no model at all.
       UP here would be a green seat that cannot answer anything.
@@ -948,9 +959,40 @@ def _openmuse_health(spec: Any, timeout: float = R._DEFAULT_TIMEOUT_S) -> Any:
             detail="base_url is empty",
         )
     budget = min(float(timeout or R._DEFAULT_TIMEOUT_S), 10.0)
-    result, err, token = _openmuse_call(
-        spec, "GET", "/api/health", timeout=max(1.0, budget / 2)
+    url = f"{_base(spec)}/api/health"
+    # #1659: ask the health route *before* minting. It is unauthenticated on a
+    # stock instance — the docstring above says so, and it was measured live:
+    # an anonymous GET and a GET carrying a forged bearer return the same
+    # bytes. Minting first meant a seat with no access key never reached the
+    # route at all, so the operator got "requires an access key" and the
+    # browser-capability fact — the whole point of reading this route — stayed
+    # invisible on exactly the seats that need it. No credential is sent on
+    # this probe, and it is still one GET, not a login.
+    direct = R.http_json(
+        "GET",
+        url,
+        headers={"Accept": "application/json", "User-Agent": "open-swarm-remotes/1"},
+        timeout=max(1.0, budget / 2),
     )
+    if direct.status in R._UP:
+        # An instance that *does* gate this route answers 401/403 here and
+        # falls through to the authenticated path below, unchanged.
+        result, err, token = direct, None, ""
+    elif direct.status is None:
+        # Transport failure (refused/timeout/DNS): don't burn a second full
+        # timeout trying to POST /api/session to an unreachable server.
+        return R.HealthResult(
+            remote=getattr(spec, "id", "openmuse"),
+            ok=False,
+            state="DOWN",
+            detail=_redact(direct.error or "OpenMuse server unreachable"),
+            url=url,
+            remote_kind="openmuse",
+        )
+    else:
+        result, err, token = _openmuse_call(
+            spec, "GET", "/api/health", timeout=max(1.0, budget / 2)
+        )
     if err is not None:
         # A mint failure: the endpoint may well be up, we just cannot sign in.
         return R.HealthResult(
@@ -959,7 +1001,6 @@ def _openmuse_health(spec: Any, timeout: float = R._DEFAULT_TIMEOUT_S) -> Any:
             state="UNKNOWN",
             detail=_redact(err.detail or "OpenMuse sign-in failed"),
         )
-    url = f"{_base(spec)}/api/health"
     if result.status in R._UP:
         snapshot = result.body if isinstance(result.body, dict) else {}
         mode = str(snapshot.get("mode") or "unknown")
@@ -967,9 +1008,24 @@ def _openmuse_health(spec: Any, timeout: float = R._DEFAULT_TIMEOUT_S) -> Any:
         # build that does not report it, which is not the same statement.
         reports_model = "agentConfigured" in snapshot
         configured = bool(snapshot.get("agentConfigured"))
+        # The same explicit-false rule, for the second field this route
+        # carries. `browserConfigured: false` is the instance saying the
+        # browser/computer surfaces it advertises are not running there — and
+        # that is per-instance, so it cannot be a kind-base capability
+        # declaration (the LAN instance runs the worker and this one does
+        # not). Dropping it is what made a green seat imply a browser that
+        # was not there.
+        browser_gap = (
+            "; browser and computer surfaces are unavailable on this instance"
+            " (browserConfigured:false — no browser worker or computer"
+            " container is running there)"
+            if "browserConfigured" in snapshot and not snapshot.get("browserConfigured")
+            else ""
+        )
         alive = (
             f"http {result.status} on /api/health "
-            f"({mode} mode, agent {'configured' if configured else 'unconfigured'})"
+            f"({mode} mode, agent {'configured' if configured else 'unconfigured'}"
+            f"{browser_gap})"
         )
         scrubbed = _scrub(snapshot, spec, token) or None
         if reports_model and not configured:
@@ -1091,10 +1147,12 @@ def _openmuse_list(spec: Any, timeout: float, query: str = "") -> Any:
                         "rows_are": "tasks",
                         "resume_key": "task_id",
                         "sessions": [],
-                        # The picker needs a selectable target or the seat is
-                        # unusable; "new task" is the one honest choice here.
-                        "agents": _openmuse_agents([]),
-                        "bots": _openmuse_agents([]),
+                        # No agent rows, and no sentinel target standing in for
+                        # one: this harness has no roster to offer, so the
+                        # honest answer is an empty list. A send with no task
+                        # id creates a task.
+                        "agents": [],
+                        "bots": [],
                         "source": "openmuse",
                         "list_supported": False,
                     },
@@ -1133,10 +1191,15 @@ def _openmuse_list(spec: Any, timeout: float, query: str = "") -> Any:
                 "tasks": matched,
                 "rows_are": "tasks",
                 "resume_key": "task_id",
+                # Every task, not a first page of them: this is the only list
+                # an OpenMuse seat has, and the Sessions picker reads it whole.
                 "sessions": matched,
-                # Real tasks are selectable by id, so picking one resumes it.
-                "agents": _openmuse_agents(matched),
-                "bots": _openmuse_agents(matched),
+                # OpenMuse has no agents. These keys stay present and empty so
+                # a reader cannot mistake their absence for "unknown" — a
+                # client that offers these rows as a roster would be offering
+                # the operator a list of their own prompt strings.
+                "agents": [],
+                "bots": [],
                 "source": "openmuse",
             },
             spec,
@@ -1150,31 +1213,12 @@ def _openmuse_list(spec: Any, timeout: float, query: str = "") -> Any:
 # ---------------------------------------------------------------------------
 
 
-# Sentinel the navbar picker offers when the instance mounts no task index, so
-# the seat is still selectable and a send creates a real task. It is an explicit
-# "start something new" affordance, NOT a fabricated session: it never appears
-# as history, and the send path treats it as "no resume key".
+# The navbar picker used to offer this sentinel as the one selectable target
+# when the instance mounted no task index, so the seat was still reachable.
+# OpenMuse has no agent roster, so nothing offers it any more — but an operator
+# may still have it in history or in Settings → Remotes → Target, and
+# "create a task" is what both of those meant. It resolves to no resume key.
 NEW_TASK_ID = "new-task"
-NEW_TASK_LABEL = "New OpenMuse task"
-
-
-def _openmuse_agents(rows: list[dict[str, Any]]) -> list[dict[str, str]]:
-    """Selectable targets for the navbar agent picker.
-
-    The picker (`remoteAgentsFromOperate` -> `ombBotsFromOperate`) reads
-    `agents` / `bots` from the list payload, so a list that carries only
-    `sessions` leaves an OpenMuse seat with nothing to pick and send refuses
-    with no target. Real tasks are offered by id, so picking one resumes it;
-    with no task index the single honest choice is "start a new task".
-    """
-    agents = [
-        {"id": str(row.get("id") or "").strip(), "name": str(row.get("title") or "").strip() or "OpenMuse task"}
-        for row in rows
-        if str(row.get("id") or "").strip()
-    ]
-    if not agents:
-        agents = [{"id": NEW_TASK_ID, "name": NEW_TASK_LABEL}]
-    return [{"id": a["id"], "name": a["name"] or a["id"]} for a in agents]
 
 
 def _resolve_task_id(
@@ -1182,7 +1226,7 @@ def _resolve_task_id(
 ) -> tuple[str, str]:
     """Return ``(task_id, error)``; ``error`` is ``self`` / ``bad-id`` / "".
 
-    Mirrors TrueForge's ``#1159`` guard: the remote's own name is never a
+    Mirrors TrueForge's guard: the remote's own name is never a
     task id, so a seat that never picked a task refuses before any wire
     call instead of asking OpenMuse for a task called "openmuse".
 
@@ -1204,6 +1248,100 @@ def _resolve_task_id(
     return raw, ""
 
 
+def _question_fingerprint(question: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(question, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _question_action(task_id: str, pending: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "type": pending["type"], "task_id": task_id,
+        "question_id": pending["question"]["id"],
+        "question_fingerprint": _question_fingerprint(pending["question"]),
+        "input_path": f"/api/agent/tasks/{task_id}/input",
+    }
+
+
+def _read_selected_task(spec: Any, task_id: str, timeout: float) -> tuple[dict[str, Any], str]:
+    """Read one exact task; an empty/mismatched/refused read is not an empty chat."""
+    if not isinstance(task_id, str) or not _ID_RE.fullmatch(task_id) or _is_remote_label(spec, task_id):
+        raise R.RemoteError("Invalid OpenMuse task id")
+    response, err, token = _openmuse_call(
+        spec, "GET", f"/api/agent/tasks/{quote(task_id, safe='')}", timeout=timeout,
+    )
+    if err is not None or response.status not in R._UP or _task_id_of(response.body) != task_id:
+        raise R.RemoteError("Selected OpenMuse task could not be verified")
+    return response.body, token
+
+
+def read_openmuse_recent_turns(remote_id: str, session_id: str,
+                               config: dict[str, Any] | None = None,
+                               timeout: float = 12.0, *, strict: bool = False) -> list[dict[str, str]]:
+    """The native task is not a message stream. Restore only its actual prompt,
+    final reply or pending native question; never treat progress as a model turn."""
+    try:
+        spec = R.load_remote(remote_id, config)
+        if spec.kind != "openmuse" or not R.is_configured(spec.id, config):
+            raise R.RemoteError("Selected OpenMuse instance is not configured")
+        detail, token = _read_selected_task(spec, session_id, min(12.0, float(timeout)))
+        task = _task_of(detail)
+        out: list[dict[str, str]] = []
+        prompt = _as_text(task.get("prompt")).strip()
+        if prompt:
+            row = {"role": "user", "content": prompt}
+            if stamp := task.get("createdAt") or task.get("created_at"):
+                row["ts"] = str(stamp)
+            out.append(row)
+        pending = openmuse_pending_question(detail, task_id=session_id)
+        state = _task_state(detail)
+        text = ""
+        if pending is not None:
+            text = pending["question"]["ask"]
+        elif state in _TERMINAL_STATES and state not in _FAILED_STATES:
+            text = openmuse_task_text(detail)
+        if text:
+            row = {"role": "assistant", "content": text}
+            if stamp := task.get("updatedAt") or task.get("updated_at"):
+                row["ts"] = str(stamp)
+            out.append(row)
+        return _scrub(out, spec, token)
+    except Exception as exc:
+        if strict:
+            raise R.RemoteError("OpenMuse history is unavailable") from exc
+        return []
+
+
+def recover_openmuse_pending_question(remote_id: str, session_id: str) -> R.OperateResult | None:
+    """Reopen a native paused question rather than posting new chat text as its answer."""
+    if session_id == NEW_TASK_ID:
+        return None
+    try:
+        spec = R.load_remote(remote_id)
+        if spec.kind != "openmuse" or not R.is_configured(spec.id):
+            raise R.RemoteError("Selected OpenMuse instance is not configured")
+        detail, token = _read_selected_task(spec, session_id, 8.0)
+        pending = openmuse_pending_question(detail, task_id=session_id)
+    except Exception:
+        return R.OperateResult(remote_id, "send", False,
+            "Could not check the selected OpenMuse task before sending. No new message was sent.")
+    if pending is None:
+        return None
+    return _openmuse_pending_recovery_result(spec, session_id, pending, token)
+
+
+def _openmuse_pending_recovery_result(spec, task_id, pending, token):
+    question = pending["question"]
+    text = "OpenMuse is waiting on an earlier question. Your new message was not sent.\n\n" + question["ask"]
+    data = {
+        "session_id": task_id,
+        "awaiting_input": True,
+        "pending_question": question,
+        "pending_action": _question_action(task_id, pending),
+        "text": text,
+        "new_prompt_not_sent": True,
+    }
+    return R.OperateResult(spec.id, "send", True, _redact(text, token), data=_scrub(data, spec, token))
+
+
 def _openmuse_task_result(
     spec: Any,
     task_id: str,
@@ -1216,7 +1354,11 @@ def _openmuse_task_result(
     """Build the send result for a task the poll loop stopped on."""
     pending = openmuse_pending_question(detail, task_id=task_id)
     reply = openmuse_task_text(detail)
-    # #1660: the instance ran a turn and produced an answer (or asked a
+    if pending is None and not reply:
+        return _fail(spec, "send", "OpenMuse completed the task but did not return any reply text. Check the selected task; do not send it again.",
+                     gap="openmuse_reply_unconfirmed", status=200,
+                     data={"session_id": task_id, "task_id": task_id, "status": state}, token=token)
+    # the instance ran a turn and produced an answer (or asked a
     # question — either way the model answered), so it is serving MODEL now.
     # That is the only recovery signal that actually proves the fix.
     _clear_model_rejection(spec)
@@ -1244,12 +1386,7 @@ def _openmuse_task_result(
                     {
                         "awaiting_input": True,
                         "pending_question": pending["question"],
-                        "pending_action": {
-                            "type": pending["type"],
-                            "task_id": task_id,
-                            "question_id": pending["question"]["id"],
-                            "input_path": f"/api/agent/tasks/{task_id}/input",
-                        },
+                        "pending_action": _question_action(task_id, pending),
                     }
                     if pending is not None
                     else {}
@@ -1258,6 +1395,16 @@ def _openmuse_task_result(
             spec,
             token,
         ),
+    )
+
+
+def _openmuse_outcome(detail: dict[str, Any], task_id: str) -> tuple[Any, ...]:
+    """Identify visible outcome changes without treating a poll as a new reply."""
+    return (
+        _task_state(detail),
+        openmuse_task_text(detail),
+        _task_error_text(detail),
+        openmuse_pending_question(detail, task_id=task_id),
     )
 
 
@@ -1270,11 +1417,22 @@ def _openmuse_poll(
     timeout_s: float,
     token: str = "",
     continued_from: str = "",
+    prior_detail: dict[str, Any] | None = None,
 ) -> Any:
     """Poll ``GET /api/agent/tasks/:id`` until terminal, paused, or out of time."""
-    state = _task_state(detail)
+    initial_id = _task_id_of(detail)
+    if initial_id and initial_id != task_id:
+        return _openmuse_task_identity_mismatch(spec, task_id, token=token)
+    if not initial_id:
+        # A successful input acknowledgement can be empty. Always read the
+        # selected task before treating an ID-less body as a reply.
+        detail = {}
+    prior_outcome = _openmuse_outcome(prior_detail, task_id) if prior_detail else None
     while True:
-        if openmuse_pending_question(detail, task_id=task_id) is not None:
+        outcome = _openmuse_outcome(detail, task_id)
+        state, _, _, pending = outcome
+        unchanged = outcome == prior_outcome
+        if pending is not None and not unchanged:
             return _openmuse_task_result(
                 spec,
                 task_id,
@@ -1283,7 +1441,7 @@ def _openmuse_poll(
                 token=token,
                 continued_from=continued_from,
             )
-        if state in _TERMINAL_STATES:
+        if state in _TERMINAL_STATES and not unchanged:
             break
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -1291,21 +1449,23 @@ def _openmuse_poll(
                 spec,
                 "send",
                 (
-                    f"OpenMuse task {task_id} did not finish before the "
-                    f"{timeout_s:.1f}s deadline (status: {state or 'unknown'}). "
-                    "It is still running on the OpenMuse instance — retry or "
-                    "control it there."
+                    f"OpenMuse task {task_id} did not confirm a new result before the "
+                    f"{timeout_s:.1f}s deadline (last status: {state or 'unknown'}). "
+                    "Check the selected task in OpenMuse before sending again."
                 ),
                 gap="openmuse_task_timeout",
                 data={"session_id": task_id, "task_id": task_id, "status": state},
                 token=token,
             )
         R.interruptible_sleep(min(_OPENMUSE_POLL_INTERVAL_S, remaining))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            continue
         result, err, used = _openmuse_call(
             spec,
             "GET",
             f"/api/agent/tasks/{quote(task_id, safe='')}",
-            timeout=min(3.0, max(1.0, remaining)),
+            timeout=min(3.0, remaining),
         )
         if err is not None:
             return err
@@ -1334,12 +1494,18 @@ def _openmuse_poll(
                 data=result.body or result.text or None,
                 token=token,
             )
-        detail = result.body if isinstance(result.body, dict) else {}
-        state = _task_state(detail)
+        if result.body == {}:
+            # An empty poll has no result to attribute. Keep waiting without
+            # reusing the previous status or sending the input again.
+            detail = {}
+        elif _task_id_of(result.body) == task_id:
+            detail = result.body
+        else:
+            return _openmuse_task_identity_mismatch(spec, task_id, token=token)
 
     if state in _FAILED_STATES:
         reason = _task_error_text(detail) or f"status '{state}'"
-        # #1660: the server just told us, in as many words, that the model is
+        # the server just told us, in as many words, that the model is
         # not one it serves. Latch that before it is buried in a chat bubble,
         # so health stops saying UP for a seat that cannot answer anything.
         model_rejected = _note_model_rejection(spec, reason)
@@ -1404,7 +1570,7 @@ def _openmuse_create_failed(spec: Any, result: Any, token: str) -> Any:
     body = result.body if isinstance(result.body, dict) else {}
     server_detail = _server_error(body)
     status = result.status
-    # #1660: a build that validates MODEL at create time rejects it here
+    # a build that validates MODEL at create time rejects it here
     # rather than inside a task. Latch the same way, and report it as the
     # model rejection it is instead of a generic create failure.
     if _note_model_rejection(spec, server_detail):
@@ -1521,16 +1687,26 @@ def _openmuse_send(
     )
 
 
+def _openmuse_task_identity_mismatch(spec: Any, task_id: str, *, token: str) -> Any:
+    return _fail(
+        spec,
+        "send",
+        "OpenMuse could not verify the selected task. Reopen it to check its status.",
+        gap="openmuse_task_identity_mismatch",
+        data={"session_id": task_id, "task_id": task_id},
+        token=token,
+    )
+
+
 def _openmuse_continue_task(
     spec: Any, task_id: str, prompt: str, *, deadline: float, timeout_s: float
 ) -> Any:
-    """Continue an existing task: answer its pending question, or feed it input.
+    """Continue an existing task, surfacing any pending question for explicit confirmation.
 
     OpenMuse has no "append a prompt to a finished task" route — ``POST
     /api/agent/tasks/:id/input`` is the only documented way to put more
-    into a task. When the server will not take that input (a terminal
-    task with no question pending), this starts a fresh task instead of
-    pretending the turn continued, and says so in the payload.
+    into a task. A refused or unconfirmed input stays associated with that task.
+    Starting a fresh task requires a send without a selected task.
     """
     quoted = quote(task_id, safe="")
     probe, err, token = _openmuse_call(
@@ -1568,7 +1744,12 @@ def _openmuse_continue_task(
             data=probe.body or probe.text or None,
             token=token,
         )
-    detail = probe.body if isinstance(probe.body, dict) else {}
+    if _task_id_of(probe.body) != task_id:
+        return _openmuse_task_identity_mismatch(spec, task_id, token=token)
+
+    pending = openmuse_pending_question(probe.body, task_id=task_id)
+    if pending is not None:
+        return _openmuse_pending_recovery_result(spec, task_id, pending, token)
 
     fed, err, fed_token = _openmuse_call(
         spec,
@@ -1588,26 +1769,31 @@ def _openmuse_continue_task(
             spec, "send", detail="OpenMuse refused the session", status=fed.status
         )
     if fed.status not in R._UP:
-        # The task would not take more input. A new task is the honest
-        # fallback; the payload records what it continued from.
-        fresh = _openmuse_create_task(
-            spec, prompt, deadline=deadline, timeout_s=timeout_s
+        refused = fed.status in (400, 404, 409, 422)
+        detail = (
+            "OpenMuse refused input for the selected task."
+            if refused
+            else "OpenMuse did not confirm input for the selected task. "
+                 "Check its history before sending again."
         )
-        if fresh.ok and isinstance(fresh.data, dict):
-            fresh.data["continued_from"] = task_id
-            fresh.data["continued_from_rejected"] = (
-                _server_detail(fed) or f"http {fed.status}"
-            )
-        return fresh
-    body = fed.body if isinstance(fed.body, dict) else {}
+        return _fail(
+            spec,
+            "send",
+            detail,
+            gap="openmuse_task_input_refused" if refused else "openmuse_task_input_unconfirmed",
+            status=fed.status,
+            data={"session_id": task_id, "task_id": task_id},
+            token=token,
+        )
+    detail = fed.body if isinstance(fed.body, dict) else {}
     return _openmuse_poll(
         spec,
         task_id,
-        body or detail,
+        detail,
         deadline=deadline,
         timeout_s=timeout_s,
         token=token,
-        continued_from="",
+        prior_detail=probe.body,
     )
 
 
@@ -1638,7 +1824,7 @@ def _openmuse_resume_pending(
         or ((pending_action or {}).get("task_id") if isinstance(pending_action, dict) else "")
         or ""
     ).strip()
-    if not task_id or _is_remote_label(spec, task_id):
+    if not task_id or not _ID_RE.fullmatch(task_id) or _is_remote_label(spec, task_id):
         return _fail(
             spec,
             "send",
@@ -1656,13 +1842,39 @@ def _openmuse_resume_pending(
     timeout_s = float(timeout or R._OPERATE_SEND_TIMEOUT_S)
     deadline = time.monotonic() + timeout_s
     quoted = quote(task_id, safe="")
+    # A stale card may belong to a different task or to an earlier question
+    # on this task. Re-read before the one native input POST.
+    action = pending_action if isinstance(pending_action, dict) else {}
+    if action.get("task_id") != task_id or not isinstance(action.get("question_id"), str):
+        return _fail(spec, "send", "OpenMuse question no longer matches the selected task. No answer was sent.",
+                     gap="openmuse_task_input_refused")
+    probe, err, token = _openmuse_call(
+        spec, "GET", f"/api/agent/tasks/{quoted}", timeout=min(5.0, timeout_s),
+    )
+    if err is not None:
+        return err
+    if probe.status == 404:
+        return _fail(spec, "send", "The selected OpenMuse task is gone (404). No answer was sent.",
+                     gap="openmuse_task_missing", status=404, token=token)
+    if probe.status in R._AUTH:
+        return _auth_gap(spec, "send", detail="OpenMuse refused the session", status=probe.status)
+    if probe.status not in R._UP or _task_id_of(probe.body) != task_id:
+        return _openmuse_task_identity_mismatch(spec, task_id, token=token)
+    current = openmuse_pending_question(probe.body, task_id=task_id)
+    if (not current or current["question"]["id"] != action["question_id"]
+            or action.get("question_fingerprint") != _question_fingerprint(current["question"])):
+        return _fail(spec, "send", "The OpenMuse question has changed or was already answered. No answer was sent.",
+                     gap="openmuse_task_input_refused", token=token)
+    if deadline <= time.monotonic():
+        return _fail(spec,"send","OpenMuse question verification timed out. No answer was sent.",
+                     gap="openmuse_task_input_refused",token=token)
+    R.raise_if_remote_cancelled()
     fed, err, token = _openmuse_call(
         spec,
         "POST",
         f"/api/agent/tasks/{quoted}/input",
-        # Same live schema as the continue path: {"answer": ...}.
         body={"answer": answer},
-        timeout=min(8.0, timeout_s),
+        timeout=min(8.0, max(0.01, deadline - time.monotonic())),
     )
     if err is not None:
         return err
@@ -1681,18 +1893,15 @@ def _openmuse_resume_pending(
                 data=fed.body,
                 token=token,
             )
-        return _fail(
-            spec,
-            "send",
-            R._unreachable_detail(fed, f"OpenMuse POST task {task_id} input"),
-            gap="openmuse_input_failed",
-            status=fed.status,
-            data=fed.body or fed.text or None,
-            token=token,
-        )
+        refused = fed.status in (400,409,422)
+        return _fail(spec,"send",
+            "OpenMuse refused the answer. No answer was accepted." if refused else
+            "OpenMuse did not confirm whether the answer was accepted. Check the selected task; do not submit the answer again.",
+            gap="openmuse_input_failed",status=fed.status,
+            data={"session_id":task_id,"task_id":task_id},token=token)
     body = fed.body if isinstance(fed.body, dict) else {}
     return _openmuse_poll(
-        spec, task_id, body, deadline=deadline, timeout_s=timeout_s, token=token
+        spec, task_id, body, deadline=deadline, timeout_s=timeout_s, token=token, prior_detail=probe.body
     )
 
 

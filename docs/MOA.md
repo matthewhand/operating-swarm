@@ -229,8 +229,8 @@ permission is only `approve-reads` / `deny-all`. Specialists write via sandboxed
 
 | Example | Path | Live openai-agents Runner? |
 |---------|------|----------------------------|
-| **Consensus vs consensus→team** | [`docs/examples/moa-consensus-vs-team/`](./examples/moa-consensus-vs-team/) | **No** — pure `run_moa_consensus` / `run_moa_then_team` / `swarm-cli moa --team` |
-| **MoA orchestrator surface** | [`docs/examples/moa-orchestrator/`](./examples/moa-orchestrator/) | **No by default** — same scripted team; optional `build_moa_orchestrator_agents` for live Agents |
+| **Consensus vs consensus→team** | internal reference omitted from source export | **No** — pure `run_moa_consensus` / `run_moa_then_team` / `swarm-cli moa --team` |
+| **MoA orchestrator surface** | internal reference omitted from source export | **No by default** — same scripted team; optional `build_moa_orchestrator_agents` for live Agents |
 
 ```bash
 python scripts/demo_moa_grok_multiseat.py   # live multi-seat grok or fake fallback

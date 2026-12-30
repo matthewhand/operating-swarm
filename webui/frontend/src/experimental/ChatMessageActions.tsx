@@ -6,11 +6,12 @@ import { useActionRowLabels } from '../lib/actionRowLabelsContext'
  *
  * Retry re-sends the preceding user message through the normal send path.
  * Copy lives in MessageRowActions (hover-only); this
- * footer combines into the horizontal reactions line (#70). Toggle off with:
+ * footer combines into the horizontal actions line (#70). Toggle off with:
  *   localStorage.setItem('swarm_experimental_chat_message_actions', 'off')
  *
- * Reply lives in MessageRowActions. React (#1411) is the emoji picker
- * there too — this footer stays Retry-only.
+ * Reply lives in MessageRowActions. This footer stays Retry-only: there is no
+ * reaction control anywhere in the operator's row, because reactions are
+ * agent-to-operator acknowledgements (#1927).
  */
 
 export function ChatMessageActions({

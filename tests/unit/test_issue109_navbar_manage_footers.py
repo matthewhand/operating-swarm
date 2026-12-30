@@ -2,10 +2,7 @@
 
 from pathlib import Path
 
-from helpers.source_surface import chat_surface
-
 REPO = Path(__file__).resolve().parents[2]
-CHAT_PAGE = REPO / "webui" / "frontend" / "src" / "pages" / "ChatPage.tsx"
 PICKER = REPO / "webui" / "frontend" / "src" / "components" / "NavbarRoutingPicker.tsx"
 SESSION_PICKER = REPO / "webui" / "frontend" / "src" / "components" / "CliSessionPicker.tsx"
 SESSION_SWITCHER = REPO / "webui" / "frontend" / "src" / "components" / "CliSessionSwitcher.tsx"
@@ -21,16 +18,8 @@ def test_routing_picker_renders_manage_divider_and_skips_footer_flyout():
     assert "manageLabel" in src
 
 
-def test_chat_page_manage_labels_are_title_case():
-    src = chat_surface()
-    # #836: the picker footers converge on one unified hub label.
-    assert "label: 'Manage providers'" in src
-    assert "Manage Cli" not in src
-    assert "openSettingsSheet({ section: 'providers' })" in src
-    # #755: the team seat's picker footer manages teams.
-    assert "label: 'Manage teams'" in src
-    assert "MANAGE_TEAMS_HREF" in src
-
+# ModelSearchPalette.test.tsx and ChatPage.teamComposer755.test.tsx exercise
+# the visible footer labels and their distinct provider and team destinations.
 
 def test_session_switcher_has_divider_and_manage_session():
     picker = SESSION_PICKER.read_text(encoding="utf-8")

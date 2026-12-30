@@ -131,10 +131,154 @@ def test_build_profile_shape():
         "python",
         "extras",
         "missing_required",
+        "source_revision",
+        "frontend",
+        "manifest",
     }
+    manifest = profile["manifest"]
+    assert manifest["contract"] == "oswarm-build-identity/1"
+    assert manifest["revision_state"] in {"known", "unknown"}
+    assert set(manifest["locks"]) == {"uv.lock", "webui/frontend/package-lock.json"}
     assert profile["distribution"] == "os-core"
     assert isinstance(profile["extras"], list)
     assert isinstance(profile["python"], str)
+
+
+def _write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_source_revision_reads_a_detached_head(tmp_path):
+    """A detached checkout has a raw sha in HEAD, not a ref."""
+    _write(tmp_path / ".git" / "HEAD", "a" * 40 + "\n")
+    assert build_info.source_revision(tmp_path) == "a" * 12
+    assert build_info.source_revision(tmp_path, full=True) == "a" * 40
+
+
+def test_source_revision_reads_an_exported_source_commit(tmp_path):
+    """A packaged tree has no .git. The stamp file is the revision."""
+    _write(tmp_path / "source.commit", "c" * 40 + "\n")
+    assert build_info.source_revision(tmp_path) == "c" * 12
+    assert build_info.source_revision(tmp_path, full=True) == "c" * 40
+
+
+def test_source_revision_prefers_git_over_a_stale_stamp(tmp_path):
+    _write(tmp_path / ".git" / "HEAD", "a" * 40 + "\n")
+    _write(tmp_path / "source.commit", "c" * 40 + "\n")
+    assert build_info.source_revision(tmp_path, full=True) == "a" * 40
+
+
+def test_source_revision_ignores_a_non_sha_stamp(tmp_path):
+    _write(tmp_path / "source.commit", "not-a-revision\n")
+    assert build_info.source_revision(tmp_path) is None
+
+
+def test_source_revision_resolves_a_branch_ref_file(tmp_path):
+    _write(tmp_path / ".git" / "HEAD", "ref: refs/heads/main\n")
+    _write(tmp_path / ".git" / "refs" / "heads" / "main", "b" * 40 + "\n")
+    assert build_info.source_revision(tmp_path) == "b" * 12
+
+
+def test_source_revision_falls_back_to_packed_refs(tmp_path):
+    """A branch with no loose ref file resolves through packed-refs."""
+    _write(tmp_path / ".git" / "HEAD", "ref: refs/heads/main\n")
+    _write(tmp_path / ".git" / "packed-refs", f"# pack-refs\n{'c' * 40} refs/heads/main\n")
+    assert build_info.source_revision(tmp_path) == "c" * 12
+
+
+def test_source_revision_reads_a_worktree_gitdir_file(tmp_path):
+    """`.git` is a *file* in a linked worktree; only the directory form used to work."""
+    real_git = tmp_path / "real" / ".git"
+    _write(real_git / "HEAD", "d" * 40 + "\n")
+    root = tmp_path / "wt"
+    root.mkdir()
+    _write(root / ".git", f"gitdir: {real_git}\n")
+    assert build_info.source_revision(root) == "d" * 12
+
+
+def test_source_revision_reads_a_branch_checked_out_in_a_worktree(tmp_path):
+    """A worktree's HEAD is its own file; its branch ref lives in the common dir.
+
+    This is the common case — a branch checkout in a linked worktree — and
+    resolving the ref against the worktree git dir reports no revision at all.
+    """
+    common = tmp_path / "real" / ".git"
+    worktree_git = tmp_path / "real" / ".git" / "worktrees" / "wt"
+    _write(worktree_git / "HEAD", "ref: refs/heads/feature\n")
+    _write(worktree_git / "commondir", "../..\n")
+    _write(common / "refs" / "heads" / "feature", "e" * 40 + "\n")
+    root = tmp_path / "wt"
+    root.mkdir()
+    _write(root / ".git", f"gitdir: {worktree_git}\n")
+    assert build_info.source_revision(root) == "e" * 12
+
+
+def test_source_revision_uses_the_common_dir_for_packed_refs(tmp_path):
+    """A packed branch in a worktree checkout resolves through the common dir."""
+    common = tmp_path / "real" / ".git"
+    worktree_git = common / "worktrees" / "wt"
+    _write(worktree_git / "HEAD", "ref: refs/heads/feature\n")
+    _write(worktree_git / "commondir", "../..\n")
+    _write(common / "packed-refs", f"# pack-refs\n{'f' * 40} refs/heads/feature\n")
+    root = tmp_path / "wt"
+    root.mkdir()
+    _write(root / ".git", f"gitdir: {worktree_git}\n")
+    assert build_info.source_revision(root) == "f" * 12
+
+
+def test_source_revision_reports_this_checkout(tmp_path):
+    """The real checkout must resolve: a None here means the panel is useless."""
+    revision = build_info.source_revision()
+    assert revision is None or re.fullmatch(r"[0-9a-f]{7,64}", revision)
+
+
+def test_source_revision_is_none_without_a_checkout(tmp_path):
+    """No `.git` is a legitimate state (an installed wheel), not an error."""
+    assert build_info.source_revision(tmp_path) is None
+    assert build_info.source_revision(tmp_path / "absent") is None
+
+
+def test_source_revision_refuses_a_non_sha_head(tmp_path):
+    """A symbolic or garbage HEAD must not be reported as a revision."""
+    _write(tmp_path / ".git" / "HEAD", "ref: refs/heads/gone\n")
+    assert build_info.source_revision(tmp_path) is None
+
+
+def test_frontend_fingerprint_names_the_hashed_entries(tmp_path):
+    dist = tmp_path / "webui" / "frontend" / "dist"
+    _write(
+        dist / "index.html",
+        '<!doctype html><script type="module" crossorigin src="/assets/index-AbC123.js"></script>'
+        '<link rel="stylesheet" href="/assets/index-AbC123.css">'
+        '<link rel="modulepreload" href="/assets/chunk-Def456.js">',
+    )
+    print_fp = build_info.frontend_fingerprint(tmp_path)
+    assert print_fp is not None
+    assert print_fp["assets"] == [
+        "assets/chunk-Def456.js",
+        "assets/index-AbC123.css",
+        "assets/index-AbC123.js",
+    ]
+    assert len(print_fp["index_sha256"]) == 16
+
+
+def test_frontend_fingerprint_is_none_when_nothing_is_built(tmp_path):
+    """A dev server runs from source; there is no bundle to fingerprint."""
+    assert build_info.frontend_fingerprint(tmp_path) is None
+
+
+def test_frontend_fingerprint_changes_with_the_bundle(tmp_path):
+    """The point of the fingerprint: different bytes, different answer."""
+    dist = tmp_path / "webui" / "frontend" / "dist"
+    _write(dist / "index.html", '<script src="/assets/index-One.js"></script>')
+    first = build_info.frontend_fingerprint(tmp_path)
+    _write(dist / "index.html", '<script src="/assets/index-Two.js"></script>')
+    second = build_info.frontend_fingerprint(tmp_path)
+    assert first is not None and second is not None
+    assert first["assets"] != second["assets"]
+    assert first["index_sha256"] != second["index_sha256"]
 
 
 def test_distribution_version_survives_missing_metadata():
@@ -146,14 +290,25 @@ def test_summary_line_reports_core_only():
     with patch.object(build_info, "distribution_version", return_value="9.9.9"):
         with patch.object(build_info, "installed_extras", return_value=[]):
             with patch.object(build_info, "missing_required", return_value=[]):
-                assert build_info.summary_line() == "os-core 9.9.9 (core only)"
+                with patch.object(build_info, "source_revision", return_value=None):
+                    assert build_info.summary_line() == "os-core 9.9.9 (core only)"
+
+
+def test_summary_line_names_the_revision():
+    """A boot log that cannot say which revision booted is not a build record."""
+    with patch.object(build_info, "distribution_version", return_value="9.9.9"):
+        with patch.object(build_info, "installed_extras", return_value=[]):
+            with patch.object(build_info, "missing_required", return_value=[]):
+                with patch.object(build_info, "source_revision", return_value="abc123def456"):
+                    assert build_info.summary_line() == "os-core 9.9.9 (core only) @abc123def456"
 
 
 def test_summary_line_flags_missing_required_modules():
     with patch.object(build_info, "distribution_version", return_value="9.9.9"):
         with patch.object(build_info, "installed_extras", return_value=["oauth"]):
             with patch.object(build_info, "missing_required", return_value=["agents"]):
-                line = build_info.summary_line()
+                with patch.object(build_info, "source_revision", return_value=None):
+                    line = build_info.summary_line()
     assert "+oauth" in line
     assert "MISSING REQUIRED: agents" in line
 
@@ -174,3 +329,27 @@ def test_build_endpoint_reports_the_running_profile(client):
     assert body["distribution"] == "os-core"
     assert "extras" in body
     assert body["missing_required"] == []
+    # The review affordance: the same response names the revision that answered
+    # and the built bundle it would serve. Absent (None) is the honest value for
+    # an unbuilt source run; a missing key would make the UI print nothing and
+    # the operator unable to tell which of the two happened.
+    assert "source_revision" in body
+    assert "frontend" in body
+    assert body["manifest"]["contract"] == "oswarm-build-identity/1"
+    assert body["manifest"]["revision_state"] in {"known", "unknown"}
+    revision, frontend = body["source_revision"], body["frontend"]
+    assert revision is None or (isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{7,64}", revision))
+    if frontend is not None:
+        assert isinstance(frontend["assets"], list)
+        assert re.fullmatch(r"[0-9a-f]{16}", frontend["index_sha256"])
+
+
+def test_external_frontend_identifies_the_served_build(tmp_path, monkeypatch):
+    external = tmp_path / "packaged-ui"
+    _write(external / "index.html", '<script src="/assets/index-installed.js"></script>')
+    monkeypatch.setattr(build_info, "repo_root", lambda: None)
+    monkeypatch.setenv("SWARM_FRONTEND_DIST", str(external))
+    assert build_info.frontend_fingerprint()["assets"] == ["assets/index-installed.js"]
+    monkeypatch.setenv("SWARM_FRONTEND_DIST", "packaged-ui")
+    monkeypatch.chdir(tmp_path)
+    assert build_info.frontend_fingerprint() is None

@@ -53,7 +53,7 @@ topology must be enforced. Operating Swarm is the place that wires those togethe
 without pretending they are the same kind.
 
 Announce spiel (Grok-agnostic UI + remote harness bridge):
-[ANNOUNCE.md](./ANNOUNCE.md) (REQ-136 / [#529](https://github.com/matthewhand/open-swarm/issues/529)).
+internal reference omitted from source export (REQ-136 / [#529](https://github.com/matthewhand/open-swarm/issues/529)).
 
 ---
 
@@ -147,7 +147,7 @@ Limit (up front): the graph runs **inside Blueprint seats** (today’s leftover
 openai-agents into those harnesses. A cross-kind Team still works: a
 Blueprint coordinator can sit with a Grok CLI and a Hermes Remote.
 
-Worked graphs: [openai-agents-handoff-graphs](./examples/openai-agents-handoff-graphs/README.md)
+Worked graphs: internal reference omitted from source export
 (REQ-156). Kind templates: [ADR-005](./adr/005-kind-bases.md).
 
 ---
@@ -165,7 +165,7 @@ SaaS product is claimed here.
 | Blueprint discovery + `BlueprintBase.run` + openai-agents SDK | ✅ | Handoff graphs: `sdlc_handoff` + tests |
 | Kind-base stubs (`ApiKindBase` / `CliKindBase` / `RemoteKindBase`) | ✅ | Docs + Support prefer these; wizard still emits `BlueprintBase` |
 | CLI kind — adapter, autodiscovery, auth probe, session resume | ✅ | `cli_agent` and the CLI-fusion / MoA family |
-| CLI orchestration examples (`cli_fusion`, `cli_orchestrator`, `cli_map`, `cli_pipeline`, `cli_roundtable`, `cli_planner`) | ✅ | Patterns + [proofs](./proofs/); `cli_fusion` is also a MoA alias |
+| CLI orchestration examples (`cli_fusion`, `cli_orchestrator`, `cli_map`, `cli_pipeline`, `cli_roundtable`, `cli_planner`) | ✅ | Patterns + proofs; `cli_fusion` is also a MoA alias |
 | Remote catalog (opt-in) — Hermes / OpenMousBot / Rakazo / Herdr / nested swarm | 🟡 | Hermes list/send ✅; OMB HTTP ✅; Rakazo list/send 🟡 (Better Auth via `RAKAZO_SESSION_COOKIE` / `RAKAZO_API_KEY` env); Herdr CLI ✅. Not a concurrent-seat clone. |
 | Team roster + place remotes + isolation | 🟡 | `/v1/agent-team/`, `/v1/team-rosters/`; Django `/teams/` stays Profiles |
 | WebUI — Grok-like SPA chrome + Django operator | 🟡 | First-class product; WS needs session cookie |
@@ -179,11 +179,11 @@ SaaS product is claimed here.
 
 ### Proof the CLI path is real (not mocks)
 
-Re-runnable transcripts under [`docs/proofs/`](./proofs/):
+Re-runnable transcripts under `docs/proofs/`:
 
-- **Cross-CLI consensus** — `gemini` + `claude` + `grok`, a `claude` judge, ~27 s. [`tri_cli_fusion_run.txt`](./proofs/tri_cli_fusion_run.txt)
-- **Routing / escalation** — cheap router, panel only when high-stakes. [`orchestrator_escalation_run.txt`](./proofs/orchestrator_escalation_run.txt)
-- **Tool calling** — `gemini` / `claude` read a real `pyproject.toml`. [`tool_calling_run.txt`](./proofs/tool_calling_run.txt)
+- **Cross-CLI consensus** — `gemini` + `claude` + `grok`, a `claude` judge, ~27 s. internal reference omitted from source export
+- **Routing / escalation** — cheap router, panel only when high-stakes. internal reference omitted from source export
+- **Tool calling** — `gemini` / `claude` read a real `pyproject.toml`. internal reference omitted from source export
 - **Pipeline / roundtable / planner** — sequential, debate, Magentic-One-style ledger in the same proofs directory.
 
 Those proofs show **CLI + Blueprint** orchestration. They do not prove a
@@ -200,7 +200,7 @@ network.
 - **#680** — Remote stays one kind; Hermes / OpenMousBot / Rakazo / Herdr
   implement [`RemoteHarness`](./adr/011-remote-harness.md) (ADR-011). Herdr is
   not a fifth kind.
-- **README** — WebUI-first front door + `docs/DEVELOPER.md` is
+- **README** — WebUI-first front door + `docs/developer/README.md` (moved from `docs/DEVELOPER.md`) is
   [#791](https://github.com/matthewhand/open-swarm/issues/791), not the old
   #466 rewrite (that cut already landed in
   [#785](https://github.com/matthewhand/open-swarm/pull/785)). This file
@@ -286,4 +286,4 @@ stays Blueprint. Adding a CLI or a remote does not invent a new kind.
 - [ADR-005](./adr/005-kind-bases.md) · [ADR-006](./adr/006-api-vs-blueprint-kinds.md) — kind bases; API ≠ Blueprint
 - [AUTH.md](./AUTH.md) — Bearer vs session, WS 4401
 - [ROADMAP.md](../ROADMAP.md) · [FEATURE_STATUS.md](../FEATURE_STATUS.md) — granular status
-- [docs/archive/](./archive/) — superseded architectures, kept for the record
+- docs/archive/ — superseded architectures, kept for the record

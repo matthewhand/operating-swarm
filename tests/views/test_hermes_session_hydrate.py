@@ -23,6 +23,13 @@ from swarm.core import remotes  # noqa: F401
 H_CID = "remote-hermes-run_1"
 
 
+@pytest.fixture(autouse=True)
+def configured_profile(monkeypatch):
+    config = {"remotes": {"hermes": {"base_url": "https://example.invalid"}}}
+    monkeypatch.setattr(remotes, "load_raw_config", lambda *args, **kwargs: (config, None))
+    return config
+
+
 @pytest.fixture
 def user(db):
     return get_user_model().objects.create_user(username="hermes-hydrate-user", password="pw")
@@ -99,3 +106,32 @@ def test_local_rows_still_win_over_hermes_backfill(client, user):
     contents = [row.get("content") for row in resp.json()["messages"]]
     assert "local row" in contents
     assert probe.call_count == 0
+
+
+def test_custom_instance_hydrates_only_while_configured(client, configured_profile):
+    configured_profile["remotes"]["studio"] = {"kind": "hermes", "base_url": "https://example.invalid/p/lab"}
+    params = {"agent": "remote:studio", "conversation_id": "remote-studio-first"}
+    with mock.patch.object(remotes, "http_json", return_value=remotes.HttpResult(
+        200, {"session_id": "first", "data": [{"role": "assistant", "content": "First history"}]}
+    )) as request:
+        data = client.get("/chat/thread/", params).json()
+        assert data["messages"][0]["content"] == "First history"
+        assert request.call_args.args[1].endswith("/p/lab/api/sessions/first/messages")
+        configured_profile["remotes"].clear()
+        data = client.get("/chat/thread/", {"agent": "remote:hermes", "conversation_id": H_CID}).json()
+        assert not data["messages"]
+        request.assert_called_once()
+
+
+
+def test_first_send_requires_readable_matching_history(user, configured_profile):
+    from swarm.core.native_session_history import NativeHistoryUnavailable, first_turn_history
+
+    params = {"remote": "hermes", "session_id": "first", "op": "send"}
+    with mock.patch.object(remotes, "http_json") as request:
+        for status, data in [(503, {}), (200, {}), (200, {"session_id": "other", "messages": []})]:
+            request.return_value = remotes.HttpResult(status, data)
+            with pytest.raises(NativeHistoryUnavailable):
+                first_turn_history(user, "remote-hermes-first", params)
+        request.return_value = remotes.HttpResult(200, {"session_id": "first", "messages": []})
+        assert first_turn_history(user, "remote-hermes-first", params) == []

@@ -197,10 +197,10 @@ Use these agents for code review:
 
 This rule works with:
 
-- [testing.md](testing.md) - Test coverage requirements
-- [security.md](security.md) - Security checklist
-- [git-workflow.md](git-workflow.md) - Commit standards
-- [agents.md](agents.md) - Agent delegation
+- testing.md - Test coverage requirements
+- security.md - Security checklist
+- git-workflow.md - Commit standards
+- agents.md - Agent delegation
 
 ## Source: rules/common/coding-style.md
 
@@ -299,7 +299,7 @@ Before marking work complete:
 
 # Development Workflow
 
-> This file extends [common/git-workflow.md](./git-workflow.md) with the full feature development process that happens before git operations.
+> This file extends common/git-workflow.md with the full feature development process that happens before git operations.
 
 The Feature Implementation Workflow describes the development pipeline: research, planning, TDD, code review, and then committing to git.
 
@@ -334,7 +334,7 @@ The Feature Implementation Workflow describes the development pipeline: research
 4. **Commit & Push**
    - Detailed commit messages
    - Follow conventional commits format
-   - See [git-workflow.md](./git-workflow.md) for commit message format and PR process
+   - See git-workflow.md for commit message format and PR process
 
 5. **Pre-Review Checks**
    - Verify all automated checks (CI/CD) are passing
@@ -367,7 +367,7 @@ When creating PRs:
 5. Push with `-u` flag if new branch
 
 > For the full development process (planning, TDD, code review) before git operations,
-> see [development-workflow.md](./development-workflow.md).
+> see development-workflow.md.
 
 ## Source: rules/common/hooks.md
 

@@ -130,4 +130,4 @@ Live LLM is not required for the contract. Enabling: `localStorage.setItem('swar
 * Consumer: `elicit_user_question` / `resolve_question_answer`; install on API chat when opted in.
 * SPA: `QuestionCard`, `chatWs` `user_question` / `question_answer`, `ChatPage` mount.
 * Tests: `tests/core/test_ask_user.py`, `tests/test_consumers.py`, Vitest card + ChatPage + chatWs.
-* QA: [ISSUE-221-ask-user.md](../qa/ISSUE-221-ask-user.md)
+* QA: internal reference omitted from source export

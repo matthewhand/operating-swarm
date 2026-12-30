@@ -51,16 +51,15 @@ function renderPage(ui: React.ReactElement, initialEntry = '/chat') {
   )
 }
 
-async function openComposerMenu() {
+async function openComposer() {
   await act(async () => {
     MockWebSocket.instances[0]?.open()
   })
   await screen.findByRole('textbox', { name: 'Chat message' })
-  fireEvent.click(screen.getByTestId('composer-plus-button'))
-  return screen.getByRole('menu', { name: 'Chat actions' })
+  return screen.getByTestId('composer-plus-button')
 }
 
-describe('#516 — the + menu offers Plugins, per agent', () => {
+describe('#516 — dedicated Plugins shortcut, per agent', () => {
   beforeEach(() => {
     window.localStorage.clear()
     MockWebSocket.instances = []
@@ -109,32 +108,26 @@ describe('#516 — the + menu offers Plugins, per agent', () => {
     window.localStorage.clear()
   })
 
-  it('lists Plugins next to Add files and Compact, enabled on the default API seat', async () => {
+  it('offers a separate plugin control and no duplicate in Add', async () => {
     renderPage(<ChatPage />)
-    const menu = await openComposerMenu()
-
-    const plugins = within(menu).getByTestId('composer-plugins-button')
-    expect(plugins).toHaveAttribute('role', 'menuitem')
-    expect(plugins).toHaveAttribute('aria-disabled', 'false')
+    fireEvent.click(await openComposer())
+    expect(screen.queryByRole('menu', { name: 'Chat actions' })).toBeNull()
+    expect(screen.getByTestId('composer-plugins-badge')).toBeVisible()
   })
 
-  it('is visible-but-disabled with an explanatory title on a CLI seat (#511 idiom)', async () => {
-    renderPage(
-      <ChatPage />,
-      '/chat?blueprint=cli_agent&mode=cli&cli=grok',
-    )
-    const menu = await openComposerMenu()
-
-    const plugins = within(menu).getByTestId('composer-plugins-button')
-    expect(plugins).toHaveAttribute('aria-disabled', 'true')
-    expect(plugins).toHaveAttribute('title')
-    expect(plugins.getAttribute('title')!.length).toBeGreaterThan(10)
+  it('keeps plugins out of the simple CLI composer', async () => {
+    renderPage(<ChatPage />, '/chat?blueprint=cli_agent&mode=cli&cli=grok')
+    await openComposer()
+    expect(screen.queryByTestId('composer-plugins-badge')).toBeNull()
   })
 
   it('the panel toggles per agent: write under the agent, read from the panel', async () => {
     renderPage(<ChatPage />)
-    const menu = await openComposerMenu()
-    fireEvent.click(within(menu).getByTestId('composer-plugins-button'))
+    await openComposer()
+    fireEvent.click(screen.getByTestId('composer-plugins-badge'))
+    fireEvent.click(within(await screen.findByRole('dialog', { name: 'Plugins' })).getByText('Add tools or skills'))
+    const catalog = within(await screen.findByRole('dialog', { name: 'Plugins' }))
+    fireEvent.click(catalog.getByRole('tab', { name: 'This agent' }))
 
     // The fixture catalog loads (async) — the panel lists connectors.
     const row = await screen.findByRole('switch', { name: /Web Search/i })
@@ -151,14 +144,17 @@ describe('#516 — the + menu offers Plugins, per agent', () => {
     expect(JSON.parse(raw!)).toMatchObject({ support: ['web_search'] })
   })
 
-  it('switching the active agent re-reads the panel without remount', async () => {
+  it('a different tab cannot retarget an open catalog', async () => {
     window.localStorage.setItem(
       'swarm_agent_plugin_tools',
       JSON.stringify({ support: ['web_search'] }),
     )
     renderPage(<ChatPage />)
-    const menu = await openComposerMenu()
-    fireEvent.click(within(menu).getByTestId('composer-plugins-button'))
+    await openComposer()
+    fireEvent.click(screen.getByTestId('composer-plugins-badge'))
+    fireEvent.click(within(await screen.findByRole('dialog', { name: 'Plugins' })).getByText('Add tools or skills'))
+    const catalog = within(await screen.findByRole('dialog', { name: 'Plugins' }))
+    fireEvent.click(catalog.getByRole('tab', { name: 'This agent' }))
 
     expect(await screen.findByRole('switch', { name: /Web Search/i })).toHaveAttribute(
       'aria-checked',
@@ -170,7 +166,7 @@ describe('#516 — the + menu offers Plugins, per agent', () => {
     })
     expect(screen.getByRole('switch', { name: /Web Search/i })).toHaveAttribute(
       'aria-checked',
-      'false',
+      'true',
     )
   })
 

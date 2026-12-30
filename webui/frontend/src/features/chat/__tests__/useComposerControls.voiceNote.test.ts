@@ -259,27 +259,125 @@ describe('#1322 useComposerControls voice note offer', () => {
     expect(result.current.voiceNoteOffer).toBeNull()
   })
 
-  it('system transcription uses the existing listener and does not enqueue or auto-send', async () => {
+  it('system STT cannot transcribe a saved blob and must preserve the recorded voice note', async () => {
     const enqueueComposerFiles = vi.fn()
     const submitUserText = vi.fn()
     const setInput = vi.fn()
-    listenSystemStt.mockImplementation((args: { onTranscript: (text: string) => void }) => {
-      args.onTranscript('hello from mic')
-      return { stop: vi.fn(), path: 'system' as const }
-    })
+    const addToast = vi.fn()
     const blob = new Blob(['abcd'], { type: 'audio/webm' })
     const { result } = renderHook(() =>
-      useComposerControls(opts({ enqueueComposerFiles, submitUserText, setInput }) as never),
+      useComposerControls(opts({ enqueueComposerFiles, submitUserText, setInput, addToast }) as never),
     )
     await recordUntilOffer(result, blob)
+    const previousOffer = result.current.voiceNoteOffer
     act(() => {
       result.current.chooseVoiceNoteTranscription()
     })
-    expect(listenSystemStt).toHaveBeenCalledTimes(1)
+    expect(listenSystemStt).not.toHaveBeenCalled()
     expect(transcribeCustomBlob).not.toHaveBeenCalled()
-    expect(setInput).toHaveBeenCalled()
+    expect(setInput).not.toHaveBeenCalled()
+    expect(result.current.voiceNoteOffer).toEqual(previousOffer)
+    expect(URL.revokeObjectURL).not.toHaveBeenCalled()
+    expect(addToast).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'info',
+      title: 'Voice note',
+      message: expect.stringMatching(/cannot transcribe this recording/i),
+    }))
     expect(enqueueComposerFiles).not.toHaveBeenCalled()
     expect(submitUserText).not.toHaveBeenCalled()
+
+    // The operator can still send the SAME recording after the unavailable action.
+    act(() => {
+      result.current.sendVoiceNote()
+    })
+    expect(enqueueComposerFiles).toHaveBeenCalledTimes(1)
+    const saved = enqueueComposerFiles.mock.calls[0][0][0] as File
+    expect(saved.size).toBe(blob.size)
+    expect(saved.type).toBe(blob.type)
+    expect(result.current.voiceNoteOffer).toBeNull()
+  })
+
+  it('keeps the recording when custom STT returns no recognised words', async () => {
+    const addToast = vi.fn()
+    const enqueueComposerFiles = vi.fn()
+    const setInput = vi.fn()
+    const blob = new Blob(['abcd'], { type: 'audio/webm' })
+    transcribeCustomBlob.mockResolvedValue('')
+    const { result } = renderHook(() =>
+      useComposerControls(opts({ speechSettings: customSpeech, addToast, enqueueComposerFiles, setInput }) as never),
+    )
+    await recordUntilOffer(result, blob)
+    await act(async () => {
+      result.current.chooseVoiceNoteTranscription()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(result.current.voiceNoteOffer).not.toBeNull()
+    expect(result.current.voiceNoteOffer?.transcribe).toBe(false)
+    expect(setInput).not.toHaveBeenCalled()
+    expect(URL.revokeObjectURL).not.toHaveBeenCalled()
+    expect(addToast).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'info',
+      title: 'Voice note',
+      message: expect.stringMatching(/no speech/i),
+    }))
+    act(() => {
+      result.current.sendVoiceNote()
+    })
+    const saved = enqueueComposerFiles.mock.calls[0][0][0] as File
+    expect(saved.size).toBe(blob.size)
+  })
+
+  it('ignores a late custom-STT result after the operator cancels the voice note', async () => {
+    const setInput = vi.fn()
+    const enqueueComposerFiles = vi.fn()
+    let resolveTranscription: (value: string) => void = () => {}
+    transcribeCustomBlob.mockImplementation(
+      () => new Promise<string>((resolve) => { resolveTranscription = resolve }),
+    )
+    const { result } = renderHook(() =>
+      useComposerControls(opts({ speechSettings: customSpeech, setInput, enqueueComposerFiles }) as never),
+    )
+    await recordUntilOffer(result, new Blob(['abcd'], { type: 'audio/webm' }))
+
+    act(() => {
+      result.current.chooseVoiceNoteTranscription()
+      result.current.chooseVoiceNoteTranscription()
+    })
+    expect(transcribeCustomBlob).toHaveBeenCalledTimes(1)
+
+    act(() => {
+      result.current.cancelVoiceNote()
+    })
+    expect(result.current.voiceNoteOffer).toBeNull()
+
+    await act(async () => {
+      resolveTranscription('late text from cancelled recording')
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(setInput).not.toHaveBeenCalled()
+    expect(enqueueComposerFiles).not.toHaveBeenCalled()
+  })
+
+  it('ignores a late custom-STT result after the voice-note composer unmounts', async () => {
+    const setInput = vi.fn()
+    let resolveTranscription: (value: string) => void = () => {}
+    transcribeCustomBlob.mockImplementation(
+      () => new Promise<string>((resolve) => { resolveTranscription = resolve }),
+    )
+    const { result, unmount } = renderHook(() =>
+      useComposerControls(opts({ speechSettings: customSpeech, setInput }) as never),
+    )
+    await recordUntilOffer(result, new Blob(['abcd'], { type: 'audio/webm' }))
+    act(() => { result.current.chooseVoiceNoteTranscription() })
+    unmount()
+    await act(async () => {
+      resolveTranscription('late text after unmount')
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    expect(setInput).not.toHaveBeenCalled()
   })
 
   it('a click while recording opens the offer instead of starting STT', async () => {

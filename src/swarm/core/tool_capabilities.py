@@ -31,6 +31,8 @@ BROWSER = "browser"  # full browser automation (navigate/click/snapshot)
 FILESYSTEM = "filesystem"
 GIT = "git"
 TIME = "time"
+DESKTOP_VNC = "desktop_vnc"
+DESKTOP_RDP = "desktop_rdp"
 
 
 @dataclass(frozen=True)
@@ -81,6 +83,10 @@ CATALOG: tuple[McpServer, ...] = (
               note="Non-auth local filesystem (scoped to ALLOWED_PATH)."),
     McpServer("git", (GIT,), "uvx", ("mcp-server-git",), note="Non-auth local git."),
     McpServer("time", (TIME,), "uvx", ("mcp-server-time",), note="Non-auth time/timezone."),
+    McpServer("vnc", (DESKTOP_VNC,), "npx", ("-y", "@hrrrsn/mcp-vnc"),
+              auth_env=("VNC_PASSWORD",), note="Remote desktop control via VNC."),
+    McpServer("desktop-rdp", (DESKTOP_RDP,), "python3", ("-m", "swarm.core.desktop_rdp_mcp"),
+              auth_env=("SWARM_RDP_PASSWORD",), note="Remote desktop control via RDP."),
 )
 
 _BY_NAME = {s.name: s for s in CATALOG}

@@ -10,6 +10,7 @@ Self-healing, fileops-enabled, swarm-scalable.
 # codey debug: logger.debug("Codey agent created: Linus_Corvalds (Coordinator)")
 # codey error handling: try/except ImportError with sys.exit(1)
 
+import asyncio
 import logging
 import os
 import shlex
@@ -43,9 +44,20 @@ last_swarm_update = datetime.now(pytz.utc).strftime("%Y-%m-%dT%H:%M:%SZ (UTC)")
 print(f"# Last swarm update: {last_swarm_update}")
 
 # --- Define the desired output structure ---
+class SuggestionOption(TypedDict):
+    label: str
+    prompt: str
+
+
+class SuggestionDecision(TypedDict):
+    heading: str
+    options: list[SuggestionOption]
+
+
 class SuggestionsOutput(TypedDict):
-    """Defines the expected structure for the agent's output."""
+    """A list of follow-up lines and, when appropriate, a richer decision."""
     suggestions: list[str]
+    decision: SuggestionDecision | None
 
 # Enhanced spinner UX for Suggestion Blueprint with creative suggestion themes
 SPINNER_STATES = [
@@ -164,10 +176,17 @@ class SuggestionBlueprint(BlueprintBase):
     """A blueprint defining an agent that generates structured JSON suggestions using output_type."""
 
     metadata: ClassVar[dict[str, Any]] = {
-        "name": "suggestion",
+        "name": "SuggestionBlueprint",
         "title": "Suggestion Blueprint (Structured Output)",
-        "category": "structured_output",
         "description": "An agent that provides structured suggestions using Agent(output_type=...).",
+        # This seat *is* the Suggestions seat the issue names (`suggest@swarm`):
+        # its instructions and its `SuggestionsOutput` are the `suggestions` JSON
+        # contract, so the catalog has to be able to say so. Declaring the role is
+        # what lets the operator wire this configured seat to a target and have the
+        # target actually reach it -- before this the wiring named an id no reader
+        # could instantiate, so a real Suggestions seat stayed unreachable and every
+        # consumer silently got no chips.
+        "role": "suggestions",
         "version": "1.2.0", # Version bump for refactor
         "author": "Operating Swarm Team (Refactored)",
         "tags": ["structured output", "json", "suggestions", "output_type"],
@@ -176,18 +195,10 @@ class SuggestionBlueprint(BlueprintBase):
     }
 
     # Caches
-    _model_instance_cache: dict[str, Model] = {}
+    _model_instance_cache: dict[tuple[str, str, str], Model] = {}
 
     def __init__(self, blueprint_id: str = "suggestion", config=None, config_path=None, **kwargs):
         super().__init__(blueprint_id, config=config, config_path=config_path, **kwargs)
-        self.blueprint_id = blueprint_id
-        self.config_path = config_path
-        self._config = config if config is not None else None
-        self._llm_profile_name = None
-        self._llm_profile_data = None
-        self._markdown_output = None
-        # Add other attributes as needed for Suggestion
-        # ...
 
     def create_starting_agent(self, mcp_servers: list[MCPServer]) -> Agent:
         """Create the SuggestionAgent."""
@@ -201,14 +212,23 @@ class SuggestionBlueprint(BlueprintBase):
         logger.debug(f"Using LLM profile '{default_profile_name}' for SuggestionAgent.")
         model_instance = self._get_model_instance(default_profile_name)
         suggestion_agent_instructions = (
-            "You are the SuggestionAgent. Analyze the user's input and generate exactly three relevant, "
-            "concise follow-up questions or conversation starters as a JSON object with a single key 'suggestions' "
-            "containing a list of strings. You can use fileops tools (read_file, write_file, list_files, execute_shell_command) for any file or shell tasks."
+            "You are the SuggestionAgent. Prepare relevant follow-up messages the user might send next. "
+            "Use the requested number of suggestions, or three when no count is supplied. "
+            "Normally set 'suggestions' to concise standalone messages and 'decision' to null. "
+            "If the request permits decision cards and the previous reply offers clear alternatives, "
+            "use a shared decision heading and options with short labels and complete user prompts. "
+            "Answer with the structured object only."
         )
+        # No tools. A seat whose entire output is a short JSON list has no reason
+        # to read or write files or run a shell command, and it is invoked once per
+        # finished turn, so those tools only added a way for a chip request to
+        # touch the host (and to answer with prose instead of the contract, which
+        # then reads as "no chips"). The fileops tools below stay in the module for
+        # the standalone demo.
         suggestion_agent = Agent(
             name="SuggestionAgent",
             instructions=suggestion_agent_instructions,
-            tools=[read_file_tool, write_file_tool, list_files_tool, execute_shell_command_tool],
+            tools=[],
             model=model_instance,
             output_type=SuggestionsOutput,
             mcp_servers=mcp_servers
@@ -272,51 +292,10 @@ class SuggestionBlueprint(BlueprintBase):
 
     # --- Model Instantiation Helper --- (Standard helper)
     def _get_model_instance(self, profile_name: str) -> Model:
-        """Retrieves or creates an LLM Model instance."""
-        if profile_name in self._model_instance_cache:
-            logger.debug(f"Using cached Model instance for profile '{profile_name}'.")
-            return self._model_instance_cache[profile_name]
-        logger.debug(f"Creating new Model instance for profile '{profile_name}'.")
-
-        # Fallback to simple OpenAI model if config not available
-        try:
-            profile_data = self.get_llm_profile(profile_name)
-        except RuntimeError:
-            # Config not loaded, use environment fallback
-            import os
-
-            from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
-            from swarm.utils.env_utils import openai_client_kwargs
-            client_kwargs = openai_client_kwargs()
-            if not client_kwargs.get("api_key"):
-                raise ValueError("No OPENAI_API_KEY / LITELLM_* key found and config not loaded")
-            logger.warning(
-                f"Config not available, using fallback OpenAI/LiteLLM model for {profile_name}"
-            )
-            from openai import AsyncOpenAI
-            client = AsyncOpenAI(**client_kwargs)
-            model_instance = OpenAIChatCompletionsModel(model="gpt-4o-mini", openai_client=client)
-            self._model_instance_cache[profile_name] = model_instance
-            return model_instance
-        if not profile_data: raise ValueError(f"Missing LLM profile '{profile_name}'.")
-        provider = profile_data.get("provider", "openai").lower()
-        model_name = profile_data.get("model")
-        if not model_name: raise ValueError(f"Missing 'model' in profile '{profile_name}'.")
-        from swarm.core.llm_provider import is_openai_chat_provider
-        if not is_openai_chat_provider(provider):
-            raise ValueError(f"Unsupported provider: {provider}")
-        # Remove redundant client instantiation; rely on framework-level default client
-        # All blueprints now use the default client set at framework init
-        logger.debug(f"Instantiating OpenAIChatCompletionsModel(model='{model_name}') for '{profile_name}'.")
-        try:
-            # Ensure the model selected supports structured output (most recent OpenAI do)
-            model_instance = OpenAIChatCompletionsModel(model=model_name)
-            self._model_instance_cache[profile_name] = model_instance
-            return model_instance
-        except Exception as e: raise ValueError(f"Failed to init LLM: {e}") from e
+        """Use the selected profile's own model, endpoint, and credential."""
+        return super()._get_model_instance(profile_name)
 
 if __name__ == "__main__":
-    import asyncio
     import json
     import os
     # Test-mode fallback: output canned JSON without invoking LLM

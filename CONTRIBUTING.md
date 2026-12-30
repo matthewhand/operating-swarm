@@ -1,146 +1,87 @@
 # Contributing to Operating Swarm
 
-Thanks for your interest. Issues and PRs are welcome — this is an alpha-stage
-project under active cleanup, so small, focused contributions land fastest.
-Developer map (architecture, kinds, CI): [docs/DEVELOPER.md](docs/DEVELOPER.md).
-The root [README](README.md) is the user-facing front door.
-Check [ROADMAP.md](ROADMAP.md) first: it lists what is broken, what is
-half-finished, and where help is most useful.
+Thank you for your interest in contributing to Operating Swarm.
 
-## Development setup
+Operating Swarm is developed on the private repository (`matthewhand/open-swarm-private`). All issues, pull requests, and commits go to the private repository; never upstream.
 
-Requirements: Python >= 3.12 and [uv](https://docs.astral.sh/uv/).
+Canonical engineering rules, architectural invariants, and mandatory verification gates are defined in [Contributing guide](CONTRIBUTING.md). All contributors must review [Contributing guide](CONTRIBUTING.md) before submitting changes.
 
-```bash
-git clone https://github.com/matthewhand/operating-swarm.git
-cd operating-swarm
-uv sync --locked --extra dev --extra test
-```
+## Development Setup
 
-This creates `.venv/` and installs the project plus the development and test
-dependencies from `uv.lock`. Add optional extras only for the integrations
-you intend to exercise; see `pyproject.toml`.
+### Private Worktrees and Isolated Virtual Environments
 
-The optional React frontend lives in `webui/frontend/` and needs Node >= 24
-(`dist/` is gitignored):
+Development is conducted in isolated git worktrees branched from `origin/main`.
+
+Each worktree **must maintain its own independent virtual environment**:
 
 ```bash
-make frontend
-# or: ./scripts/build_frontend.sh
-# or: cd webui/frontend && npm install && npm run build
+git clone https://github.com/matthewhand/open-swarm-private.git
+cd open-swarm-private
+uv sync --all-extras
 ```
 
-You do not need the frontend for backend or blueprint work — Django falls
-back to a template UI when no built `dist/` is present. Docker/Fly images
-bake `dist/` in a multi-stage Node build (see `Dockerfile`).
+`uv sync --all-extras` installs the project and all extras into `.venv/`. Reusing another worktree's virtual environment inherits its editable-install `.pth` file, causing tests to silently import code from another checkout. `tests/unit/test_gate_measures_this_tree.py` enforces this isolation.
 
-## Running tests
+Backend development requires **Python >= 3.12** and [uv](https://docs.astral.sh/uv/).
+
+### Frontend Dependencies
+
+The web UI lives in `webui/frontend/` and requires **Node >= 24**:
 
 ```bash
-uv run pytest                 # full suite
-uv run pytest tests/unit      # a subdirectory
-uv run pytest -k spinner      # by keyword
-cd webui/frontend && npm ci && npm test   # Vitest SPA contracts (PR gate)
+cd webui/frontend
+npm ci
+npm run build
 ```
 
-Pytest is configured in `pytest.ini` (Django settings, asyncio mode, test
-paths, the global per-test hang guard). It used to also be declared in
-`pyproject.toml`, where pytest silently ignored it — do not re-add a second
-config source. Some suites are skipped without API keys or optional services;
-that is expected.
+ESLint 8.57.1 uses a development-only override for `file-entry-cache` 8.0.0.
+This pin exceeds ESLint’s declared range but keeps the same `cache.js` implementation
+as 6.0.1. It brings in `flat-cache` 4, removing the `rimraf` 3 and `glob` 7 dependency
+chain. Recheck the override when upgrading ESLint.
 
-**CI is a thin default suite** (Actions budget / #250). On every PR/`main`
-push: `Python Tests` (pytest **3.12** + Vitest). `tsc-ratchet` only when
-`webui/frontend/**` changes. Per-REQ own-diff workflows and Playwright
-visual/e2e are **`workflow_dispatch` only** — not on every PR.
+Docker builds bake the frontend distribution into the image. For local backend-only development, Django provides template-based fallback views when `webui/frontend/dist/` is absent.
 
-If a job fails in 2–7s with **no steps and no logs**, that is an Actions
-account block (spending limit / payment), not a code failure. Prefer
-cutting workflows over raising the spend cap.
+## Mandatory Verification Gates
 
-Do not skip or weaken unrelated tests to paper over a product/export
-mismatch. Do not treat `test_req*` source greps as SPA coverage.
+Verification policy is strictly defined in [Contributing guide](CONTRIBUTING.md). Running a test subset or type-checking alone is never a substitute for the full test suites and build gates. Never claim hosted checks executed when they did not.
 
-**Intentional HOLDs** (skipped on purpose; not unexplained red):
+Before submitting a pull request, run all applicable verification gates:
 
-- `golden-journey` in `.github/workflows/visual-regression.yml` (`if: false`,
-  `workflow_dispatch` only) — REQ-89 [#446](https://github.com/matthewhand/open-swarm/issues/446).
-  Screenshot / tour lock is stale. Do not delete the workflow; do not
-  treat the skip as a pytest waiver. Re-enable only after recapture.
-  Vitest is gated by `python-pytest.yml`, not this HOLD.
+```bash
+uv run --no-sync pytest          # 1. Whole backend test tree, no -x, no subset
+cd webui/frontend
+npm test                         # 2. Vitest frontend test suite
+npm run type-check               # 3. TypeScript type check (tsc --noEmit)
+npm run build                    # 4. Vite build + bundle budget check
+npm run measure:ci               # 5. Measured layout (required if rail, composer, chat chrome, or CSS changed)
+```
 
-**Instant-fail / no job logs:** check **Billing → Actions spending limit**
-first, not code (#250). Jobs that die in a few seconds with empty steps and
-no logs are an account-level Actions block (quota/payment), not a workflow
-or pytest regression. Repo settings can already be `enabled: true` with
-`allowed_actions: all`; raising the spending limit is a human billing gate.
-
-## Linting
+Linting files you touch:
 
 ```bash
 uv run ruff check src tests
 ```
 
-Ruff configuration (rule selection, line length) is in `pyproject.toml`.
-Honest caveat: the existing codebase does not yet pass ruff cleanly, so the
-expectation is that *the files you touch* are lint-clean — do not introduce
-new warnings, and feel free to fix existing ones in code you are already
-changing.
+Ensure files you modify are ruff-clean and introduce no new warnings.
 
-## Blueprint UX standards
+## Pull Requests and Commit Standards
 
-Blueprints (the agent bundles under `src/swarm/blueprints/`) follow shared
-conventions for spinner output, result boxes, and test-mode behaviour.
-These are documented in
-[docs/blueprint_test_mode_ux.md](docs/blueprint_test_mode_ux.md).
+- **Conventional Commits**: Write clear, conventional commit messages matching repository history (`feat:`, `fix:`, `docs:`, `test:`, `chore:`, `refactor:`).
+- **Small and focused**: One logical change per pull request, accompanied by a concise description of what changed and the evidence verifying it.
+- **Documentation integrity**: Feature descriptions and status claims must reflect landed code rather than unverified plans.
+- **Rebase-or-close window** ([#247](https://github.com/matthewhand/open-swarm-private/issues/247)): Branches age out rapidly. Under the **rebase-or-close window**, a pull request that stays **conflicting** with `main` for **>48h** receives a nudge comment. After **>72h** still conflicting, it is closed as superseded. Before reviewing a stale branch, grep `main` for the fix (check-if-fixed first). Before closing, salvage unique regression tests or file a successor issue with a port inventory. Stacked PRs must name their **base PR** in the body. Triage notes: internal reference omitted from source export.
+- **CI failure triage**: If Actions reports a failure with no executed steps, inspect the run annotations and account settings. Billing or spending limits are possible causes; empty steps alone do not establish the cause or a test result. Run the required local gates and report hosted checks as unexecuted when appropriate.
 
-Two compliance scripts exist:
+## Canonical Documentation Links
 
-```bash
-uv run python scripts/check_ux_compliance.py     # runs blueprints in SWARM_TEST_MODE and checks output
-uv run python scripts/lint_blueprints.py <file>  # static checks on a blueprint source file
-```
-
-If you add or change a blueprint, run these and add or update its tests
-under `tests/blueprints/`.
-
-## Pull requests
-
-- **Tests must pass**: `uv run pytest` succeeds (collection + suite), and
-  `uv run ruff check` is clean on the files you changed. Goal is green
-  `main` / green PR checks except documented HOLDs (see Running tests).
-- **Keep the lockfile in sync**: if you change dependencies in
-  `pyproject.toml`, run `uv lock` and commit `uv.lock` — CI runs
-  `uv lock --check` and fails on drift.
-- **Conventional commits**, matching the existing history:
-  `feat(webui): ...`, `fix(security): ...`, `docs(roadmap): ...`,
-  `test: ...`, `chore: ...`, `refactor: ...`.
-- **Small and focused**: one logical change per PR, with a short description
-  of what changed and why.
-- **Be honest in docs**: this project is mid-cleanup; do not document
-  features as working unless they are (see `FEATURE_STATUS.md` for the
-  live evidence board).
-- **Rebase-or-close window** (#247): branches age out fast. A PR that
-  stays **CONFLICTING** with `main` for **>48h** gets a nudge comment.
-  After **>72h** still conflicting, close it as superseded and cite the
-  landed equivalent on `main`. Before reviewing a stale branch, grep
-  `main` for the fix (check-if-fixed first). Before closing, salvage
-  unique regression tests or file a successor issue with a port
-  inventory. Stacked PRs must name their **base PR** in the body.
-  Triage notes: [docs/qa/ISSUE-247-stale-pr-hygiene.md](docs/qa/ISSUE-247-stale-pr-hygiene.md).
-
-## Where help is wanted
-
-See [ROADMAP.md](ROADMAP.md), in particular:
-
-- Test coverage for retained blueprints (§3.5)
-- Release engineering and packaging (§3.6)
-- Consolidating duplicate spinner/output implementations
-
-If you are unsure whether something is worth doing, open an issue first and
-ask.
+- User Guide: [docs/guides/user-guide.md](docs/guides/user-guide.md)
+- Configuration Reference: [docs/reference/configuration.md](docs/reference/configuration.md)
+- Developer Documentation: [docs/developer/README.md](docs/developer/README.md)
+- Documentation Index: [docs/README.md](docs/README.md)
+- Architecture Invariants & Verification Gates: [Contributing guide](CONTRIBUTING.md)
+- Feature Status & Evidence: [Feature status](FEATURE_STATUS.md) and [FEATURE_STATUS.md](FEATURE_STATUS.md)
+- Strategic Roadmap: internal reference omitted from source export and [ROADMAP.md](ROADMAP.md)
 
 ## License
 
-By contributing you agree your contributions are licensed under the MIT
-license (see [LICENSE](LICENSE)).
+By contributing, you agree that your contributions are licensed under the MIT license (see [LICENSE](LICENSE)).

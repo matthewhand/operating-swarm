@@ -32,15 +32,24 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, render, screen } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
-import fs from 'fs'
-import path from 'path'
 import AgentSidebar from '../AgentSidebar'
 import { ADD_BOT_MENU_TRIGGER_TESTID } from '../AddBotMenu'
 import { HIDDEN_AGENTS_STORAGE_KEY } from '../../lib/hiddenAgents'
 import { PINNED_AGENTS_STORAGE_KEY } from '../../lib/pinnedAgents'
 import { ONE_COL_RAIL_WIDTH, TWO_COL_RAIL_WIDTH, ULTRACOMPACT_RAIL_WIDTH } from '../../lib/railResize'
+import {
+  atRuleBlocks,
+  declarations,
+  innermostBlock,
+  readCssSource,
+  ruleBlocks,
+  widthRange,
+} from '../../lib/__tests__/helpers/cssRules'
 
-const INDEX_CSS = fs.readFileSync(path.resolve(__dirname, '../../index.css'), 'utf8')
+/** The three-control row: the geometric fact that identifies this band. */
+const TRIO_ROW = '.os-agent-sidebar .os-rail-search-row:has(> :nth-child(3))'
+
+const INDEX_CSS = readCssSource()
 
 function ruleBody(selector: string): string {
   const start = INDEX_CSS.indexOf(`\n${selector} {`)
@@ -49,19 +58,24 @@ function ruleBody(selector: string): string {
   return INDEX_CSS.slice(open + 1, INDEX_CSS.indexOf('}', open))
 }
 
-function containerBlock(predicate: string): string {
-  const start = INDEX_CSS.indexOf(`@container (${predicate})`)
-  expect(start).toBeGreaterThanOrEqual(0)
-  const open = INDEX_CSS.indexOf('{', start)
-  let depth = 0
-  for (let i = open; i < INDEX_CSS.length; i++) {
-    if (INDEX_CSS[i] === '{') depth++
-    else if (INDEX_CSS[i] === '}') {
-      depth--
-      if (depth === 0) return INDEX_CSS.slice(open + 1, i)
-    }
-  }
-  return ''
+/**
+ * The `@container` band that carries the one-column row chrome.
+ *
+ * Found by CONTAINMENT, not by matching the at-rule's text. #2005 re-tuned this
+ * band, and `indexOf('@container (max-width: 118px)')` on the new sheet would have
+ * found a real offset on a NEIGHBOURING band and graded its declarations while
+ * reporting nothing wrong — the exact failure this file's sibling documents as
+ * having cost a day. So the band is the block that ENCLOSES the rule declaring the
+ * wrap, which is the thing the contract is actually about.
+ */
+function containerBlock(_predicate: string): string {
+  const wrap = ruleBlocks(INDEX_CSS, TRIO_ROW).find(
+    (r) => declarations(r.body)['flex-direction'] === 'row',
+  )
+  expect(wrap, `${TRIO_ROW} no longer sets flex-direction: row`).toBeDefined()
+  const band = innermostBlock(atRuleBlocks(INDEX_CSS, '@container'), wrap!.start)
+  expect(band, 'the wrapping-row rule is not inside a @container block').toBeDefined()
+  return band!.body
 }
 
 function mockFetch() {
@@ -113,14 +127,26 @@ describe('#1683 search row: three controls wrap as a group below the one-column 
       /\.os-agent-sidebar \.os-rail-search-row:has\(> :nth-child\(3\)\)\s*\{([^}]*)\}/,
     )
     expect(rule).toBeTruthy()
-    // 3 x 2.25rem + 2 gaps + 2 side paddings must land inside the 117px the
-    // 118px detent leaves for content. 0.25rem each (the old rhythm) is
-    // 108 + 8 + 8 = 124px and wraps at the detent itself; 0.125rem is 116px.
-    expect(rule![1]).toMatch(/gap:\s*0\.125rem;/)
-    expect(rule![1]).toMatch(/padding-left:\s*0\.125rem;/)
-    expect(rule![1]).toMatch(/padding-right:\s*0\.125rem;/)
-    // 3 * 36 + 2 * 2 + 2 * 2 = 116 <= 117 (118 minus the pane's 1px border).
-    expect(3 * 36 + 2 * 2 + 2 * 2).toBeLessThanOrEqual(ONE_COL_RAIL_WIDTH - 1)
+    // 3 controls + 2 gaps + 2 side paddings must land inside what the narrowed
+    // detent leaves for content. #2005 sized the one-column trio's controls at
+    // 2rem, so the budget is 3 * 32 + 2 * 2 + 2 * 2 = 104 against a 111px content
+    // box; at the old 2.25rem it was 116 against 117, which is why this assertion
+    // used to read "with no slack to spare" and no longer does.
+    //
+    // The control size is READ from the row's own custom property rather than
+    // typed, so the arithmetic is about the row that exists and not about a copy
+    // of one that used to.
+    const decls = declarations(rule![1])
+    const control = Number.parseFloat(decls['--os-rail-onetrio-control']) * 16
+    const gap = Number.parseFloat(decls.gap) * 16
+    const pad = Number.parseFloat(decls['padding-left']) * 16
+    expect(gap).toBe(2)
+    expect(pad).toBe(2)
+    // 3 * 32 + 2 * 2 + 2 * 2 = 104 <= 111 (112 minus the pane's 1px border).
+    expect(3 * control + 2 * gap + 2 * pad).toBe(104)
+    expect(3 * control + 2 * gap + 2 * pad).toBeLessThanOrEqual(ONE_COL_RAIL_WIDTH - 1)
+    // The controls still clear the 24px hit-target floor.
+    expect(control).toBeGreaterThanOrEqual(24)
   })
 
   it('leaves the ultra-compact column stack exactly as it was', () => {
@@ -133,10 +159,30 @@ describe('#1683 search row: three controls wrap as a group below the one-column 
     expect(block).toMatch(/\.os-agent-sidebar \.os-rail-search-row\s*\{[^}]*?flex-direction:\s*column;/)
   })
 
-  it('keeps the bound on the one-column detent, below two columns', () => {
-    expect(ONE_COL_RAIL_WIDTH).toBe(118)
+  it('keeps the band below two columns, and above the detent', () => {
+    // This band's ceiling is the EXPANDED PILL's fit boundary, not the one-column
+    // detent. Measured in real Chromium against the built stylesheet, sweeping
+    // every whole pixel rather than sampling it, the widest overflowing pill is
+    // 121px of rail.
+    //
+    // #2005 narrowed the detent 118 -> 112 and the obvious move — pull this bound
+    // down with it — was wrong, and only the sweep could show it: it pushed rail
+    // widths 113..119 out of the circle form and into the pill, widening a
+    // pre-existing 2px overflow hole (120..121) into an 8px one (113..121). So the
+    // two bounds are now asserted as RELATIONS, which is what distinguishes
+    // "bounded by the pill" from "bounded by the detent" — and the relation is the
+    // only thing here that survives the next re-tune of either.
+    const wrap = ruleBlocks(INDEX_CSS, TRIO_ROW).find(
+      (r) => declarations(r.body)['flex-direction'] === 'row',
+    )!
+    const band = innermostBlock(atRuleBlocks(INDEX_CSS, '@container'), wrap.start)!
+    const ceiling = widthRange(band.prelude).max!
+    expect(ceiling).toBeLessThan(TWO_COL_RAIL_WIDTH)
+    expect(ceiling).toBeGreaterThan(ONE_COL_RAIL_WIDTH)
+    // And the ladder itself, as relations, so this test is not the place a
+    // geometry change is discovered.
+    expect(ONE_COL_RAIL_WIDTH).toBe(112)
     expect(ONE_COL_RAIL_WIDTH).toBeLessThan(TWO_COL_RAIL_WIDTH)
-    expect(INDEX_CSS).toContain('@container (max-width: 118px)')
   })
 })
 

@@ -1,4 +1,4 @@
-"""Conversation directory API — list and hand off by conversation id (#1681).
+"""Conversation directory API — list and hand off by conversation id.
 
 Three endpoints over the canonical ``ChatConversation`` / ``ChatMessage``
 store. No second registry: see :mod:`swarm.core.conversation_directory`.
@@ -23,6 +23,7 @@ from drf_spectacular.utils import OpenApiTypes, extend_schema
 from rest_framework.response import Response
 from rest_framework.status import HTTP_200_OK, HTTP_400_BAD_REQUEST, HTTP_404_NOT_FOUND
 from rest_framework.views import APIView
+from swarm.auth import api_permission_classes
 
 from swarm.core.conversation_directory import (
     ConversationNotFound,
@@ -63,7 +64,8 @@ def _text(value) -> str:
 class ConversationDirectoryView(APIView):
     """``GET /v1/conversations/`` — the conversations this account can see."""
 
-    permission_classes = SETTINGS_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_conversations_list",
@@ -108,7 +110,8 @@ class ConversationHandoffView(APIView):
     "from_conversation_id": str, "kind": str}``. ``message`` is required.
     """
 
-    permission_classes = SETTINGS_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_conversation_handoff",
@@ -163,7 +166,8 @@ class ConversationMoveTopicView(APIView):
     source keeps its own history.
     """
 
-    permission_classes = SETTINGS_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_conversation_move_topic",

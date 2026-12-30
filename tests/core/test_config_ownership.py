@@ -10,6 +10,8 @@ import pytest
 from swarm.core import config_ownership as own
 from swarm.core import remotes as remotes_core
 from swarm.core.llm_task_routing import persist_llm_settings, settings_public_payload
+# #1828 — "no credential value in this payload", checked structurally.
+from tests.core.credential_payload_assertions import assert_no_credential_value
 from helpers.private_net import assert_no_private_ip
 
 
@@ -197,4 +199,6 @@ def test_llm_payload_includes_provenance(monkeypatch):
         }
     )
     assert payload["provenance"]["default_llm_profile"]["kind"] == "overrides_env"
-    assert "api_key" not in json.dumps(payload)
+    # #1828 — the presence fields are expected here; a credential value is not,
+    # and the old substring could not tell the two apart.
+    assert_no_credential_value(payload, "settings_public_payload")

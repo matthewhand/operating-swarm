@@ -1,56 +1,54 @@
 import { test, expect } from '@playwright/test'
 
-// Interaction test: exercises a real, backend-independent UI control — the
-// navbar theme toggle — and asserts that user input actually mutates app
-// state (the `data-theme` attribute + the persisted localStorage value).
-// Backend is absent in preview, so /v1 fetch failures are tolerated; we
-// hard-fail only on UNCAUGHT JS errors (pageerror).
-test('theme toggle flips data-theme and persists, no uncaught JS errors', async ({ page }) => {
+// A fresh browser follows the OS until the user chooses an explicit theme.
+// Check the rendered theme and the saved preference separately.
+test('theme follows the system and persists manual changes without JS errors', async ({ page }) => {
   const jsErrors: string[] = []
   page.on('pageerror', (e) => jsErrors.push(e.message))
-
-  await page.goto('/')
-
   const root = page.locator('[data-theme]').first()
-  // Accessible name flips with state ("Switch to light/system/dark theme").
-  const toggle = page.getByRole('button', { name: /^Switch to (light|dark|system) theme$/ })
+  const toggle = page.getByRole('button', { name: /^Switch to (light|dark) theme$/ })
+  const preference = page.getByRole('combobox', { name: 'Theme', exact: true })
+  const storedTheme = () => page.evaluate(() => localStorage.getItem('swarm_theme'))
 
-  // Default theme (no stored preference) is dark, matching Django pages.
+  // The static preview has no thread API. Dismiss its recovery dialog as
+  // a user would, even if hydration fails between the two theme changes.
+  const diagnostics = page.getByTestId('generations-panel')
+  await page.addLocatorHandler(diagnostics, async () => {
+    await diagnostics.getByRole('button', { name: 'Close generations panel' }).click()
+  })
+  await page.emulateMedia({ colorScheme: 'light' })
+  await page.goto('/chat')
+  await expect(page.getByRole('textbox', { name: 'Chat message' })).toBeVisible()
+  await expect(root).toHaveAttribute('data-theme', 'light')
+  await expect(toggle).toHaveCount(0)
+  await page.emulateMedia({ colorScheme: 'dark' })
+  await expect(root).toHaveAttribute('data-theme', 'dark')
+  await page.goto('/chat?settings=general')
+  await expect(preference).toHaveValue('system')
+  await preference.selectOption('dark')
+  await expect.poll(storedTheme).toBe('dark')
+
+  await page.emulateMedia({ colorScheme: 'light' })
+  await page.goto('/chat')
   await expect(root).toHaveAttribute('data-theme', 'dark')
   await expect(toggle).toBeVisible()
   await expect(toggle).not.toHaveText(/Light|Dark/)
-
-  // Flip to light and assert the UI state + persistence both changed.
-  await toggle.click()
+  for (const theme of ['light', 'dark']) {
+    await toggle.click()
+    await expect(root).toHaveAttribute('data-theme', theme)
+    await expect.poll(storedTheme).toBe(theme)
+  }
+  await page.goto('/chat?settings=general')
+  await preference.selectOption('system')
+  await expect.poll(storedTheme).toBe('system')
   await expect(root).toHaveAttribute('data-theme', 'light')
-  await expect
-    .poll(() => page.evaluate(() => localStorage.getItem('swarm_theme')))
-    .toBe('light')
-
-  // Flip to system — stores 'system' and resolves data-theme to light or dark (never 'system').
-  await toggle.click()
-  await expect
-    .poll(() => page.evaluate(() => localStorage.getItem('swarm_theme')))
-    .toBe('system')
-  const resolvedAttr = await root.getAttribute('data-theme')
-  expect(['light', 'dark']).toContain(resolvedAttr)
-
-  // Flip back to dark — complete 3-way cycle.
-  await toggle.click()
-  await expect(root).toHaveAttribute('data-theme', 'dark')
-  await expect
-    .poll(() => page.evaluate(() => localStorage.getItem('swarm_theme')))
-    .toBe('dark')
-
-  expect(
-    jsErrors,
-    `uncaught JS errors: ${jsErrors.join(' | ')}`,
-  ).toHaveLength(0)
+  await expect(jsErrors).toEqual([])
 })
 
 test('stored theme preference is restored on reload', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('swarm_theme', 'light'))
-  await page.goto('/')
+  // Bare `/` renders the passive provider overview; `/chat` mounts ChatHeader with ThemeToggle.
+  await page.goto('/chat')
 
   const root = page.locator('[data-theme]').first()
   await expect(root).toHaveAttribute('data-theme', 'light')
@@ -58,7 +56,8 @@ test('stored theme preference is restored on reload', async ({ page }) => {
 
 test('stored system theme preference resolves to light or dark on reload', async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem('swarm_theme', 'system'))
-  await page.goto('/')
+  // Bare `/` renders the passive provider overview; `/chat` mounts ChatHeader with ThemeToggle.
+  await page.goto('/chat')
 
   const root = page.locator('[data-theme]').first()
   const theme = await root.getAttribute('data-theme')

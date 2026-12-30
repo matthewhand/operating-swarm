@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 
-SandboxBackendType = Literal["none", "mock", "local", "langchain_repl", "docker", "e2b", "daytona"]
+SandboxBackendType = Literal["none", "mock", "local", "langchain_repl", "docker", "e2b"]
 
 
 @dataclass
@@ -65,12 +65,8 @@ class SandboxConfig:
     docker_image: str = "python:3.12-slim"
     e2b_api_key: str | None = None
     extra_options: dict[str, Any] = field(default_factory=dict)
-    # REQ-863 / #253: confirmed bare-metal host execution (no path jail, full env).
+    # REQ-863: confirmed bare-metal host execution (no path jail, full env).
     unrestricted_host: bool = False
-    # Daytona microVM idle auto-stop, in minutes (0 disables). Default 15.
-    auto_stop_interval: int = 15
-    # Upload local work_dir into a Daytona sandbox after create.
-    sync_workspace: bool = False
 
 
 class SandboxBackend(ABC):
@@ -103,7 +99,7 @@ class SandboxBackend(ABC):
 
     @property
     def browser_supported(self) -> bool:
-        """True when this backend can drive a persistent browser (#1200).
+        """True when this backend can drive a persistent browser.
 
         Backends that return False expose no ``sandbox_browser_*`` tools —
         an honest absence, never a fabricated tool.

@@ -1,11 +1,44 @@
 import type { AgentRole, Blueprint, BlueprintWorkflow } from './api'
 import { loadAgentEdit, saveAgentEdit, type AgentEdit } from './agentEdits'
-import { SUPPORT_AGENT_ID, SYNTHETIC_SUPPORT, isSupportAgent } from './supportAgent'
+import ABSORBED_ROLES_COPY from './roleAbsorbedRoles.json'
+import {
+  PRIMARY_ROLE_ID,
+  PRIMARY_SEAT_ROLE_SPELLINGS,
+  SYNTHETIC_SUPPORT,
+  isSupportAgent,
+  resolvePrimaryRole,
+} from './supportAgent'
 import { findCustomRole } from './customRoles'
 
-/** Example roles that demonstrate blueprint design (REQ-25). */
-export const EXAMPLE_ROLES = ['support', 'gate', 'skeptic'] as const
+/**
+ * Roles whose seat ships with a Blueprint editor and a starter row.
+ *
+ * Keyed by the **canonical** role id, and `primary` replaced `support`. The
+ * retired spelling is still registered and still refused for new assignment, so
+ * a seat saved before the rename still carries it — which is what
+ * {@link exampleRoleOf} resolves, so that seat does not silently lose its
+ * Blueprint editor on upgrade.
+ *
+ * `chief_of_staff` is deliberately absent: it is retired and it *shares*
+ * Primary's lifecycle machinery, but it was never one of the example roles and
+ * sharing machinery is not identity — it must not be promoted into one here any
+ * more than {@link ABSORBED_ROLE_IDS} promotes it into the hub.
+ */
+export const EXAMPLE_ROLES = [PRIMARY_ROLE_ID, 'gate', 'skeptic'] as const
 export type ExampleRole = (typeof EXAMPLE_ROLES)[number]
+
+/**
+ * Retired example-role spellings, and the example role each one is.
+ *
+ * Built from {@link PRIMARY_ROLE_ALIASES} rather than spelled out, so adding a
+ * retired spelling in the declaration cannot leave this map behind.
+ */
+const ABSORBED_EXAMPLE_ROLES: Record<string, ExampleRole> = Object.fromEntries(
+  PRIMARY_SEAT_ROLE_SPELLINGS.filter((spelling) => spelling !== PRIMARY_ROLE_ID).map((spelling) => [
+    spelling,
+    PRIMARY_ROLE_ID,
+  ]),
+)
 
 export const GATE_AGENT_ID = 'gate'
 export const BELAY_AGENT_ID = 'belay'
@@ -20,6 +53,10 @@ const ROLE_ALIASES: Record<string, AgentRole> = {
   admin: 'admin',
   administrator: 'admin',
   sysadmin: 'admin',
+  primary: 'primary',
+  os_bot: 'primary',
+  'os-bot': 'primary',
+  osbot: 'primary',
   support: 'support',
   helper: 'support',
   gate: 'gate',
@@ -45,6 +82,17 @@ const ROLE_ALIASES: Record<string, AgentRole> = {
   suggestions: 'suggestions',
   suggestion: 'suggestions',
   suggest: 'suggestions',
+  // #1743 — the two boolean filter seats. `normalizeAgentRole` folds `-` to `_`
+  // before this map is consulted, so the hyphen spellings below can never be
+  // looked up; they are kept because the union type and the picker's copy both
+  // spell the address the way the issue does, and a reader comparing the two
+  // should not have to know about the fold.
+  filter_in: 'filter_in',
+  filterin: 'filter_in',
+  prompt_filter: 'filter_in',
+  filter_out: 'filter_out',
+  filterout: 'filter_out',
+  output_filter: 'filter_out',
 }
 
 export const SYNTHETIC_GATE: Blueprint = {
@@ -76,20 +124,20 @@ export const SYNTHETIC_SKEPTIC: Blueprint = {
 }
 
 const SYNTHETICS: Record<ExampleRole, Blueprint> = {
-  support: { ...SYNTHETIC_SUPPORT, role: 'support' },
+  primary: { ...SYNTHETIC_SUPPORT, role: PRIMARY_ROLE_ID },
   gate: SYNTHETIC_GATE,
   skeptic: SYNTHETIC_SKEPTIC,
 }
 
 /** Live runtime modules to link when present (do not rewrite them here). */
 export const ROLE_RUNTIME_MODULES: Record<ExampleRole, { label: string; path: string }[]> = {
-  support: [{ label: 'blueprint_support.py', path: 'src/swarm/blueprints/support/blueprint_support.py' }],
+  primary: [{ label: 'blueprint_support.py', path: 'src/swarm/blueprints/support/blueprint_support.py' }],
   gate: [{ label: 'tool_gate', path: 'src/swarm/core/tool_gate.py' }],
   skeptic: [{ label: 'skeptic', path: 'src/swarm/core/skeptic.py' }],
 }
 
 export const ROLE_FALLBACK_SOURCE: Record<ExampleRole, string> = {
-  support: `# Blueprint recipe — Support (Socratic)
+  primary: `# Blueprint recipe — Primary (Socratic)
 # Role = badge + wiring on a Team member. This file is the Python/API recipe.
 # Runtime modules (when present): src/swarm/blueprints/support/blueprint_support.py
 
@@ -161,7 +209,9 @@ export function agentRole(agent: {
   if (edited) return normalizeAgentRole(edited)
   const explicit = normalizeAgentRole(agent.role)
   if (explicit !== 'default') return explicit
-  if (isSupportAgent({ id: agent.id || '', name: agent.name })) return 'support'
+  if (isSupportAgent({ id: agent.id || '', name: agent.name, role: agent.role })) {
+    return PRIMARY_ROLE_ID
+  }
   const id = (agent.id || '').trim().toLowerCase()
   const name = (agent.name || '').trim().toLowerCase()
   if (
@@ -324,6 +374,18 @@ export function roleEditableForSeat(
  */
 export const SUPPORT_ROLE_SEAT_KINDS = ['api', 'blueprint'] as const
 
+/**
+ * Roles the backend restricts to API-family seats, as one list.
+ *
+ * Declared as data rather than another `role === 'x'` branch so the picker
+ * filter, the editor's write guard and the badge rules cannot drift apart, and
+ * so adding an API-only role is one entry instead of three edits. Mirrors
+ * `API_ONLY_ROLE_IDS` in `src/swarm/core/roles/registry.py` — `primary`
+ * joined `support` because it absorbed Support's lifecycle / create / inbox
+ * tooling, which needs the same swarm-side tool hooks.
+ */
+export const API_ONLY_ROLE_IDS = ['support', 'primary'] as const
+
 export function roleAllowedOnSeatKind(
   role: string | null | undefined,
   seatKind: string | null | undefined,
@@ -334,14 +396,181 @@ export function roleAllowedOnSeatKind(
   if (normalized === 'default') return true
   const seat = String(seatKind || '').trim().toLowerCase()
   if ((ROLE_INCAPABLE_SEAT_KINDS as readonly string[]).includes(seat)) return false
-  if (normalized !== 'support') return true
+  if (!(API_ONLY_ROLE_IDS as readonly string[]).includes(normalized)) return true
   return (SUPPORT_ROLE_SEAT_KINDS as readonly string[]).includes(seat)
+}
+
+/* ------------------------------------------------------------------ *
+ * Primary (OS Bot) — the one day-to-day seat.
+ *
+ * `primary` is a **role**, not a fifth seat kind: the four kinds say where a
+ * turn runs and a role says what job the seat does, so Primary rides on an
+ * api/blueprint seat rather than replacing one. Its own constraint is
+ * cardinality — at most one seat may hold it — which the backend decides in
+ * `validate_role_cardinality` (`src/swarm/core/roles/registry.py`) and
+ * enforces on the durable write in `src/swarm/core/role_cardinality.py`.
+ *
+ * What the frontend has to add is *presentation of that state*: the picker
+ * must not offer Primary on a seat that cannot carry it, and it must say why
+ * when another seat already holds it. The holder is server state, so it
+ * arrives with the seat rows; `primaryRoleTakenBy` is the one place that
+ * question is asked of them.
+ * ------------------------------------------------------------------ */
+
+/**
+ * Re-exported rather than re-spelled: `supportAgent` is the leaf of this import
+ * graph, so it is where the seat's role id is declared, and a second
+ * `= 'primary'` here is a second thing to forget on the next rename.
+ */
+export const ROLE_PRIMARY = PRIMARY_ROLE_ID
+
+/** Roles at most one seat may hold. Mirrors `SINGLETON_ROLE_IDS` server-side. */
+export const SINGLETON_ROLE_IDS = [PRIMARY_ROLE_ID] as const
+
+/**
+ * Retired role id -> the role whose **identity** it absorbed.
+ *
+ * A served copy of `ABSORBED_ROLE_IDS` in `src/swarm/core/roles/registry.py`,
+ * which is where the map is declared — this file keeps no list of its own, and
+ * `tests/core/test_primary_role_2057.py` fails when this copy and the registry
+ * disagree, so neither side can drift alone. Two languages cannot import each
+ * other; a checked copy is the honest form of "one declaration" here, and the
+ * check is what keeps it one.
+ *
+ * `chief_of_staff` is deliberately **absent**, and that is the decision (A-177):
+ * CoS retired the way Support did, but it only ever *shared* Primary's lifecycle
+ * machinery — the API-only seat-kind rule, the lifecycle and topology tools, the
+ * badge. Sharing machinery is not identity, so a CoS seat is not the hub, is not
+ * a singleton, and does not inherit Primary's cardinality.
+ *
+ * Read-time only. A seat keeps the spelling it was assigned: `agentRole` still
+ * reads a stored `support` as `support`, so nothing is silently re-labelled.
+ */
+export const ABSORBED_ROLE_IDS: Readonly<Record<string, string>> = ABSORBED_ROLES_COPY
+
+/**
+ * The role id `role` denotes, for every identity comparison.
+ *
+ * `normalizeAgentRole` answers "which registered role is this spelling of?"; this
+ * answers the next question — "and which role is that role, today?" — and so must
+ * run **before** identity is compared, never after. Resolving afterwards would
+ * make `support` look like a second hub to every consumer that compared first,
+ * which is how a support seat and a primary seat came to coexist while the
+ * registry said they were one role.
+ *
+ * Fixed point, not one hop: the map is data, so a chain is possible and a cycle
+ * must terminate rather than hang a render.
+ */
+export function resolveRoleIdentity(role: unknown): string {
+  let key = normalizeAgentRole(role)
+  const seen = new Set<string>()
+  while (Object.hasOwn(ABSORBED_ROLE_IDS, key) && !seen.has(key)) {
+    seen.add(key)
+    key = normalizeAgentRole(ABSORBED_ROLE_IDS[key])
+  }
+  return key
+}
+
+/**
+ * True when the role may only sit on one seat.
+ *
+ * Answered through {@link resolveRoleIdentity}, so the retired spelling of a
+ * singleton role is the same singleton role: `support` was a rename of `primary`,
+ * so a support seat is an incumbent and the picker has to say so rather than
+ * offer Primary on the next seat and have the API refuse the write later.
+ */
+export function isSingletonRole(role: unknown): boolean {
+  return (SINGLETON_ROLE_IDS as readonly string[]).includes(resolveRoleIdentity(role))
+}
+
+/**
+ * True for the canonical id and its live alias spellings — `os_bot`, `osbot`.
+ *
+ * **Not** the retired `support` spelling, and this is a narrower question than it
+ * looks: it asks whether the role is *named* `primary`, which is the wiring and
+ * badge question. Whether the role may only sit on one seat is
+ * {@link isSingletonRole}, and whether a seat *is* the hub is
+ * `isPrimarySeatRole` in `supportAgent`. Three questions; widening this one would
+ * silently answer the other two as well.
+ */
+export function isPrimaryRole(role: unknown): boolean {
+  return normalizeAgentRole(role) === ROLE_PRIMARY
+}
+
+/** A seat as the picker knows it: enough to answer "does it already hold this?". */
+export interface RoleHolder {
+  id?: string | null
+  role?: unknown
+}
+
+/**
+ * The seat already holding a singleton *role*, or `null`.
+ *
+ * `selfId` is the seat being edited: a seat must keep showing the role it
+ * already has, so the holder check excludes it rather than reporting every
+ * Primary seat as taken by itself.
+ *
+ * Only the first match is returned. The server refuses the second assignment,
+ * so the picker's job is to explain the refusal, not to enumerate every
+ * conflicting seat.
+ *
+ * Seats are matched by **identity**, through {@link resolveRoleIdentity}, so a
+ * seat carrying the retired `support` is reported as the holder: the backend
+ * refuses a second `primary` on exactly that seat, and a picker that returned
+ * `null` here would offer a write the API then rejects — the one thing this
+ * function exists to prevent. `chief_of_staff` is not absorbed and so never
+ * matches.
+ */
+export function primaryRoleTakenBy(
+  seats: readonly RoleHolder[] | null | undefined,
+  selfId?: string | null,
+): string | null {
+  const self = String(selfId || '').trim()
+  for (const seat of seats || []) {
+    if (!seat || resolveRoleIdentity(seat.role) !== ROLE_PRIMARY) continue
+    if (self && String(seat.id || '').trim() === self) continue
+    return String(seat.id || '').trim() || 'another agent'
+  }
+  return null
+}
+
+/**
+ * Why the singleton role is unavailable on this seat, or `''` when it is not.
+ *
+ * Mirrors the backend's refusal message closely enough that an operator sees
+ * the same sentence whether the picker or the API says it — and names the
+ * incumbent in both, because "already taken" without "by whom" is the version
+ * that sends someone hunting through the rail.
+ */
+export function roleSingletonReason(role: unknown, takenBy: string | null): string {
+  if (!takenBy || !isSingletonRole(role)) return ''
+  const label = roleBadgeLabel('primary')
+  return `${label} is a singleton role: seat '${takenBy}' already holds it. Clear it there before assigning ${label} here.`
+}
+
+/**
+ * Roles superseded by another role.
+ *
+ * They keep resolving — an install that already assigned one still shows its
+ * badge and still runs its wiring — but they are not offered for a new
+ * assignment. Mirrors `RETIRED_ROLE_IDS` server-side.
+ *
+ * Being listed here says nothing about whether the role is still its own role;
+ * {@link ABSORBED_ROLE_IDS} is the map that says. `support` is in both (the same
+ * role, renamed) and `chief_of_staff` is only here (a role of its own that shares
+ * Primary's machinery).
+ */
+export const RETIRED_ROLE_IDS = ['support', 'chief_of_staff'] as const
+
+export function isRetiredRole(role: unknown): boolean {
+  return (RETIRED_ROLE_IDS as readonly string[]).includes(normalizeAgentRole(role))
 }
 
 
 export const ROLE_BADGE_LABELS: Record<AgentRole, string> = {
   default: '',
   admin: 'Admin',
+  primary: 'Primary',
   support: 'Support',
   gate: 'Belay',
   belay: 'Belay',
@@ -350,6 +579,10 @@ export const ROLE_BADGE_LABELS: Record<AgentRole, string> = {
   chief_of_staff: 'CoS',
   engineer: 'Engineer',
   suggestions: 'Suggest',
+  // #1743 — these two must match `roles/adapters.py`'s `label`, because the
+  // backend badge and this one are the same word shown on two surfaces.
+  filter_in: 'Filter in',
+  filter_out: 'Filter out',
 }
 
 export function isBelay(role: unknown): boolean {
@@ -385,7 +618,22 @@ export function roleFromAgent(agent: {
 }
 
 export function isExampleRole(role: string): role is ExampleRole {
-  return (EXAMPLE_ROLES as readonly string[]).includes(role)
+  return exampleRoleOf(role) !== null
+}
+
+/**
+ * The example role *role* is, resolving a retired spelling onto the role that
+ * absorbed it, or null when it is not one of the three.
+ *
+ * `isExampleRole` answers "is this an example role?" and cannot then be used to
+ * index the records keyed by canonical id — a retired spelling is one, and
+ * `ROLE_FALLBACK_SOURCE['support']` is undefined. Two questions, so two
+ * functions, both reading the one {@link ABSORBED_EXAMPLE_ROLES} map.
+ */
+function exampleRoleOf(role: unknown): ExampleRole | null {
+  const resolved = resolvePrimaryRole(normalizeAgentRole(role))
+  if ((EXAMPLE_ROLES as readonly string[]).includes(resolved)) return resolved as ExampleRole
+  return ABSORBED_EXAMPLE_ROLES[resolved] ?? null
 }
 
 /** True when the seat has a first-class role (not `default` / `none`). */
@@ -425,11 +673,11 @@ function hasRole(agents: Blueprint[], role: ExampleRole): boolean {
   return agents.some((agent) => agentRole(agent) === role)
 }
 
-/** Inject Support / Safety / Skeptic seats so the three example roles are visible. */
+/** Inject Primary / Safety / Skeptic seats so the three example roles are visible. */
 export function ensureExampleRoleAgents(agents: Blueprint[]): Blueprint[] {
   const next = [...agents]
-  if (!next.some(isSupportAgent) && !hasRole(next, 'support')) {
-    next.unshift(SYNTHETICS.support)
+  if (!next.some(isSupportAgent) && !hasRole(next, PRIMARY_ROLE_ID)) {
+    next.unshift(SYNTHETICS.primary)
   }
   if (!hasRole(next, 'gate')) next.push(SYNTHETICS.gate)
   if (!hasRole(next, 'skeptic')) next.push(SYNTHETICS.skeptic)
@@ -438,8 +686,8 @@ export function ensureExampleRoleAgents(agents: Blueprint[]): Blueprint[] {
 
 export function sortExampleRolesFirst(agents: Blueprint[]): Blueprint[] {
   const rank = (agent: Blueprint): number => {
-    const role = agentRole(agent)
-    if (role === 'support') return 0
+    const role = exampleRoleOf(agentRole(agent))
+    if (role === 'primary') return 0
     if (role === 'gate') return 1
     if (role === 'skeptic') return 2
     return 3
@@ -457,7 +705,8 @@ export function exampleRoleAgents(agents: Blueprint[]): Blueprint[] {
 }
 
 export function fallbackBlueprintSource(blueprintId: string, role: AgentRole): string {
-  if (isExampleRole(role)) return ROLE_FALLBACK_SOURCE[role]
+  const example = exampleRoleOf(role)
+  if (example) return ROLE_FALLBACK_SOURCE[example]
   if (role === 'chief_of_staff') {
     return (
       `# Blueprint recipe — Chief of Staff (talk-to-any-team)\n` +
@@ -471,7 +720,7 @@ export function fallbackBlueprintSource(blueprintId: string, role: AgentRole): s
     return (
       `# Blueprint recipe — Suggestions (quick-select chips)\n` +
       `SUGGESTIONS_INSTRUCTIONS = (\n` +
-      `    "Return JSON {\\"suggestions\\": [2-5 short strings]} the operator can click."\n` +
+      `    "Return JSON {\\"suggestions\\": [3 or 4 short strings]} the operator can click."\n` +
       `)\n`
     )
   }
@@ -492,7 +741,8 @@ export function fallbackBlueprintSource(blueprintId: string, role: AgentRole): s
 }
 
 export function runtimeModulesFor(role: AgentRole): { label: string; path: string }[] {
-  return isExampleRole(role) ? ROLE_RUNTIME_MODULES[role] : []
+  const example = exampleRoleOf(role)
+  return example ? ROLE_RUNTIME_MODULES[example] : []
 }
 
 export function normalizeWorkflow(value: unknown): BlueprintWorkflow | null {
@@ -559,4 +809,8 @@ export function applyBlueprintAssignment(
   return saveAgentEdit(agentId, patch)
 }
 
-export { SUPPORT_AGENT_ID }
+/**
+ * Re-exported for callers that already import the seat vocabulary from here.
+ * The declaration is `SUPPORT_AGENT_ID` in `supportAgent`.
+ */
+export { SUPPORT_AGENT_ID } from './supportAgent'

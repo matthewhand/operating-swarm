@@ -171,8 +171,9 @@ def test_compact_requires_login():
         data={"conversation_id": "x", "agent": "jeeves"},
         content_type="application/json",
     )
-    assert resp.status_code == 302
-    assert "login" in resp["Location"]
+    assert resp.status_code == 401
+    assert resp.json()["error"] == "Please sign in and try again."
+    assert "Location" not in resp
 
 
 @pytest.mark.django_db
@@ -634,7 +635,9 @@ def test_raw_context_marks_excluded_summaries(client, user):
 @pytest.mark.django_db
 def test_raw_context_requires_login():
     resp = Client().get("/chat/raw-context/?agent=jeeves&conversation_id=x")
-    assert resp.status_code in (302, 403)
+    assert resp.status_code == 401
+    assert resp.json()["error"] == "Please sign in and try again."
+    assert "Location" not in resp
 
 
 @pytest.mark.django_db

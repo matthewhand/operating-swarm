@@ -1,4 +1,4 @@
-"""Mailbox ACL REST (REQ-162 / #573).
+"""Mailbox ACL REST (REQ-162).
 
 GET/PUT/DELETE over ``agent_mailbox_acl.json``. Per-agent or per-role
 whitelist XOR blacklist. Entry kinds: agent, team, role, section. Support
@@ -15,6 +15,7 @@ from rest_framework import status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from swarm.auth import api_permission_classes
 
 from swarm.core.activity_log import bound_activity_actor, request_actor_id
 from swarm.core.agent_mailbox_acl import (
@@ -56,7 +57,8 @@ def _agent_role(agent_id: str, request) -> str:
 class MailboxAclStoreAPIView(APIView):
     """GET /v1/mailbox-acl/ — full store + documented entry kinds."""
 
-    permission_classes = ACL_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_mailbox_acl_store",
@@ -74,7 +76,8 @@ class MailboxAclStoreAPIView(APIView):
 class MailboxAclAgentAPIView(APIView):
     """GET/PUT/DELETE /v1/mailbox-acl/agents/<id>/"""
 
-    permission_classes = ACL_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_mailbox_acl_agent_get",
@@ -129,7 +132,8 @@ class MailboxAclAgentAPIView(APIView):
 class MailboxAclRoleAPIView(APIView):
     """GET/PUT/DELETE /v1/mailbox-acl/roles/<role>/"""
 
-    permission_classes = ACL_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_mailbox_acl_role_get",

@@ -114,7 +114,7 @@ def config_root() -> Path:
 
     Per-file env vars in ``CONFIG_FILE_OVERLAYS`` name one file or a data
     directory. They are overlays on top of this root, not a second root.
-    Chat JSON stays on the data directory (#1435).
+    Chat JSON stays on the data directory.
     """
     override = (os.environ.get(CONFIG_DIR_ENV) or "").strip()
     if override:
@@ -219,18 +219,13 @@ def startup_should_migrate_config() -> bool:
 
     Pytest imports Django and the CLI while collecting tests, before the
     XDG isolation fixture runs. A migrate at that moment would copy or
-    refuse against the operator's real config directory (#1335). Direct
+    refuse against the operator's real config directory. Direct
     calls to :func:`migrate_legacy_config_root` are unchanged so unit tests
     can still exercise the copy. Set ``SWARM_ALLOW_CONFIG_MIGRATE_IN_TESTS=1``
     to opt back in, or ``SWARM_SKIP_CONFIG_MIGRATE=1`` to force it off.
     """
     skip = (os.environ.get("SWARM_SKIP_CONFIG_MIGRATE") or "").strip().lower()
     if skip in {"1", "true", "yes", "on"}:
-        return False
-    # An explicit root selects an independent configuration. Importing an
-    # unrelated home tree here defeats isolation and can copy credentials or
-    # reject startup because two legacy trees disagree.
-    if (os.environ.get(CONFIG_DIR_ENV) or "").strip():
         return False
     under_pytest = "pytest" in sys.modules or bool(os.environ.get("PYTEST_VERSION"))
     if not under_pytest:

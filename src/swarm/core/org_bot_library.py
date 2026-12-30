@@ -1,4 +1,4 @@
-"""Org-shared bot library (#1311).
+"""Org-shared bot library.
 
 Installation-global catalog of shareable bot recipes (not live computers,
 not conversation history). Preset bots are always present and cannot be
@@ -34,7 +34,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-# #1706 D.16 — org-library bots are seats, so they route through the one
+# D.16 — org-library bots are seats, so they route through the one
 # role-validity decision point rather than re-deriving the rule here.
 from swarm.core.agent_roles import (
     CANONICAL_ROLES,
@@ -54,6 +54,11 @@ from swarm.core.team_rosters import (
     get_roster,
     remove_members_with_source,
 )
+# `blueprint` is the recipe identity a catalog row publishes, not a harness a
+# turn runs on, so it has no `KindBase`. `vanilla_seats` is its one owner: a
+# second copy here let the org library and the first-run offer gate disagree
+# about what a blueprint bot is without either suite noticing.
+from swarm.core.vanilla_seats import KIND_BLUEPRINT
 
 logger = logging.getLogger(__name__)
 
@@ -71,7 +76,6 @@ SOURCE_USER = "user"
 
 OBJECT_BOT = "org_library.bot"
 
-KIND_BLUEPRINT = "blueprint"
 BOT_KINDS = (KIND_API, KIND_CLI, KIND_BLUEPRINT)
 
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -97,7 +101,7 @@ PRESET_BOTS: tuple[dict[str, Any], ...] = (
     {
         "id": PRESET_SUPPORT_ID,
         "name": "Support",
-        "description": "First-run onboarder. Create a team, add a remote, wire a CLI.",
+        "description": "First-run onboarder. Teaches rigs, roles, and the four harnesses; creates a team from natural language.",
         "kind": KIND_API,
         "role": "support",
         "instructions": (
@@ -330,7 +334,7 @@ def normalize_bot(raw: dict[str, Any], *, existing: dict[str, Any] | None = None
     role = normalize_agent_role(merged.get("role") or "default")
     if role not in CANONICAL_ROLES:
         raise OrgLibraryError(f"Bot role must be one of {', '.join(sorted(CANONICAL_ROLES))}.")
-    # #1706 D.16 — reject a role this seat kind cannot carry, with the single
+    # D.16 — reject a role this seat kind cannot carry, with the single
     # rule's own message. The view turns OrgLibraryError into a 400.
     role_error = validate_role_for_kind(role, kind)
     if role_error:

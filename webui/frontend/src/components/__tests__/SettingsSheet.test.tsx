@@ -1,15 +1,18 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import SettingsSheet, { settingsDetailFromQuery } from '../SettingsSheet'
+import SettingsSheet, { settingsDetailFromQuery, type SettingsSection } from '../SettingsSheet'
 import { ToastProvider } from '../DaisyUI'
 import {
   BUMP_COMPLETED_KEY,
   BUMP_SCOPE_KEY,
   HOSTNAME_OVERRIDE_KEY,
   RETENTION_MODE_KEY,
+  SETTINGS_LAYOUT_KEY,
 } from '../../lib/settingsPrefs'
 import { HOSTNAME_CHANGED_EVENT } from '../../lib/hostname'
+import { OPEN_CALENDAR_EVENT, OPEN_PLUGINS_EVENT } from '../../lib/chromeOverlay'
+import { OPEN_TEAM_COMPOSER_EVENT } from '../teamComposerKernel'
 
 function renderSheet({
   isOpen = true,
@@ -17,12 +20,16 @@ function renderSheet({
   initialSection,
   definitionKind,
   definitionId,
+  initialSurface = 'operator',
+  initialOpenNavigation = false,
 }: {
   isOpen?: boolean
   blueprintId?: string
-  initialSection?: 'definition' | 'blueprint'
+  initialSection?: SettingsSection
   definitionKind?: 'role' | 'blueprint' | 'team'
   definitionId?: string
+  initialSurface?: 'simple' | 'operator'
+  initialOpenNavigation?: boolean
 } = {}) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -38,6 +45,8 @@ function renderSheet({
           initialSection={initialSection}
           definitionKind={definitionKind}
           definitionId={definitionId}
+          initialSurface={initialSurface}
+          initialOpenNavigation={initialOpenNavigation}
         />
       </ToastProvider>
     </QueryClientProvider>,
@@ -63,22 +72,24 @@ describe('SettingsSheet', () => {
     localStorage.removeItem(RETENTION_MODE_KEY)
     localStorage.removeItem(BUMP_COMPLETED_KEY)
     localStorage.removeItem(BUMP_SCOPE_KEY)
+    localStorage.removeItem(SETTINGS_LAYOUT_KEY)
     localStorage.removeItem('swarm_theme')
     localStorage.removeItem('swarm_theme_navbar')
     localStorage.removeItem('swarm_mcp_servers')
     vi.unstubAllGlobals()
   })
 
-  it('opens as a DaisyUI modal-end dialog with menu sections', () => {
+  it('opens as a centered DaisyUI dialog with menu sections', () => {
     renderSheet()
     const dialog = screen.getByRole('dialog', { hidden: true })
     expect(dialog).toHaveClass('modal')
-    expect(dialog).toHaveClass('modal-end')
+    expect(dialog).not.toHaveClass('modal-end')
+    expect(dialog).not.toHaveClass('modal-start')
     expect(dialog).not.toHaveClass('drawer')
     expect(dialog.className).not.toMatch(/btn-group/)
     expect(screen.getByText('Operating Swarm')).toBeInTheDocument()
 
-    const remotesToggle = screen.getByRole('button', { name: 'Remotes' })
+    const remotesToggle = screen.getByRole('button', { name: 'Remote agents' })
     expect(remotesToggle).not.toHaveClass('menu-dropdown-toggle')
     expect(screen.getByRole('button', { name: 'General' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Definition' })).toBeInTheDocument()
@@ -88,7 +99,7 @@ describe('SettingsSheet', () => {
     expect(screen.queryByRole('button', { name: 'Rakazo' })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Retention' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Hostname' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Show LLM profiles' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Model providers' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'MCP servers' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'CLI agents' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Roles' })).toBeInTheDocument()
@@ -195,7 +206,7 @@ describe('SettingsSheet', () => {
       } as Response),
     )
     renderSheet()
-    fireEvent.click(screen.getByRole('button', { name: 'Remotes' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Remote agents' }))
     expect(await screen.findByRole('button', { name: /Add remote/i })).toBeInTheDocument()
     expect(screen.getByText(/No remotes configured/i)).toBeInTheDocument()
     // #573: kinds are not enumerated on the page — they live behind Add remote.
@@ -238,8 +249,8 @@ describe('SettingsSheet', () => {
       } as Response),
     )
     renderSheet()
-    fireEvent.click(screen.getByRole('button', { name: 'Show LLM profiles' }))
-    expect(await screen.findByRole('heading', { name: 'LLM profiles' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Model providers' }))
+    expect(await screen.findByRole('heading', { name: 'Connections and model catalogues' })).toBeInTheDocument()
     expect(await screen.findByText(/No connected models yet/i)).toBeInTheDocument()
     expect(screen.getByRole('option', { name: 'No models connected' })).toBeInTheDocument()
   })
@@ -254,7 +265,7 @@ describe('SettingsSheet', () => {
       } as Response),
     )
     renderSheet()
-    fireEvent.click(screen.getByRole('button', { name: 'Show LLM profiles' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Model providers' }))
     expect(
       await screen.findByText(/Could not load configured profiles/i, undefined, { timeout: 4000 }),
     ).toBeInTheDocument()
@@ -315,7 +326,7 @@ describe('SettingsSheet', () => {
       }),
     )
     renderSheet()
-    fireEvent.click(screen.getByRole('button', { name: 'Show LLM profiles' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Model providers' }))
     const addBtn = await screen.findByRole('button', { name: 'Add LLM profile' })
     expect(addBtn).toBeInTheDocument()
     fireEvent.click(addBtn)
@@ -326,7 +337,10 @@ describe('SettingsSheet', () => {
     expect(overlay.className).toContain('border-base-300')
     expect(overlay.className).toContain('shadow-xl')
 
-    const advBtn = screen.getByRole('button', { name: 'Advanced' })
+    // #1829 renamed the disclosure "Technical details"; the assertion below is
+    // unchanged and is the point of the test — it is closed on open.
+    const advBtn = screen.getByTestId('llm-profile-technical-details-toggle')
+    expect(advBtn).toHaveTextContent('Technical details')
     expect(advBtn).toHaveAttribute('aria-expanded', 'false')
     expect(screen.queryByTestId('llm-profile-add-advanced')).not.toBeInTheDocument()
 
@@ -380,7 +394,7 @@ describe('SettingsSheet', () => {
       }),
     )
     renderSheet()
-    fireEvent.click(screen.getByRole('button', { name: 'Remotes' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Remote agents' }))
     // #573: Add remote opens the kind picker; pick OpenMousBot there.
     fireEvent.click(await screen.findByTestId('remotes-add-button'))
     const kindPopup = screen.getByTestId('remotes-kind-popup')
@@ -469,17 +483,17 @@ describe('SettingsSheet', () => {
       }),
     )
     renderSheet()
-    fireEvent.click(screen.getByRole('button', { name: 'Remotes' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Remote agents' }))
     expect(await screen.findByRole('heading', { name: 'OpenMousBot' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'OMB' })).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Health' }))
-    expect(await screen.findByText('UP')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Check connection' }))
+    expect(await screen.findByText('Connection UP')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'List bots' }))
-    expect(await screen.findByText(/bot-9/)).toBeInTheDocument()
-    fireEvent.change(screen.getByRole('textbox', { name: 'Message' }), {
+    fireEvent.click(await screen.findByRole('button', { name: /^alpha$/i }))
+    fireEvent.change(screen.getByRole('textbox', { name: 'Test message' }), {
       target: { value: 'hello' },
     })
-    fireEvent.click(screen.getByRole('button', { name: 'Send' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Send test message' }))
     expect(await screen.findByText(/started OpenMousBot turn/)).toBeInTheDocument()
     expect(screen.queryByText(/\bOMB\b/)).not.toBeInTheDocument()
   })
@@ -516,55 +530,91 @@ describe('SettingsSheet', () => {
     renderSheet()
     const search = screen.getByLabelText('Search settings')
     fireEvent.change(search, { target: { value: 'Override per task' } })
-    expect(screen.getByRole('button', { name: 'Show LLM profiles' })).toBeInTheDocument()
-    // An unrelated section is filtered out by the same query.
-    expect(screen.queryByRole('button', { name: 'Retention' })).not.toBeInTheDocument()
+    // #2193 — the rail is filtered by the *debounced* value, so the assertion has
+    // to wait for the debounce rather than read the DOM in the same tick. The
+    // point of the debounce is precisely that this query is not yet applied, so
+    // the wait is the property being asserted, not test flake.
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: 'Retention' })).not.toBeInTheDocument()
+    })
+    expect(screen.getByRole('button', { name: 'Model providers' })).toBeInTheDocument()
   })
 
-  // #566: the Settings audit pane renders what the send path recorded —
-  // newest first, with the provenance reason, and a clear action.
-  it('backend audit pane lists recorded sends with their reasons (#566)', async () => {
-    const { recordBackendUse, BACKEND_AUDIT_STORAGE_KEY } = await import('../../lib/backendAudit')
-    window.localStorage.removeItem(BACKEND_AUDIT_STORAGE_KEY)
-    recordBackendUse({
-      agentId: 'codey',
-      agentName: 'Codey',
-      kind: 'cli',
-      backend: 'pi',
-      cliSource: 'declared',
-    })
-    recordBackendUse({
-      agentId: 'herdr',
-      agentName: 'Herdr',
-      kind: 'remote',
-      backend: '(none)',
-      cliSource: null,
-    })
+  // #2193 — the debounce itself, and the auto-select it feeds.
+  it('filters on a debounce and then selects the first surviving section (#2193)', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
       ok: true,
       status: 200,
       json: async () => ({ object: 'list', data: [] }),
     } as Response))
     renderSheet()
+    const search = screen.getByLabelText('Search settings')
+    // Start on Retention, which the next query filters out.
+    expect(screen.getByRole('heading', { name: 'Retention settings' })).toBeInTheDocument()
+    fireEvent.change(search, { target: { value: 'seat doctor' } })
+    // Still Retention immediately after the keystroke: the rail has not been
+    // re-filtered yet, which is the debounce doing its job.
+    expect(screen.getByRole('heading', { name: 'Retention settings' })).toBeInTheDocument()
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'Seat doctor settings' })).toBeInTheDocument()
+    })
+    // And the parameter was not thrown away on the way: the live one is the
+    // keyword-searched section, so the pane followed the surviving set.
+    expect(screen.getByRole('button', { name: 'Seat doctor' })).toHaveClass('menu-active')
+  })
+
+  // #2193 — a query that matches nothing must NOT select anything. The
+  // zero-results state #2078 added is the real empty state, and an auto-select
+  // that papered over it with an arbitrary pane would be worse than no
+  // auto-select at all.
+  it('leaves the section alone when a search matches nothing (#2193)', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ object: 'list', data: [] }),
+    } as Response))
+    renderSheet()
+    const search = screen.getByLabelText('Search settings')
+    fireEvent.change(search, { target: { value: 'zzzz-no-such-section' } })
+    await waitFor(() => {
+      expect(screen.getByTestId('settings-nav-empty')).toBeInTheDocument()
+    })
+    expect(screen.getByRole('heading', { name: 'Retention settings' })).toBeInTheDocument()
+  })
+
+  it('backend audit renders server evidence and ignores browser route hints', async () => {
+    const legacyKey = 'swarm_backend_audit'
+    window.localStorage.setItem(legacyKey, JSON.stringify([
+      { agentId: 'browser-only', agentName: 'Browser only', kind: 'api', backend: 'default' },
+    ]))
+    const request = vi.fn(async (input: RequestInfo | URL) => ({
+      ok: true,
+      status: 200,
+      json: async () => String(input) === '/v1/chat/backend-audit/' ? { rows: [
+        { id: '1', source: 'durable_job', seat: 'api_agent', status: 'failed',
+          requested_provider: 'api-router', at: '2026-01-01T10:00:00Z' },
+        { id: '2', source: 'assistant_turn', seat: 'cli_agent', status: 'completed',
+          actual_provider: 'codex', at: '2026-01-01T09:00:00Z' },
+      ] } : { object: 'list', data: [] },
+    } as Response))
+    vi.stubGlobal('fetch', request)
+    renderSheet()
     fireEvent.click(screen.getByRole('button', { name: 'Backend audit' }))
 
     const rows = await screen.findAllByTestId('backend-audit-row')
     expect(rows).toHaveLength(2)
-    // Newest first: Herdr was recorded after Codey.
-    expect(rows[0]).toHaveTextContent('Herdr')
-    expect(rows[0]).toHaveTextContent('remote provider')
-    expect(rows[1]).toHaveTextContent('Codey')
-    expect(rows[1]).toHaveTextContent('pi')
-    expect(rows[1]).toHaveTextContent('declares this CLI')
+    expect(rows[0]).toHaveTextContent('Requestedapi-router')
+    expect(rows[0]).toHaveTextContent('Failed')
+    expect(rows[0]).toHaveTextContent('Unknown')
+    expect(rows[1]).toHaveTextContent('codex')
+    expect(screen.queryByText('Browser only')).not.toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Clear log' }))
-    expect(screen.getByText('No sends recorded yet.'))
-    expect(window.localStorage.getItem(BACKEND_AUDIT_STORAGE_KEY)).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => expect(request.mock.calls.filter(([path]) => path === '/v1/chat/backend-audit/')).toHaveLength(2))
+    expect(window.localStorage.getItem(legacyKey)).not.toBeNull()
   })
 
-  // #573 acceptance: a configured kind stays visible in the popup but disabled
-  // with its reason, not omitted (the #511 read).
-  it('kind popup disables configured kinds with a reason and enables free ones', async () => {
+  it('kind popup exposes configured instance counts and supports additional named connections', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn().mockResolvedValue({
@@ -602,12 +652,12 @@ describe('SettingsSheet', () => {
       } as Response),
     )
     renderSheet()
-    fireEvent.click(screen.getByRole('button', { name: 'Remotes' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Remote agents' }))
     fireEvent.click(await screen.findByTestId('remotes-add-button'))
 
     const omb = screen.getByTestId('remote-kind-omb')
-    expect(omb).toBeDisabled()
-    expect(omb.getAttribute('title') || '').toMatch(/already configured/i)
+    expect(omb).toBeEnabled()
+    expect(omb).toHaveTextContent('1 configured')
     // trueforge is deliberately multi-instance (#503): one instance configured
     // does not disable adding another.
     const trueforge = screen.getByTestId('remote-kind-trueforge')
@@ -651,8 +701,8 @@ describe('SettingsSheet', () => {
                 remote: 'herdr',
                 op: 'list',
                 ok: true,
-                detail: 'Herdr listed 1 member(s) via local herdr (no SSH)',
-                data: { members: [{ kind: 'herdr', name: 'w2:pG', object: 'herdr.member' }] },
+                detail: 'Herdr native catalogue ready',
+                data: { machines: [{ id: 'local', label: 'Local workstation' }] },
               }),
             } as Response
           }
@@ -684,17 +734,23 @@ describe('SettingsSheet', () => {
       }),
     )
     renderSheet()
-    fireEvent.click(screen.getByRole('button', { name: 'Remotes' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Remote agents' }))
 
     expect(await screen.findByRole('heading', { name: 'OpenMousBot' })).toBeInTheDocument()
-    await waitFor(() =>
-      expect(screen.getByLabelText('Bot id')).toHaveValue('3a383904-ec73-444c-ba8b-9805a05d18e3'),
-    )
+    expect(screen.getByLabelText('Bot id')).toHaveValue('')
+    fireEvent.click(await screen.findByRole('button', { name: 'hide-qa-beta' }))
+    expect(screen.getByLabelText('Bot id')).toHaveValue('3a383904-ec73-444c-ba8b-9805a05d18e3')
 
     fireEvent.change(screen.getByRole('combobox', { name: 'Remote' }), { target: { value: 'herdr' } })
 
     expect(await screen.findByRole('heading', { name: 'Herdr' })).toBeInTheDocument()
-    await waitFor(() => expect(screen.getByLabelText('CLI / pane')).toHaveValue('w2:pG'))
+    expect(await screen.findByText('Local workstation')).toBeVisible()
+    expect(screen.queryByLabelText('CLI / pane')).toBeNull()
+    expect(screen.queryByLabelText('Test message')).toBeNull()
+    expect(vi.mocked(fetch).mock.calls.filter(([url]) => String(url).includes('/herdr/operate/'))
+      .map(([, init]) => JSON.parse(String(init?.body)))).toEqual([
+      { op: 'herdr-native-catalog', machine_id: 'local' },
+    ])
     expect(screen.queryByText(/hide-qa-beta/)).not.toBeInTheDocument()
   })
 
@@ -874,8 +930,10 @@ describe('SettingsSheet', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     renderSheet()
-    fireEvent.click(screen.getByRole('button', { name: 'Show LLM profiles' }))
-    expect(await screen.findByRole('list', { name: 'Configured LLM profiles' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Model providers' }))
+    expect(await screen.findByRole('list', { name: 'Provider connections and model catalogues' })).toBeInTheDocument()
+    expect(screen.queryByTestId('rate-limits-llm-gpt-4o-mini')).toBeNull()
+    fireEvent.click(screen.getByLabelText('Advanced gpt-4o-mini'))
     expect(await screen.findByTestId('rate-limits-llm-gpt-4o-mini')).toBeInTheDocument()
     expect(screen.getByTestId('rate-limits-llm-gpt-4o-mini').textContent).not.toMatch(/Django/i)
     expect(await screen.findByText('Overrides env DEFAULT_LLM')).toBeInTheDocument()
@@ -918,7 +976,7 @@ describe('SettingsSheet', () => {
       } as Response),
     )
     renderSheet()
-    fireEvent.click(screen.getByRole('button', { name: 'Show LLM profiles' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Model providers' }))
     expect(await screen.findByLabelText('Default')).toBeInTheDocument()
     // #575: the flag now lives inside the override popup; the button opens it.
     fireEvent.click(screen.getByTestId('override-per-task-button'))
@@ -955,7 +1013,7 @@ describe('SettingsSheet', () => {
       } as Response),
     )
     renderSheet()
-    fireEvent.click(screen.getByRole('button', { name: 'Show LLM profiles' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Model providers' }))
     expect(await screen.findByLabelText('Default')).toBeInTheDocument()
     expect(screen.getByTestId('override-per-task-state')).toHaveTextContent('Off')
     fireEvent.click(screen.getByTestId('override-per-task-button'))
@@ -1007,7 +1065,7 @@ describe('SettingsSheet', () => {
       } as Response),
     )
     renderSheet()
-    fireEvent.click(screen.getByRole('button', { name: 'Show LLM profiles' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Model providers' }))
     expect(await screen.findByLabelText('Delegation (design / coding)')).toHaveValue('o3')
     // #935 expanded the task-class set; the auxiliary label gained the
     // session-labelling mention.
@@ -1043,7 +1101,7 @@ describe('SettingsSheet', () => {
       } as Response),
     )
     renderSheet()
-    fireEvent.click(screen.getByRole('button', { name: 'Show LLM profiles' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Model providers' }))
     const alert = await screen.findByRole('alert')
     expect(alert).toHaveTextContent(/CLI/i)
     expect(alert).not.toHaveTextContent(/REQ-/)
@@ -1073,15 +1131,9 @@ describe('SettingsSheet', () => {
       } as Response),
     )
     renderSheet()
-    fireEvent.click(screen.getByRole('button', { name: 'Show LLM profiles' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Model providers' }))
     expect(await screen.findByRole('alert')).toHaveTextContent(/missing-slug/)
     expect(screen.getByRole('alert')).toHaveTextContent(/gpt-5.6-terra/)
-  })
-
-  it('calls onClose from the sheet Close button', () => {
-    const { onClose } = renderSheet()
-    fireEvent.click(screen.getByRole('button', { name: /^Close$/ }))
-    expect(onClose).toHaveBeenCalledTimes(1)
   })
 
   it('shows a System section with local store facts and no Django copy', async () => {
@@ -1110,7 +1162,15 @@ describe('SettingsSheet', () => {
     expect(screen.getByText(/local database on this machine/i)).toBeInTheDocument()
     const pane = heading.closest('section')
     const copy = pane?.textContent ?? ''
-    expect(copy).not.toMatch(/Django/i)
+    // #2192 replaces the premise of the old `not.toMatch(/Django/i)` line. That
+    // assertion was correct for its time — the System pane reported *facts*
+    // about this deployment and had no business mentioning the framework — and
+    // #2192 now requires exactly one Django mention here: a labelled link to the
+    // admin index, in the pane that already reports what this deployment is,
+    // because #1832's rule is that a genuinely-needed Django view belongs behind
+    // an in-pane link rather than in the nav. What still must NOT appear is the
+    // framework's own vocabulary leaking into the facts.
+    expect(copy).toMatch(/Django settings index/i)
     expect(copy).not.toMatch(/sqlite3/i)
     expect(copy).not.toMatch(/\bORM\b/i)
   })
@@ -1136,7 +1196,9 @@ describe('SettingsSheet', () => {
     expect(screen.getByText('Conversations').closest('div')).toHaveTextContent('0')
     expect(screen.getByText('Messages').closest('div')).toHaveTextContent('0')
     const pane = screen.getByRole('heading', { name: 'System' }).closest('section')
-    expect(pane?.textContent).not.toMatch(/Django/i)
+    // #2192 — same premise replacement as above: the one Django mention the
+    // System pane is now required to carry, and nothing more.
+    expect(pane?.textContent).toMatch(/Django settings index/i)
   })
 
   it('displays an error alert and retry button when /v1/system/ fails instead of painting empty store (REQ-188C-2)', async () => {
@@ -1169,12 +1231,35 @@ describe('SettingsSheet', () => {
     expect(screen.queryByText('not created yet')).not.toBeInTheDocument()
   })
 
-  it('keeps the Django operator dump link', () => {
+  // #2192 — premise replaced, not deleted. The old test asserted the sheet's
+  // chrome carried an "Operator dump" link on `/settings/`; #2192 requires that
+  // escape hatch to be gone from the nav and the footer, with the same view
+  // reachable as a *labelled link inside a pane*. So the assertions are now the
+  // two halves of the new contract: nothing named "Operator dump" anywhere in the
+  // chrome, and exactly one `/settings/` link, inside the System pane, under a
+  // name that says what it opens.
+  it('has no Operator dump escape hatch in the sheet chrome (#2192)', () => {
     renderSheet()
-    expect(screen.getByRole('link', { name: 'Operator dump' })).toHaveAttribute(
-      'href',
-      '/settings/',
-    )
+    expect(screen.queryByRole('link', { name: 'Operator dump' })).not.toBeInTheDocument()
+    expect(screen.queryByText('Operator dump')).not.toBeInTheDocument()
+    const footer = document.querySelector('.os-settings-footer')
+    expect(footer?.textContent ?? '').not.toMatch(/Django/i)
+    expect(footer?.querySelector('a')).toBeNull()
+  })
+
+  it('keeps the Django view reachable as a labelled link inside the System pane (#2192)', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({ path: '', size_bytes: 0, created: false }),
+    } as Response))
+    renderSheet()
+    fireEvent.click(screen.getByRole('button', { name: 'System' }))
+    const link = await screen.findByTestId('settings-operator-dump-link')
+    expect(link).toHaveAttribute('href', '/settings/')
+    expect(link).toHaveTextContent('Open the Django settings index')
+    // The Django view itself is not deleted — only the escape hatch is.
+    expect(screen.getByTestId('settings-operator-dump')).toBeInTheDocument()
   })
 })
 
@@ -1183,15 +1268,16 @@ describe('SettingsSheet blueprint editor', () => {
     vi.unstubAllGlobals()
   })
 
-  it('opens as a DaisyUI modal-end sheet selected to Blueprint', () => {
+  it('opens as a centered DaisyUI sheet selected to Blueprint', () => {
     renderSheet({ blueprintId: 'gate' })
     const dialog = screen.getByRole('dialog', { hidden: true })
     expect(dialog).toHaveClass('modal')
-    expect(dialog).toHaveClass('modal-end')
+    expect(dialog).not.toHaveClass('modal-end')
+    expect(dialog).not.toHaveClass('modal-start')
     expect(dialog).not.toHaveClass('drawer')
     expect(screen.getByRole('button', { name: 'Blueprints' })).toHaveClass('menu-active')
     expect(screen.getByRole('heading', { name: 'Blueprints' })).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'Blueprint' })).toBeInTheDocument()
+    expect(screen.getByRole('region', { name: 'Blueprint details' })).toBeInTheDocument()
   })
 
   it('selects the assigned blueprint in the Blueprints list', async () => {
@@ -1225,9 +1311,9 @@ describe('SettingsSheet blueprint editor', () => {
       }),
     )
     renderSheet({ blueprintId: 'codey' })
-    const list = await screen.findByRole('listbox', { name: 'Blueprints' })
-    const selected = await within(list).findByRole('option', { name: 'Codey' })
-    expect(selected).toHaveAttribute('aria-selected', 'true')
+    const list = await screen.findByRole('list', { name: 'Blueprint catalog' })
+    const selected = await within(list).findByRole('button', { name: /^Codey/ })
+    expect(selected).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByRole('button', { name: 'System' })).toBeInTheDocument()
   })
 
@@ -1281,9 +1367,9 @@ describe('SettingsSheet blueprint editor', () => {
     )
     const { rerender } = render(tree(false))
     rerender(tree(true, { blueprintId: 'codey', section: 'blueprint' }))
-    const list = await screen.findByRole('listbox', { name: 'Blueprints' })
-    const selected = await within(list).findByRole('option', { name: 'Codey' })
-    expect(selected).toHaveAttribute('aria-selected', 'true')
+    const list = await screen.findByRole('list', { name: 'Blueprint catalog' })
+    const selected = await within(list).findByRole('button', { name: /^Codey/ })
+    expect(selected).toHaveAttribute('aria-pressed', 'true')
     expect(screen.getByRole('button', { name: 'Blueprints' })).toHaveClass('menu-active')
   })
 
@@ -1331,11 +1417,11 @@ describe('SettingsSheet blueprint editor', () => {
       }),
     )
     renderSheet({ blueprintId: 'fixture_gate' })
-    const list = await screen.findByRole('listbox', { name: 'Blueprints' })
-    const gated = await within(list).findByRole('option', { name: 'Fixture Gate' })
+    const list = await screen.findByRole('list', { name: 'Blueprint catalog' })
+    const gated = await within(list).findByRole('button', { name: /^Fixture Gate/ })
     expect(gated).toHaveAttribute('data-role', 'gate')
     expect(within(gated).getByText('Belay')).toHaveClass('os-agent-role-badge')
-    expect(within(list).queryByRole('option', { name: 'Django Chat' })).not.toBeInTheDocument()
+    expect(within(list).queryByRole('button', { name: /^Django Chat/ })).not.toBeInTheDocument()
   })
 
   it('shows highlighted gate YES/NO Python when source is missing', async () => {
@@ -1348,6 +1434,7 @@ describe('SettingsSheet blueprint editor', () => {
       } as Response),
     )
     renderSheet({ blueprintId: 'gate' })
+    fireEvent.click(screen.getByText('Advanced · Python source'))
     const code = await screen.findByLabelText(/Safety blueprint Python/i)
     expect(code).toHaveClass('os-code-python')
     expect(code.textContent).toMatch(/YES/)
@@ -1367,6 +1454,7 @@ describe('SettingsSheet blueprint editor', () => {
       } as Response),
     )
     renderSheet({ blueprintId: 'skeptic' })
+    fireEvent.click(screen.getByText('Advanced · Python source'))
     const code = await screen.findByLabelText(/Skeptic blueprint Python/i)
     expect(code.textContent).toMatch(/SKEPTIC_MAX_RETRIES/)
     expect(code.textContent).toMatch(/retry/)
@@ -1388,6 +1476,7 @@ describe('SettingsSheet blueprint editor', () => {
       } as Response),
     )
     renderSheet({ blueprintId: 'support' })
+    fireEvent.click(screen.getByText('Advanced · Python source'))
     const code = await screen.findByLabelText(/Support blueprint Python/i)
     await waitFor(() => {
       expect(code.textContent).toMatch(/ask_user/)
@@ -1422,6 +1511,7 @@ describe('SettingsSheet blueprint editor', () => {
     })
     vi.stubGlobal('fetch', fetchMock)
     renderSheet({ blueprintId: 'support' })
+    fireEvent.click(screen.getByText('Advanced · Python source'))
     const tabs = await screen.findByRole('tablist', { name: 'Blueprint files' })
     expect(within(tabs).getByRole('tab', { name: 'blueprint_support.py' })).toHaveAttribute(
       'aria-selected',
@@ -1479,7 +1569,8 @@ describe('SettingsSheet definition pane (REQ-42)', () => {
       definitionId: 'gate',
     })
     const dialog = screen.getByRole('dialog', { hidden: true })
-    expect(dialog).toHaveClass('modal-end')
+    expect(dialog).not.toHaveClass('modal-end')
+    expect(dialog).not.toHaveClass('modal-start')
     expect(screen.getByRole('button', { name: 'Definition' })).toHaveClass('menu-active')
     const pane = await screen.findByRole('region', { name: /gate/i })
     expect(pane).toHaveAttribute('data-definition-id', 'gate')
@@ -1703,13 +1794,127 @@ describe('SettingsSheet definition pane (REQ-42)', () => {
     expect(JSON.stringify(patchCall?.[1]?.body)).not.toMatch(/sk-/)
   })
 
-  it('renders a top-left >> conceal button that closes the sheet', () => {
+  it('retains a close button in the centered modal', () => {
     const { onClose } = renderSheet()
-    const conceal = screen.getByRole('button', { name: 'Conceal sidepane' })
-    expect(conceal).toHaveAttribute('title', 'Conceal sidepane')
+    const conceal = screen.getByRole('button', { name: 'Close settings' })
+    expect(conceal).toHaveAttribute('title', 'Close settings')
     expect(screen.getByText('Operating Swarm')).toBeInTheDocument()
     fireEvent.click(conceal)
     expect(onClose).toHaveBeenCalledTimes(1)
   })
 })
 
+describe('SettingsSheet consolidation, layout, and mobile entry', () => {
+  afterEach(() => {
+    localStorage.removeItem(SETTINGS_LAYOUT_KEY)
+    vi.unstubAllGlobals()
+  })
+
+  it('defaults to grid view with category icons and captions, and persists list/grid toggle locally', () => {
+    const first = renderSheet()
+    const shell = document.querySelector('.os-settings-shell')
+    expect(shell).toHaveAttribute('data-settings-layout', 'grid')
+    const gridBtn = screen.getByRole('button', { name: 'Grid view' })
+    const listBtn = screen.getByRole('button', { name: 'List view' })
+    expect(gridBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(listBtn).toHaveAttribute('aria-pressed', 'false')
+    expect(document.querySelectorAll('svg.os-settings-nav__category-icon')).toHaveLength(4)
+    expect(screen.getByText('Personalize the workspace and appearance.')).toBeInTheDocument()
+    expect(screen.getByText('Plugins, routines, groups and connections.')).toBeInTheDocument()
+
+    fireEvent.click(listBtn)
+    expect(shell).toHaveAttribute('data-settings-layout', 'list')
+    expect(listBtn).toHaveAttribute('aria-pressed', 'true')
+    expect(gridBtn).toHaveAttribute('aria-pressed', 'false')
+    expect(localStorage.getItem(SETTINGS_LAYOUT_KEY)).toBe('list')
+    expect(document.querySelectorAll('svg.os-settings-nav__category-icon')).toHaveLength(0)
+    expect(screen.queryByText('Personalize the workspace and appearance.')).not.toBeInTheDocument()
+    expect(screen.queryByText('Plugins, routines, groups and connections.')).not.toBeInTheDocument()
+
+    first.unmount()
+    renderSheet()
+    const remountedShell = document.querySelector('.os-settings-shell')
+    expect(remountedShell).toHaveAttribute('data-settings-layout', 'list')
+    expect(screen.getByRole('button', { name: 'List view' })).toHaveAttribute('aria-pressed', 'true')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Grid view' }))
+    expect(remountedShell).toHaveAttribute('data-settings-layout', 'grid')
+    expect(localStorage.getItem(SETTINGS_LAYOUT_KEY)).toBe('grid')
+  })
+
+  it('Workspace controls pane opens consolidated tools/overlays and host sections', () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ object: 'list', data: [] }),
+      } as Response),
+    )
+    const events: string[] = []
+    const recordPlugins = () => events.push(OPEN_PLUGINS_EVENT)
+    const recordCalendar = () => events.push(OPEN_CALENDAR_EVENT)
+    const recordTeamComposer = () => events.push(OPEN_TEAM_COMPOSER_EVENT)
+    window.addEventListener(OPEN_PLUGINS_EVENT, recordPlugins)
+    window.addEventListener(OPEN_CALENDAR_EVENT, recordCalendar)
+    window.addEventListener(OPEN_TEAM_COMPOSER_EVENT, recordTeamComposer)
+    try {
+      const { onClose } = renderSheet({ initialSection: 'workspace' })
+      expect(screen.getByRole('heading', { name: 'Workspace controls settings' })).toBeInTheDocument()
+      const pane = document.querySelector('.os-settings-pane') as HTMLElement
+
+      fireEvent.click(within(pane).getByRole('button', { name: 'Plugins' }))
+      fireEvent.click(within(pane).getByRole('button', { name: 'Routines' }))
+      fireEvent.click(within(pane).getByRole('button', { name: 'Groups' }))
+      expect(onClose).toHaveBeenCalledTimes(3)
+      expect(events).toEqual([
+        OPEN_PLUGINS_EVENT,
+        OPEN_CALENDAR_EVENT,
+        OPEN_TEAM_COMPOSER_EVENT,
+      ])
+
+      fireEvent.click(within(pane).getByRole('button', { name: 'Hostname override' }))
+      expect(screen.getByRole('heading', { name: 'Hostname settings' })).toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole('button', { name: 'Workspace controls' }))
+      fireEvent.click(within(pane).getByRole('button', { name: 'Remote endpoints' }))
+      expect(screen.getByRole('heading', { name: 'Remote agents settings' })).toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole('button', { name: 'Workspace controls' }))
+      fireEvent.click(within(pane).getByRole('button', { name: 'Connection overview' }))
+      expect(screen.getByRole('heading', { name: 'Connection overview settings' })).toBeInTheDocument()
+    } finally {
+      window.removeEventListener(OPEN_PLUGINS_EVENT, recordPlugins)
+      window.removeEventListener(OPEN_CALENDAR_EVENT, recordCalendar)
+      window.removeEventListener(OPEN_TEAM_COMPOSER_EVENT, recordTeamComposer)
+    }
+  })
+
+  it('opens the section index on 390px mobile for generic entry and re-opens on layout toggle', () => {
+    const originalDescriptor = Object.getOwnPropertyDescriptor(window, 'innerWidth')
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 390 })
+    try {
+      const generic = renderSheet({ initialSection: 'workspace', initialOpenNavigation: true })
+      const shell = document.querySelector('.os-settings-shell')
+      expect(shell).toHaveAttribute('data-navigation-open', 'true')
+
+      fireEvent.click(screen.getByRole('button', { name: 'Workspace controls' }))
+      expect(shell).toHaveAttribute('data-navigation-open', 'false')
+      expect(screen.getByRole('heading', { name: 'Workspace controls settings' })).toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole('button', { name: 'List view' }))
+      expect(shell).toHaveAttribute('data-navigation-open', 'true')
+      generic.unmount()
+
+      renderSheet({ initialSection: 'general' })
+      expect(document.querySelector('.os-settings-shell')).toHaveAttribute(
+        'data-navigation-open',
+        'false',
+      )
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(window, 'innerWidth', originalDescriptor)
+      }
+    }
+  })
+})

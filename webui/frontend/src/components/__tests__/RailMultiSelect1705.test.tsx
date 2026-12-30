@@ -80,13 +80,14 @@ function mockFetch() {
   })
 }
 
-function renderRail() {
+function renderRail(extra?: React.ReactNode) {
   Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1920 })
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   return render(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={['/chat']}>
         <AgentSidebar open onClose={() => undefined} onOpenSearch={() => undefined} />
+        {extra}
       </MemoryRouter>
     </QueryClientProvider>,
   )
@@ -265,7 +266,7 @@ describe('#1705 keyboard parity', () => {
   })
 
   it('leaves Escape alone while the operator is typing in a field', async () => {
-    renderRail()
+    renderRail(<input aria-label="Chat message" />)
     const rows = await railRows()
     const alpha = rowById(rows, 'alpha')
     const bravo = rowById(rows, 'bravo')
@@ -273,8 +274,9 @@ describe('#1705 keyboard parity', () => {
     fireEvent.click(bravo, { ctrlKey: true })
     await waitFor(() => expect(screen.getByTestId('os-rail-bulk-bar')).toBeInTheDocument())
 
-    const hostname = screen.getByLabelText('Hostname')
-    fireEvent.keyDown(hostname, { key: 'Escape' })
+    const composer = screen.getByRole('textbox', { name: 'Chat message' })
+    composer.focus()
+    fireEvent.keyDown(composer, { key: 'Escape' })
     expect(screen.getByTestId('os-rail-bulk-bar')).toBeInTheDocument()
   })
 })

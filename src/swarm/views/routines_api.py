@@ -1,4 +1,4 @@
-"""Per-agent Routines API (REQ-80 / #432, REQ-884 / #285, #222, #1394).
+"""Per-agent Routines API (REQ-80, REQ-884).
 
 GET/POST ``/v1/agents/<id>/routines/``
 GET/PATCH/DELETE ``/v1/agents/<id>/routines/<routine_id>/``
@@ -21,6 +21,7 @@ from rest_framework import status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from swarm.auth import api_permission_classes
 
 from swarm.core.activity_log import bound_activity_actor, request_actor_id
 from swarm.core.chat_store import normalize_agent_id
@@ -33,6 +34,7 @@ from swarm.core.routine_pack import (
 )
 from swarm.core.routine_tools import public_routine_tool_catalog
 from swarm.core.routines import (
+    IDEMPOTENCY_KEY_HEADER,
     DuplicateRoutineError,
     apply_routine_fill_ins,
     create_routine,
@@ -45,6 +47,7 @@ from swarm.core.routines import (
     github_webhook_secret,
     list_all_routines,
     list_routines,
+    request_delivery_id,
     routine_presets,
     run_now,
     test_run,
@@ -88,7 +91,8 @@ def _list_payload(agent_id: str, routines: list[dict]) -> dict:
 class AgentRoutinesAPIView(APIView):
     """GET/POST /v1/agents/<agent_id>/routines/"""
 
-    permission_classes = ROUTINES_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_agent_routines_list",
@@ -144,7 +148,8 @@ class AgentRoutinesAPIView(APIView):
 class AgentRoutineDetailAPIView(APIView):
     """GET/PATCH/DELETE /v1/agents/<agent_id>/routines/<routine_id>/"""
 
-    permission_classes = ROUTINES_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_agent_routine_get",
@@ -192,7 +197,8 @@ class AgentRoutineDetailAPIView(APIView):
 class AgentRoutineTestRunAPIView(APIView):
     """POST /v1/agents/<agent_id>/routines/<routine_id>/test-run/"""
 
-    permission_classes = ROUTINES_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_agent_routine_test_run",
@@ -220,7 +226,8 @@ class AgentRoutineTestRunAPIView(APIView):
 class AgentRoutineRunNowAPIView(APIView):
     """POST /v1/agents/<agent_id>/routines/<routine_id>/run-now/"""
 
-    permission_classes = ROUTINES_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_agent_routine_run_now",
@@ -243,19 +250,33 @@ class AgentRoutineRunNowAPIView(APIView):
 class GithubRoutineMergeAPIView(APIView):
     """POST /v1/routines/github-merge/ — fake or connector-delivered merge event."""
 
-    permission_classes = ROUTINES_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_routines_github_merge",
         summary="Deliver a GitHub PR-merged event to matching Active routines (REQ-80)",
+        description=(
+            "Send `Idempotency-Key` (or a `delivery_id` body field) to make the "
+            "delivery safe under retry: a redelivery then fires nothing, answers "
+            "200 with `deduplicated: true`, and charges the seat's token budget "
+            "once. A payload naming a pull request is deduplicated on that merge "
+            "even without an id, because a pull request is merged at most once."
+        ),
         responses={200: OpenApiTypes.OBJECT, 400: OpenApiTypes.OBJECT},
     )
     def post(self, request, *_args, **_kwargs):
         body = request.data if isinstance(request.data, dict) else {}
+        delivery_id = request_delivery_id(
+            body, request.headers.get(IDEMPOTENCY_KEY_HEADER)
+        )
         try:
-            fired = deliver_github_pr_merged(body)
+            fired = deliver_github_pr_merged(body, delivery_id=delivery_id)
         except ValueError as exc:
             return _error(str(exc), status.HTTP_400_BAD_REQUEST)
+        except OSError:
+            logger.exception("Failed to deliver PR-merge routine event")
+            return _error("Could not deliver merge event.", status.HTTP_500_INTERNAL_SERVER_ERROR)
         return Response(
             {
                 "object": "routine_merge_delivery",
@@ -267,6 +288,7 @@ class GithubRoutineMergeAPIView(APIView):
                     for row in fired
                 ],
                 "count": len(fired),
+                "deduplicated": bool(getattr(fired, "deduplicated", False)),
             },
             status=status.HTTP_200_OK,
         )
@@ -301,8 +323,11 @@ class GithubRoutineEventsAPIView(APIView):
                 status=status.HTTP_200_OK,
             )
         payload = request.data if isinstance(request.data, dict) else {}
+        from swarm.core.profile_routines import deliver_signed_github_merge
+
         try:
             fired = deliver_github_event(payload, event_header=str(event_header or ""))
+            jobs_queued = deliver_signed_github_merge(payload, event_header)
         except ValueError as exc:
             return _error(str(exc), status.HTTP_400_BAD_REQUEST)
         except OSError:
@@ -319,21 +344,22 @@ class GithubRoutineEventsAPIView(APIView):
                     for row in fired
                 ],
                 "count": len(fired),
+                **({"owner_routine_jobs_queued": jobs_queued} if jobs_queued else {}),
             },
             status=status.HTTP_200_OK,
         )
 
 
 class RoutineToolCatalogAPIView(APIView):
-    """GET /v1/routines/tool-catalog/ — built-in + plugin/MCP picker rows (#1406).
+    """GET /v1/routines/tool-catalog/ — built-in + plugin/MCP picker rows.
 
     With `?instruction=<text>` the catalog is also RANKED by confidence against
-    those instructions (#1454), so a small or local model is never handed a flat
+    those instructions, so a small or local model is never handed a flat
     catalog. Without it the response is the unranked catalog, byte-identical to
     before, so this is purely additive.
 
     The ranker is `swarm.core.routine_tool_suggestions.rank_tools_by_confidence`
-    — the same rules #1410 uses to detect tools the instructions name, extended
+    — the same rules uses to detect tools the instructions name, extended
     with a confidence ordering. That module previously had NO importer anywhere
     in `src/`, so its tests proved nothing about the product; this is the seam
     that makes it reachable. It is deterministic (`-confidence, id`) and takes
@@ -343,7 +369,8 @@ class RoutineToolCatalogAPIView(APIView):
     a client can label the result honestly and detect a degrade rather than guess.
     """
 
-    permission_classes = ROUTINES_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_routines_tool_catalog",
@@ -404,9 +431,10 @@ class RoutineToolCatalogAPIView(APIView):
 
 
 class RoutinePresetsAPIView(APIView):
-    """GET /v1/routines/presets/ — pre-built routine templates (#862)."""
+    """GET /v1/routines/presets/ — pre-built routine templates."""
 
-    permission_classes = ROUTINES_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_routines_presets",
@@ -420,7 +448,8 @@ class RoutinePresetsAPIView(APIView):
 class AllRoutinesAPIView(APIView):
     """GET /v1/routines/ — List all routines across agents."""
 
-    permission_classes = ROUTINES_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_routines_list_all",
@@ -441,17 +470,29 @@ class AllRoutinesAPIView(APIView):
 class MailboxRoutineMessageAPIView(APIView):
     """POST /v1/routines/mailbox-message/ — deliver a mailbox event to matching routines."""
 
-    permission_classes = ROUTINES_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_routines_mailbox_message",
         summary="Deliver a mailbox message event to matching Active routines (#222)",
+        description=(
+            "Send `Idempotency-Key` (or a `delivery_id`/`message_id`/`id` body "
+            "field) to make the delivery safe under retry: a redelivery then "
+            "fires nothing, answers 200 with `deduplicated: true`, and charges "
+            "the seat's token budget once. Without an id two identical messages "
+            "are two messages — mailbox text is not a delivery identity, so an "
+            "agent may legitimately repeat itself."
+        ),
         responses={200: OpenApiTypes.OBJECT, 400: OpenApiTypes.OBJECT},
     )
     def post(self, request, *_args, **_kwargs):
         body = request.data if isinstance(request.data, dict) else {}
+        delivery_id = request_delivery_id(
+            body, request.headers.get(IDEMPOTENCY_KEY_HEADER)
+        )
         try:
-            fired = deliver_mailbox_message(body)
+            fired = deliver_mailbox_message(body, delivery_id=delivery_id)
         except ValueError as exc:
             return _error(str(exc), status.HTTP_400_BAD_REQUEST)
         except OSError:
@@ -468,6 +509,7 @@ class MailboxRoutineMessageAPIView(APIView):
                     for row in fired
                 ],
                 "count": len(fired),
+                "deduplicated": bool(getattr(fired, "deduplicated", False)),
             },
             status=status.HTTP_200_OK,
         )
@@ -484,9 +526,10 @@ def _truthy(value) -> bool:
 
 
 class AgentRoutinesPackAPIView(APIView):
-    """GET/POST /v1/agents/<agent_id>/routines/pack/ — routines pack fragment (#1394)."""
+    """GET/POST /v1/agents/<agent_id>/routines/pack/ — routines pack fragment."""
 
-    permission_classes = ROUTINES_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_agent_routines_pack_export",
@@ -525,9 +568,10 @@ class AgentRoutinesPackAPIView(APIView):
 
 
 class AgentRoutinesImportAPIView(APIView):
-    """POST /v1/agents/<agent_id>/routines/import/ — import pending enable (#1394)."""
+    """POST /v1/agents/<agent_id>/routines/import/ — import pending enable."""
 
-    permission_classes = ROUTINES_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_agent_routines_pack_import",
@@ -550,9 +594,10 @@ class AgentRoutinesImportAPIView(APIView):
 
 
 class RoutinePackValidateAPIView(APIView):
-    """POST /v1/routines/packs/validate/ — validate without writing (#1394)."""
+    """POST /v1/routines/packs/validate/ — validate without writing."""
 
-    permission_classes = ROUTINES_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_routines_pack_validate",
@@ -570,9 +615,10 @@ class RoutinePackValidateAPIView(APIView):
 
 
 class AgentRoutineFillAPIView(APIView):
-    """POST .../routines/<id>/fill/ — apply pack fill-ins without enabling (#1394)."""
+    """POST .../routines/<id>/fill/ — apply pack fill-ins without enabling."""
 
-    permission_classes = ROUTINES_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_agent_routine_fill",
@@ -600,9 +646,10 @@ class AgentRoutineFillAPIView(APIView):
 
 
 class AgentRoutineEnableAPIView(APIView):
-    """POST .../routines/<id>/enable/ — enable only after fill-ins are supplied (#1394)."""
+    """POST .../routines/<id>/enable/ — enable only after fill-ins are supplied."""
 
-    permission_classes = ROUTINES_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_agent_routine_enable",

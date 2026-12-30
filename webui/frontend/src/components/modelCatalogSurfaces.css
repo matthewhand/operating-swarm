@@ -1,0 +1,399 @@
+/**
+ * Agent-config model catalogue chrome (#1819).
+ *
+ * Its own file rather than appended to `src/index.css`, following
+ * `groupingRelationSurfaces.css`: that sheet is large and under concurrent edit,
+ * and every rule here belongs to one surface that can be reviewed as a unit.
+ * `ModelSearchPalette.tsx` imports it, so the catalog is never unstyled.
+ *
+ * What is in here and why each rule exists
+ * ----------------------------------------
+ * - `.os-search-palette--inline` sizes the palette to its host. The composer's
+ *   `--workspace` rules resolve against the *viewport* (`min(48rem, 100vw - 2rem)`,
+ *   `min(38rem, viewport - 4rem)`), which is right for a portalled dialog and
+ *   wrong for a box inside a settings modal — there it would be sized as if it
+ *   filled the screen.
+ * - Header chrome (count, collapse control, vendor mark) is sized in `rem` on
+ *   purpose. The composer's own `.os-search-group` is `0.68rem` — 10.9px at a
+ *   16px root, below the 12px floor `measure-model-catalog-1819.mjs` enforces
+ *   on everything this file adds. The collapsible header therefore declares its
+ *   own size instead of inheriting one it cannot verify.
+ * - Colour is a DaisyUI token everywhere. `data-theme` is what changes the
+ *   values; a literal would be a claim about one theme only.
+ */
+
+/* #1819 — the palette as an inline box inside a host that already is a dialog.
+   No `position`, no z-index, no backdrop: the host owns all three. The height is
+   a ceiling, not a fixed box, so a three-model catalog does not open a 38rem
+   hole in a settings pane. */
+.os-search-palette--inline {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  height: auto;
+  max-block-size: 26rem;
+  border-radius: 0.75rem;
+}
+
+/* #1819 — the slot a host's own empty-state block renders in. Deliberately
+   unstyled beyond list semantics: `.os-search-empty` centres and dims its text,
+   which is right for one sentence and wrong for a titled block with actions. */
+.os-model-catalog__state-host {
+  list-style: none;
+  padding: 0.5rem;
+}
+
+/* #1819 — the control that opens the catalog, and the summary it shows closed. */
+.os-model-catalog {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  min-inline-size: 0;
+}
+.os-model-catalog__trigger {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  inline-size: 100%;
+  min-block-size: 2.25rem;
+  padding: 0.35rem 0.6rem;
+  text-align: start;
+  border: 1px solid color-mix(in srgb, var(--color-base-content) 18%, transparent);
+  border-radius: 0.5rem;
+  background: color-mix(in srgb, var(--color-base-content) 4%, transparent);
+  color: var(--color-base-content);
+  transition: background-color 0.15s ease;
+}
+.os-model-catalog__trigger:hover {
+  background: color-mix(in srgb, var(--color-base-content) 9%, transparent);
+}
+.os-model-catalog__current {
+  min-inline-size: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.875rem;
+}
+/* #1819 — "inherits the default" is a *state*, not a model name, so it wears the
+   muted token rather than looking like a selected row. */
+.os-model-catalog__current[data-inherited='true'] {
+  color: color-mix(in srgb, var(--color-base-content) 55%, transparent);
+  font-style: italic;
+}
+.os-model-catalog__hint {
+  flex: 0 0 auto;
+  font-size: 0.8125rem;
+  color: color-mix(in srgb, var(--color-base-content) 55%, transparent);
+}
+.os-model-catalog__panel {
+  min-inline-size: 0;
+}
+
+/* #1819 — the four states the REQ asks to be distinguishable. `role="status"` on
+   each means the copy is announced when it replaces a list, which is the whole
+   reason it is more than a blank dropdown. */
+.os-model-catalog__state {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.45rem;
+  padding: 0.9rem 0.75rem;
+  border: 1px solid color-mix(in srgb, var(--color-base-content) 12%, transparent);
+  border-radius: 0.75rem;
+  background: color-mix(in srgb, var(--color-base-content) 3%, transparent);
+}
+.os-model-catalog__state-title {
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--color-base-content);
+}
+.os-model-catalog__state-body {
+  font-size: 0.8125rem;
+  color: color-mix(in srgb, var(--color-base-content) 65%, transparent);
+}
+/* A failed load is the one state that is a fault rather than a configuration
+   gap, so it borrows the warning token — the same reasoning
+   `groupingRelationSurfaces.css` gives for `.os-rig-unconfigured`. */
+.os-model-catalog__state[data-state='failed'] {
+  border-color: color-mix(in srgb, var(--color-warning) 55%, transparent);
+  background: color-mix(in srgb, var(--color-warning) 10%, transparent);
+}
+.os-model-catalog__state[data-state='failed'] .os-model-catalog__state-title {
+  color: var(--color-warning-content, var(--color-base-content));
+}
+.os-model-catalog__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+/* #1819 — header chrome. The count and the name are siblings in a flex row, and
+   the count is `flex: 0 0 auto` so a wide group name cannot squeeze it to
+   nothing — a count that renders as "…" is not a count. */
+.os-model-catalog__group {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.55rem 0.65rem 0.15rem;
+  color: color-mix(in srgb, var(--color-base-content) 82%, transparent);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  text-transform: none;
+  letter-spacing: 0;
+}
+.os-model-catalog__group-toggle {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  inline-size: 100%;
+  padding: 0.1rem 0;
+  border: 0;
+  background: transparent;
+  /* An explicit token-mix, NOT `color: inherit`. The list item this sits in wears
+     the composer's heading colour — `color-mix(… 45%, transparent)`, which
+     `measure-model-catalog-1819.mjs` measured at 2.83:1 in light and 3.85:1 in
+     dark. Inheriting it would have put the vendor's name below the 4.5:1 floor in
+     every theme, and no DOM assertion would have known. */
+  color: color-mix(in srgb, var(--color-base-content) 82%, transparent);
+  /* 0.8125rem, not the composer's 0.68rem: 13px at a 16px root and 19.5px at a
+     24px one, above the floor the renderer gate asserts at both scales. */
+  font-size: 0.8125rem;
+  font-weight: 600;
+  /* The composer's heading is uppercase small-caps; a group name is a vendor's
+     own word (`Anthropic`, `LiteLLM`) and shouting it is a different design
+     decision from this one. */
+  text-transform: none;
+  letter-spacing: 0;
+  cursor: pointer;
+}
+.os-model-catalog__group-toggle:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--color-primary) 70%, transparent);
+  outline-offset: 2px;
+}
+.os-model-catalog__group-name {
+  min-inline-size: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: start;
+  font-size: 0.8125rem;
+  color: color-mix(in srgb, var(--color-base-content) 82%, transparent);
+}
+.os-model-catalog__count {
+  flex: 0 0 auto;
+  min-inline-size: 1.4rem;
+  padding: 0.05rem 0.35rem;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-base-content) 10%, transparent);
+  color: color-mix(in srgb, var(--color-base-content) 70%, transparent);
+  font-size: 0.8125rem;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+/* #1819 — the vendor mark on a catalog heading. `data-catalog-vendor-mark`, never
+   `data-provider-icon`: #2082 pins that attribute to the composer's provider
+   control, and one attribute meaning "this is a provider row" in two surfaces is
+   how the two get merged later. The colour token is a theme value, so the same
+   rule is legible in both schemes. */
+.os-model-catalog__vendor {
+  flex: 0 0 auto;
+  inline-size: 1rem;
+  block-size: 1rem;
+  color: color-mix(in srgb, var(--color-base-content) 70%, transparent);
+}
+.os-model-catalog__chevron {
+  flex: 0 0 auto;
+  font-size: 0.8125rem;
+  color: color-mix(in srgb, var(--color-base-content) 55%, transparent);
+  transition: transform 0.15s ease;
+}
+
+/* #1819 — declared traits. A badge exists only for an axis the server declared,
+   so the row's absence of one is information rather than a gap. */
+.os-model-catalog__traits {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  margin-block-start: 0.2rem;
+}
+.os-model-catalog__trait {
+  padding: 0.05rem 0.35rem;
+  border-radius: 0.35rem;
+  border: 1px solid color-mix(in srgb, var(--color-base-content) 14%, transparent);
+  background: color-mix(in srgb, var(--color-base-content) 6%, transparent);
+  color: color-mix(in srgb, var(--color-base-content) 70%, transparent);
+  font-size: 0.8125rem;
+  white-space: nowrap;
+}
+
+/* #1833 — a stated capability and a stated absence of one.
+   The two are distinguished by a dashed edge, not by colour alone: the badge text
+   ("Vision" / "No vision") is the primary signal and this is the secondary one,
+   so a monochrome or high-contrast rendering still reads correctly. */
+.os-model-catalog__capability {
+  border-style: solid;
+}
+
+.os-model-catalog__capability[data-capability-value='no'] {
+  border-style: dashed;
+  color: color-mix(in srgb, var(--color-base-content) 58%, transparent);
+}
+
+/* The honest unknown. Italic by design: it is an annotation about the absence of
+   a declaration, not a fourth capability, and it must not sit at the same weight
+   as a badge that says a model can do something. */
+.os-model-catalog__trait--unknown {
+  border-style: dotted;
+  font-style: italic;
+  color: color-mix(in srgb, var(--color-base-content) 75%, transparent);
+}
+
+/* #1833 — the assignment-time capability notice. Sits under the trigger, so it is
+   readable with the panel closed, which is the whole point of warning before the
+   pick rather than after a failed send. */
+.os-model-catalog__capability-notice {
+  margin: 0;
+  font-size: 0.8125rem;
+  line-height: 1.35;
+  color: color-mix(in srgb, var(--color-base-content) 72%, transparent);
+}
+
+
+/* #1819 — the pin control. It lives in the footer and acts on the highlighted row,
+   because a `<button>` inside a `role="option"` is invalid and measurably corrupts
+   the option's accessible name. A 24px target: the composer's own controls were
+   given 24px for the same reason, and a preference control you have to aim at is a
+   preference nobody sets. */
+.os-model-catalog__favourite-control {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  min-inline-size: 1.5rem;
+  min-block-size: 1.5rem;
+  padding: 0.1rem 0.45rem;
+  border: 1px solid transparent;
+  border-radius: 0.375rem;
+  background: transparent;
+  color: color-mix(in srgb, var(--color-base-content) 82%, transparent);
+  font-size: 0.8125rem;
+  cursor: pointer;
+  transition: color 0.15s ease;
+}
+.os-model-catalog__favourite-control[aria-pressed='true'] {
+  color: color-mix(in srgb, var(--color-warning) 80%, var(--color-base-content));
+}
+.os-model-catalog__favourite-control:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.os-model-catalog__favourite-control:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--color-primary) 70%, transparent);
+  outline-offset: 1px;
+}
+/* The row's own marker. `aria-hidden` and not focusable: it reports a state, it is
+   not the control that changes it. */
+.os-model-catalog__favourite-mark {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 1.5rem;
+  block-size: 1.5rem;
+  color: color-mix(in srgb, var(--color-warning) 80%, var(--color-base-content));
+}
+
+/* #1819 — "inherit the default" as a control. `validate_agent_default` refuses a
+   provider with no model, so asking to inherit has to be ONE action that clears the
+   pair; leaving it to an empty dropdown entry a searchable catalog has no room for
+   would make a seat's own default impossible to clear. */
+.os-model-catalog__inherit {
+  align-self: flex-start;
+  margin-block-end: 0.4rem;
+  padding: 0.2rem 0.5rem;
+  border: 1px solid color-mix(in srgb, var(--color-base-content) 18%, transparent);
+  border-radius: 0.5rem;
+  background: transparent;
+  color: color-mix(in srgb, var(--color-base-content) 82%, transparent);
+  font-size: 0.8125rem;
+  cursor: pointer;
+}
+.os-model-catalog__inherit:hover {
+  background: color-mix(in srgb, var(--color-base-content) 10%, transparent);
+}
+.os-model-catalog__inherit:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--color-primary) 70%, transparent);
+  outline-offset: 1px;
+}
+
+/* #1819 — recency, above the listbox and outside it. */
+.os-model-catalog__recent {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.35rem 0.75rem 0.5rem;
+  border-block-end: 1px solid color-mix(in srgb, var(--color-base-content) 8%, transparent);
+}
+.os-model-catalog__recent-label {
+  font-size: 0.8125rem;
+  font-weight: 600;
+  /* 82% for the same reason the group name is: 55% measured 3.79:1 on the light
+     surface, which is a label nobody reads at the size it is set. */
+  color: color-mix(in srgb, var(--color-base-content) 82%, transparent);
+}
+.os-model-catalog__recent-chip {
+  max-inline-size: 12rem;
+  padding: 0.1rem 0.45rem;
+  border: 1px solid color-mix(in srgb, var(--color-base-content) 14%, transparent);
+  border-radius: 999px;
+  background: transparent;
+  color: color-mix(in srgb, var(--color-base-content) 75%, transparent);
+  font-size: 0.8125rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.os-model-catalog__recent-chip:hover {
+  background: color-mix(in srgb, var(--color-base-content) 10%, transparent);
+}
+.os-model-catalog__recent-chip:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--color-primary) 70%, transparent);
+  outline-offset: 1px;
+}
+
+/* Visually hidden, still announced. The collapse control's own `aria-expanded`
+   says *that* the group is collapsed; this says how much is hidden. */
+.os-model-catalog__sr {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* `prefers-reduced-motion` covers every animated rule this file adds. The block
+   names the classes rather than a wrapper, so a surface added later without a
+   guard is a visible diff instead of an invisible one.
+
+   `!important` is load-bearing, and it is the pattern
+   `groupingRelationSurfaces.css` already uses for the same reason: the renderer
+   harness proves the guard applies by declaring a 900ms transition *inline* on one
+   of these classes, and an inline declaration beats every stylesheet rule that is
+   not itself `!important`. Without it the guard is real CSS and the gate reports
+   "the guard did not apply" — correctly. */
+@media (prefers-reduced-motion: reduce) {
+  .os-model-catalog__trigger,
+  .os-model-catalog__favourite-control,
+  .os-model-catalog__chevron {
+    transition: none !important;
+  }
+}

@@ -231,11 +231,16 @@ def test_token_is_minted_once_and_reused_across_calls(server):
         assert remotes_core.operate("openmuse", "list", config=cfg, timeout=3.0).ok
     assert remotes_core.check_health("openmuse", config=cfg, timeout=3.0).ok
 
-    # One mint for four authenticated calls.
+    # One mint for the three authenticated calls. The health probe is the
+    # fourth request and is deliberately *not* one of them: `/api/health` is
+    # unauthenticated on a stock instance, so it is read before any mint
+    # (#1659) and carries no session token. The mint-once property is
+    # unchanged — it is still exactly one mint across four requests.
     assert _Router.hits[("POST", "/api/session")] == 1
-    # The mint itself carries no Authorization header; every call after it
-    # carries the same session token.
-    assert _Router.auth_headers == [""] + [f"Bearer {TOKEN}"] * 4
+    # The mint itself carries no Authorization header; every authenticated
+    # call after it carries the same session token; the health probe carries
+    # none, which is the point of reading it before the mint.
+    assert _Router.auth_headers == [""] + [f"Bearer {TOKEN}"] * 3 + [""]
 
 
 def test_token_cache_is_per_instance_not_global(server):
@@ -605,7 +610,7 @@ def test_send_rejects_an_over_long_prompt_before_the_wire(server):
 
 
 def test_send_refuses_the_remotes_own_name_as_a_task_id(server):
-    """The #1159 guard: the seat's own id is never a task id.
+    """The self-name guard, shared with TrueForge: the seat's own id is never a task id.
 
     A send with NO resume key is the normal case and correctly creates a task —
     OpenMuse's create route is the primary path. The guard fires when a
@@ -680,34 +685,91 @@ def test_send_continues_a_configured_task_instead_of_minting_a_new_one(server, m
     assert _bodies_for("POST", "/api/agent/tasks/task-cfg/input") == [{"answer": "and again"}]
 
 
-def test_send_starts_a_fresh_task_when_the_configured_one_will_not_take_input(
-    server, monkeypatch
-):
+@pytest.mark.parametrize(
+    ("status", "gap"),
+    [(409, "openmuse_task_input_refused"), (502, "openmuse_task_input_unconfirmed")],
+)
+def test_send_does_not_create_a_task_when_input_is_refused_or_unconfirmed(server, status, gap):
     host, port = server
     _mint_ok()
     _Router.routes[("GET", "/api/agent/tasks/task-done")] = (
         200,
-        {"id": "task-done", "status": "completed", "result": "already done"},
+        {"id": "task-done", "status": "completed"},
     )
     _Router.routes[("POST", "/api/agent/tasks/task-done/input")] = (
-        409,
-        {"detail": "Task is not accepting input"},
-    )
-    _Router.routes[("POST", "/api/agent/tasks")] = (201, {"id": "task-new", "status": "queued"})
-    _Router.routes[("GET", "/api/agent/tasks/task-new")] = (
-        200,
-        {"id": "task-new", "status": "completed", "result": "fresh answer"},
-    )
-    monkeypatch.setattr(
-        "swarm.core.remote_impls.openmuse._OPENMUSE_POLL_INTERVAL_S", 0.01
+        status,
+        {"detail": "Input not confirmed"},
     )
     cfg = _cfg(host, port, agent="task-done")
     sent = remotes_core.operate("openmuse", "send", prompt="more", config=cfg, timeout=10.0)
+    assert sent.ok is False
+    assert sent.gap == gap
+    assert sent.data["session_id"] == "task-done"
+    assert _bodies_for("POST", "/api/agent/tasks/task-done/input") == [{"answer": "more"}]
+    assert ("POST", "/api/agent/tasks") not in _Router.hits
+
+
+def test_send_waits_for_a_new_result_after_input(server, monkeypatch):
+    host, port = server
+    _mint_ok()
+    selected = "/api/agent/tasks/task-selected"
+    prior = (200, {"id": "task-selected", "status": "completed", "result": "old reply"})
+    _Router.sequence[("GET", selected)] = [
+        prior,
+        (200, {}),
+        prior,
+        (200, {"id": "task-selected", "status": "completed", "result": "new reply"}),
+    ]
+    _Router.routes[("POST", selected + "/input")] = (202, {})
+    monkeypatch.setattr("swarm.core.remote_impls.openmuse._OPENMUSE_POLL_INTERVAL_S", 0.01)
+    cfg = _cfg(host, port, agent="task-selected")
+    sent = remotes_core.operate("openmuse", "send", prompt="more", config=cfg, timeout=10.0)
     assert sent.ok is True
-    # Honest: the payload says what it continued from and that /input refused.
-    assert sent.data["session_id"] == "task-new"
-    assert sent.data["continued_from"] == "task-done"
-    assert sent.data["continued_from_rejected"] == "Task is not accepting input"
+    assert sent.data["text"] == "new reply"
+    assert _Router.hits[("POST", selected + "/input")] == 1
+    assert _Router.hits[("GET", selected)] == 4
+    assert ("POST", "/api/agent/tasks") not in _Router.hits
+
+
+def test_send_rechecks_an_empty_task_poll_without_resending_input(server, monkeypatch):
+    host, port = server
+    _mint_ok()
+    selected = "/api/agent/tasks/task-selected"
+    _Router.sequence[("GET", selected)] = [
+        (200, {"id": "task-selected"}),
+        (200, {}),
+        (200, {"id": "task-selected", "status": "completed", "result": "done"}),
+    ]
+    _Router.routes[("POST", selected + "/input")] = (202, {})
+    monkeypatch.setattr("swarm.core.remote_impls.openmuse._OPENMUSE_POLL_INTERVAL_S", 0.01)
+    cfg = _cfg(host, port, agent="task-selected")
+    sent = remotes_core.operate("openmuse", "send", prompt="more", config=cfg, timeout=10.0)
+    assert sent.ok is True
+    assert sent.data["text"] == "done"
+    assert _Router.hits[("POST", selected + "/input")] == 1
+    assert _Router.hits[("GET", selected)] == 3
+    assert ("POST", "/api/agent/tasks") not in _Router.hits
+
+
+@pytest.mark.parametrize("mismatch_at", ["probe", "poll"])
+@pytest.mark.parametrize("returned_id", ["task-other", "", "invalid id"])
+def test_send_rejects_unverified_task_identity(server, monkeypatch, mismatch_at, returned_id):
+    host, port = server
+    _mint_ok()
+    selected = "/api/agent/tasks/task-selected"
+    other = (200, {"id": returned_id, "status": "completed", "result": "foreign task"})
+    _Router.sequence[("GET", selected)] = (
+        [other] if mismatch_at == "probe" else [(200, {"id": "task-selected"}), other]
+    )
+    _Router.routes[("POST", selected + "/input")] = (202, {})
+    monkeypatch.setattr("swarm.core.remote_impls.openmuse._OPENMUSE_POLL_INTERVAL_S", 0.01)
+    cfg = _cfg(host, port, agent="task-selected")
+    sent = remotes_core.operate("openmuse", "send", prompt="more", config=cfg, timeout=10.0)
+    assert sent.ok is False
+    assert sent.gap == "openmuse_task_identity_mismatch"
+    assert sent.data == {"session_id": "task-selected", "task_id": "task-selected"}
+    assert _Router.hits.get(("POST", selected + "/input"), 0) == int(mismatch_at == "poll")
+    assert ("POST", "/api/agent/tasks") not in _Router.hits
 
 
 # ---------------------------------------------------------------------------
@@ -739,7 +801,8 @@ def test_pending_question_is_surfaced_on_a_paused_task(server):
     assert sent.data["pending_question"]["ask"] == "Which environment?"
     assert sent.data["pending_question"]["choices"] == ["staging", "production"]
     assert sent.data["pending_question"]["other"] == "Other"
-    assert sent.data["pending_action"] ==  {
+    assert len(sent.data["pending_action"]["question_fingerprint"]) == 64
+    assert {k:v for k,v in sent.data["pending_action"].items() if k != "question_fingerprint"} == {
         "type": "ask_user_question",
         "task_id": "task-q",
         "question_id": "q-1",
@@ -765,16 +828,12 @@ def test_pending_question_is_answerable_via_the_adapter_and_input(server, monkey
     _Router.sequence[("POST", "/api/agent/tasks/task-q/input")] = [
         (200, {"id": "task-q", "status": "running"})
     ]
+    pending_response = (200, {"id":"task-q","status":"running",
+        "question":{"id":"q-1","text":"Which environment?","options":["staging"]}})
+    # Initial poll, revalidation before posting the answer, then new outcome.
     _Router.sequence[("GET", "/api/agent/tasks/task-q")] = [
-        (
-            200,
-            {
-                "id": "task-q",
-                "status": "running",
-                "question": {"id": "q-1", "text": "Which environment?", "options": ["staging"]},
-            },
-        ),
-        (200, {"id": "task-q", "status": "completed", "result": "Deployed to staging."}),
+        pending_response, pending_response,
+        (200, {"id":"task-q","status":"completed","result":"Deployed to staging."}),
     ]
     monkeypatch.setattr(
         "swarm.core.remote_impls.openmuse._OPENMUSE_POLL_INTERVAL_S", 0.01
@@ -807,27 +866,22 @@ def test_pending_question_is_answerable_via_the_adapter_and_input(server, monkey
 def test_a_resume_can_pause_again_on_a_second_question(server, monkeypatch):
     host, port = server
     _mint_ok()
-    _Router.routes[("GET", "/api/agent/tasks/task-r")] = (
-        200,
-        {"id": "task-r", "status": "running", "question": "Approve the deploy?"},
-    )
-    _Router.routes[("POST", "/api/agent/tasks/task-r/input")] = (
-        200,
-        {"id": "task-r", "status": "running"},
-    )
-    monkeypatch.setattr(
-        "swarm.core.remote_impls.openmuse._OPENMUSE_POLL_INTERVAL_S", 0.01
-    )
-    spec = remotes_core.RemoteSpec(
-        id="openmuse", title="OpenMuse", host_label="openmuse",
-        base_url=f"http://{host}:{port}", kind="openmuse",
-    )
+    from swarm.core.remote_impls.openmuse import _question_action
+    initial = {"id":"task-r","status":"waiting_input","question":{"id":"first","text":"Choose environment?"}}
+    _Router.sequence[("GET","/api/agent/tasks/task-r")] = [
+        (200, initial),
+        (200, {"id":"task-r","status":"waiting_input","question":{"id":"second","text":"Approve the deploy?"}}),
+    ]
+    _Router.routes[("POST","/api/agent/tasks/task-r/input")] = (200, {"id":"task-r","status":"running"})
+    monkeypatch.setattr("swarm.core.remote_impls.openmuse._OPENMUSE_POLL_INTERVAL_S", 0.01)
+    spec = remotes_core.RemoteSpec(id="openmuse", title="OpenMuse", host_label="openmuse",
+                                  base_url=f"http://{host}:{port}", kind="openmuse")
+    action = _question_action("task-r", openmuse_pending_question(initial, task_id="task-r"))
     resumed = remotes_core._openmuse_resume_pending(
-        spec, session_id="task-r", pending_action={}, content="yes", timeout=5.0
-    )
-    assert resumed.ok is True
-    assert resumed.data["awaiting_input"] is True
+        spec, session_id="task-r", pending_action=action, content="yes", timeout=5.0)
+    assert resumed.ok and resumed.data["awaiting_input"]
     assert resumed.data["pending_question"]["ask"] == "Approve the deploy?"
+    assert len(_bodies_for("POST","/api/agent/tasks/task-r/input")) == 1
 
 
 def test_resume_without_a_task_id_or_answer_is_refused(server):
@@ -850,7 +904,7 @@ def test_resume_without_a_task_id_or_answer_is_refused(server):
 def test_resume_on_a_gone_task_is_reported_honestly(server):
     host, port = server
     _mint_ok()
-    _Router.routes[("POST", "/api/agent/tasks/task-gone/input")] = (
+    _Router.routes[("GET", "/api/agent/tasks/task-gone")] = (
         404,
         {"detail": "Task not found"},
     )
@@ -859,11 +913,12 @@ def test_resume_on_a_gone_task_is_reported_honestly(server):
         base_url=f"http://{host}:{port}", kind="openmuse",
     )
     resumed = remotes_core._openmuse_resume_pending(
-        spec, session_id="task-gone", pending_action={}, content="yes", timeout=2.0
+        spec, session_id="task-gone", pending_action={"task_id":"task-gone","question_id":"old"}, content="yes", timeout=2.0
     )
     assert resumed.ok is False
     assert resumed.gap == "openmuse_task_missing"
     assert resumed.http_status == 404
+    assert not _bodies_for("POST", "/api/agent/tasks/task-gone/input")
 
 
 # ---------------------------------------------------------------------------
@@ -1006,7 +1061,8 @@ def test_a_never_terminating_poll_times_out_cleanly(server, monkeypatch):
     )
     assert sent.ok is False
     assert sent.gap == "openmuse_task_timeout"
-    assert "still running" in sent.detail
+    assert "last status: running" in sent.detail
+    assert "before sending again" in sent.detail
     assert sent.data["session_id"] == "task-slow"
     assert sent.data["status"] == "running"
     # It kept polling, and it stopped on its own deadline.
@@ -1044,8 +1100,10 @@ def test_a_task_that_finishes_without_text_says_so_rather_than_inventing_one(
     )
     cfg = _cfg(host, port)
     sent = remotes_core.operate("openmuse", "send", prompt="hi", config=cfg, timeout=5.0)
-    assert sent.ok is True
-    assert "task-q1" in sent.data["text"] or "task-q1" in sent.detail
+    assert sent.ok is False
+    assert sent.data["task_id"] == "task-q1"
+    assert sent.gap == "openmuse_reply_unconfirmed"
+    assert "reply text" in sent.detail and "do not send" in sent.detail
 
 
 # ---------------------------------------------------------------------------
@@ -1249,7 +1307,16 @@ def test_signed_file_and_browser_routes_are_never_bearer_called(server):
 # ---------------------------------------------------------------------------
 
 
-def test_health_mints_a_session_and_probes_the_agent_snapshot(server):
+def test_health_reads_the_snapshot_without_minting_a_session(server):
+    """`/api/health` is unauthenticated, so the read must not need a session.
+
+    Changed by #1659. Minting first meant a seat with no access key never read
+    this route at all, so `browserConfigured: false` — the fact that route
+    exists to report — stayed invisible on the public seat, which is exactly
+    the seat without a key. The authenticated path is still there for an
+    instance that gates this route; see
+    `tests/core/test_issue1659_health_without_access_key.py`.
+    """
     host, port = server
     _mint_ok()
     _Router.routes[("GET", "/api/health")] = (200, {"ok": True, "mode": "live", "agentConfigured": True})
@@ -1259,8 +1326,10 @@ def test_health_mints_a_session_and_probes_the_agent_snapshot(server):
     assert health.state == "UP"
     assert "live mode" in health.detail
     assert health.version["mode"] == "live"
-    # The mint is unauthenticated; the probe behind it carries the token.
-    assert _Router.auth_headers == ["", f"Bearer {TOKEN}"]
+    # No mint, and no credential on the wire: the snapshot came back on its own.
+    # `.get` rather than `[...]` because the point is the *absence* of the key.
+    assert _Router.hits.get(("POST", "/api/session"), 0) == 0
+    assert _Router.auth_headers == [""]
 
 
 def test_health_is_up_when_the_endpoint_answers_but_auth_is_refused(server):
@@ -1297,6 +1366,86 @@ def test_health_is_degraded_when_the_agent_route_breaks(server):
     assert health.ok is False
     assert health.state == "DEGRADED"
     assert health.http_status == 500
+
+
+# ---------------------------------------------------------------------------
+# 3b. the list payload is sessions, and never an agent roster
+# ---------------------------------------------------------------------------
+
+
+def _two_task_instance() -> None:
+    """Two OpenMuse tasks -- the prompt strings the picker used to show."""
+    _Router.routes[("GET", "/api/agent/tasks")] = (
+        200,
+        {
+            "tasks": [
+                {"id": "task-a", "title": "Reply with exactly: OK", "status": "completed"},
+                {"id": "task-b", "title": "Reply with exactly the word PONG", "status": "running"},
+            ]
+        },
+    )
+
+
+def test_the_list_publishes_no_agent_rows_built_from_session_titles(server):
+    # An OpenMuse "agent" is a prompt string. Publishing the task rows under
+    # `agents` is what put "Reply with exactly: OK" in the navbar Agent picker,
+    # and picking it wrote `?session=<task id>` -- the Sessions control's job,
+    # done through the Agents control.
+    host, port = server
+    _mint_ok()
+    _two_task_instance()
+    listed = remotes_core.operate(
+        "openmuse", "list", config=_cfg(host, port), timeout=3.0
+    )
+    assert listed.ok is True
+    assert listed.data["agents"] == []
+    assert listed.data["bots"] == []
+    # Nothing anywhere in the payload offers a task title as a selectable agent.
+    serialized = json.dumps(listed.data)
+    assert "Reply with exactly: OK" not in json.dumps(
+        {"agents": listed.data["agents"], "bots": listed.data["bots"]}
+    )
+    assert serialized  # the rows themselves are still there, as sessions
+
+
+def test_the_list_publishes_every_session_not_only_the_first(server):
+    host, port = server
+    _mint_ok()
+    _two_task_instance()
+    listed = remotes_core.operate(
+        "openmuse", "list", config=_cfg(host, port), timeout=3.0
+    )
+    assert [row["id"] for row in listed.data["sessions"]] == ["task-a", "task-b"]
+    assert [row["id"] for row in listed.data["tasks"]] == ["task-a", "task-b"]
+    # And the shared session reader the SPA uses sees the same full set.
+    assert [s.id for s in sessions_from_operate(listed)] == ["task-a", "task-b"]
+    assert "2 task(s)" in listed.detail
+
+
+def test_a_build_with_no_task_index_publishes_no_agent_target_either(server):
+    # The old payload offered a single "New OpenMuse task" sentinel so the
+    # picker had something to select. With the control gone the honest answer
+    # is an empty roster: a send with no task id creates one.
+    host, port = server
+    _mint_ok()
+    listed = remotes_core.operate(
+        "openmuse", "list", config=_cfg(host, port), timeout=3.0
+    )
+    assert listed.data["list_supported"] is False
+    assert listed.data["agents"] == []
+    assert listed.data["bots"] == []
+    assert "new-task" not in json.dumps(listed.data)
+
+
+def test_a_query_narrowed_list_publishes_no_agent_rows_either(server):
+    host, port = server
+    _mint_ok()
+    _two_task_instance()
+    listed = remotes_core.operate(
+        "openmuse", "list", query="PONG", config=_cfg(host, port), timeout=3.0
+    )
+    assert [row["id"] for row in listed.data["sessions"]] == ["task-b"]
+    assert listed.data["agents"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -1342,3 +1491,103 @@ def test_task_row_and_text_helpers():
     )
     # A non-text event is not scraped into a reply.
     assert openmuse_task_text({"events": [{"type": "task.started", "content": "x"}]}) == ""
+
+
+def test_native_history_projects_only_selected_task_prompt_and_actual_result(server):
+    host, port = server
+    _mint_ok()
+    _Router.routes[("GET", "/api/agent/tasks/task-read")] = (200, {
+        "task": {"id": "task-read", "prompt": "Original prompt", "status": "succeeded",
+                 "result": "Actual native answer", "createdAt": "2026-12-29T10:00:00Z",
+                 "updatedAt": "2026-12-29T10:00:01Z"},
+        "events": [{"kind": "step", "detail": "irrelevant progress"}],
+        "artifacts": [{"id": "a", "url": "secret signed link"}],
+    })
+    from swarm.core.remote_impls.openmuse import read_openmuse_recent_turns
+    rows = read_openmuse_recent_turns("openmuse", "task-read", config=_cfg(host, port), strict=True)
+    assert [(row["role"], row["content"]) for row in rows] == [
+        ("user", "Original prompt"), ("assistant", "Actual native answer")]
+    assert "secret signed link" not in str(rows)
+    assert not _bodies_for("POST", "/api/agent/tasks")
+
+
+def test_native_history_wrong_task_and_refused_read_do_not_fake_empty_history(server):
+    host, port = server
+    _mint_ok()
+    from swarm.core.remote_impls.openmuse import read_openmuse_recent_turns
+    for response in [(200, {"task": {"id": "foreign", "prompt": "private"}}),
+                     (404, {"error": "missing"})]:
+        _Router.routes[("GET", "/api/agent/tasks/task-read")] = response
+        with pytest.raises(remotes_core.RemoteError):
+            read_openmuse_recent_turns("openmuse", "task-read", config=_cfg(host, port), strict=True)
+
+
+def test_finished_task_stale_question_is_not_pending():
+    assert openmuse_pending_question({
+        "task": {"id":"task-old", "status":"succeeded", "question":{"id":"old","text":"Stale?"}}
+    }) is None
+
+
+def test_stale_question_answer_never_posts_input(server):
+    host, port = server
+    _mint_ok()
+    cfg = _cfg(host, port)
+    _Router.routes[("GET", "/api/agent/tasks/task-q")] = (200, {
+        "task": {"id":"task-q","status":"waiting_input","question":{"id":"new","text":"New question?"}}
+    })
+    result = remotes_core.resume_remote("openmuse", session_id="task-q",
+        pending_action={"task_id":"task-q", "question_id":"old"}, answer="yes", config=cfg)
+    assert not result.ok
+    assert not _bodies_for("POST", "/api/agent/tasks/task-q/input")
+
+
+def test_recover_pending_task_never_treats_new_chat_message_as_old_answer(server, monkeypatch):
+    host, port = server
+    _mint_ok()
+    cfg = _cfg(host, port)
+    monkeypatch.setattr(remotes_core, "load_raw_config", lambda *a, **kw: (cfg, None))
+    _Router.routes[("GET", "/api/agent/tasks/task-q")] = (200, {
+        "task": {"id":"task-q", "status":"waiting_input",
+                 "question":{"id":"question", "text":"Choose", "options":["A","B"]}}
+    })
+    from swarm.core.remote_impls.openmuse import recover_openmuse_pending_question
+    result = recover_openmuse_pending_question("openmuse","task-q")
+    assert result.ok and result.data["awaiting_input"]
+    assert result.data["pending_question"]["choices"] == ["A","B"]
+    assert result.data["pending_action"]["task_id"] == "task-q"
+    assert not _bodies_for("POST", "/api/agent/tasks/task-q/input")
+
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('pending_at_first_probe', [True, False])
+async def test_reopened_native_question_posts_only_confirmed_answer_and_returns_real_reply(server, monkeypatch, pending_at_first_probe):
+    host, port = server
+    _mint_ok()
+    cfg = _cfg(host, port)
+    monkeypatch.setattr(remotes_core, "load_raw_config", lambda *a, **kw: (cfg,None))
+    before = {"task":{"id":"task-q","status":"waiting_input","question":{"id":"q","text":"Choose one","options":["A","B"]}}}
+    _Router.sequence[("GET","/api/agent/tasks/task-q")] = [
+        (200, before if pending_at_first_probe else {"task":{"id":"task-q","status":"running"}}),
+        (200, before),
+        *([(200, before)] if not pending_at_first_probe else []),
+        (200,{"task":{"id":"task-q","status":"succeeded","result":"Native final result"}}),
+    ]
+    _Router.routes[("POST","/api/agent/tasks/task-q/input")] = (200,{"task":{"id":"task-q","status":"running"}})
+    monkeypatch.setattr("swarm.core.remote_impls.openmuse._OPENMUSE_POLL_INTERVAL_S",0.01)
+    from swarm.blueprints.remote_harness.blueprint_remote_harness import RemoteHarnessBlueprint
+    from swarm.core.remote_harness import REMOTE_ASK_USER_BRIDGE_ATTR
+    bp = RemoteHarnessBlueprint(config=cfg)
+    bp.set_params({"op":"send","name":"openmuse","prompt":"Not an answer","session_id":"task-q","target":"task-q"})
+    seen=[]
+    def answer(question):
+        seen.append(question)
+        return "B"
+    setattr(bp, REMOTE_ASK_USER_BRIDGE_ATTR, answer)
+    chunks = [chunk async for chunk in bp.run([{"role":"user","content":""}])]
+    final = chunks[-1]
+    assert final["messages"][0]["content"] == "Native final result"
+    assert "new message was not sent" in final["meta"]["remote_notice"]
+    assert seen[0]["choices"] == ["A","B"]
+    assert _bodies_for("POST","/api/agent/tasks/task-q/input") == [{"answer":"B"}]
+    assert not _bodies_for("POST","/api/agent/tasks")

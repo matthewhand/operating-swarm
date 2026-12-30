@@ -35,13 +35,13 @@ const stub = (testid: string) =>
 
 const fn = () => vi.fn(() => undefined)
 
-/** The exact wire shape of a live `tool_status` frame: no `turn_id`. */
+/** Direct-turn tool status identifies the conversation without a turn ID. */
 const toolFrame = (
   id: string,
   name: string,
   status: string,
   agentId: string,
-): ToolPhaseFrame => ({ kind: 'tool_status', id, name, status, agentId })
+): ToolPhaseFrame => ({ kind: 'tool_status', id, name, status, agentId, conversationId: 'c1' })
 
 const STREAMING_MESSAGE = {
   key: 'assistant-streaming-1',
@@ -203,7 +203,7 @@ describe('#1684: plain streaming shows the eye-dots and NO badge', () => {
   })
 
   it('badges, naming the tool, as soon as a tool_status frame says a tool is running', () => {
-    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' })
+    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' }, 'c1')
     render(<ChatMessageList {...streamingProps()} />)
     expect(screen.queryByTestId('running-badge-pill')).toBeNull()
 
@@ -215,7 +215,7 @@ describe('#1684: plain streaming shows the eye-dots and NO badge', () => {
   })
 
   it('clears the badge on the tool terminal frame, leaving the eye-dots alone', () => {
-    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' })
+    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' }, 'c1')
     recordToolPhaseFrame(toolFrame('c1', 'read_file', 'running', 'codey'))
     render(<ChatMessageList {...streamingProps()} />)
     expect(screen.getByTestId('running-badge-pill')).toBeTruthy()
@@ -229,10 +229,12 @@ describe('#1684: plain streaming shows the eye-dots and NO badge', () => {
     expect(screen.getByTestId('agent-row-stop')).toBeTruthy()
   })
 
-  it('never badges a tool belonging to a different agent', () => {
-    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' })
-    recordTurnFrame({ kind: 'turn_started', turnId: 't2', agentId: 'moa' })
+  it('never badges a tool belonging to another agent or conversation', () => {
+    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' }, 'c1')
+    recordTurnFrame({ kind: 'turn_started', turnId: 't2', agentId: 'moa' }, 'c1')
     recordToolPhaseFrame(toolFrame('c1', 'read_file', 'running', 'moa'))
+    recordTurnFrame({ kind: 'turn_started', turnId: 't3', agentId: 'codey' }, 'other')
+    recordToolPhaseFrame({ ...toolFrame('other-tool', 'write_file', 'running', 'codey'), conversationId: 'other' })
     render(<ChatMessageList {...streamingProps()} />)
     expect(screen.queryByTestId('running-badge-pill')).toBeNull()
   })
@@ -241,14 +243,14 @@ describe('#1684: plain streaming shows the eye-dots and NO badge', () => {
     // agentKind: 'cli' — `kind_bases.py` only attaches the turn-phase hooks on
     // the API path, so this turn never produces a phase frame. The badge must
     // NOT be faked from `streaming`.
-    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' })
+    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' }, 'c1')
     render(<ChatMessageList {...streamingProps({ agentKind: 'cli', isApiAgent: false })} />)
     expect(screen.queryByTestId('running-badge-pill')).toBeNull()
     expect(screen.getByTestId('agent-row-stop')).toBeTruthy()
   })
 
   it('the awaiting-first-token row follows the same split', () => {
-    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' })
+    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' }, 'c1')
     render(<ChatMessageList {...baseProps({ awaitingAssistant: true })} />)
     // Eye-dots only while waiting on the model …
     expect(screen.getByTestId('composer-working-indicator')).toBeTruthy()
@@ -275,7 +277,7 @@ describe('#1684: the stop button has two hover targets and one rule', () => {
   })
 
   it('hovering the avatar eye-dots reveals the same control (target a, new)', () => {
-    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' })
+    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' }, 'c1')
     recordToolPhaseFrame(toolFrame('c1', 'read_file', 'running', 'codey'))
     render(<ChatMessageList {...streamingProps()} />)
 
@@ -351,7 +353,7 @@ describe('#1684: the orphaned tool-host row (ChatPage handoff, NOT fixed here)',
     })
 
   it('badges correctly while the tool is actually in flight', () => {
-    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' })
+    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' }, 'c1')
     recordToolPhaseFrame(toolFrame('call-1', 'handoff', 'running', 'codey'))
     render(<ChatMessageList {...orphanProps()} />)
     // The badge is on the tool phase, not on the row's `streaming` flag.
@@ -359,14 +361,14 @@ describe('#1684: the orphaned tool-host row (ChatPage handoff, NOT fixed here)',
   })
 
   it('the badge clears when the turn ends, but the orphan row stays stuck on streaming', () => {
-    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' })
+    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' }, 'c1')
     recordToolPhaseFrame(toolFrame('call-1', 'handoff', 'running', 'codey'))
     render(<ChatMessageList {...orphanProps()} />)
     expect(screen.getByTestId('running-badge-pill')).toBeTruthy()
 
     act(() => {
       recordToolPhaseFrame(toolFrame('call-1', 'handoff', 'done', 'codey'))
-      recordTurnFrame({ kind: 'turn_finished', turnId: 't1', agentId: 'codey' })
+      recordTurnFrame({ kind: 'turn_finished', turnId: 't1', agentId: 'codey' }, 'c1')
     })
 
     // Never-stuck: the badge is gone.

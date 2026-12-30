@@ -13,6 +13,12 @@ export interface ContextUsageBreakdown {
   tools: number
 }
 
+export interface CacheObservation {
+  cached_input_tokens: number | null
+  model: string | null
+  gateway: 'primary' | 'fallback'
+}
+
 export interface ContextUsage {
   type: typeof CONTEXT_USAGE_TYPE
   conversation_id: string
@@ -24,6 +30,22 @@ export interface ContextUsage {
   /** #773: tokens of the final assistant turn — the meter's "last output". */
   last_output: number
   breakdown: ContextUsageBreakdown
+  cache_history?: CacheObservation[]
+}
+
+function parseCacheHistory(value: unknown[]): CacheObservation[] {
+  return value.slice(-16).flatMap((entry) => {
+    if (!entry || typeof entry !== 'object') return []
+    const row = entry as Record<string, unknown>
+    if (row.gateway !== 'primary' && row.gateway !== 'fallback') return []
+    const count = row.cached_input_tokens
+    return [{
+      cached_input_tokens:
+        typeof count === 'number' && Number.isSafeInteger(count) && count >= 0 ? count : null,
+      model: typeof row.model === 'string' && row.model.trim() ? row.model : null,
+      gateway: row.gateway,
+    }]
+  })
 }
 
 const EMPTY_BREAKDOWN: ContextUsageBreakdown = {
@@ -69,10 +91,11 @@ export function parseContextUsage(value: unknown): ContextUsage | null {
     estimate: row.estimate !== false,
     last_output: asNonNegInt(row.last_output),
     breakdown: { ...EMPTY_BREAKDOWN, ...breakdown },
+    ...(Array.isArray(row.cache_history) ? { cache_history: parseCacheHistory(row.cache_history) } : {}),
   }
 }
 
-/** Compact badge copy: "~12.3k tokens, window unknown" / "~12.3k / 128k". */
+/** Compact badge copy: "12.3k tokens, window unknown" / "12.3k / 128k". */
 export function formatUsageTokens(n: number): string {
   const abs = Math.max(0, n)
   if (abs < 1000) return String(Math.round(abs))
@@ -85,32 +108,21 @@ export function formatUsageTokens(n: number): string {
 }
 
 export function formatContextUsageLabel(usage: Pick<ContextUsage, 'tokens' | 'window'>): string {
-  const used = `~${formatUsageTokens(usage.tokens)}`
+  const used = formatUsageTokens(usage.tokens)
   if (usage.window != null && usage.window > 0) {
     return `${used} / ${formatUsageTokens(usage.window)}`
   }
   return `${used} tokens, window unknown`
 }
 
-/**
- * #773 — the ONE canonical meter copy: input total / max · last output, in
- * shorthand with the unit said once. Old-format fixtures without last_output
- * degrade to just the input/max segment. #1267: `in` leads — input tokens
- * are the window consumer the fraction measures; the last output is the
- * secondary detail.
- */
+// Output is a separate turn metric. Do not add it to context occupancy.
 export function formatUsageBadgeLabel(
   usage: Pick<ContextUsage, 'tokens' | 'window' | 'estimate' | 'last_output'>,
 ): string {
-  const p = usage.estimate ? '~' : ''
-  const parts: string[] = []
-  const max =
-    usage.window != null && usage.window > 0 ? ` / ${formatUsageTokens(usage.window)}` : ''
-  parts.push(`in ${p}${formatUsageTokens(usage.tokens)}${max} tok`)
-  if (usage.last_output > 0) {
-    parts.push(`out ${p}${formatUsageTokens(usage.last_output)}`)
-  }
-  return parts.join(' · ')
+  const used = formatUsageTokens(usage.tokens)
+  return usage.window != null && usage.window > 0
+    ? `${used} / ${formatUsageTokens(usage.window)} tok`
+    : `${used} tok · limit unknown`
 }
 
 function sparkKey(conversationId: string): string {

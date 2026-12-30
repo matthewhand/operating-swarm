@@ -1,7 +1,7 @@
 """example_cli_provider_agy — a provider-locked CLI recipe (Gemini-only).
 
 Read this file top-to-bottom; it teaches the *provider-specific* CLI axis
-(REQ-920 / #539; SDK docs: REQ-921 / #540): some host CLIs cannot use every
+(REQ-920; SDK docs: REQ-921): some host CLIs cannot use every
 backend the platform offers, and a good recipe says so out loud.
 
 Base: CliKindBase. Why this one exists: `agy` (the Gemini CLI) speaks

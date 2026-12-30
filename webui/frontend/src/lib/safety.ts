@@ -5,7 +5,7 @@ export const ALWAYS_ALLOW_STORAGE_KEY = 'swarm_always_allow'
 
 export type SwarmChannel = 'api' | 'cli' | 'remote'
 
-export type ToolCallStatus = 'running' | 'allowed' | 'done' | 'denied' | 'error'
+export type ToolCallStatus = 'running' | 'allowed' | 'done' | 'denied' | 'error' | 'backgrounded'
 
 export interface ToolCallState {
   id: string
@@ -14,6 +14,7 @@ export interface ToolCallState {
   concerned?: boolean
   needsApproval?: boolean
   agentId?: string
+  backgroundable?: boolean
 }
 
 export function roleDisplayName(role: AgentRole | string): string {

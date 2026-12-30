@@ -182,7 +182,7 @@ export function RoutineToolsProof1406() {
   return (
     <QueryClientProvider client={client}>
       <div
-        className="min-h-screen bg-base-100 text-base-content"
+        className="os-app-viewport-min bg-base-100 text-base-content"
         data-testid="routine-tools-proof-1406"
         data-proof-surface={surface}
         data-proof-state={state}

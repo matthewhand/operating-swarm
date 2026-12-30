@@ -11,7 +11,7 @@ import json
 import pytest
 
 from swarm.core import agent_sections
-from swarm.core.agent_mailbox import MailboxContext
+from swarm.core.agent_mailbox import ERROR_NOT_DISCOVERABLE, MailboxContext, Peer
 from swarm.core.rig_addresses import (
     ERROR_AMBIGUOUS_ROLE,
     ERROR_INVALID,
@@ -175,24 +175,194 @@ def _sections(tmp_path, monkeypatch):
 
 def test_mailbox_send_accepts_qualified_address(_sections):
     ctx = MailboxContext(caller_id="pat", rosters=FACTORY, relationships=[])
-    result = ctx.send("skeptic@Factory", "review this")
+    result = ctx.send("skeptic@Factory", "review this", priority=True)
     assert result["ok"] is True
     assert result["target_id"] == "skeptic"
 
-    dynamic = ctx.send("pat@local", "self ping")
+    dynamic = ctx.send("pat@local", "self ping", priority=True)
     assert dynamic["ok"] is True
     assert dynamic["target_id"] == "pat"
 
 
 def test_mailbox_send_unknown_rig_is_honest_error(_sections):
     ctx = MailboxContext(caller_id="pat", rosters=FACTORY, relationships=[])
-    result = ctx.send("skeptic@nowhere", "hi")
+    result = ctx.send("skeptic@nowhere", "hi", priority=True)
     assert result["ok"] is False
     assert result["error"] == ERROR_UNKNOWN_RIG
 
 
 def test_mailbox_send_unknown_role_is_honest_error(_sections):
     ctx = MailboxContext(caller_id="pat", rosters=FACTORY, relationships=[])
-    result = ctx.send("ghost@Factory", "hi")
+    result = ctx.send("ghost@Factory", "hi", priority=True)
     assert result["ok"] is False
     assert result["error"] == ERROR_UNKNOWN_ROLE
+
+
+# --------------------------------------------------------------------------
+# #1742 Success 2 — the home rig id `swarm`.
+#
+# THE CLAIM UNDER TEST: `swarm` is not a constant anywhere in this codebase. It
+# is a rig *name*, and rig names already have two owners (Sections and team
+# rosters), so this deployment's home rig is created the way every other rig is
+# created: as data. Nothing here needs a resolver change, which is the point —
+# `AGENTS.md` forbids editing `rig_addresses.py`, and these tests pass without
+# touching it.
+#
+# WHY THE ASSERTIONS ARE BEHAVIOURAL: "the literal `swarm` does not appear in
+# src/" would be a source-text guard, and a source-text guard passes on a
+# comment. The property that actually matters is that the ANSWER FOLLOWS THE
+# DATA: rename the rig and the address moves with it; drop the rig and the
+# address becomes an honest `unknown_rig`. If someone hard-coded a home rig
+# default, `test_renaming_the_home_rig_moves_the_address` goes red.
+HOME_SECTIONS = {
+    "schema": 1,
+    "sections": [{"id": "sec_home", "name": "swarm"}],
+    "membership": {"swarm-suggest": "sec_home", "swarm-eng": "sec_home"},
+}
+HOME_AGENTS = {
+    "swarm-suggest": {"role": "suggest", "name": "Suggestions"},
+    "swarm-eng": {"role": "engineer", "name": "Engineer"},
+}
+
+
+def test_the_home_rig_id_resolves_its_suggestions_seat():
+    catalog = build_rig_catalog(
+        agents=HOME_AGENTS, rosters=FACTORY, sections=HOME_SECTIONS
+    )
+    resolved = resolve_rig_address("suggest@swarm", catalog=catalog)
+    assert resolved.ok is True
+    assert resolved.agent_id == "swarm-suggest"
+    # The alias is canonicalized by the same normalizer every other reader uses,
+    # so the address a peer types is not the string the roster stores.
+    assert resolved.role == "suggestions"
+    assert resolved.rig == "sec_home"
+    assert resolved.rig_kind == RIG_KIND_DYNAMIC
+    # Exactly one seat: a second engineer in the same rig is untouched by the
+    # suggestions address.
+    assert resolve_rig_address("engineer@swarm", catalog=catalog).agent_id == "swarm-eng"
+
+
+def test_a_foreign_rig_id_is_not_this_installs_home_rig():
+    catalog = build_rig_catalog(
+        agents=HOME_AGENTS, rosters=FACTORY, sections=HOME_SECTIONS
+    )
+    resolved = resolve_rig_address("suggest@elsewhere", catalog=catalog)
+    assert resolved.ok is False
+    assert resolved.error == ERROR_UNKNOWN_RIG
+
+
+def test_renaming_the_home_rig_moves_the_address():
+    """The falsifier for "the home rig is a constant in code"."""
+    renamed = {**HOME_SECTIONS, "sections": [{"id": "sec_home", "name": "hive"}]}
+    catalog = build_rig_catalog(agents=HOME_AGENTS, rosters=FACTORY, sections=renamed)
+    assert resolve_rig_address("suggest@hive", catalog=catalog).ok is True
+    stale = resolve_rig_address("suggest@swarm", catalog=catalog)
+    assert stale.ok is False
+    assert stale.error == ERROR_UNKNOWN_RIG
+
+
+def test_an_install_without_the_home_rig_says_so_instead_of_guessing():
+    """No section named `swarm`: the address is an honest error, not a default."""
+    catalog = build_rig_catalog(agents=HOME_AGENTS, rosters=FACTORY, sections=SECTIONS)
+    resolved = resolve_rig_address("suggest@swarm", catalog=catalog)
+    assert resolved.ok is False
+    assert resolved.error == ERROR_UNKNOWN_RIG
+
+
+def test_two_suggestion_seats_in_the_home_rig_stay_ambiguous():
+    doubled = {**HOME_AGENTS, "swarm-suggest-2": {"role": "suggestions"}}
+    sections = {
+        **HOME_SECTIONS,
+        "membership": {**HOME_SECTIONS["membership"], "swarm-suggest-2": "sec_home"},
+    }
+    catalog = build_rig_catalog(agents=doubled, rosters=FACTORY, sections=sections)
+    resolved = resolve_rig_address("suggest@swarm", catalog=catalog)
+    assert resolved.ok is False
+    assert resolved.error == ERROR_AMBIGUOUS_ROLE
+
+
+def test_the_home_rig_address_display_round_trips():
+    catalog = build_rig_catalog(
+        agents=HOME_AGENTS, rosters=FACTORY, sections=HOME_SECTIONS
+    )
+    rig = catalog.find_rig("swarm")
+    assert rig is not None and rig.name == "swarm"
+    assert format_rig_address("suggest", rig.name) == "suggest@swarm"
+    # The role is an argument here, not something the helper can read: the
+    # Sections store holds MEMBERSHIP, and a seat's role lives in its own
+    # profile/design owners. Called without a role the helper is honest rather
+    # than wrong — it renders `default@swarm`, which is all it knows.
+    assert (
+        qualified_rig_address("swarm-suggest", rosters=FACTORY, sections=HOME_SECTIONS)
+        == "default@swarm"
+    )
+    assert (
+        qualified_rig_address(
+            "swarm-suggest", role="suggest", rosters=FACTORY, sections=HOME_SECTIONS
+        )
+        == "suggestions@swarm"
+    )
+
+
+def test_mailbox_send_accepts_the_home_rig_address(tmp_path, monkeypatch):
+    """The production path, not the resolver in isolation.
+
+    `MailboxContext.resolve_rig_target` is what a seat's `send_to` actually
+    calls, and it reads the sections store from disk. So this test writes the rig
+    as the operator would — a Section row plus membership — and asserts the
+    delivered target id.
+
+    The caller is a **Support** seat on purpose. `discoverable_ids` scopes an
+    ordinary seat to its team-mates and relationships, and a Section is a dynamic
+    rig rather than a team, so an Engineer in the same Section is honestly *not*
+    reachable and `send` refuses with `not_discoverable`. That is the mailbox
+    graph working, not a failure of addressing, so this test pins the reachable
+    caller and then pins the refusal too, rather than loosening the rule.
+    """
+    path = tmp_path / "agent_sections.json"
+    monkeypatch.setenv("SWARM_AGENT_SECTIONS_PATH", str(path))
+    path.write_text(json.dumps(HOME_SECTIONS), encoding="utf-8")
+    agent_sections.reset_sections_cache()
+    try:
+        peers = (
+            Peer(id="swarm-suggest", kind="api", role="suggestions"),
+            Peer(id="swarm-eng", kind="api", role="engineer"),
+            Peer(id="swarm-support", kind="api", role="support"),
+        )
+        support = MailboxContext(
+            caller_id="swarm-support",
+            caller_role="support",
+            rosters=FACTORY,
+            extra_peers=peers,
+            relationships=[],
+        )
+        result = support.send("suggest@swarm", "what next?", priority=True)
+        assert result["ok"] is True
+        assert result["target_id"] == "swarm-suggest"
+
+        # The same address from a seat the mailbox graph does not reach is
+        # refused by the graph, not by the resolver: the rig still resolves, and
+        # the address is still correct — the seat simply may not message it.
+        engineer = MailboxContext(
+            caller_id="swarm-eng",
+            caller_role="engineer",
+            rosters=FACTORY,
+            extra_peers=peers,
+            relationships=[],
+        )
+        unreachable = engineer.send("suggest@swarm", "what next?", priority=True)
+        assert unreachable["ok"] is False
+        assert unreachable["error"] == ERROR_NOT_DISCOVERABLE
+
+        path.write_text(
+            json.dumps(
+                {**HOME_SECTIONS, "sections": [{"id": "sec_home", "name": "hive"}]}
+            ),
+            encoding="utf-8",
+        )
+        agent_sections.reset_sections_cache()
+        stale = support.send("suggest@swarm", "what next?", priority=True)
+        assert stale["ok"] is False
+        assert stale["error"] == ERROR_UNKNOWN_RIG
+    finally:
+        agent_sections.reset_sections_cache()

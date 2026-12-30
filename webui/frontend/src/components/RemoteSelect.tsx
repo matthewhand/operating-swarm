@@ -3,6 +3,7 @@ import { openSettingsSheet } from './settings/kernel'
 import {
   ADD_REMOTE_VALUE,
   configuredRemotes,
+  isSendEligible,
   remoteKinds,
   remoteOptionLabel,
   remoteSelectPlaceholder,
@@ -17,6 +18,7 @@ export interface RemoteSelectProps {
   size?: 'xs' | 'sm' | 'md' | 'lg'
   label?: string
   className?: string
+  sendableOnly?: boolean
 }
 
 /**
@@ -31,9 +33,10 @@ export function RemoteSelect({
   size = 'sm',
   label,
   className,
+  sendableOnly = false,
 }: RemoteSelectProps) {
   const kinds = remoteKinds(remotes)
-  const configured = configuredRemotes(remotes)
+  const configured = configuredRemotes(remotes).filter((remote) => !sendableOnly || isSendEligible(remote))
   const selected = configured.some((remote) => remote.id === value) ? value : ''
 
   return (

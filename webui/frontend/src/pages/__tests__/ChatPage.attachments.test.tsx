@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import ChatPage from '../ChatPage'
 import { ToastProvider } from '../../components/DaisyUI'
+import { clearAllQueuedSends } from '../../lib/chatQueue'
 
 type WsHandler = ((ev?: Event) => void) | null
 
@@ -51,14 +52,15 @@ function renderChat(initialEntry = '/chat?blueprint=api_agent') {
 }
 
 describe('ChatPage composer file attachments (#835)', () => {
-  let fetchMock: ReturnType<typeof vi.fn>
+  let fetchMock: ReturnType<typeof vi.fn<typeof fetch>>
 
   beforeEach(() => {
     MockWebSocket.instances = []
+    clearAllQueuedSends()
     Element.prototype.scrollIntoView = vi.fn()
     vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket)
 
-    fetchMock = vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+    fetchMock = vi.fn<typeof fetch>().mockImplementation(async (input: RequestInfo | URL) => {
       const url = String(input)
       if (url.includes('/v1/chat/attachments/')) {
         return {
@@ -99,6 +101,7 @@ describe('ChatPage composer file attachments (#835)', () => {
   })
 
   afterEach(() => {
+    clearAllQueuedSends()
     vi.restoreAllMocks()
   })
 
@@ -160,6 +163,45 @@ describe('ChatPage composer file attachments (#835)', () => {
 
     expect(screen.queryByTestId('attachment-card')).toBeNull()
     expect(screen.getByText(/Switch to an API agent to attach/i)).toBeInTheDocument()
+  })
+
+  it.each([
+    { draft: 'Queued attachment', message: 'Queued attachment' },
+    { draft: '', message: 'Attached queued.png' },
+  ])('drains the queued upload with "$message" and keeps the next draft upload', async ({ draft, message }) => {
+    const previousFetch = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes('/v1/chat/attachments/') && init?.body instanceof FormData) {
+        const file = init.body.get('file') as File
+        return Response.json({ id: file.name, name: file.name })
+      }
+      return previousFetch(input, init)
+    })
+    renderChat()
+    const composer = document.querySelector('.os-composer')!
+    const drop = async (name: string) => {
+      await act(async () => fireEvent.drop(composer, {
+        dataTransfer: { types: ['Files'], files: [new File(['fixture'], name, { type: 'image/png' })] },
+      }))
+    }
+    const textarea = screen.getByRole('textbox', { name: 'Chat message' })
+    const ws = MockWebSocket.instances[0]!
+    await drop('queued.png')
+    fireEvent.change(textarea, { target: { value: draft } })
+    const send = screen.getByRole('button', { name: /^Send$/i })
+    expect(send).toBeEnabled()
+    fireEvent.click(send)
+    expect(screen.getByTestId('queued-row')).toHaveTextContent(message)
+    expect(ws.send).not.toHaveBeenCalled()
+
+    await drop('draft.png')
+    await act(async () => ws.open())
+    const chatFrames = ws.send.mock.calls.map(([frame]) => JSON.parse(String(frame)))
+      .filter((frame) => frame.kind === 'chat.send')
+    expect(chatFrames).toEqual([
+      expect.objectContaining({ message, attachments: ['queued.png'] }),
+    ])
+    expect(screen.getByRole('img', { name: 'draft.png' })).toBeInTheDocument()
   })
 
   it('allows sending with attachments alone (no prompt text) on API agents', async () => {

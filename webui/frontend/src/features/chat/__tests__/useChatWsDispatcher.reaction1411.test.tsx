@@ -99,4 +99,78 @@ describe('#1411 reaction_turn dispatcher', () => {
     expect(threads.current.jeeves[0].reactionOnly).toBe(true)
     expect(threads.current.jeeves[0].reactions?.[0]?.emoji).toBe('👀')
   })
+
+  it('keeps a reaction-only reply on the assistant row beside the user message', () => {
+    const { hook, threads } = dispatch([
+      { key: 'user-1', role: 'user', text: 'Good morning', streaming: false },
+      { key: 'message-response-abc', role: 'assistant', text: '…', streaming: true },
+    ])
+    const event = parseChatWsMessage(
+      JSON.stringify({
+        type: 'reaction_turn',
+        id: 'message-response-abc',
+        emoji: '👍',
+        reaction_only: true,
+        reactions: [{ emoji: '👍', count: 1, agentReacted: true }],
+      }),
+    )
+    act(() => {
+      hook.result.current(event)
+    })
+    expect(threads.current.jeeves).toHaveLength(2)
+    expect(threads.current.jeeves[0].reactions).toBeUndefined()
+    expect(threads.current.jeeves[1].text).toBe('')
+    expect(threads.current.jeeves[1].reactionOnly).toBe(true)
+    expect(threads.current.jeeves[1].reactions?.[0]?.emoji).toBe('👍')
+  })
+
+  it('appends a reaction-only assistant row when the id is new and a user message exists', () => {
+    const { hook, threads } = dispatch([
+      { key: 'user-1', role: 'user', text: 'Good morning', streaming: false },
+    ])
+    const event = parseChatWsMessage(
+      JSON.stringify({
+        type: 'reaction_turn',
+        id: 'message-response-new',
+        emoji: '👀',
+        reaction_only: true,
+        reactions: [{ emoji: '👀', count: 1, agentReacted: true }],
+      }),
+    )
+    act(() => {
+      hook.result.current(event)
+    })
+    expect(threads.current.jeeves).toHaveLength(2)
+    expect(threads.current.jeeves[0].reactions).toBeUndefined()
+    expect(threads.current.jeeves[1].key).toBe('message-response-new')
+    expect(threads.current.jeeves[1].role).toBe('assistant')
+    expect(threads.current.jeeves[1].reactionOnly).toBe(true)
+    expect(threads.current.jeeves[1].reactions?.[0]?.emoji).toBe('👀')
+  })
+
+  it('does not paint an unmatched reaction index onto the latest user message', () => {
+    const { hook, threads } = dispatch([
+      {
+        key: 'user-1',
+        role: 'user',
+        text: 'Good morning',
+        streaming: false,
+        reactions: [{ emoji: '👀', count: 1, agentReacted: true }],
+      },
+    ])
+    const event = parseChatWsMessage(
+      JSON.stringify({
+        type: 'reaction',
+        index: 4,
+        emoji: '👍',
+        actor: 'agent:jeeves',
+        reactions: [{ emoji: '👍', count: 1, agentReacted: true }],
+      }),
+    )
+    act(() => {
+      hook.result.current(event)
+    })
+    expect(threads.current.jeeves[0].reactions?.[0]?.emoji).toBe('👀')
+  })
 })
+

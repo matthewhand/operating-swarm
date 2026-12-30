@@ -4,7 +4,6 @@ import logging
 import os
 import sys
 from enum import Enum
-from typing import Any
 
 from rich.console import Console
 from rich.panel import Panel
@@ -19,7 +18,7 @@ from swarm.core.output_utils import setup_rotating_httpx_log
 # startup, so a per-blueprint load runs for every deployment -- and with
 # override=True it also stomps real shell/systemd env, which is how a
 # developer's user-config .env leaked API_AUTH_TOKEN into the test
-# suite (#1335).
+# suite.
 
 logging.basicConfig(level=logging.INFO, format='[%(levelname)s] %(name)s: %(message)s')
 
@@ -130,25 +129,23 @@ def edit_story(full_story: str, edit_instructions: str) -> str:
 
 
 class GeeseBlueprint(BlueprintBase):
-    metadata: dict[str, Any] = {
-        "name": "geese",
-        "title": "Geese (Flock Storyteller)",
-        "description": "Multi-agent collaborative writing team (Planner, Writer, Editor) working in flock formation.",
-        "version": "1.0.0",
-        "category": "writing",
-    }
-
     def __init__(self, blueprint_id: str, config: dict = None, **kwargs):
         # Handle MCP servers and CLI assignments
         mcp_servers_config = kwargs.pop("mcp_servers", {})
         agent_assignments = kwargs.pop("agent_mcp_assignments", {})
         super().__init__(blueprint_id, config=config, **kwargs)
         from agents import Agent
-        # --- Setup OpenAI / LiteLLM model ---
+
+        from swarm.core.llm_environment import openai_compat_env_configured, openai_compat_env_profile
         from swarm.utils.env_utils import openai_client_kwargs
+
+        # --- Setup the environment-only model connection ---
         client_kwargs = openai_client_kwargs()
         openai_client = AsyncOpenAI(**client_kwargs) if client_kwargs.get("api_key") else None
-        llm_model_name = kwargs.get("llm_model", "o4-mini")
+        if openai_compat_env_configured():
+            llm_model_name = kwargs.get("llm_model") or openai_compat_env_profile()["model"]
+        else:
+            llm_model_name = kwargs.get("llm_model", "o4-mini")
         llm_model = OpenAIChatCompletionsModel(model=llm_model_name, openai_client=openai_client)
         # --- Create Agent instances and corresponding Tools ---
         self.planner_agent = Agent(

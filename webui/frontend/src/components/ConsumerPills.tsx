@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { fetchAgentSuggestions } from '../lib/suggestions'
 import {
   ROLE_CONSUMERS_CHANGED_EVENT,
+  hydrateRoleAssignments,
   loadProviderEdges,
   type RoleConsumerEdge,
 } from '../lib/roleConsumers'
@@ -39,6 +40,14 @@ export function ConsumerPills({ providerId }: { providerId: string | null }) {
     window.addEventListener(ROLE_CONSUMERS_CHANGED_EVENT, refresh)
     return () => window.removeEventListener(ROLE_CONSUMERS_CHANGED_EVENT, refresh)
   }, [providerId])
+
+  // The wiring map lives on the server; the first paint reads the local cache.
+  // Hydrate once on mount so a wire-up made in another browser shows up here,
+  // and so this browser's own pre-server wiring is migrated up rather than
+  // stranded. The change event above re-runs `refresh` when it lands.
+  useEffect(() => {
+    void hydrateRoleAssignments()
+  }, [])
 
   useEffect(() => {
     if (!openKey) return

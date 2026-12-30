@@ -15,7 +15,7 @@
 import * as THREE from 'three'
 import { resolveRobot3dRig } from './catalog'
 import { ROBOT3D_CLIPS } from './clips'
-import { sampleClip } from './poseMath'
+import { sampleClip, headAtSocket } from './poseMath'
 import type { MiniPose, Robot3dClipId, Robot3dCombo } from './types'
 
 export class Robot3dUnavailableError extends Error {
@@ -57,15 +57,15 @@ export function createRobot3dPlayer({
 
   const scene = new THREE.Scene()
   const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 20)
-  camera.position.set(0, 0.72, 1.55)
-  camera.lookAt(0, 0.55, 0)
+  camera.position.set(0, 0.64, 1.12)
+  camera.lookAt(0, 0.34, 0)
 
   scene.add(new THREE.AmbientLight(0xffffff, 0.75))
   const key = new THREE.DirectionalLight(0xffffff, 1.1)
   key.position.set(0.8, 1.4, 1.2)
   scene.add(key)
 
-  const { robot, headGroup, antennaLeft, antennaRight } = buildRobot(rig.headAttachment.offset)
+  const { robot, headGroup, antennaLeft, antennaRight } = buildRobot()
 
   const attachQuat = new THREE.Quaternion(
     rig.headAttachment.quaternion.x,
@@ -86,11 +86,8 @@ export function createRobot3dPlayer({
 
   const applyPose = (pose: MiniPose) => {
     robot.rotation.y = pose.body_yaw * amplitude
-    headGroup.position.set(
-      rig.headAttachment.offset.x + pose.head.pos.x,
-      rig.headAttachment.offset.y + pose.head.pos.y,
-      rig.headAttachment.offset.z + pose.head.pos.z,
-    )
+    const head = headAtSocket(rig.headAttachment.offset, pose.head.pos, ROBOT3D_CLIPS.idle.frames[0].head.pos)
+    headGroup.position.set(head.x, head.y, head.z)
     headGroup.quaternion.copy(attachQuat)
     poseQuat.set(pose.head.quat.x, pose.head.quat.y, pose.head.quat.z, pose.head.quat.w)
     headGroup.quaternion.premultiply(poseQuat)
@@ -159,7 +156,7 @@ export function createRobot3dPlayer({
 }
 
 /** Procedural original robot: pedestal + torso + head group + antenna stalks. */
-function buildRobot(headOffset: { x: number; y: number; z: number }) {
+function buildRobot() {
   const robot = new THREE.Group()
 
   const slate = new THREE.MeshStandardMaterial({ color: 0x64748b, roughness: 0.55, metalness: 0.4 })
@@ -191,28 +188,35 @@ function buildRobot(headOffset: { x: number; y: number; z: number }) {
   chest.position.z = 0.095
   robot.add(chest)
 
-  // Head group attaches at the published socket
+  // Head meshes are local to the socket; applyPose positions their group once.
   const headGroup = new THREE.Group()
-  const head = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.11, 0.15), slate)
-  head.position.set(headOffset.x, headOffset.y, headOffset.z)
+  const head = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.13, 0.15), indigo)
+  head.position.set(0, 0, 0)
   headGroup.add(head)
 
-  const visor = new THREE.Mesh(new THREE.BoxGeometry(0.13, 0.045, 0.02), dark)
-  visor.position.set(headOffset.x, headOffset.y - 0.012, headOffset.z + 0.076)
+  const visor = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.058, 0.02), dark)
+  visor.position.set(0, -0.012, 0.076)
   headGroup.add(visor)
 
-  const visorGlow = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.03, 0.012), glow)
-  visorGlow.position.set(headOffset.x, headOffset.y - 0.012, headOffset.z + 0.082)
-  headGroup.add(visorGlow)
+  for (const side of [-1, 1]) {
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.017, 12, 12), glow)
+    eye.position.set(side * 0.044, -0.012, 0.091)
+    headGroup.add(eye)
+  }
 
   // Antennas on the head — rotated by MiniPose antennas.left/right
   const antennaLeft = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.1, 8), slate)
-  antennaLeft.position.set(headOffset.x - 0.05, headOffset.y + 0.075, headOffset.z)
+  antennaLeft.position.set(-0.075, 0.092, 0)
   headGroup.add(antennaLeft)
   const antennaRight = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.1, 8), slate)
-  antennaRight.position.set(headOffset.x + 0.05, headOffset.y + 0.075, headOffset.z)
+  antennaRight.position.set(0.075, 0.092, 0)
   headGroup.add(antennaRight)
 
+  for (const antenna of [antennaLeft, antennaRight]) {
+    const tip = new THREE.Mesh(new THREE.SphereGeometry(0.015, 12, 12), glow)
+    tip.position.y = 0.05
+    antenna.add(tip)
+  }
   robot.add(headGroup)
   robot.position.y = 0.02
 

@@ -1,6 +1,6 @@
-"""#1317 — require a Company when creating a new bot (policy attach).
+"""require a Company when creating a new bot (policy attach).
 
-#1315 owns the Company row and model-policy evaluate/normalize helpers.
+owns the Company row and model-policy evaluate/normalize helpers.
 This module only attaches an existing Company to a newly created bot.
 
 A create is a new bot when it is a rail seat (``kind`` cli/api/blueprint/remote,

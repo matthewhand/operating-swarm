@@ -3,7 +3,7 @@
 - **Status:** Accepted for v1 runtime (2026-09-05)
 - **Date:** 2026-09-05
 - **Issue:** [#561](https://github.com/matthewhand/open-swarm/issues/561) (REQ-153)
-- **Related:** [#573](https://github.com/matthewhand/open-swarm/issues/573) (REQ-162 ACL UI), [#475](https://github.com/matthewhand/open-swarm/issues/475) / [#520](https://github.com/matthewhand/open-swarm/issues/520) (teams CoS), [TEAM_ISOLATION.md](../TEAM_ISOLATION.md) (REQ-28), [openai-agents-handoff-graphs](../examples/openai-agents-handoff-graphs/README.md) (REQ-156)
+- **Related:** [#573](https://github.com/matthewhand/open-swarm/issues/573) (REQ-162 ACL UI), [#475](https://github.com/matthewhand/open-swarm/issues/475) / [#520](https://github.com/matthewhand/open-swarm/issues/520) (teams CoS), [TEAM_ISOLATION.md](../TEAM_ISOLATION.md) (REQ-28), internal reference omitted from source export (REQ-156)
 - **Supersedes:** none. Complements [ADR-005](./005-kind-bases.md) (kind bases) and [ADR-006](./006-api-vs-blueprint-kinds.md) (API vs Blueprint).
 
 **Decision:** Inter-agent `list_agents` / `send_message` tools are a **peer mailbox**, not openai-agents handoff. v1 is **API↔API**, **team-scoped**, plus optional **relationship edges**. Do **not** dump the rail roster into every agent.

@@ -54,6 +54,14 @@ def _hermetic_llm_env(monkeypatch):
 
 
 @pytest.fixture
+def configured_router_provider(monkeypatch):
+    """Register the router with its own provider; no turn runs in these tests."""
+    monkeypatch.setenv("LITELLM_BASE_URL", "https://example.invalid/router/v1")
+    monkeypatch.setenv("LITELLM_API_KEY", "sk-test-litellm-hermetic")
+    monkeypatch.setenv("LITELLM_MODEL", "fixture-router-model")
+
+
+@pytest.fixture
 def frozen_roster(monkeypatch):
     """Stop ``get_agent_info`` from re-attaching seats under the test.
 
@@ -273,7 +281,9 @@ def test_a_builtin_seat_that_is_not_a_router_persona_is_not_advertised(
 
 
 @pytest.mark.django_db
-def test_router_personas_survive_a_completely_empty_recipe_map(recipes, router_log):
+def test_router_personas_survive_a_completely_empty_recipe_map(
+    recipes, router_log, configured_router_provider
+):
     """#426 Option B: the personas are rail chrome, not a broken claim.
 
     They never advertised a completions id (``chat_model: None``), so a dead
@@ -310,7 +320,7 @@ def test_cli_and_remote_seats_are_not_gated_by_the_blueprint_map(
 
 @pytest.mark.django_db
 def test_the_roster_endpoint_drops_an_unloadable_seat(
-    designed_personality, hide_recipe, fresh_router, client
+    designed_personality, hide_recipe, fresh_router, client, configured_router_provider
 ):
     """Same contract at the wire, not only on the blueprint object."""
     hide_recipe("agent_router")

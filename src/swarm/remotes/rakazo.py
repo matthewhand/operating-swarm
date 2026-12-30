@@ -1,4 +1,4 @@
-"""#812 — Rakazo adapter (slice 2). Simple list/send pair."""
+"""Rakazo adapter (slice 2). Simple list/send pair."""
 
 from __future__ import annotations
 

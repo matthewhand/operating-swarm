@@ -417,3 +417,78 @@ def test_pending_question_from_result_reads_shared_convention():
     assert pending_question_from_result(
         remotes_core.OperateResult(remote="x", op="send", ok=True, detail="done")
     ) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sentinel", ["timed out; user did not answer", "interrupted"])
+async def test_bridge_lifecycle_is_never_sent_as_operator_answer(tf_server, monkeypatch, sentinel):
+    host, port, router = tf_server
+    router.routes = _paused_routes()
+    cfg = _cfg(host, port)
+    monkeypatch.setattr(remotes_core, "load_raw_config", lambda *_a, **_k: (cfg, None))
+    bp = RemoteHarnessBlueprint(config=cfg)
+    bp.set_params({"op": "send", "name": "trueforge", "prompt": "Ask before continuing."})
+    setattr(bp, REMOTE_ASK_USER_BRIDGE_ATTR, lambda _q: sentinel)
+    body = _final(await _collect(bp.run([{"role": "user", "content": ""}])))
+    assert "Still waiting for your answer" in body
+    assert not _tool_response_bodies(router)
+
+
+@pytest.mark.asyncio
+async def test_reopen_existing_freeform_question_without_reposting_original_prompt(tf_server, monkeypatch):
+    host, port, router = tf_server
+    router.routes = _paused_routes()
+    # The native session already paused before the browser disconnected.
+    events = _ask_events()
+    events[1]["tool_calls"][0]["function"]["arguments"] = json.dumps({"question": "Write your answer."})
+    rows = [{"turn_id": "turn-q-1", "event": {"type": "turn.done", **_paused_ask_turn()}}] + [
+        {"turn_id": "turn-q-1", "event": e} for e in reversed(events)
+    ]
+    native_path = "/api/v1/sessions/sess-q-1/events"
+    router.routes[("GET", native_path)] = (200, {"data": rows})
+    # The first and only POST should be the tool response, not a user.message.
+    router.routes[("POST", "/api/v1/sessions/sess-q-1/turns")] = (
+        200, {"data": {"id": "turn-q-2", "state": "running"}}
+    )
+    cfg = _cfg(host, port)
+    monkeypatch.setattr(remotes_core, "load_raw_config", lambda *_a, **_k: (cfg, None))
+    bp = RemoteHarnessBlueprint(config=cfg)
+    bp.set_params({"op": "send", "name": "trueforge", "prompt": "Please open the chat", "session_id": "sess-q-1"})
+    asked = []
+    def answer(question):
+        asked.append(question)
+        return "A real answer"
+    setattr(bp, REMOTE_ASK_USER_BRIDGE_ATTR, answer)
+    chunks = await _collect(bp.run([{"role":"user","content":""}]))
+    text = _final(chunks)
+    assert "All done" in text and "new message was not sent" not in text
+    assert "new message was not sent" in chunks[-1]["meta"]["remote_notice"]
+    assert asked[0]["choices"] == [] and "Write your answer." in asked[0]["ask"]
+    posts = [body for method,path,body in router.received_bodies if method=="POST"]
+    assert len(posts) == 1 and posts[0]["input"][0]["type"] == "user.tool_response"
+    assert posts[0]["input"][0]["content"] == "A real answer"
+    # If the remote already continued, the old question cannot be submitted twice.
+    router.routes[("GET", native_path)] = (200, {"data":[
+        {"turn_id":"turn-q-2","event":{"type":"turn.done","state":{"status":"done"}}},
+        *rows]})
+    pending = {"tool_call_id":"chatcmpl-tool-adca5f7da2b141bd","thread_id":"main","previous_turn_id":"turn-q-1"}
+    result = remotes_core.resume_remote("trueforge",session_id="sess-q-1",pending_action=pending,answer="A second answer",config=cfg)
+    assert not result.ok and "no longer pending" in result.detail
+    assert len(_tool_response_bodies(router)) == 1
+
+
+@pytest.mark.asyncio
+async def test_remote_reopen_notice_is_durable_status_not_context():
+    from unittest.mock import AsyncMock
+    from swarm.consumers import DjangoChatConsumer
+    from swarm.core.transcript_roles import reconstruct_display, messages_for_model
+    consumer = DjangoChatConsumer()
+    consumer.messages = [{"role":"user","content":"B","seq":0}]
+    consumer.ui_events = []
+    consumer.send = AsyncMock()
+    notice = "Answered the earlier question; your new message was not sent as a separate turn."
+    await consumer._emit_remote_notice(notice)
+    assert [row["role"] for row in reconstruct_display(consumer.messages,consumer.ui_events)] == ["user","status"]
+    assert notice in consumer.send.await_args.kwargs["text_data"]
+    assert "chat-status-line" in consumer.send.await_args.kwargs["text_data"]
+    assert notice not in str(messages_for_model([*consumer.messages,*consumer.ui_events]))

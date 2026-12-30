@@ -1,4 +1,4 @@
-"""Operator control plane borrowed from Paperclip (#1360).
+"""Operator control plane borrowed from Paperclip.
 
 Paperclip is a peer control plane ("the company"), not a model seat. This
 module does **not** subclass ``KindBase`` and is not a ``REMOTE_IMPL_IDS``
@@ -17,8 +17,8 @@ limit. There is no calendar window: usage is unbounded until reset.
 
 The store file lives next to the routines file (or
 ``SWARM_OPERATOR_PLANE_PATH``). Checkout is atomic on this host via a
-process thread lock plus an OS-backed file lock. It is not a multi-host distributed
-claim.
+process thread lock plus a ``filelock`` on a sibling ``.lock`` file.
+It is not a multi-host distributed claim.
 """
 
 from __future__ import annotations
@@ -372,7 +372,7 @@ def _locked_read() -> dict[str, Any]:
     if not path.is_file():
         return _empty()
     lock_path = path.with_name(path.name + ".lock")
-    with _thread_lock, FileLock(lock_path):
+    with _thread_lock, FileLock(str(lock_path)):
         return copy.deepcopy(_read_store(path))
 
 
@@ -380,7 +380,7 @@ def _locked_update(mutator):
     path = store_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.with_name(path.name + ".lock")
-    with _thread_lock, FileLock(lock_path):
+    with _thread_lock, FileLock(str(lock_path)):
         data = _read_store(path)
         try:
             return mutator(data)

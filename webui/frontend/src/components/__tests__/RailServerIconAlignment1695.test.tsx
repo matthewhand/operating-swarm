@@ -19,15 +19,11 @@
  *      (0.25rem) and are 16px wide — optical centres at +0.75rem. The glyph sat
  *      0.25rem left of the icon column.
  *
- * Both fixes live in the ONE shared rule that owns this control
- * (`.os-rail-hostname-icon`) — not as a bespoke margin on the button — and the
- * vertical axis is deliberately untouched: `height`/`width`/`padding` stay
- * exactly as they were, so the row keeps centring the glyph on the same
- * centreline. The compact rail centres its pills instead of offsetting them, so
- * that mode resets the offset.
+ * The shared button now spans the glyph and both gutters. Its centre
+ * still lines up with adjacent glyphs, including on the compact rail.
  */
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import { readFileSync } from 'node:fs'
@@ -123,13 +119,14 @@ describe('#1695 the styled rule is the one the rendered trigger carries', () => 
   it('the server/socket trigger is the shared footer control, glyph box included', async () => {
     renderRail()
     await screen.findByRole('navigation', { name: 'Agent list' })
+    fireEvent.click(screen.getByTestId('os-rail-footer-more'))
     const trigger = screen.getByTestId('rail-server-icon')
-    expect(trigger).toHaveAttribute('aria-label', 'Remote sessions')
+    expect(trigger).toHaveAttribute('aria-label', 'Remote sessions (localhost)')
     expect(trigger.className).toContain('os-rail-hostname-icon')
 
     // The three neighbours are the other half of the comparison: same footer,
     // same 1rem glyph, and they are what the trigger must line up with.
-    const siblings = ['os-teams-button', 'os-plugins-button', 'os-calendar-button']
+    const siblings = ['os-rail-feedback-button', 'os-rail-settings-button']
     for (const testid of siblings) {
       const node = screen.getByTestId(testid)
       expect(node.className).toContain('os-rail-footer-btn')
@@ -151,19 +148,19 @@ describe('#1695 the shared rule stops squeezing and re-centres the glyph', () =>
     expect(trigger['border-width'], 'no leftover btn border width').toBeUndefined()
   })
 
-  it('offsets the box by the siblings’ own 0.25rem padding so the centres meet', () => {
+  it('centres the glyph at the same 0.75rem inset as the padded rows', () => {
     const trigger = ruleFor('.os-rail-hostname-icon')
-    // The sibling rows are `px-1` (0.25rem) full-width rows: their 1rem glyph
-    // starts 0.25rem in. A 1rem square centres its glyph at 0.5rem instead, so
-    // the square is offset by that same 0.25rem.
-    expect(trigger['margin-left']).toBe('0.25rem')
+    expect(trigger['width']).toBe('1.5rem')
+    expect(trigger['margin-left']).toBeUndefined()
+    expect(trigger['min-width']).toBe('24px')
+    expect(trigger['min-height']).toBe('24px')
   })
 
   it('leaves the vertical axis exactly as the #1244 contract pinned it', () => {
     const trigger = ruleFor('.os-rail-hostname-icon')
     expect(trigger['align-items']).toBe('center')
-    expect(trigger['height']).toBe('1rem')
-    expect(trigger['width']).toBe('1rem')
+    expect(trigger['height']).toBe('2rem')
+    expect(trigger['width']).toBe('1.5rem')
     expect(trigger['padding']).toBe('0')
     // The row still centres the control, and still owns the 2rem rhythm.
     const row = ruleFor('.os-rail-hostname-row')
@@ -184,6 +181,7 @@ describe('#1695 the shared rule stops squeezing and re-centres the glyph', () =>
 
   it('both rail modes still render the trigger after the rule change', async () => {
     renderRail()
+    fireEvent.click(screen.getByTestId('os-rail-footer-more'))
     const trigger = await waitFor(() => screen.getByTestId('rail-server-icon'))
     expect(trigger).toBeInTheDocument()
     expect(trigger.className).toContain('os-rail-hostname-icon')

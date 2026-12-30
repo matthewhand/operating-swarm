@@ -32,7 +32,7 @@ def test_req179_no_visible_names_in_agent_message_bubble():
 # That property -- no visible "You"/agentName above a bubble, an accessible
 # label on the container, and a preserved edited hint -- is now asserted by
 # RENDERING, in
-# `webui/frontend/src/components/__tests__/ChatMessageBubble.test.tsx`
+# `webui/frontend/src/components/ChatMessageBubble.test.tsx`
 # (describe "REQ-122: No You / agent name labels above chat bubbles"), which is
 # strictly stronger: it queries the DOM (`queryByText('You')`,
 # `getByLabelText('Stewie message')`, `getByTestId('edited-hint')`) instead of

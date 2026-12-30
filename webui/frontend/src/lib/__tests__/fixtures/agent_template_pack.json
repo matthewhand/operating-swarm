@@ -9,6 +9,7 @@
     "role": "support",
     "avatar_shape": "hexagon",
     "avatar_color": "#f59e0b",
+    "avatar_body_shape": "",
     "avatar_path": "/avatars/bee/bee-profile-worker.svg"
   }
 }

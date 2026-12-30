@@ -8,6 +8,7 @@ import sys
 
 import pytest
 
+
 from swarm.core import agent_settings as settings_store
 from swarm.core import chat_store
 from swarm.core.cli_adapter import CliAdapter
@@ -23,6 +24,13 @@ from swarm.core.cli_session_select import (
     switch_notice_text,
 )
 from swarm.core.cli_sessions import get_cli_session
+from swarm.core.git_identity import GitIdentity
+
+
+# Folder resolution consults the canonical preferences row. Tests that
+# exercise it must use pytest-django's isolated test database rather than
+# misclassify the test harness's blocked ORM access as an absent row.
+pytestmark = pytest.mark.django_db
 
 
 def _list_config(script: str) -> dict:
@@ -44,8 +52,13 @@ def test_catalog_list_defaults_match_capability():
     assert can_list_sessions("agy") is True
     assert list_sessions_argv("agy") is None
     assert can_list_sessions("opencode") is True
-    for name in ("claude", "gemini", "codex", "pi"):
-        assert can_list_sessions(name) is False
+    # codex discovers threads from its own configured Codex home, so it lists
+    # without a list argv; claude/gemini/pi (#2425) do the same from their own
+    # provider stores.
+    assert can_list_sessions("codex") is True
+    assert list_sessions_argv("codex") is None
+    for name in ("claude", "gemini", "pi"):
+        assert can_list_sessions(name) is True
         assert list_sessions_argv(name) is None
 
 
@@ -88,12 +101,20 @@ def test_list_fixture_cli_returns_n_sessions(tmp_path):
     assert payload["activity_sot"] == "provider"
 
 
-def test_non_listable_cli_degrades_honestly(tmp_path):
+def test_store_backed_cli_with_missing_root_is_honest(tmp_path, monkeypatch):
+    """#2425: a store-backed CLI whose root is absent lists nothing.
+
+    The lister must not fall back to scanning an arbitrary path (or the
+    developer's real ``$HOME``) to manufacture rows; a missing root is an empty
+    provider list plus swarm-touched recents, exactly as before the change.
+    """
+    monkeypatch.setenv("SWARM_CLAUDE_PROJECTS_DIR", str(tmp_path / "absent"))
     payload = list_cli_sessions("u1", "cli_agent", "claude", config={}, base_dir=tmp_path)
-    assert payload["can_list"] is False
-    assert payload["list_capability"] == "paste-only"
+    assert payload["can_list"] is True
+    assert payload["list_capability"] == "works"
     assert payload["sessions"] == []
-    assert payload["empty_reason"] == "This CLI can't list sessions"
+    assert payload["empty_reason"] == "No sessions found"
+    assert payload["activity_sot"] == "provider"
     remember_recent_session(
         "u1",
         "cli_agent",
@@ -104,10 +125,17 @@ def test_non_listable_cli_degrades_honestly(tmp_path):
         base_dir=tmp_path,
     )
     again = list_cli_sessions("u1", "cli_agent", "claude", config={}, base_dir=tmp_path)
-    assert again["can_list"] is False
+    assert again["can_list"] is True
     assert [row["id"] for row in again["sessions"]] == ["sid-recent"]
-    assert again["activity_sot"] == "swarm"
     assert again["empty_reason"] is None
+
+
+def test_non_listable_cli_degrades_honestly(tmp_path):
+    payload = list_cli_sessions("u1", "cli_agent", "kilocode", config={}, base_dir=tmp_path)
+    assert payload["can_list"] is False
+    assert payload["list_capability"] == "paste-only"
+    assert payload["sessions"] == []
+    assert payload["empty_reason"] == "This CLI can't list sessions"
 
 
 def test_select_updates_stored_id_and_mints_new_conversation(tmp_path, monkeypatch):
@@ -294,6 +322,176 @@ def test_select_imports_qwen_provider_transcript_and_folder(tmp_path, monkeypatc
     assert res["git_branch"] == "feat/x"
     assert any(m.get("content") == "run the tests" for m in res["messages"])
     assert any(m.get("content") == "Running now." for m in res["messages"])
+
+
+
+def test_import_preserves_per_turn_time_and_marks_unknown(tmp_path, monkeypatch):
+    from swarm.core import cli_session_stores
+
+    monkeypatch.setenv("SWARM_CHAT_DIR", str(tmp_path))
+    monkeypatch.setenv("SWARM_AGENT_SETTINGS_PATH", str(tmp_path / "agent_settings.json"))
+    settings_store.reset_agent_settings_cache()
+    stamp = "2026-10-10T12:34:56+11:00"
+    monkeypatch.setattr(cli_session_stores, "read_provider_transcript", lambda *_: {
+        "turns": [
+            {"role": "user", "content": "dated", "timestamp": stamp},
+            {"role": "assistant", "content": "naive", "created_at": "2026-10-10T13:00:00"},
+            {"role": "assistant", "content": "missing"},
+            {"role": "assistant", "content": "synthesized", "ts": stamp, "rail_time_unknown": True},
+        ],
+    })
+    result = select_cli_session("u1", "cli_agent", "qwen", session_id="sid", base_dir=tmp_path)
+    thread = chat_store.load("u1", "cli_agent", conversation_id=result["conversation_id"], base_dir=tmp_path)
+    by_content = {row["content"]: row for row in thread["messages"]}
+    assert by_content["dated"]["ts"] == stamp
+    assert "rail_time_unknown" not in by_content["dated"]
+    for content in ("naive", "missing", "synthesized"):
+        assert by_content[content]["rail_time_unknown"] is True
+
+
+def test_select_reports_the_checkout_identity_for_the_badge(tmp_path, monkeypatch):
+    """#1900 — the select response carries the folder's repo, remote and ref.
+
+    The badge names `owner/repo`, and the only place the server can learn that is
+    here: the transcript reader reports `git_branch` for qwen only and `None` for
+    opencode / grok / agy, so the checkout is read from the session's own cwd.
+    """
+    import swarm.core.cli_session_stores as stores
+    from swarm.core.cli_session_select import select_cli_session
+
+    monkeypatch.setenv("SWARM_CHAT_DIR", str(tmp_path))
+    monkeypatch.setenv("SWARM_AGENT_SETTINGS_PATH", str(tmp_path / "agent_settings.json"))
+    settings_store.reset_agent_settings_cache()
+    monkeypatch.setattr(
+        stores,
+        "read_provider_transcript",
+        lambda cli, sid, store_dir=None: {
+            "turns": [{"role": "user", "content": "go"}],
+            "cwd": str(tmp_path),
+            # opencode reports None here. The live read has to be what the badge
+            # ends up with, or the badge is blank for every opencode seat.
+            "git_branch": None,
+        },
+    )
+    (tmp_path / ".git").mkdir()
+    identity = {
+        "repo": "matthewhand/open-swarm-private",
+        "remote": "github.com/matthewhand/open-swarm-private",
+        "branch": "fix/1900-badge-repo-branch",
+        "detached_sha": "",
+    }
+    monkeypatch.setattr(
+        "swarm.core.cli_session_select.read_git_identity",
+        lambda cwd: GitIdentity(**identity),
+    )
+    res = select_cli_session(
+        "u9", "cli_agent", "opencode", session_id="sid-1900", base_dir=tmp_path
+    )
+    assert res["git_repo"] == "matthewhand/open-swarm-private"
+    assert res["git_remote"] == "github.com/matthewhand/open-swarm-private"
+    assert res["git_branch"] == "fix/1900-badge-repo-branch"
+    assert res["git_detached_sha"] == ""
+
+
+def test_select_never_puts_a_remote_credential_on_the_wire(tmp_path, monkeypatch):
+    """#1900 — the token must not exist anywhere in the response.
+
+    This is the response the browser stores per agent and renders in a badge that
+    gets screenshotted, so a token here is a token in a bug report.
+
+    The remote is REAL: `git init`, then `git remote add origin` with the token in
+    the URL. A stubbed `read_git_identity` returning a sanitized string would
+    prove only that the stub sanitizes; this proves `git_identity` reads the
+    credential off the actual remote and drops it on the way out.
+    """
+    import subprocess as _sp
+
+    import swarm.core.cli_session_stores as stores
+    from swarm.core.cli_session_select import select_cli_session
+
+    monkeypatch.setenv("SWARM_CHAT_DIR", str(tmp_path))
+    monkeypatch.setenv("SWARM_AGENT_SETTINGS_PATH", str(tmp_path / "agent_settings.json"))
+    settings_store.reset_agent_settings_cache()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    raw = "https://ci-bot:ghp_supersecrettoken@github.com/matthewhand/open-swarm-private"
+    _sp.run(["git", "init", "-q", str(repo)], check=True)
+    _sp.run(["git", "-C", str(repo), "remote", "add", "origin", raw], check=True)
+    monkeypatch.setattr(
+        stores,
+        "read_provider_transcript",
+        lambda cli, sid, store_dir=None: {
+            "turns": [{"role": "user", "content": "go"}],
+            "cwd": str(repo),
+            "git_branch": "main",
+        },
+    )
+    res = select_cli_session(
+        "u9", "cli_agent", "opencode", session_id="sid-1900", base_dir=tmp_path
+    )
+    assert res["git_repo"] == "matthewhand/open-swarm-private"
+    assert res["git_remote"] == "github.com/matthewhand/open-swarm-private"
+    blob = json.dumps(res)
+    assert "ghp_supersecrettoken" not in blob
+    assert "ci-bot" not in blob
+
+
+def test_select_survives_a_folder_that_is_not_a_checkout(tmp_path, monkeypatch):
+    """A plain directory is the common case, and it must not break the switch."""
+    import swarm.core.cli_session_stores as stores
+    from swarm.core.cli_session_select import select_cli_session
+
+    monkeypatch.setenv("SWARM_CHAT_DIR", str(tmp_path))
+    monkeypatch.setenv("SWARM_AGENT_SETTINGS_PATH", str(tmp_path / "agent_settings.json"))
+    settings_store.reset_agent_settings_cache()
+    work = tmp_path / "plain"
+    work.mkdir()
+    monkeypatch.setattr(
+        stores,
+        "read_provider_transcript",
+        lambda cli, sid, store_dir=None: {
+            "turns": [{"role": "user", "content": "go"}],
+            "cwd": str(work),
+            "git_branch": "main",
+        },
+    )
+    res = select_cli_session(
+        "u9", "cli_agent", "qwen", session_id="sid-plain", base_dir=tmp_path
+    )
+    # Blank identity, not an exception: the badge falls back to `.../<basename>`.
+    assert res["git_repo"] == ""
+    assert res["git_remote"] == ""
+    # And the transcript's branch still comes through, so the badge is not blank.
+    assert res["git_branch"] == "main"
+
+
+def test_select_keeps_the_transcript_branch_when_the_folder_is_unreadable(tmp_path, monkeypatch):
+    """A git that times out or is missing must not cost the badge its branch."""
+    import swarm.core.cli_session_stores as stores
+    from swarm.core.cli_session_select import select_cli_session
+
+    monkeypatch.setenv("SWARM_CHAT_DIR", str(tmp_path))
+    monkeypatch.setenv("SWARM_AGENT_SETTINGS_PATH", str(tmp_path / "agent_settings.json"))
+    settings_store.reset_agent_settings_cache()
+    monkeypatch.setattr(
+        stores,
+        "read_provider_transcript",
+        lambda cli, sid, store_dir=None: {
+            "turns": [{"role": "user", "content": "go"}],
+            "cwd": str(tmp_path),
+            "git_branch": "feat/from-transcript",
+        },
+    )
+
+    def boom(_cwd):
+        raise RuntimeError("git exploded")
+
+    monkeypatch.setattr("swarm.core.cli_session_select.read_git_identity", boom)
+    res = select_cli_session(
+        "u9", "cli_agent", "qwen", session_id="sid-boom", base_dir=tmp_path
+    )
+    assert res["git_repo"] == ""
+    assert res["git_branch"] == "feat/from-transcript"
 
 
 def test_rejects_secret_shaped_paste(tmp_path, monkeypatch):
@@ -609,6 +807,36 @@ def test_select_forwards_folder_into_resolve(tmp_path, monkeypatch):
     assert captured.get("raw") == str(folder)
 
 
+def test_select_forwards_principal_only_when_set(tmp_path, monkeypatch):
+    """The trusted #2364 principal reaches resolve; its absence is not a kwarg.
+
+    Omitting `principal` when there is none keeps a pre-#2364 two-keyword
+    wrapper working; supplying it must never be dropped.
+    """
+    import swarm.core.agent_folder as agent_folder
+    from swarm.core.cli_session_select import _resolve_session_cwd
+
+    real = agent_folder.resolve_session_cwd
+    calls: list[dict] = []
+
+    def wrap(**kwargs):
+        calls.append(dict(kwargs))
+        return real(**kwargs)
+
+    monkeypatch.setattr(agent_folder, "resolve_session_cwd", wrap)
+
+    _resolve_session_cwd("cli_agent", None, None)
+    _resolve_session_cwd("cli_agent", None, "")
+    _resolve_session_cwd("cli_agent", None, "tenant-a")
+
+    assert calls[0] == {"agent_id": "cli_agent", "raw": None}
+    assert calls[1] == {"agent_id": "cli_agent", "raw": None}
+    assert calls[2] == {
+        "agent_id": "cli_agent",
+        "raw": None,
+        "principal": "tenant-a",
+    }
+
 
 def test_select_imports_grok_provider_transcript_real_reader(tmp_path, monkeypatch):
     """Non-qwen reader path: grok chat_history.jsonl -> select import=full."""
@@ -683,3 +911,33 @@ def test_select_cli_session_still_rejects_a_bad_real_path(tmp_path):
             start_new=True,
             folder=str(tmp_path / "definitely-missing"),
         )
+
+
+def test_selected_session_with_no_turns_reports_unavailable_history(tmp_path, monkeypatch):
+    monkeypatch.setenv("SWARM_CHAT_DIR", str(tmp_path))
+    monkeypatch.setenv("SWARM_AGENT_SETTINGS_PATH", str(tmp_path / "agent_settings.json"))
+    settings_store.reset_agent_settings_cache()
+    result = select_cli_session(
+        "u1", "cli_agent", "echo", session_id="sid-no-turns",
+        imported_messages=[{"role": "status", "content": "Connected"}],
+        from_conversation_id="cur", base_dir=tmp_path,
+    )
+    assert result["import"] == "none"
+    assert result["status"] == "No conversation history was loaded for this echo session."
+    assert result["cli_session_id"] == "sid-no-turns"
+
+
+def test_unreadable_provider_history_is_not_an_empty_session(tmp_path, monkeypatch):
+    def unreadable(*_args):
+        raise OSError("fixture read failure")
+
+    monkeypatch.setenv("SWARM_CHAT_DIR", str(tmp_path))
+    monkeypatch.setenv("SWARM_AGENT_SETTINGS_PATH", str(tmp_path / "agent_settings.json"))
+    settings_store.reset_agent_settings_cache()
+    monkeypatch.setattr("swarm.core.cli_session_stores.read_provider_transcript", unreadable)
+    result = select_cli_session(
+        "u1", "cli_agent", "echo", session_id="sid-unreadable",
+        from_conversation_id="cur", base_dir=tmp_path,
+    )
+    assert result["import"] == "none"
+    assert result["status"] == "Could not read the echo transcript. History is unavailable."

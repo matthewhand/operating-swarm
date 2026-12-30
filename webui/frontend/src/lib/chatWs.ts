@@ -6,9 +6,10 @@ import {
   parseRateLimitWaitFromDataset,
   type RateLimitWait,
 } from './providerRateLimits'
-import { parseSuggestions } from './suggestions'
+import { parseSuggestionDecision, parseSuggestions, type SuggestionResult } from './suggestions'
 import { parseTeammateTask, type TeammateTaskEvent } from './teammateTask'
 import { parseSubagentFanOut, type SubagentFanOutData } from './subagentFanOut'
+import { parseSubagentLifecycle, type SubagentLifecycleEvent } from './subagentLifecycle'
 import { parseMessageReactions, type MessageReaction } from './messageReactions'
 
 /**
@@ -40,19 +41,55 @@ import { parseMessageReactions, type MessageReaction } from './messageReactions'
  * The server must run under ASGI with Channels for the /ws/ route to exist.
  */
 
-export type ToolStatus = 'running' | 'allowed' | 'done' | 'denied' | 'error'
+import { parseReplyLink, type ReplyLink } from './replyLinks'
+import type { QuestionTerminalState } from './decisionQuestion'
+
+export type ToolStatus = 'running' | 'allowed' | 'done' | 'denied' | 'error' | 'backgrounded'
 
 export type ChatWsEvent =
-  | { kind: 'user_echo'; text: string }
-  | { kind: 'assistant_start'; id: string }
+  | { kind: 'remote_history_refused' | 'remote_history_committed'; submission: string }
+  | { kind: 'decision_attention_changed' }
+  | { kind: 'reply_refused'; submission: string }
+  | { kind: 'user_echo'; text: string; link?: ReplyLink; submission?: string }
+  | { kind: 'assistant_start'; id: string; link?: ReplyLink }
   | { kind: 'assistant_chunk'; id: string; text: string }
-  | { kind: 'assistant_final'; id: string; text: string }
+  | {
+      kind: 'assistant_final'
+      link?: ReplyLink
+      responseError?: boolean
+      id: string
+      text: string
+      /** Optional authoritative instant on the final frame. */
+      eventAt?: string
+      /** The PRODUCER: which seat's turn wrote this row's text. */
+      producedBy?: string
+      /** The PRESENTER: who the operator is addressed by. */
+      speakerAgentId?: string
+      cliProvider?: string
+    }
   | {
       kind: 'tool_status'
       id: string
       name: string
       status: ToolStatus
       agentId?: string
+      backgroundable?: boolean
+      conversationId?: string
+    }
+  /**
+   * A handoff: control transferred to another agent, which is why this one is
+   * announced and `tool_status` is not. `text` is the server's chrome line and
+   * is rendered verbatim; `fromAgent`/`toAgent` stay on the frame so the pair
+   * survives the lossy label and can be asserted on.
+   */
+  | {
+      kind: 'handoff'
+      id: string
+      text: string
+      fromAgent: string
+      toAgent: string
+      agentId?: string
+      teamId?: string
     }
   | {
       kind: 'tool_approval'
@@ -65,6 +102,7 @@ export type ChatWsEvent =
       question: DecisionQuestion
       agentId?: string
     }
+  | { kind: 'question_settled'; id: string; state: QuestionTerminalState; resume: boolean; turnId: string; agentId?: string }
   | {
       kind: 'status'
       text: string
@@ -73,8 +111,9 @@ export type ChatWsEvent =
   | { kind: 'pr_opened'; event: PrOpenedEvent }
   | { kind: 'teammate_task'; event: TeammateTaskEvent }
   | { kind: 'subagent_fan_out'; event: SubagentFanOutData }
+  | { kind: 'subagent_lifecycle'; event: SubagentLifecycleEvent }
   | { kind: 'spa_hello'; spaVersion: string }
-  | { kind: 'turn_started'; turnId: string; agentId: string }
+  | { kind: 'turn_started'; turnId: string; agentId: string; focusedSubmission?: string }
   | { kind: 'turn_finished'; turnId: string; agentId: string }
   | {
       kind: 'fan_out_leg'
@@ -86,7 +125,18 @@ export type ChatWsEvent =
       href: string
       batchId: string
     }
-  | { kind: 'suggestions'; suggestions: string[] }
+  | {
+      /**
+       * The participant a single-active turn is running, as the graph node /
+       * roster member id the rail row and header already resolve. Emitted from
+       * the SDK's `on_start`, so it lands with the first token still in flight.
+       */
+      kind: 'seat_running'
+      seatId: string
+      agentId: string
+      turnId: string
+    }
+  | ({ kind: 'suggestions'; replyId?: string; conversationId?: string; agentId?: string } & SuggestionResult)
   | { kind: 'context_usage'; usage: ContextUsage }
   | { kind: 'aux_started'; task: { task_id: string; label?: string; model?: string; state: 'running' } }
   | { kind: 'aux_update'; task: { task_id: string; state: string; duration_s?: number; label?: string } }
@@ -174,8 +224,12 @@ export function buildChatWsFrame(
   blueprintId?: string,
   params?: ChatWsParams,
   attachments?: string[],
+  browserLease?: string,
+  submission?: string,
 ): string {
   const frame: Record<string, unknown> = { message }
+  if (submission) frame.client_send_id = submission
+  if (browserLease) frame.browser_lease = browserLease
   if (blueprintId) frame.blueprint = blueprintId
   if (params && Object.keys(params).length > 0) frame.params = params
   if (attachments && attachments.length > 0) frame.attachments = attachments
@@ -189,9 +243,18 @@ export function buildToolDecisionFrame(
   return JSON.stringify({ type: 'tool_decision', id, decision })
 }
 
+/** Move an in-flight tool call to background (Issue #2361). */
+export function buildDetachToolFrame(id?: string): string {
+  return JSON.stringify({ type: 'detach_tool', ...(id ? { id } : {}) })
+}
+
 /** Resume an in-flight ``ask_user`` tool (issue #221). */
 export function buildQuestionAnswerFrame(id: string, answer: string): string {
   return JSON.stringify({ type: 'question_answer', id, answer })
+}
+
+export function buildQuestionCancelFrame(id: string): string {
+  return JSON.stringify({ type: 'question_cancel', id })
 }
 
 /** Build the JSON frame that edits an existing transcript turn (REQ-49). */
@@ -199,7 +262,7 @@ export function buildChatWsEditFrame(index: number, content: string): string {
   return JSON.stringify({ edit: { index, content } })
 }
 
-/** Build the JSON frame that toggles an emoji reaction (#1411). */
+/** Build the JSON frame that toggles an emoji reaction. */
 export function buildChatWsReactionFrame(index: number, emoji: string): string {
   return JSON.stringify({ reaction: { index, emoji } })
 }
@@ -208,6 +271,7 @@ export function buildChatWsReactionFrame(index: number, emoji: string): string {
 export function canPersistReactionFrame(readyState: number | undefined | null): boolean {
   return readyState === 1
 }
+
 
 /** #198: ask the server to interrupt the turn in flight (enter-to-interrupt). */
 /**
@@ -264,6 +328,7 @@ function parseToolJsonFrame(raw: string): ChatWsEvent | null {
     const type = String(payload.type || '')
     const id = String(payload.id || '')
     const name = String(payload.name || '')
+    if (type === 'reply_refused') return { kind: 'reply_refused', submission: String(payload.submission || '') }
     if (type === 'tool_status' && id && name) {
       const status = String(payload.status || '') as ToolStatus
       if (!TOOL_STATUSES.has(status)) return { kind: 'unknown', raw }
@@ -272,6 +337,25 @@ function parseToolJsonFrame(raw: string): ChatWsEvent | null {
         id,
         name,
         status,
+        agentId: payload.agent_id ? String(payload.agent_id) : undefined,
+        ...(typeof payload.backgroundable === 'boolean' ? { backgroundable: payload.backgroundable } : {}),
+        ...(typeof payload.conversation_id === 'string' && payload.conversation_id ? { conversationId: payload.conversation_id } : {}),
+      }
+    }
+    if (type === 'handoff') {
+      const text = String(payload.text || '')
+      // An empty id would leave the notice without a React key, and an empty
+      // line is not an announcement — both downgrade to `unknown` so a
+      // malformed frame is visible in the console instead of rendering an
+      // orphan row. Same treatment as `tool_status` one branch above.
+      if (!id || !text) return { kind: 'unknown', raw }
+      return {
+        kind: 'handoff',
+        id,
+        text,
+        fromAgent: String(payload.from_agent || ''),
+        toAgent: String(payload.to_agent || ''),
+        ...(typeof payload.team_id === 'string' && payload.team_id.trim() ? { teamId: payload.team_id.trim() } : {}),
         agentId: payload.agent_id ? String(payload.agent_id) : undefined,
       }
     }
@@ -284,14 +368,23 @@ function parseToolJsonFrame(raw: string): ChatWsEvent | null {
       }
     }
     if (type === 'user_question') {
-      const question = questionFromPayload(payload)
+      // A remote may require a plain text answer, without predefined choices.
+      const question = questionFromPayload(payload, true)
       if (question) {
         return {
           kind: 'user_question',
-          question,
+          question: payload.managed === true
+            ? { ...question, managed: true, turnId: String(payload.turn_id || '') }
+            : question,
           agentId: payload.agent_id ? String(payload.agent_id) : undefined,
         }
       }
+    }
+    if (type === 'question_settled' && id &&
+      (payload.state === 'answered' || payload.state === 'cancelled' || payload.state === 'timed_out' || payload.state === 'interrupted')) {
+      return { kind: 'question_settled', id, state: payload.state,
+        resume: payload.resume === true, turnId: String(payload.turn_id || ''),
+        agentId: payload.agent_id ? String(payload.agent_id) : undefined }
     }
     if (type === 'pr_opened') {
       const event = parsePrOpened(payload)
@@ -308,6 +401,10 @@ function parseToolJsonFrame(raw: string): ChatWsEvent | null {
     if (type === 'subagent_fan_out') {
       const event = parseSubagentFanOut(payload)
       if (event) return { kind: 'subagent_fan_out', event }
+    }
+    if (type === 'subagent_lifecycle') {
+      const event = parseSubagentLifecycle(payload)
+      if (event) return { kind: 'subagent_lifecycle', event }
     }
     if (type === 'spa_hello') {
       const spaVersion = String(payload.spa_version || '').trim()
@@ -328,6 +425,23 @@ function parseToolJsonFrame(raw: string): ChatWsEvent | null {
         batchId: String(payload.batch_id || payload.batchId || ''),
       }
     }
+    if (type === 'seat_running') {
+      // The participant a single-active turn is running. A nameless seat drops:
+      // it resolves no rail row, so accepting one would animate whatever a
+      // consumer of an empty id happened to match.
+      const seatId = String(payload.seat_id || payload.seatId || '').trim()
+      if (!seatId) return { kind: 'unknown', raw }
+      return {
+        kind: 'seat_running',
+        seatId,
+        agentId: String(payload.agent_id || payload.agentId || ''),
+        turnId: String(payload.turn_id || payload.turnId || ''),
+      }
+    }
+    if (type === 'decision_attention_changed') return { kind: 'decision_attention_changed' }
+    if ((type === 'remote_history_refused' || type === 'remote_history_committed') && typeof payload.client_send_id === 'string') {
+      return { kind: type, submission: payload.client_send_id }
+    }
     if (type === 'turn_started' || type === 'turn_finished') {
       // ADR-017 PR-1 bookends: every turn opens/closes with its identity.
       // Malformed frames (no turn_id) drop — the registry relies on it.
@@ -338,6 +452,8 @@ function parseToolJsonFrame(raw: string): ChatWsEvent | null {
         kind: type,
         turnId,
         agentId,
+        ...(type === 'turn_started' && typeof payload.focused_submission === 'string'
+          ? { focusedSubmission: payload.focused_submission } : {}),
       } as ChatWsEvent
     }
     if (type === 'turn_cancelled') {
@@ -371,7 +487,21 @@ function parseToolJsonFrame(raw: string): ChatWsEvent | null {
     }
     if (type === 'suggestions') {
       const suggestions = parseSuggestions(payload)
-      return { kind: 'suggestions', suggestions }
+      const decision = parseSuggestionDecision(payload.decision)
+      const replyId = typeof payload.reply_id === 'string' && payload.reply_id.length <= 160 ? payload.reply_id : ''
+      const conversationId = typeof payload.conversation_id === 'string' && payload.conversation_id.length <= 300
+        ? payload.conversation_id
+        : ''
+      const agentId = typeof payload.agent_id === 'string' && payload.agent_id.length <= 160 ? payload.agent_id : ''
+      const scoped = 'reply_id' in payload || 'conversation_id' in payload || 'agent_id' in payload
+      if (scoped && (!replyId || !conversationId || !agentId)) return { kind: 'unknown', raw }
+      return {
+        kind: 'suggestions',
+        suggestions,
+        ...(decision ? { decision } : {}),
+        ...(scoped ? { replyId, conversationId, agentId } : {}),
+      }
+
     }
     if (type === 'context_usage') {
       const usage = parseContextUsage(payload)
@@ -418,6 +548,34 @@ function parseToolJsonFrame(raw: string): ChatWsEvent | null {
   return null
 }
 
+/**
+ * The PRODUCER of a frame's row, when the server named one.
+ *
+ * Absent rather than empty when the attribute is missing: an absent key and a
+ * blank one are different facts (unresolved vs resolved to nothing), and a
+ * reader that collapses them is back to guessing from whatever seat it has
+ * open. The server omits the attribute when it cannot name the producer --
+ * see `speaker_attribution`, where the same rule is written down.
+ */
+function producedByOf(el: Element): { producedBy?: string } {
+  const producedBy = (el.getAttribute('data-produced-by') ?? '').trim()
+  return producedBy ? { producedBy } : {}
+}
+
+/**
+ * The PRESENTER of a frame's row: the seat the operator is addressed by.
+ *
+ * A different attribute from `producedBy`, and deliberately read separately --
+ * the two are allowed to disagree (a seat graph answers as a node the operator
+ * never addressed; an aggregator writes text it did not produce), and one reader
+ * for both would invite precisely the conflation the two fields exist to prevent.
+ * Absent rather than empty, for the same reason as `producedBy`.
+ */
+function speakerAgentIdOf(el: Element): { speakerAgentId?: string } {
+  const speakerAgentId = (el.getAttribute('data-speaker-agent-id') ?? '').trim()
+  return speakerAgentId ? { speakerAgentId } : {}
+}
+
 /** Parse one HTMx HTML partial frame (or JSON tool event) into a typed event. */
 export function parseChatWsMessage(raw: string): ChatWsEvent {
   const jsonEvent = parseToolJsonFrame(raw)
@@ -449,7 +607,11 @@ export function parseChatWsMessage(raw: string): ChatWsEvent {
   if (root.id === 'message-list' && oob === 'beforeend') {
     const child = root.firstElementChild
     if (child?.classList.contains('user-message')) {
-      return { kind: 'user_echo', text: (child.textContent ?? '').trim() }
+      const link = parseReplyLink({ id: child.getAttribute('data-message-id'),
+        parent: child.getAttribute('data-parent-id'), root: child.getAttribute('data-root-id') })
+      const submission = child.getAttribute('data-submission')
+      return { kind: 'user_echo', text: (child.textContent ?? '').trim(),
+        ...(link ? { link } : {}), ...(submission ? { submission } : {}) }
     }
     if (child?.classList.contains('chat-status-line')) {
       return {
@@ -462,7 +624,9 @@ export function parseChatWsMessage(raw: string): ChatWsEvent {
       return parseInterbotHop(child)
     }
     if (child?.id.startsWith(ASSISTANT_ID_PREFIX)) {
-      return { kind: 'assistant_start', id: child.id }
+      const link = parseReplyLink({ id: child.getAttribute('data-message-id'),
+        parent: child.getAttribute('data-parent-id'), root: child.getAttribute('data-root-id') })
+      return { kind: 'assistant_start', id: child.id, ...(link ? { link } : {}) }
     }
     return { kind: 'unknown', raw }
   }
@@ -473,10 +637,19 @@ export function parseChatWsMessage(raw: string): ChatWsEvent {
 
   // 4. Final replacement of the assistant message container.
   if (root.id.startsWith(ASSISTANT_ID_PREFIX) && oob === 'true') {
+    const link = parseReplyLink({ id: root.getAttribute('data-message-id'),
+      parent: root.getAttribute('data-parent-id'), root: root.getAttribute('data-root-id') })
     return {
       kind: 'assistant_final',
       id: root.id,
+      ...(link ? { link } : {}),
       text: (root.textContent ?? '').trim(),
+      ...(root.getAttribute('data-response-error') === 'true' ? { responseError: true } : {}),
+      ...producedByOf(root),
+      ...speakerAgentIdOf(root),
+      ...(root.getAttribute('data-cli-provider') ? { cliProvider: root.getAttribute('data-cli-provider')! } : {}),
+      ...((root.getAttribute('data-timestamp') || root.getAttribute('data-ts'))
+        ? { eventAt: (root.getAttribute('data-timestamp') || root.getAttribute('data-ts'))! } : {}),
     }
   }
 

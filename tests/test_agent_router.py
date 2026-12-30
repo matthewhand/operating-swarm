@@ -17,15 +17,24 @@ def blueprint():
 
 @pytest.fixture(autouse=True)
 def _hermetic_llm_env(monkeypatch):
-    """The router registers its Agent only if the AsyncOpenAI client builds.
+    """Keep the file's OpenAI-backed construction independent of host secrets.
 
-    ``_create_router_agent`` failure is caught (specialists stay available),
-    so on hosts without ``OPENAI_API_KEY`` the ``router`` seat silently
-    vanished from /v1/agents/ and the Runner path was unreachable. Tests
-    here never touch the network (Runner.run is monkeypatched), so a
-    placeholder key makes them host-independent.
+    The shared isolate_agent_router_singleton fixture owns the cached blueprint;
+    monkeypatch restores this file-local provider environment after each test.
     """
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-hermetic")
+
+
+@pytest.fixture
+def configured_router_provider(monkeypatch):
+    """Configure the default orchestration provider only where it is required.
+
+    LiteLLM must not borrow another provider's key or endpoint. These two tests
+    either inspect registration or stub Runner.run, without an LLM request.
+    """
+    monkeypatch.setenv("LITELLM_BASE_URL", "https://example.invalid/router/v1")
+    monkeypatch.setenv("LITELLM_API_KEY", "sk-test-litellm-hermetic")
+    monkeypatch.setenv("LITELLM_MODEL", "fixture-router-model")
 
 
 @pytest.mark.django_db
@@ -148,12 +157,15 @@ def test_list_agents_includes_support_role(client):
     response = client.get("/v1/agents/")
     assert response.status_code == 200
     agents = response.json()["data"]["agents"]
+    # The SEAT id is unchanged; the ROLE it carries moved from `support` to
+    # `primary` in #2096. Both halves are asserted, because conflating them is
+    # what made the rename look like a migration.
     assert "starter-support" in agents
-    assert agents["starter-support"]["role"] == "support"
+    assert agents["starter-support"]["role"] == "primary"
     assert agents["starter-support"]["agent_type"] == "api"
 
 
-def test_list_agents_endpoint(client):
+def test_list_agents_endpoint(client, configured_router_provider):
     response = client.get("/v1/agents/")
     assert response.status_code == 200
     data = response.json()
@@ -455,18 +467,47 @@ async def test_blueprint_async_methods(blueprint):
     assert "synthesis" in cons
 
 
-def test_llm_profile_applies_litellm_env_overrides(blueprint, monkeypatch):
-    monkeypatch.setenv("LITELLM_BASE_URL", "http://localhost:8000/v1")
-    monkeypatch.setenv("LITELLM_API_KEY", "sk-test")
-    monkeypatch.setenv("LITELLM_MODEL", "gemma4-31b")
-    blueprint._config = {"llm": {"testprof": {"provider": "openai", "model": "gpt-4o"}}}
+def test_llm_profiles_preserve_explicit_provider_connections(blueprint, monkeypatch):
+    monkeypatch.setenv("LITELLM_BASE_URL", "https://example.invalid/gateway/v1")
+    monkeypatch.setenv("LITELLM_API_KEY", "test-only-litellm-key")
+    monkeypatch.setenv("LITELLM_MODEL", "test-gateway-default")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://example.invalid/openai/v1")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only-openai-key")
+    monkeypatch.setenv("OPENAI_COMPAT_API_BASE", "https://example.invalid/generic/v1")
+    monkeypatch.setenv("OPENAI_COMPAT_API_KEY", "test-only-generic-key")
+    monkeypatch.setenv("OPENAI_COMPAT_MODEL", "test-generic-default")
+    blueprint._config = {"llm": {
+        "openai-profile": {"provider": "openai", "model": "test-openai-explicit"},
+        "gateway-profile": {"provider": "litellm"},
+        "generic-profile": {"provider": "openai_compat"},
+        "separate-gateway": {
+            "provider": "litellm",
+            "base_url": "https://example.invalid/other-gateway/v1",
+        },
+    }}
     if hasattr(blueprint, "_resolved_llm_profile"):
         delattr(blueprint, "_resolved_llm_profile")
-    profile = blueprint.get_llm_profile("testprof")
-    assert profile.get("base_url") == "http://localhost:8000/v1"
-    assert profile.get("model") == "gemma4-31b"
-    assert profile.get("api_key") == "sk-test"
-    # Missing names stay optional lookups (no invented default-from-env profile).
+
+    openai = blueprint.get_llm_profile("openai-profile")
+    assert openai.get("base_url") == "https://example.invalid/openai/v1"
+    assert openai.get("model") == "test-openai-explicit"
+    assert openai.get("api_key") == "test-only-openai-key"
+
+    gateway = blueprint.get_llm_profile("gateway-profile")
+    assert gateway.get("base_url") == "https://example.invalid/gateway/v1"
+    assert gateway.get("model") == "test-gateway-default"
+    assert gateway.get("api_key") == "test-only-litellm-key"
+
+    generic = blueprint.get_llm_profile("generic-profile")
+    assert generic.get("base_url") == "https://example.invalid/generic/v1"
+    assert generic.get("model") == "test-generic-default"
+    assert generic.get("api_key") == "test-only-generic-key"
+
+    separate = blueprint.get_llm_profile("separate-gateway")
+    assert separate.get("base_url") == "https://example.invalid/other-gateway/v1"
+    assert "model" not in separate
+    assert "api_key" not in separate
+
     assert blueprint.get_llm_profile("default") == {}
 
 
@@ -491,8 +532,13 @@ def test_route_cli_agent_uses_adapter(client, tmp_path, monkeypatch):
             assert name == "grok"
             return cls()
 
-        async def run(self, prompt):
+        async def run(self, prompt, *, workdir):
             assert "hello grok" in prompt
+            from pathlib import Path
+            from swarm.core.workdir import get_workspaces_dir
+
+            assert Path(workdir).is_dir()
+            assert Path(workdir).is_relative_to(get_workspaces_dir())
             return FakeResult()
 
     monkeypatch.setattr("swarm.core.cli_adapter.CliAdapter.from_config", FakeAdapter.from_config)
@@ -524,7 +570,12 @@ def test_route_specialist_honors_cli_backend_param(client, monkeypatch):
             assert name == "grok"
             return cls()
 
-        async def run(self, prompt):
+        async def run(self, prompt, *, workdir):
+            from pathlib import Path
+            from swarm.core.workdir import get_workspaces_dir
+
+            assert Path(workdir).is_dir()
+            assert Path(workdir).is_relative_to(get_workspaces_dir())
             return FakeResult()
 
     monkeypatch.setattr("swarm.core.cli_adapter.CliAdapter.from_config", FakeAdapter.from_config)
@@ -1030,7 +1081,7 @@ async def test_run_remote_herdr_prompts_pane(blueprint):
 
 
 @pytest.mark.django_db
-def test_route_researcher_runner_and_error(client, monkeypatch):
+def test_route_researcher_runner_and_error(client, monkeypatch, configured_router_provider):
     from swarm.blueprints.agent_router import blueprint_agent_router as mod
 
     if not mod.HAS_AGENTS:

@@ -1,4 +1,4 @@
-"""Markdown-safe partial rendering for optional streaming (#220).
+"""Markdown-safe partial rendering for optional streaming.
 
 Mirrors ``webui/frontend/src/lib/markdownSafe.ts``. Hold unclosed bold,
 italic, inline code, fenced blocks, and links until the closer arrives or

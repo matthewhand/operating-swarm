@@ -30,7 +30,7 @@ class Migration(migrations.Migration):
                         default="",
                         help_text=(
                             "Empty = localhost (no --remote). Examples: "
-                            "matthewh@198.51.100.36, workbox, ssh://you@server:2222."
+                            "example-user@198.51.100.36, workbox, ssh://you@server:2222."
                         ),
                         max_length=255,
                     ),

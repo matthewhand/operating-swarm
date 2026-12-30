@@ -1,4 +1,4 @@
-"""Live watch of OpenMousBot follow-up bot texts (issue #125).
+"""Live watch of OpenMousBot follow-up bot texts.
 
 After ``_omb_send`` returns the first ``role=bot`` text, keep listening on
 ``GET /api/events`` (SSE) for later messages on that thread. Each new bot
@@ -119,6 +119,7 @@ class OmbSessionMonitor:
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._sse_stops: dict[str, threading.Event] = {}
+        self._readers: set[threading.Thread] = set()
 
     def register_consumer(self, user_key: str, queue: Any, loop: Any = None) -> None:
         if not user_key:
@@ -158,6 +159,8 @@ class OmbSessionMonitor:
             return None
         key = (user_key, conversation_id, thread_id)
         with self._lock:
+            if self._stop.is_set():
+                return None
             track = self._tracks.get(key)
             if track is None:
                 track = OmbWatchTrack(
@@ -202,7 +205,7 @@ class OmbSessionMonitor:
         with self._lock:
             return list(self._tracks.values())
 
-    def ingest_sse(self, payload: dict[str, Any] | None) -> None:
+    def ingest_sse(self, payload: dict[str, Any] | None, *, base_url: str = "") -> None:
         """Apply one SSE JSON payload to matching tracks (tests + worker)."""
         if not isinstance(payload, dict):
             return
@@ -214,6 +217,8 @@ class OmbSessionMonitor:
                 else list(self._tracks.values())
             )
         for track in tracks:
+            if base_url and track.base_url != base_url:
+                continue
             row = followup_from_sse(payload, thread_id=track.thread_id, seen_ids=track.seen_ids)
             if row:
                 self._emit(track, row["id"], row["text"])
@@ -253,23 +258,29 @@ class OmbSessionMonitor:
                 ev.set()
 
     def close(self) -> None:
-        self._stop.set()
-        for ev in list(self._sse_stops.values()):
-            ev.set()
-        thread = self._thread
-        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout=1.5)
+        """Retire this monitor and give all its workers one bounded join window."""
         with self._lock:
+            self._stop.set()
+            for stop in self._sse_stops.values():
+                stop.set()
+            threads = list(self._readers)
+            if self._thread is not None:
+                threads.append(self._thread)
             self._tracks.clear()
-        self._thread = None
-        self._stop = threading.Event()
+            self._consumers.clear()
+            self._pending.clear()
+        # Never wait while holding the lock needed by an exiting reader.
+        deadline = time.monotonic() + 1.5
+        for thread in threads:
+            if thread is not threading.current_thread():
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
     def _ensure_worker(self) -> None:
-        if self._thread is not None and self._thread.is_alive():
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._worker, name="omb-session-watch", daemon=True)
-        self._thread.start()
+        with self._lock:
+            if self._stop.is_set() or (self._thread is not None and self._thread.is_alive()):
+                return
+            self._thread = threading.Thread(target=self._worker, name="omb-session-watch", daemon=True)
+            self._thread.start()
 
     def _worker(self) -> None:
         while not self._stop.is_set():
@@ -295,22 +306,36 @@ class OmbSessionMonitor:
                 continue
             self._ensure_sse(base_url, group[0].headers)
             for track in group:
-                if track.sse_ok:
-                    continue
+                with self._lock:
+                    if track.sse_ok or not self._current(track):
+                        continue
                 self._poll_thread(track)
 
     def _ensure_sse(self, base_url: str, headers: dict[str, str]) -> None:
-        stop = self._sse_stops.get(base_url)
-        if stop is not None and not stop.is_set():
-            return
-        ev = threading.Event()
-        self._sse_stops[base_url] = ev
-        threading.Thread(
-            target=self._sse_loop,
-            args=(base_url, headers, ev),
-            name=f"omb-sse-{base_url}",
-            daemon=True,
-        ).start()
+        with self._lock:
+            stop = self._sse_stops.get(base_url)
+            if self._stop.is_set() or (stop is not None and not stop.is_set()):
+                return
+            ev = threading.Event()
+            self._sse_stops[base_url] = ev
+            reader = threading.Thread(
+                target=self._run_reader, args=(base_url, headers, ev),
+                name="omb-sse", daemon=True,
+            )
+            self._readers.add(reader)
+            reader.start()
+
+    def _run_reader(self, base_url: str, headers: dict[str, str], stop: threading.Event) -> None:
+        try:
+            self._sse_loop(base_url, headers, stop)
+        finally:
+            with self._lock:
+                self._readers.discard(threading.current_thread())
+                if self._sse_stops.get(base_url) is stop:
+                    self._sse_stops.pop(base_url)
+                    for track in self._tracks.values():
+                        if track.base_url == base_url:
+                            track.sse_ok = False
 
     def _sse_loop(self, base_url: str, headers: dict[str, str], stop: threading.Event) -> None:
         url = f"{base_url}/api/events"
@@ -322,10 +347,14 @@ class OmbSessionMonitor:
         try:
             resp = opener.open(request, timeout=_SSE_CONNECT_TIMEOUT_S)
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-            logger.debug("omb SSE subscribe failed: %s", exc)
+            if not stop.is_set() and not self._stop.is_set():
+                logger.debug("omb SSE subscribe failed: %s", exc)
             stop.set()
             return
         with self._lock:
+            if stop.is_set() or self._stop.is_set():
+                resp.close()
+                return
             for track in self._tracks.values():
                 if track.base_url == base_url:
                     track.sse_ok = True
@@ -348,17 +377,13 @@ class OmbSessionMonitor:
                 if line in ("\n", "\r\n"):
                     payload = parse_sse_block("".join(buf_lines))
                     buf_lines = []
-                    if payload:
-                        self.ingest_sse(payload)
+                    if payload and not stop.is_set():
+                        self.ingest_sse(payload, base_url=base_url)
                     continue
                 buf_lines.append(line)
         finally:
             with contextlib.suppress(Exception):
                 resp.close()
-            with self._lock:
-                for track in self._tracks.values():
-                    if track.base_url == base_url:
-                        track.sse_ok = False
             stop.set()
 
     def _poll_thread(self, track: OmbWatchTrack) -> None:
@@ -374,9 +399,19 @@ class OmbSessionMonitor:
             return
         self.ingest_messages(track, _omb_messages_from(page.body))
 
+    def _current(self, track: OmbWatchTrack) -> bool:
+        """Check identity while holding the lock, including after blocking I/O."""
+        key = (track.user_key, track.conversation_id, track.thread_id)
+        return not self._stop.is_set() and self._tracks.get(key) is track
+
     def _emit(self, track: OmbWatchTrack, msg_id: str, text: str) -> None:
-        track.seen_ids.add(msg_id)
-        track.last_change = time.monotonic()
+        # Fallback polling and SSE may see the same id concurrently. Claim
+        # it once and ignore responses for a track removed during the read.
+        with self._lock:
+            if not self._current(track) or msg_id in track.seen_ids:
+                return
+            track.seen_ids.add(msg_id)
+            track.last_change = time.monotonic()
         self._persist(track, text)
         self._publish(track, text)
 
@@ -419,15 +454,15 @@ class OmbSessionMonitor:
             "ts": _utc_now_iso(),
         }
         with self._lock:
+            if not self._current(track):
+                return
             listeners = [c for c in self._consumers if c.user_key == track.user_key]
-        if listeners:
-            for consumer in listeners:
-                _put_nowait(consumer.queue, payload, loop=consumer.loop)
-            return
-        bucket = self._pending.setdefault(track.user_key, deque(maxlen=PENDING_LIMIT))
-        row = dict(payload)
-        row["_enqueued_at"] = time.monotonic()
-        bucket.append(row)
+            if not listeners:
+                bucket = self._pending.setdefault(track.user_key, deque(maxlen=PENDING_LIMIT))
+                bucket.append({**payload, "_enqueued_at": time.monotonic()})
+                return
+        for consumer in listeners:
+            _put_nowait(consumer.queue, payload, loop=consumer.loop)
 
     def _flush_pending(self, user_key: str, queue: Any, loop: Any = None) -> None:
         bucket = self._pending.get(user_key)

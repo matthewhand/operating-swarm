@@ -1,0 +1,30 @@
+{
+  "format": "oswarm-model-replay/v1",
+  "provenance": "synthetic",
+  "model_revision": "synthetic-model/v1",
+  "cases": [
+    {
+      "path": "/v1/chat/completions",
+      "request": {
+        "model": "fixture-model",
+        "messages": [
+          {
+            "role": "user",
+            "content": "fixture only"
+          }
+        ],
+        "seed": 17
+      },
+      "request_key": "cf9642e8a237cf9ae39f98cc3d1685bb0a131406d073e6f7386989d8e57bcde9",
+      "status": 429,
+      "response_type": "json",
+      "response": {
+        "error": {
+          "message": "fixture quota",
+          "type": "rate_limit_error",
+          "code": "fixture"
+        }
+      }
+    }
+  ]
+}

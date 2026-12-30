@@ -18,7 +18,9 @@ Endpoints:
     GET    /v1/team-rosters/<id>/     -> roster
     PUT    /v1/team-rosters/<id>/     -> roster
     DELETE /v1/team-rosters/<id>/     -> 204
-    GET    /v1/team-rosters/<id>/topology/ -> OpenRig nodes + edges (#1222)
+    POST   /v1/team-rosters/<id>/members/  -> roster after adding an agent
+    DELETE /v1/team-rosters/<id>/members/<member>/ -> roster after removing a member
+    GET    /v1/team-rosters/<id>/topology/ -> OpenRig nodes + edges
 """
 
 from __future__ import annotations
@@ -31,15 +33,19 @@ from rest_framework import serializers, status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from swarm.auth import api_permission_classes
 
 from swarm.core.rig_topology import build_rig_topology
 from swarm.core.team_agents import list_team_agents
 from swarm.core.team_rosters import (
+    add_member_if_absent,
+    remove_member_if_present,
     delete_roster,
     get_roster,
     load_team_rosters,
     serialize_roster,
     slugify_roster_name,
+    update_roster,
     upsert_roster,
 )
 from swarm.views.api_views import personas_for_blueprint
@@ -87,7 +93,7 @@ def _scope_list(request, scope: str) -> Response:
 
 
 def _scope_action(request, action: str) -> Response:
-    """Publish, unpublish, or import a roster pack (#1311)."""
+    """Publish, unpublish, or import a roster pack."""
     from swarm.auth import request_principal
     from swarm.core.team_rosters import publish_roster
     from swarm.core.workspace_library import LibraryError, import_item, unpublish
@@ -127,7 +133,8 @@ def _scope_action(request, action: str) -> Response:
 class TeamRostersAPIView(APIView):
     """GET /v1/team-rosters/  POST /v1/team-rosters/"""
 
-    permission_classes = ROSTER_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_team_rosters_list",
@@ -145,25 +152,25 @@ class TeamRostersAPIView(APIView):
             return _scope_list(request, scope)
         try:
             rosters = list(load_team_rosters().values())
-            # #601: the rail's team-row time slot needs an honest instant.
+            # the rail's team-row time slot needs an honest instant.
             # Team threads persist under ``team:<id>`` in the chat store.
             from swarm.core.chat_store import rail_activity_summaries, stamp_rail_activity
 
             user = getattr(request, "user", None)
-            if user is not None and getattr(user, "is_authenticated", False):
-                from swarm.core.chat_store import user_key_for
+            from swarm.core.chat_store import user_key_for
+            from swarm.core.rail_preview_owner import rail_preview_owner
 
-                activity = rail_activity_summaries(user_key=user_key_for(user))
-            else:
-                activity = rail_activity_summaries(user_key="u0")
+            owner = rail_preview_owner(user)
+            activity = rail_activity_summaries(user_key=user_key_for(user)) if owner else {}
             data = []
             for roster in rosters:
                 payload = _public_roster(roster)
                 # Store stems slugify ':' → '-': team threads persist as
                 # 'team-<id>.json', matching teamThreadId() on the SPA side.
-                stamp_rail_activity(payload, activity.get(f"team-{payload.get('id', '')}"))
+                stamp_rail_activity(payload, activity.get(f"team-{payload.get('id', '')}"), owner=owner)
                 data.append(payload)
-            return Response({"object": "list", "data": data}, status=status.HTTP_200_OK)
+            return Response({"object": "list", "data": data}, status=status.HTTP_200_OK,
+                            headers={"Cache-Control": "private, no-store"})
         except Exception:
             logger.exception("Error retrieving team rosters.")
             return _error("Failed to retrieve team rosters.", status.HTTP_500_INTERNAL_SERVER_ERROR)
@@ -205,6 +212,15 @@ class TeamRostersAPIView(APIView):
                     allow_blank=True,
                     help_text="Optional team blueprint id (declared persona roster).",
                 ),
+                "sequential": serializers.BooleanField(
+                    required=False,
+                    default=False,
+                    help_text=(
+                        "Run members one at a time in roster order, relaying each "
+                        "reply into the next member's prompt. Defaults to false: "
+                        "existing rosters keep fanning their members out at once."
+                    ),
+                ),
             },
         ),
         examples=[
@@ -238,6 +254,7 @@ class TeamRostersAPIView(APIView):
                         "Coordinate this team's roster. Hand off or use-as-tool "
                         "according to each member's strengths."
                     ),
+                    "sequential": True,
                 },
                 request_only=True,
             )
@@ -280,6 +297,8 @@ class TeamRostersAPIView(APIView):
                 payload["chief_of_staff_instructions"] = body.get(
                     "chief_of_staff_instructions"
                 )
+            if "sequential" in body:
+                payload["sequential"] = body.get("sequential")
             stored = upsert_roster(payload)
             return Response(_public_roster(stored), status=status.HTTP_201_CREATED)
         except ValueError as exc:
@@ -292,7 +311,8 @@ class TeamRostersAPIView(APIView):
 class TeamRosterDetailAPIView(APIView):
     """GET/PUT/DELETE /v1/team-rosters/<roster_id>/"""
 
-    permission_classes = ROSTER_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     def get(self, request, roster_id: str, *_args, **_kwargs):
         try:
@@ -306,37 +326,18 @@ class TeamRosterDetailAPIView(APIView):
 
     def put(self, request, roster_id: str, *_args, **_kwargs):
         try:
-            existing = get_roster(roster_id)
-            if not existing:
-                return _error("not found", status.HTTP_404_NOT_FOUND)
             body = request.data or {}
-            name = (body.get("name") or existing.get("name") or roster_id).strip()
-            blueprint_id = body.get("blueprint_id", body.get("blueprint", existing.get("blueprint_id")))
-            payload = {
-                "id": roster_id,
-                "name": name,
-                "members": body.get("members", body.get("agent_team", existing.get("members") or [])),
-                "wires": body.get("wires", existing.get("wires")),
-                "blueprint_id": blueprint_id,
-            }
-            if "tools" in body:
-                payload["tools"] = body.get("tools")
-            elif "tools" in existing:
-                payload["tools"] = existing.get("tools")
-            if "chief_of_staff_id" in body:
-                payload["chief_of_staff_id"] = body.get("chief_of_staff_id")
-            elif "chief_of_staff_id" in existing:
-                payload["chief_of_staff_id"] = existing.get("chief_of_staff_id")
-            if "chief_of_staff_instructions" in body:
-                payload["chief_of_staff_instructions"] = body.get(
-                    "chief_of_staff_instructions"
-                )
-            elif "chief_of_staff_instructions" in existing:
-                payload["chief_of_staff_instructions"] = existing.get(
-                    "chief_of_staff_instructions"
-                )
-            stored = upsert_roster(payload)
+            if not isinstance(body, dict):
+                return _error("Roster changes must be an object.", status.HTTP_400_BAD_REQUEST)
+            editable_fields = (
+                "name", "members", "agent_team", "wires", "blueprint_id", "blueprint",
+                "tools", "chief_of_staff_id", "chief_of_staff_instructions", "sequential",
+            )
+            changes = {key: body[key] for key in editable_fields if key in body}
+            stored = update_roster(roster_id, changes)
             return Response(_public_roster(stored), status=status.HTTP_200_OK)
+        except KeyError:
+            return _error("not found", status.HTTP_404_NOT_FOUND)
         except ValueError as exc:
             return _error(str(exc), status.HTTP_400_BAD_REQUEST)
         except Exception:
@@ -353,15 +354,71 @@ class TeamRosterDetailAPIView(APIView):
             return _error("Failed to delete team roster.", status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
+class TeamRosterMembersAPIView(APIView):
+    """Add a member from the same catalog the roster designer uses."""
+
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
+
+    @extend_schema(
+        request=inline_serializer(
+            name="TeamRosterAddMemberRequest",
+            fields={"source": serializers.CharField()},
+        ),
+        responses={200: OpenApiTypes.OBJECT},
+    )
+    def post(self, request, roster_id: str):
+        body = request.data
+        source = body.get("source") if isinstance(body, dict) else None
+        if not isinstance(source, str) or not source.strip():
+            return _error("Agent source is required.", status.HTTP_400_BAD_REQUEST)
+        try:
+            member = next(
+                (row for row in list_team_agents()
+                 if row["source"] == source and not row.get("placeholder")),
+                None,
+            )
+            if member is None:
+                return _error("Agent is not available.", status.HTTP_400_BAD_REQUEST)
+            return Response(_public_roster(add_member_if_absent(roster_id, member)))
+        except KeyError:
+            return _error("not found", status.HTTP_404_NOT_FOUND)
+        except ValueError as exc:
+            return _error(str(exc), status.HTTP_400_BAD_REQUEST)
+        except Exception:
+            logger.exception("Error adding a member to roster '%s'.", roster_id)
+            return _error("Failed to add member.", status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+class TeamRosterMemberDetailAPIView(APIView):
+    """Remove a member of this roster, not the agent or its sessions."""
+
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
+
+    @extend_schema(responses={200: OpenApiTypes.OBJECT})
+    def delete(self, request, roster_id: str, member_id: str):
+        try:
+            return Response(_public_roster(remove_member_if_present(roster_id, member_id)))
+        except KeyError:
+            return _error("not found", status.HTTP_404_NOT_FOUND)
+        except ValueError as exc:
+            return _error(str(exc), status.HTTP_400_BAD_REQUEST)
+        except Exception:
+            logger.exception("Failed to remove member from roster '%s'.", roster_id)
+            return _error("Failed to remove member.", status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
 class TeamRosterTopologyAPIView(APIView):
-    """GET /v1/team-rosters/<roster_id>/topology/ — OpenRig nodes + wires (#1222).
+    """GET /v1/team-rosters/<roster_id>/topology/ — OpenRig nodes + wires.
 
     Read-only projection of the same roster the composer edits: nodes are the
     members and edges are the declared ``handoff`` / ``as_tool`` tools. No
     parallel topology model is stored.
     """
 
-    permission_classes = ROSTER_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_team_rosters_topology",
@@ -388,7 +445,8 @@ class TeamRosterTopologyAPIView(APIView):
 class TeamAgentsAPIView(APIView):
     """GET /v1/team-agents/ — designer palette (not /v1/teams aliases)."""
 
-    permission_classes = ROSTER_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_team_agents_list",

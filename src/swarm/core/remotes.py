@@ -1,4 +1,4 @@
-"""Remote agent-harness connectivity: Hermes, OpenMousBot (id omb), Rakazo, Herdr, OS-peer.
+"""Remote agent-harness connectivity: Hermes, OpenMousBot (id omb), Rakazo, Herdr, nested swarm.
 
 Operating Swarm is a harness *for* other harnesses. This module is the single
 source of truth for:
@@ -27,11 +27,9 @@ never route: "not configured" is the only reachable answer, and
 probe. The product's real documented port is kept in the URL and in ``notes``
 so the operator still sees where to point it.
 
-The ``swarm`` kind (aliases ``open-swarm``, ``os-peer``, ``operating-swarm``)
-is another Operating Swarm *process* reached over HTTP — own listen port, own
-local DB. Nesting is network remote, not in-process recursion, and named
-instances (``swarm-2``, ``swarm_gpu``) share the impl with per-instance env
-slugs. v1 refuses a swarm base URL that matches
+The ``swarm`` kind (alias ``open-swarm``) is another open-swarm *process*
+reached over HTTP — own listen port, own local DB. Nesting is network
+remote, not in-process recursion. v1 refuses a swarm base URL that matches
 this server's listen URL. Do not auto-add this instance as its own remote;
 a child is not required to nest the parent. The catalog default is the
 loopback discard port ``http://127.0.0.1:9`` (RFC 863) — a placeholder that
@@ -61,21 +59,38 @@ from urllib.parse import quote, urlparse, urlunparse
 
 import httpx
 
-from swarm.core.swarm_peer import CATALOG_DEFAULT as SWARM_PEER_DEFAULT
+from swarm.core.hermes_profile_connections import delete_hermes_profile_connection as delete_hermes_profile_connection
+from swarm.core.remote_kind_config import OPENRIG_DEFAULT_PROFILE, REMOTE_KIND_LABELS as REMOTE_KIND_LABELS, SCOPED_CONFIG_KINDS
+from swarm.core.remote_config_io import (
+    hermes_profile_key_reference,
+    RemoteError as RemoteError,
+    lock_remote_config as lock_remote_config,
+    locked_remote_config as _lock_remote_config,
+    merge_company_stamp as _merge_company_stamp,
+    read_remote_config,
+    resolve_config_path as resolve_config_path,
+    write_remote_config as _write_remote_config,
+)
 
 logger = logging.getLogger(__name__)
 
-# #812: adapter registry lookup is late-bound inside operate() to avoid an
+# adapter registry lookup is late-bound inside operate() to avoid an
 # import cycle (the registry imports this module's types and impls).
 
 # Operate / health adapters (PR 318 + REQ-57). Extra kinds are addable in
 # Settings (REQ-59). Herdr is opt-in (REQ-64): no baked LAN default.
 REMOTE_IDS: tuple[str, ...] = ("hermes", "anythingllm", "openwebui", "flowise", "n8n", "omb", "rakazo", "herdr", "swarm", "trueforge", "octop", "openmuse")
-REMOTE_KIND_IDS: tuple[str, ...] = ("hermes", "anythingllm", "openwebui", "flowise", "n8n", "omb", "rakazo", "herdr", "swarm", "trueforge", "octop", "openmuse")
+REMOTE_KIND_IDS: tuple[str, ...] = ("hermes", "anythingllm", "openwebui", "flowise", "n8n", "omb", "rakazo", "herdr", "swarm", "trueforge", "octop", "openmuse", "paperclip", "orca", "openrig")
+
+# Operate verbs only a ``tasks=True`` harness implements. Verb NAMES are
+# catalog data and stay here (so does the list/send/routines tuple in operate);
+# their dispatcher lives with the harness registrations in remote_impls.
+HARNESS_TASK_OPS: tuple[str, ...] = ("task", "cancel-task")
+NATIVE_THREAD_OPS = frozenset({"list-threads", "open-thread", "activate-thread", "send-thread"})
 
 
 def kind_of_instance(remote_id: str, config: dict[str, Any] | None = None) -> str:
-    """Resolve the remote *kind* for a catalog id (REQ-856 / #211).
+    """Resolve the remote *kind* for a catalog id (REQ-856).
 
     Ids are either a bare kind (``trueforge``) or a named instance of a kind
     (``trueforge-2``, ``trueforge_prod``, ``trueforge_gpu``): the kind is the
@@ -116,7 +131,8 @@ def kind_of_instance(remote_id: str, config: dict[str, Any] | None = None) -> st
 
 def is_trueforge_remote(remote_id: str, config: dict[str, Any] | None = None) -> bool:
     """True if remote_id is a TrueForge harness instance."""
-    return kind_of_instance(remote_id, config) == "trueforge"
+    cfg = config if isinstance(config, dict) else load_raw_config()[0]
+    return kind_of_instance(remote_id, cfg) == "trueforge"
 
 
 def _instance_slug(remote_id: str, kind: str | None = None) -> str:
@@ -129,21 +145,7 @@ def _instance_slug(remote_id: str, kind: str | None = None) -> str:
     tail = raw[len(k) + 1 :] if (raw.startswith(k) and len(raw) > len(k) and raw[len(k)] in ("-", "_")) else raw
     return re.sub(r"[^a-z0-9]+", "_", tail).strip("_").upper()
 # Kinds that never appear until the user (or env) adds them.
-OPT_IN_REMOTE_IDS: frozenset[str] = frozenset({"herdr", "anythingllm", "openwebui", "flowise", "n8n", "octop", "openmuse"})
-REMOTE_KIND_LABELS: dict[str, str] = {
-    "hermes": "Hermes",
-    "anythingllm": "AnythingLLM",
-    "openwebui": "Open WebUI",
-    "flowise": "Flowise",
-    "n8n": "n8n",
-    "omb": "OpenMousBot",
-    "rakazo": "Rakazo",
-    "herdr": "Herdr",
-    "swarm": "Operating Swarm",
-    "trueforge": "TrueForge",
-    "octop": "Tencent Octop",
-    "openmuse": "OpenMuse",
-}
+OPT_IN_REMOTE_IDS: frozenset[str] = frozenset({"herdr", "anythingllm", "openwebui", "flowise", "n8n", "octop", "openmuse", "paperclip", "orca", "openrig"})
 _KIND_ALIASES: dict[str, str] = {
     "openmausbot": "omb",
     "openmaus": "omb",
@@ -152,11 +154,6 @@ _KIND_ALIASES: dict[str, str] = {
     "open-swarm": "swarm",
     "openswarm": "swarm",
     "open_swarm": "swarm",
-    "operating-swarm": "swarm",
-    "operating_swarm": "swarm",
-    "os-peer": "swarm",
-    "ospeer": "swarm",
-    "os_peer": "swarm",
     "true_forge": "trueforge",
     "true-forge": "trueforge",
     "tencent-octop": "octop",
@@ -172,6 +169,12 @@ _KIND_ALIASES: dict[str, str] = {
     "n8n-io": "n8n",
     "open-muse": "openmuse",
     "open_muse": "openmuse",
+    "paper-clip": "paperclip",
+    "paper_clip": "paperclip",
+    "paperclipai": "paperclip",
+    "orca-ade": "orca",
+    "orca_ade": "orca",
+    "orca-ide": "orca",
                     }
 
 # REQ-11 default roster. ``swarm`` is in the catalog but is not auto-placed
@@ -280,7 +283,27 @@ _DEFAULTS: dict[str, dict[str, Any]] = {
             "Identity is an env-var name (path), never a private key."
         ),
     },
-    "swarm": SWARM_PEER_DEFAULT,
+    "swarm": {
+        "title": "Nested open-swarm",
+        "host_label": "remote-swarm",
+        # RFC 863 discard port: a placeholder that can never be a service.
+        # Reported as "not configured" (never "down") until an operator points
+        # it at a real instance.
+        "base_url": "http://127.0.0.1:9",
+        "ui_url": "",
+        "api_key": "${SWARM_REMOTE_API_KEY}",
+        "health_path": "/health",
+        "version_path": "/v1/models",
+        "notes": (
+            "Another open-swarm instance (own process, own local DB). GET /health, GET /v1/blueprints/ (agents), "
+            "POST /v1/responses/ (send). Sends are Responses-first: turn 1 sends input only, the child's resp_ id becomes "
+            "this remote's session key, turn 2 sends the new prompt plus previous_response_id. A child with no "
+            "/v1/responses falls back to POST /v1/chat/completions/ (no server session); health says which. Auth is "
+            "Bearer via remotes.swarm.api_key or SWARM_REMOTE_API_KEY (env var name only). The catalog default is an "
+            "unreachable stub, not this server, and v1 refuses a base URL matching this process listen URL. Do not "
+            "auto-add this instance as its own remote; a child is not required to nest the parent."
+        ),
+    },
     "anythingllm": {
         "title": "AnythingLLM",
         "host_label": "anythingllm",
@@ -457,6 +480,46 @@ _DEFAULTS: dict[str, dict[str, Any]] = {
             "is read from OPENMUSE_ACCESS_KEY — never stored in the config file."
         ),
     },
+    "paperclip": {
+        "title": "Paperclip",
+        "host_label": "paperclip",
+        # RFC 5737 TEST-NET-1 documentation address, not a bare loopback port:
+        # nothing owns this remote until the operator points it at an instance,
+        # and probing a documentation address can only burn a timeout. Set the
+        # base URL in Settings -> Remotes or export PAPERCLIP_BASE_URL.
+        "base_url": "http://192.0.2.1:3100",
+        "ui_url": "",
+        # Env var NAME only. Paperclip is self-hosted; the key is a board API
+        # key minted on the instance and read from PAPERCLIP_API_KEY.
+        "api_key": "${PAPERCLIP_API_KEY}",
+        "health_path": "/api/health",
+        "version_path": "/api/health",
+        # Route list and rationale live in the impl module and in
+        # docs/architecture/paperclip-remote-bridge.md; the kernel keeps the
+        # catalog row short so this file does not regrow per harness.
+        "notes": (
+            "Paperclip control plane (self-hosted, upstream default :3100). A peer "
+            "control plane reached as one `remote` seat — never a fifth seat kind, "
+            "never an inference provider. Its delegated unit is a task with its own "
+            "external id and status, so the seat declares tasks and NOT sessions and "
+            "submission returns an acceptance receipt rather than a synthesised "
+            "reply. company_id is required. OS never calls checkout/release "
+            "(Paperclip owns execution), never wakes a worker, never invokes a "
+            "heartbeat. Opt-in: not placed until + Add."
+        ),
+    },
+    "openrig": OPENRIG_DEFAULT_PROFILE,
+    "orca": {
+        "title": "Orca",
+        "host_label": "local Orca",
+        "base_url": "",
+        "ui_url": "",
+        "notes": (
+            "Read-only local Orca runtime metadata via host-resolved orca-ide "
+            "(or SWARM_ORCA_IDE_BINARY on the host). To open or send, use a chat "
+            "assigned to your account by the Swarm administrator."
+        ),
+    },
 }
 
 # ---------------------------------------------------------------------------
@@ -488,6 +551,7 @@ _ENV_BASE = {
     "n8n": "N8N_BASE_URL",
     "octop": "OCTOP_BASE_URL",
     "openmuse": "OPENMUSE_BASE_URL",
+    "paperclip": "PAPERCLIP_BASE_URL",
 }
 _ENV_KEY = {
     "hermes": "HERMES_API_KEY",
@@ -502,6 +566,7 @@ _ENV_KEY = {
     "n8n": "N8N_API_KEY",
     "octop": "OCTOP_API_KEY",
     "openmuse": "OPENMUSE_ACCESS_KEY",
+    "paperclip": "PAPERCLIP_API_KEY",
 }
 _ENV_UI = {"rakazo": "RAKAZO_UI_URL", "hermes": "HERMES_UI_URL"}
 _ENV_COOKIE = {"rakazo": "RAKAZO_SESSION_COOKIE"}
@@ -516,11 +581,21 @@ _AUTH = frozenset({401, 403})
 _FORBIDDEN_BASE_HINTS = ("fly.dev", "open-litellm", "openlitellm")
 
 _DEFAULT_TIMEOUT_S = 3.0
+_HERMES_POLL_INTERVAL_S = 0.4
+_HERMES_POLL_HTTP_TIMEOUT_S = 8.0
+_ANYTHINGLLM_SEND_TIMEOUT_S = 90.0
+_FLOWISE_SEND_TIMEOUT_S = 90.0
+_N8N_SEND_TIMEOUT_S = 30.0
+_TRUEFORGE_SEND_TIMEOUT_S = 180.0
+_TRUEFORGE_DONE_STATES = frozenset({"done", "completed", "finished", "success"})
+_TRUEFORGE_ERROR_STATES = frozenset(
+    {"error", "failed", "cancelled", "canceled", "crashed", "aborted", "killed", "timeout", "timed_out"}
+)
 _OPERATE_TIMEOUT_S = 8.0
 _OPERATE_LIST_TIMEOUT_S = _OPERATE_TIMEOUT_S
 _OPERATE_SEND_TIMEOUT_S = 180.0
 _TRUEFORGE_SEND_TIMEOUT_S = 180.0
-_OMB_LIST_PATH = "/api/bots?messages=0"  # omit transcripts (issue #300)
+_OMB_LIST_PATH = "/api/bots?messages=0"  # omit transcripts
 _OMB_REPLY_TIMEOUT_S = 180.0
 _OMB_POLL_INTERVAL_S = 0.4
 _OMB_POLL_HTTP_TIMEOUT_S = 8.0
@@ -528,12 +603,15 @@ _OMB_NON_BOT_TARGETS = frozenset({"omb", "openmousbot", "openmausbot", "openmous
 OMB_BOT_REQUIRED_GAP = "omb_bot_required"
 OMB_DEDICATED_BOT_NAME = "open-swarm"
 
-# #471: a failed OMB turn ends with an error activity row instead of bot text.
+# a failed OMB turn ends with an error activity row instead of bot text.
 OMB_TURN_ERROR_PREFIX = "OpenMousBot turn failed on the remote: "
 
 
-class RemoteError(Exception):
-    """Non-crash failure talking to a remote harness."""
+def _safe_port(parsed) -> int:
+    try:
+        return parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError as exc:
+        raise RemoteError("Invalid URL port") from exc
 
 
 @dataclass
@@ -562,21 +640,21 @@ class RemoteSpec:
     provenance: dict[str, Any] = field(default_factory=dict)
     kind: str = ""
     timeout: float | None = None
-    # #1159: the agent this remote targets (trueforge-style harnesses
+    # the agent this remote targets (trueforge-style harnesses
     # that need one to mint a session). Empty = not wired; the adapter then
     # keeps its kind default and refuses remote-id-as-agent.
     agent: str = ""
-    # #1317: Company attached when this remote was created as a new bot.
+    # Company attached when this remote was created as a new bot.
     company_id: str = ""
     company_slug: str = ""
     company_name: str = ""
+    allowed_models: tuple[str, ...] | None = None
+    exclusive_bot_models: bool = False
     model: str = ""
 
     def origin(self) -> tuple[str, int]:
         parsed = urlparse(self.base_url)
-        host = parsed.hostname or ""
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        return host, int(port)
+        return parsed.hostname or "", int(_safe_port(parsed))
 
     def public_dict(self, config: dict[str, Any] | None = None) -> dict[str, Any]:
         """JSON-safe view with secrets redacted.
@@ -591,7 +669,7 @@ class RemoteSpec:
         cfg = config if isinstance(config, dict) else load_raw_config()[0]
         kind = self.kind or kind_of_instance(self.id, cfg)
         is_instance = self.id != kind
-        # #503: a configured title is the picker label for named instances —
+        # a configured title is the picker label for named instances —
         # two instances of one kind must be distinguishable without hand-reading
         # ids. Bare kinds keep the kind label (their default titles are catalog
         # prose like "Hermes Agent (dev-worker-gpu)", not picker names).
@@ -609,12 +687,16 @@ class RemoteSpec:
         # answer with a stranger's 404/401 or a timeout, never a real verdict.
         added = is_configured(self.id, cfg)
         base_url_placeholder = is_placeholder_base_url(self.base_url)
+        caps = capabilities_for(kind)
         payload: dict[str, Any] = {
             "id": self.id,
             "title": self.title,
             "host_label": self.host_label,
-            "base_url": self.base_url,
-            "ui_url": self.ui_url,
+            # Rendered, not sent: every API entry point and the Settings row
+            # read this, so it must never carry a credential. #1673 (5). The
+            # spec itself keeps its userinfo — that is what a request uses.
+            "base_url": _remote_impls_wiring.redacted_base_url(self.base_url),
+            "ui_url": _remote_impls_wiring.redacted_base_url(self.ui_url),
             # A ${ENV} reference is a *name to fill in*, not a credential: the
             # default catalog key is exactly that string, and counting it as
             # "set" is how a live probe gets told a key exists when none does.
@@ -638,7 +720,7 @@ class RemoteSpec:
             "base_url_placeholder": base_url_placeholder,
             "usable": added and not base_url_placeholder,
             "provenance": dict(self.provenance),
-            "capabilities": capabilities_for(kind).as_dict(),
+            "capabilities": caps.as_dict(),
             "member": {
                 "kind": "remote",
                 "talk": f"consult_{self.id.replace('-', '_')}" if is_instance else _TOOL_NAMES.get(kind, ""),
@@ -672,6 +754,9 @@ class RemoteSpec:
                 payload["host_label"] = payload["host_label"] or f"{self.ssh_user}@{self.ssh_host}{port}"
             elif mode == "local":
                 payload["host_label"] = payload["host_label"] or "local Herdr"
+        elif caps.transport != "http":
+            payload["transport"] = caps.transport
+            payload["host_label"] = payload["host_label"] or f"local {kind_label(kind)}"
         return payload
 
 
@@ -686,13 +771,16 @@ class HealthResult:
     latency_ms: int | None = None
     url: str = ""
     # Machine-readable "this was never probed" code, mirroring OperateResult.gap
-    # (#494). A renderer's only honest options for these are "not configured"
+    # A renderer's only honest options for these are "not configured"
     # and a remedy link — never "down" / offline, because no request was sent.
     gap: str = ""
-    # OS-peer compatibility note (e.g. major-version mismatch or a child that
-    # advertised no version). Empty on every non-swarm kind and on a compatible
-    # peer. Advisory only: an UP probe stays UP.
-    warning: str = ""
+    # The HARNESS KIND this instance answers to, resolved from config and never
+    # derived from `remote` (a remote id frequently does not name its kind). A
+    # surface that holds only a kind — an agent row, a pinned agent tile —
+    # cannot recover that mapping on its own, so it travels with the verdict
+    # rather than being guessed at the far end.
+    remote_kind: str = ""
+    inventory: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -707,7 +795,7 @@ class OperateResult:
     http_status: int | None = None
     data: Any = None
     gap: str = ""
-    # #494: machine-readable remedy for a known failure class — e.g.
+    # machine-readable remedy for a known failure class — e.g.
     # {"kind": "settings", "section": "remotes", "remote": "omb",
     #  "field": "api_key_env"}. Frontend renders it as a link; absent action
     # degrades to today's text (no regression for unmapped codes).
@@ -718,7 +806,7 @@ class OperateResult:
 
 
 def _settings_action(remote_id: str, field: str = "api_key_env") -> dict[str, Any]:
-    """The one click that fixes an auth gap: Settings → Remotes, focused (#494)."""
+    """The one click that fixes an auth gap: Settings → Remotes, focused."""
     return {
         "kind": "settings",
         "section": "remotes",
@@ -736,6 +824,7 @@ class HttpResult:
     url: str = ""
     latency_ms: int = 0
     headers: dict[str, str] = field(default_factory=dict)
+    set_cookies: tuple[str, ...] = ()
 
 
 def _is_unresolved_placeholder(value: str) -> bool:
@@ -783,7 +872,7 @@ def _normalize_base_url(url: str) -> str:
         # TrueForge (and many local harnesses) bind IPv4 only. `localhost` prefers
         # ::1 → ECONNREFUSED even when 127.0.0.1:port is UP.
         host = "127.0.0.1"
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    port = _safe_port(parsed)
     in_container = _running_in_container()
     if (
         host in _LOOPBACK_HOSTS
@@ -791,7 +880,7 @@ def _normalize_base_url(url: str) -> str:
         and port != this_server_listen_port()
     ):
         host = (os.environ.get("SWARM_HOST_GATEWAY") or "host.docker.internal").strip() or "host.docker.internal"
-    # REQ-916 / #515: the reverse map. Mutually exclusive with the forward
+    # REQ-916: the reverse map. Mutually exclusive with the forward
     # mapping above via the same in_container gate.
     host, port = _rewrite_container_gateway_host(host, port, in_container=in_container)
     userinfo = ""
@@ -823,7 +912,7 @@ def _normalize_ui_url(url: str) -> str:
     because ui_url is consumed by the user's host browser, not by Python
     inside a Docker container.
 
-    REQ-916 / #515: the reverse direction is different — a container-gateway
+    REQ-916: the reverse direction is different — a container-gateway
     alias (host.docker.internal & co) is a dead name for the browser too, so
     it IS rewritten here (same gate as base_url). The loopback asymmetry does
     not carry over: loopback works in browsers, gateway aliases do not.
@@ -837,7 +926,7 @@ def _normalize_ui_url(url: str) -> str:
     host = (parsed.hostname or "").lower()
     if host in {"localhost", "::1"}:
         host = "127.0.0.1"
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    port = _safe_port(parsed)
     host, port = _rewrite_container_gateway_host(
         host, port, in_container=_running_in_container(), browser_facing=True
     )
@@ -858,7 +947,7 @@ def _unreachable_detail(result: HttpResult, what: str) -> str:
     """Name the URL on connection-refused so chat is not a bare URLError."""
     err = (result.error or "").strip()
     url = (result.url or "").strip()
-    # #722: DNS failure (Errno -2 family) — the configured name did not
+    # DNS failure (Errno -2 family) — the configured name did not
     # resolve at all. Same remedy vocabulary as the refused case: the spec's
     # host is either a typo or a name this process cannot resolve (a gateway
     # alias from inside a container without the extra_hosts mapping).
@@ -922,11 +1011,14 @@ def is_placeholder_base_url(url: str) -> bool:
         return False
     if host == DOC_BASE_HOST:
         return True
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        port = _safe_port(parsed)
+    except RemoteError:
+        return False
     return int(port) == _DISCARD_PORT and host in _LOOPBACK_HOSTS
 
 
-# REQ-916 / #515: container-gateway aliases in the wild. They only resolve
+# REQ-916: container-gateway aliases in the wild. They only resolve
 # inside the container runtime's own network — from the LAN or from the
 # user's browser they are dead names.
 _CONTAINER_GATEWAY_HOSTS = frozenset(
@@ -960,7 +1052,7 @@ def _rewrite_container_gateway_host(
     in_container: bool,
     browser_facing: bool = False,
 ) -> tuple[str, int | None]:
-    """REQ-916 / #515: reverse map a container-gateway alias to the external host.
+    """REQ-916: reverse map a container-gateway alias to the external host.
 
     ``SWARM_HOST_GATEWAY_EXTERNAL`` names the FQDN a gateway alias should be
     seen as from outside the container network. Override carries no port →
@@ -972,11 +1064,11 @@ def _rewrite_container_gateway_host(
     - ``_normalize_base_url`` (server-side fetch consumer): the alias IS the
       correct name from inside, so it is preserved — otherwise the forward
       loopback mapping's own output would be immediately undone.
-    - ``_normalize_ui_url`` (browser consumer, #690): the alias is a dead
+    - ``_normalize_ui_url`` (browser consumer): the alias is a dead
       name for a LAN browser on container deployments too. When the operator
       *explicitly set* the external override, the browser-facing rewrite
       fires regardless of the container gate — an explicit env var is not a
-      guess. Unset override keeps the #515 no-guess behaviour.
+      guess. Unset override keeps the no-guess behaviour.
     """
     global _EXTERNAL_GATEWAY_WARNED
     if host not in _CONTAINER_GATEWAY_HOSTS:
@@ -1027,7 +1119,7 @@ def is_this_server_base_url(url: str) -> bool:
     host = (parsed.hostname or "").lower()
     if not host:
         return False
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    port = _safe_port(parsed)
     if port != this_server_listen_port():
         return False
     bind_host = (os.environ.get("HOST") or "").strip().lower()
@@ -1043,8 +1135,8 @@ def _same_listen_origin(left: str, right: str) -> bool:
     b = urlparse(_normalize_base_url(right))
     host_a = (a.hostname or "").lower()
     host_b = (b.hostname or "").lower()
-    port_a = a.port or (443 if a.scheme == "https" else 80)
-    port_b = b.port or (443 if b.scheme == "https" else 80)
+    port_a = _safe_port(a)
+    port_b = _safe_port(b)
     if port_a != port_b:
         return False
     if host_a == host_b:
@@ -1175,7 +1267,7 @@ def _not_added_message(remote_id: str, config: dict[str, Any] | None = None) -> 
     ``load_remote`` succeeds while ``is_configured`` is False — the sidebar can
     show a seat (``remote:<id>``) that cannot be operated. The bare
     ``remote not added`` detail previously told the operator nothing about why
-    or how to fix it (issue #129). The text contains ``NOT_ADDED_MARKER`` so
+    or how to fix it. The text contains ``NOT_ADDED_MARKER`` so
     renderers can drop the ``{remote} {op}: FAIL —`` prefix in chat replies.
 
     ``config`` resolves named instances whose id is not ``<kind>-<suffix>``
@@ -1287,36 +1379,15 @@ def _require_id(remote_id: str, config: dict[str, Any] | None = None) -> str:
     return _require_kind_id(remote_id, cfg)
 
 
-def resolve_config_path(explicit: str | Path | None = None) -> Path:
-    """Path we read/write remotes from. Prefers existing file, else XDG."""
-    from swarm.core.config_loader import find_config_file
-    from swarm.core.paths import get_user_config_dir_for_swarm
-
-    if explicit:
-        return Path(explicit).expanduser()
-    found = find_config_file()
-    if found:
-        return found
-    return get_user_config_dir_for_swarm() / "swarm_config.json"
-
-
-def load_raw_config(config_path: str | Path | None = None) -> tuple[dict[str, Any], Path]:
-    path = resolve_config_path(config_path)
-    if path.is_file():
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                return data, path
-        except (OSError, json.JSONDecodeError) as exc:
-            logger.warning("remotes: failed to read %s: %s", path, exc)
-    return {}, path
+def load_raw_config(config_path: str | Path | None = None, *, strict: bool = False) -> tuple[dict[str, Any], Path]:
+    return read_remote_config(resolve_config_path(config_path), strict=strict)
 
 
 def load_remote(remote_id: str, config: dict[str, Any] | None = None) -> RemoteSpec:
     """Defaults ← persisted remotes ← env bootstrap; force-env wins when set.
 
     Secrets (api_key / cookie) always resolve from env / ``${VAR}``.
-    Non-secret URLs use ADR-002 hybrid precedence (#776): force-env >
+    Non-secret URLs use ADR-002 hybrid precedence: force-env >
     persisted file > env bootstrap > built-in default.
     """
     from swarm.core import config_ownership as ownership
@@ -1355,6 +1426,12 @@ def load_remote(remote_id: str, config: dict[str, Any] | None = None) -> RemoteS
     persisted_ui = ""
     if isinstance(block, dict):
         spec.source = "config"
+        spec.exclusive_bot_models = block.get("exclusive_bot_models") is True
+        if "models" in block:
+            declared = block["models"]
+            spec.allowed_models = tuple(
+                value.strip() for value in declared if isinstance(value, str) and value.strip()
+            ) if isinstance(declared, list) else ()
         for key in (
             "title",
             "host_label",
@@ -1371,7 +1448,7 @@ def load_remote(remote_id: str, config: dict[str, Any] | None = None) -> RemoteS
             "ssh_host",
             "ssh_user",
             "ssh_identity_env",
-            "agent",  # #1159: wired agent for session-minting harnesses
+            "agent",  # wired agent for session-minting harnesses
             "company_id",
             "company_slug",
             "company_name",
@@ -1379,8 +1456,6 @@ def load_remote(remote_id: str, config: dict[str, Any] | None = None) -> RemoteS
         ):
             if key in block and block[key] is not None:
                 setattr(spec, key, block[key])
-        if "kind" in block and block["kind"]:
-            spec.kind = str(block["kind"]).strip().lower()
         if "ssh_port" in block and block["ssh_port"] is not None:
             spec.ssh_port = _coerce_ssh_port(block["ssh_port"])
         if "ssh_agent" in block and block["ssh_agent"] is not None:
@@ -1409,7 +1484,6 @@ def load_remote(remote_id: str, config: dict[str, Any] | None = None) -> RemoteS
     if env_ui and (ownership.field_is_forced(env_ui_key) or not persisted_ui):
         spec.ui_url = env_ui
 
-    # Secrets stay env-only: file may hold ${VAR}; live value comes from
     # get_secret (process env is the secret-store). Never log values.
     env_key_name = f"{kind.upper()}_{inst_slug}_API_KEY" if inst_slug else (_ENV_KEY.get(kind) or "")
     kind_env_key_name = _ENV_KEY.get(kind) or ""
@@ -1423,27 +1497,31 @@ def load_remote(remote_id: str, config: dict[str, Any] | None = None) -> RemoteS
         # A kind default such as ${TRUEFORGE_API_KEY} is a fallback, not an
         # explicit choice: for a named instance the derived TRUEFORGE_2_API_KEY
         # must win, otherwise api_key_env misreports which variable to set and a
-        # per-instance key looks unconfigured (#460). An explicit api_key_env or
+        # per-instance key looks unconfigured. An explicit api_key_env or
         # a custom placeholder in the config entry still takes precedence.
         default_placeholder = _placeholder_env_name(str(spec.api_key or ""))
         if inst_slug and env_key_name and default_placeholder in ("", kind_env_key_name):
             spec.api_key_env = env_key_name
         else:
-            spec.api_key_env = default_placeholder or env_key_name or kind_env_key_name or ""
+            spec.api_key_env = default_placeholder or env_key_name or kind_env_key_name
     if not spec.session_cookie_env:
         spec.session_cookie_env = (
             _placeholder_env_name(str(spec.cookie or ""))
             or _ENV_COOKIE.get(kind)
             or ""
         )
-    stored_key = get_secret(explicit_api_key_env) if explicit_api_key_env else ""
-    if not stored_key:
-        stored_key = get_secret(env_key_name)
-    if not stored_key and inst_slug:
-        stored_key = get_secret(kind_env_key_name)
-    if not stored_key:
-        stored_key = get_secret(spec.api_key_env)
-    spec.api_key = stored_key or _expand_secret(spec.api_key)
+    named_key = hermes_profile_key_reference(block, _placeholder_env_name) if kind == "hermes" and inst_slug else ""
+    if named_key:
+        spec.api_key_env, spec.api_key = named_key, get_secret(named_key)
+    else:
+        stored_key = get_secret(explicit_api_key_env) if explicit_api_key_env else ""
+        if not stored_key:
+            stored_key = get_secret(env_key_name)
+        if not stored_key and inst_slug:
+            stored_key = get_secret(kind_env_key_name)
+        if not stored_key:
+            stored_key = get_secret(spec.api_key_env)
+        spec.api_key = stored_key or _expand_secret(spec.api_key)
     stored_cookie = get_secret(spec.session_cookie_env)
     if not stored_cookie:
         stored_cookie = get_secret(_ENV_COOKIE.get(kind) or "")
@@ -1470,8 +1548,21 @@ def load_remote(remote_id: str, config: dict[str, Any] | None = None) -> RemoteS
         spec.ssh_identity_env = _as_env_name(str(spec.ssh_identity_env or ""))
         spec.ssh_port = _coerce_ssh_port(spec.ssh_port)
 
-    spec.base_url = _normalize_base_url(_expand(spec.base_url))
-    spec.ui_url = _normalize_ui_url(_expand(spec.ui_url)) if spec.ui_url else ""
+    # #1673 (5): a `${ENV}` inside a URL's userinfo is a credential reference,
+    # not an address, and `expandvars` would substitute the live secret *into*
+    # the URL — where `base_url` is rendered in Settings, quoted in error text
+    # and logged. `_remote_impls_wiring.base_url_expand` refuses exactly that
+    # and expands everything else as before.
+    spec.base_url = _normalize_base_url(_remote_impls_wiring.base_url_expand(spec.base_url))
+    if kind == "hermes":
+        from swarm.core.remote_impls.hermes import gateway_base_url
+
+        spec.base_url = gateway_base_url(spec.base_url)
+    spec.ui_url = (
+        _normalize_ui_url(_remote_impls_wiring.base_url_expand(spec.ui_url))
+        if spec.ui_url
+        else ""
+    )
     spec.health_path = spec.health_path or "/health"
     spec.version_path = spec.version_path or spec.health_path
     if not spec.health_path.startswith("/"):
@@ -1676,6 +1767,11 @@ def agent_team_public(
     }
 
 
+class RemoteAlreadyConfigured(RemoteError):
+    """Create requested for an existing canonical instance."""
+
+
+@_lock_remote_config
 def persist_agent_team(
     members: list[str],
     *,
@@ -1686,21 +1782,24 @@ def persist_agent_team(
     for item in members:
         # Validate, but store the *instance* id. _require_id collapses
         # "trueforge-2" to its kind "trueforge", which silently dropped named
-        # instances from the Team (#452). load_placed_members already reads with
+        # instances from the Team. load_placed_members already reads with
         # normalize_instance_id, so the writer must agree with the reader.
         _require_id(str(item))
         rid = normalize_instance_id(str(item))
         if rid not in resolved:
             resolved.append(rid)
-    cfg, path = load_raw_config(config_path)
-    if "llm" not in cfg or not isinstance(cfg.get("llm"), dict):
-        cfg.setdefault("llm", {})
+    cfg, path = load_raw_config(config_path, strict=True)
+    return _save_agent_team(resolved, cfg, path)
+
+
+def _save_agent_team(resolved: list[str], cfg: dict[str, Any], path: Path) -> tuple[list[str], Path]:
+    cfg.setdefault("llm", {})
     team = cfg.get("agent_team") if isinstance(cfg.get("agent_team"), dict) else {}
     team = dict(team)
     team["members"] = resolved
     cfg["agent_team"] = team
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(cfg, indent=4) + "\n", encoding="utf-8")
+    _write_remote_config(path, cfg)
     from swarm.core.config_ownership import refresh_app_config
 
     refresh_app_config(cfg)
@@ -1708,112 +1807,30 @@ def persist_agent_team(
     return resolved, path
 
 
+@_lock_remote_config
 def place_team_member(remote_id: str, *, config_path: str | Path | None = None) -> tuple[list[str], Path]:
-    # Keep the instance id, not the kind — see persist_agent_team (#452).
+    # Keep the instance id, not the kind — see persist_agent_team.
     _require_id(remote_id)
     rid = normalize_instance_id(remote_id)
-    cfg, path = load_raw_config(config_path)
+    cfg, path = load_raw_config(config_path, strict=True)
     current = load_placed_members(cfg)
     if rid not in current:
         current.append(rid)
-    return persist_agent_team(current, config_path=path)
+    return _save_agent_team(current, cfg, path)
 
 
+@_lock_remote_config
 def unplace_team_member(remote_id: str, *, config_path: str | Path | None = None) -> tuple[list[str], Path]:
-    # Match the instance id that place_team_member stored (#452), otherwise
+    # Match the instance id that place_team_member stored, otherwise
     # unplacing one instance would drop the kind and every sibling with it.
     _require_id(remote_id)
     rid = normalize_instance_id(remote_id)
-    cfg, path = load_raw_config(config_path)
+    cfg, path = load_raw_config(config_path, strict=True)
     current = [m for m in load_placed_members(cfg) if m != rid]
-    return persist_agent_team(current, config_path=path)
+    return _save_agent_team(current, cfg, path)
 
 
-def _apply_herdr_persist(
-    entry: dict[str, Any],
-    *,
-    herdr_mode: str | None,
-    ssh_host: str | None,
-    ssh_user: str | None,
-    ssh_port: int | str | None,
-    ssh_identity_env: str | None,
-    ssh_agent: bool | str | None,
-) -> None:
-    """Persist local vs SSH Herdr fields. Never store a private key."""
-    from swarm.herdr.remote import (
-        HERDR_HTTP_REMOTE_REFUSED,
-        HERDR_MODE_LOCAL,
-        HERDR_MODE_SSH,
-        is_localhost_base,
-    )
-    from swarm.herdr.ssh import looks_like_key_material
-
-    if herdr_mode is not None:
-        mode = str(herdr_mode).strip().lower()
-        if mode and mode not in (HERDR_MODE_LOCAL, HERDR_MODE_SSH):
-            raise RemoteError("herdr_mode must be 'local' or 'ssh'.")
-        if mode:
-            entry["herdr_mode"] = mode
-    if ssh_host is not None:
-        entry["ssh_host"] = str(ssh_host).strip()
-    if ssh_user is not None:
-        entry["ssh_user"] = str(ssh_user).strip()
-    if ssh_port is not None:
-        entry["ssh_port"] = _coerce_ssh_port(ssh_port)
-    if ssh_identity_env is not None:
-        raw_ident = str(ssh_identity_env)
-        if looks_like_key_material(raw_ident):
-            raise RemoteError(
-                "Refusing to persist a private key. ssh_identity_env must be "
-                "an env-var name whose value is a key *path*."
-            )
-        env_name = _as_env_name(raw_ident)
-        if env_name:
-            from swarm.core import config_ownership as ownership
-
-            if not ownership.looks_like_env_name(env_name) and not ownership.is_placeholder(raw_ident):
-                raise RemoteError(
-                    "ssh_identity_env must be an env-var name or ${ENV}, not a key path or token."
-                )
-        entry["ssh_identity_env"] = env_name
-    if ssh_agent is not None:
-        entry["ssh_agent"] = _coerce_bool(ssh_agent, default=True)
-
-    mode = str(entry.get("herdr_mode") or "").strip().lower()
-    host = str(entry.get("ssh_host") or "").strip()
-    user = str(entry.get("ssh_user") or "").strip()
-    base = str(entry.get("base_url") or "").strip()
-    if not mode:
-        if host or user:
-            mode = HERDR_MODE_SSH
-            entry["herdr_mode"] = mode
-        elif (base and is_localhost_base(base)) or (not base and not host and not user):
-            mode = HERDR_MODE_LOCAL
-            entry["herdr_mode"] = mode
-
-    if mode == HERDR_MODE_SSH and (not host or not user):
-        raise RemoteError(
-            "Remote Herdr SSH needs ssh_host + ssh_user "
-            "(optional ssh_identity_env / ssh_agent). "
-            "This is not an HTTP remote. Refusing to guess a host."
-        )
-    if base and not is_localhost_base(base) and mode != HERDR_MODE_LOCAL and not (host and user):
-        raise RemoteError(HERDR_HTTP_REMOTE_REFUSED)
-
-
-_COMPANY_STAMP_KEYS = ("company_id", "company_slug", "company_name", "model")
-
-
-def _merge_company_stamp(entry: dict[str, Any], extra: dict[str, Any] | None) -> None:
-    """Copy a #1317 Company stamp onto a remote config entry. No other keys."""
-    if not extra:
-        return
-    for key in _COMPANY_STAMP_KEYS:
-        raw = extra.get(key)
-        if isinstance(raw, str) and raw.strip():
-            entry[key] = raw.strip()
-
-
+@_lock_remote_config
 def persist_remote(
     remote_id: str,
     *,
@@ -1834,21 +1851,31 @@ def persist_remote(
     ssh_agent: bool | str | None = None,
     config_path: str | Path | None = None,
     extra: dict[str, Any] | None = None,
+    create_only: bool = False,
 ) -> tuple[RemoteSpec, Path]:
     """Merge fields into ``remotes.<id>`` and write swarm_config.json."""
-    cfg, path = load_raw_config(config_path)
+    cfg, path = load_raw_config(config_path, strict=True)
     remotes = cfg.setdefault("remotes", {})
     if not isinstance(remotes, dict):
         remotes = {}
         cfg["remotes"] = remotes
 
     inst_id = normalize_instance_id(remote_id)
+    if create_only and (
+        any(normalize_instance_id(key) == inst_id for key in remotes)
+        or is_configured(inst_id, cfg)
+    ):
+        raise RemoteAlreadyConfigured("A remote with this ID is already configured. Choose a distinct ID.")
+
     resolved_kind = (kind or "").strip().lower()
     resolved_kind = _KIND_ALIASES.get(resolved_kind, resolved_kind)
     if not resolved_kind:
         resolved_kind = kind_of_instance(inst_id, cfg)
     if resolved_kind not in REMOTE_KIND_IDS:
         raise RemoteError(f"Unknown remote '{remote_id}'. Known: {', '.join(REMOTE_KIND_IDS)}")
+
+    if {resolved_kind, kind_of_instance(inst_id, cfg)} & SCOPED_CONFIG_KINDS:
+        raise RemoteError("This remote uses its server-managed scoped connection settings.")
 
     rid = inst_id
     entry = remotes.get(rid) if isinstance(remotes.get(rid), dict) else {}
@@ -1857,6 +1884,13 @@ def persist_remote(
     if "llm" not in cfg or not isinstance(cfg.get("llm"), dict):
         cfg.setdefault("llm", {})
     from swarm.core import config_ownership as ownership
+    from swarm.core.remote_harness import capabilities_for
+
+    caps = capabilities_for(resolved_kind)
+    if caps.transport != "http" and not caps.send and base_url is not None and str(base_url).strip():
+        raise RemoteError(
+            f"{kind_label(resolved_kind)} is a local metadata connection and does not accept a base_url."
+        )
 
     env_base_key = _ENV_BASE.get(resolved_kind) or ""
     if base_url is not None and env_base_key and ownership.field_is_forced(env_base_key):
@@ -1903,7 +1937,7 @@ def persist_remote(
                 "Refusing to persist a plaintext API key. Use api_key_env or ${ENV}."
             )
     if title is not None:
-        # #503: an instance may be named from Settings. Empty/whitespace clears
+        # an instance may be named from Settings. Empty/whitespace clears
         # the override so the derived "Kind (id)" label returns.
         entry["title"] = str(title).strip()
     if ui_url is not None:
@@ -1933,7 +1967,7 @@ def persist_remote(
             raise RemoteError(
                 "Refusing to persist a plaintext cookie. Use session_cookie_env or ${ENV}."
             )
-    # #849: a single flexible target input — parse_ssh_target splits host /
+    # a single flexible target input — parse_ssh_target splits host /
     # user / port before field-level handling. Explicit ssh_host/user fields
     # still win when both arrive.
     if ssh_target is not None and resolved_kind == "herdr":
@@ -1963,7 +1997,7 @@ def persist_remote(
             "Hermes / OpenMousBot / Rakazo / swarm stay HTTP remotes."
         )
     if resolved_kind == "herdr":
-        _apply_herdr_persist(
+        R._apply_herdr_persist(
             entry,
             herdr_mode=herdr_mode,
             ssh_host=ssh_host,
@@ -1975,7 +2009,7 @@ def persist_remote(
     _merge_company_stamp(entry, extra)
     remotes[rid] = entry
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(cfg, indent=4) + "\n", encoding="utf-8")
+    _write_remote_config(path, cfg)
     from swarm.core.config_ownership import refresh_app_config
 
     refresh_app_config(cfg)
@@ -1983,6 +2017,7 @@ def persist_remote(
     return load_remote(rid, cfg), path
 
 
+@_lock_remote_config
 def delete_remote(
     remote_id: str,
     *,
@@ -1995,6 +2030,8 @@ def delete_remote(
     rid = inst_id if inst_id in remotes else remote_id
     if rid not in remotes:
         raise RemoteError(f"Remote '{rid}' is not configured")
+    if kind_of_instance(rid, cfg) in SCOPED_CONFIG_KINDS:
+        raise RemoteError("This remote uses its server-managed scoped connection settings.")
     remotes = dict(remotes)
     remotes.pop(rid, None)
     cfg["remotes"] = remotes
@@ -2004,7 +2041,7 @@ def delete_remote(
         team["members"] = [item for item in team["members"] if str(item).strip().lower() != rid]
         cfg["agent_team"] = team
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(cfg, indent=4) + "\n", encoding="utf-8")
+    _write_remote_config(path, cfg)
     from swarm.core.config_ownership import refresh_app_config
 
     refresh_app_config(cfg)
@@ -2189,6 +2226,7 @@ def _http_json_once(
                     parsed = json.loads(text)
                 except json.JSONDecodeError:
                     parsed = None
+            raw_set_cookies = tuple(resp.headers.get_all("Set-Cookie") or ()) if hasattr(resp.headers, "get_all") else ()
             return HttpResult(
                 status=getattr(resp, "status", None) or resp.getcode(),
                 body=parsed,
@@ -2196,6 +2234,7 @@ def _http_json_once(
                 url=url,
                 latency_ms=round((time.monotonic() - started) * 1000),
                 headers={k.lower(): v for k, v in resp.headers.items()},
+                set_cookies=raw_set_cookies,
             )
     except urllib.error.HTTPError as exc:
         raw = exc.read() if hasattr(exc, "read") else b""
@@ -2245,36 +2284,51 @@ def _extract_version(payload: Any) -> Any:
     return None
 
 
-# #1181: a DOWN verdict is confirmed by a second probe after this beat — one
+# a DOWN verdict is confirmed by a second probe after this beat — one
 # refused probe during a deploy/restart is transient, not a verdict.
 _HEALTH_CONFIRM_DELAY_S = 0.4
 
 
 def check_health(remote_id: str, *, config: dict[str, Any] | None = None, timeout: float = _DEFAULT_TIMEOUT_S) -> HealthResult:
-    """Honest health/version. Never raises. DOWN is confirm-retried (#1181).
+    """Honest health/version. Never raises. DOWN is confirm-retried.
 
-    #812 slice 4: dispatch goes through the adapter registry — adapters own
+    slice 4: dispatch goes through the adapter registry — adapters own
     their health (Herdr's CLI/SSH probe, alternate paths via
     ``extra_health_paths``); the shared prober stays kind-blind. Unregistered
     kinds (none today) fall straight to the generic prober.
 
-    #1181: a first probe that says DOWN is re-probed once after a short beat
+    a first probe that says DOWN is re-probed once after a short beat
     before the verdict stands — a restart window used to flip every seat
-    "down" at once and let the #1169 pre-flight veto turns on one probe. UP /
+    "down" at once and let the pre-flight veto turns on one probe. UP /
     DEGRADED / AUTH stay single-shot: those are real HTTP answers.
+
+    Every verdict also carries the harness ``kind`` it resolved: an adapter
+    builds its own ``HealthResult``, so the kind is stamped on the way out
+    rather than asked of each prober.
     """
     try:
         spec = load_remote(remote_id, config)
     except RemoteError as exc:
         return HealthResult(remote=remote_id, ok=False, state="UNKNOWN", detail=str(exc))
 
+    resolved_kind = str(getattr(spec, "kind", "") or "").strip()
+
+    def _stamped(result: HealthResult) -> HealthResult:
+        # An adapter that already named the kind keeps its answer: nothing here
+        # overrides a harness's own claim about itself.
+        if resolved_kind and not result.remote_kind:
+            result.remote_kind = resolved_kind
+        return result
+
     if not is_configured(spec.id, config):
-        return HealthResult(
-            remote=spec.id,
-            ok=False,
-            state="UNKNOWN",
-            detail=_not_added_message(spec.id, config),
-            gap=HEALTH_GAP_NOT_ADDED,
+        return _stamped(
+            HealthResult(
+                remote=spec.id,
+                ok=False,
+                state="UNKNOWN",
+                detail=_not_added_message(spec.id, config),
+                gap=HEALTH_GAP_NOT_ADDED,
+            )
         )
 
     # An added remote whose base URL is still a catalog placeholder has no
@@ -2283,12 +2337,14 @@ def check_health(remote_id: str, *, config: dict[str, Any] | None = None, timeou
     # a documentation address could only surface a stranger's service (or burn
     # the timeout), which is the failure this guard exists to prevent.
     if is_placeholder_base_url(spec.base_url):
-        return HealthResult(
-            remote=spec.id,
-            ok=False,
-            state="UNKNOWN",
-            detail=_needs_base_url_message(spec.id, config, spec.base_url),
-            gap=HEALTH_GAP_NO_BASE_URL,
+        return _stamped(
+            HealthResult(
+                remote=spec.id,
+                ok=False,
+                state="UNKNOWN",
+                detail=_needs_base_url_message(spec.id, config, spec.base_url),
+                gap=HEALTH_GAP_NO_BASE_URL,
+            )
         )
 
     from swarm.remotes.registry import create_remote_adapter
@@ -2298,10 +2354,10 @@ def check_health(remote_id: str, *, config: dict[str, Any] | None = None, timeou
     def _once() -> HealthResult:
         if adapter is not None:
             try:
-                return adapter.health(timeout, config)
+                return _stamped(adapter.health(timeout, config))
             except NotImplementedError:
                 pass  # adapter explicitly has no health — generic prober
-        return _check_health_once(spec, timeout, config)
+        return _stamped(_check_health_once(spec, timeout, config))
 
     first = _once()
     if first.state != "DOWN":
@@ -2313,7 +2369,7 @@ def check_health(remote_id: str, *, config: dict[str, Any] | None = None, timeou
     return _once()
 
 
-# #1169: states a pre-flight may abort on. DOWN is the honest "gateway is not
+# states a pre-flight may abort on. DOWN is the honest "gateway is not
 # there" — the adapter's own send path would only rediscover it slower. AUTH
 # and UNKNOWN stay out: the gateway is up (or unknowable), and send owns those.
 _PREFLIGHT_ABORT_STATES = frozenset({"DOWN"})
@@ -2325,7 +2381,7 @@ def remote_down_preflight(
     config: dict[str, Any] | None = None,
     timeout: float = _DEFAULT_TIMEOUT_S,
 ) -> str | None:
-    """#1169 — one-shot reachability probe for a remote seat's turn.
+    """one-shot reachability probe for a remote seat's turn.
 
     Returns user-facing copy when the remote is *down* (the seat must render it
     immediately instead of masking a sub-second failure behind the harness LLM
@@ -2361,8 +2417,8 @@ def _check_health_once(
     *,
     extra_health_paths: list[str] | None = None,
 ) -> HealthResult:
-    """Generic TCP+HTTP prober (one attempt — #1181 confirm lives in
-    :func:`check_health`). Kind-blind by #812 slice 4: non-HTTP transports
+    """Generic TCP+HTTP prober (one attempt — confirm lives in
+    :func:`check_health`). Kind-blind by slice 4: non-HTTP transports
     and alternate probe paths arrive via adapter overrides (``health`` /
     ``extra_health_paths``), not kind branches here."""
     if not spec.base_url:
@@ -2430,14 +2486,14 @@ def _check_health_once(
             remote=spec.id,
             ok=True,
             state="UP",
-            detail=f"tcp {tcp_ms}ms · http {result.status} on {chosen_path}",
+            detail=f"tcp {tcp_ms}ms · http {result.status} on {chosen_path}{_remote_impls_wiring.anonymous_access_note(spec)}",
             http_status=result.status,
             version=version,
             latency_ms=result.latency_ms,
             url=health_url,
         )
     if result.status in _AUTH:
-        # #541: a pairing/loopback policy rejection is not "auth required" —
+        # a pairing/loopback policy rejection is not "auth required" —
         # say so, so "up but unpaired" is distinguishable at a glance.
         policy = R._pairing_policy_reason(result)
         note = "pairing/loopback policy refuses this host" if policy else "auth required — endpoint is alive"
@@ -2503,10 +2559,32 @@ def probe_candidate_remote(
     if api_key is not None:
         spec.api_key = str(api_key).strip()
     if api_key_env is not None:
-        spec.api_key_env = str(api_key_env).strip()
+        env_candidate = str(api_key_env).strip()
+        if env_candidate:
+            from swarm.core.credential_probe_policy import validate_probe_env_name
+
+            allowed_saved: set[str] | None = None
+            if rid and remote_id:
+                try:
+                    existing = load_remote(rid)
+                    if (
+                        existing.api_key_env
+                        and base_url is not None
+                        and str(existing.base_url or "").strip().rstrip("/")
+                        == str(base_url).strip().rstrip("/")
+                    ):
+                        allowed_saved = {existing.api_key_env}
+                except RemoteError:
+                    allowed_saved = None
+            ok_env, env_reason = validate_probe_env_name(
+                env_candidate, allowed_saved_envs=allowed_saved
+            )
+            if not ok_env:
+                raise RemoteError(env_reason)
+        spec.api_key_env = env_candidate
     if herdr_mode is not None:
         spec.herdr_mode = str(herdr_mode).strip()
-    # #849: single flexible target input — same parse as persist.
+    # single flexible target input — same parse as persist.
     if ssh_target is not None and str(ssh_target).strip():
         from swarm.herdr.ssh import SSHNotConfiguredError, parse_ssh_target
 
@@ -2533,13 +2611,22 @@ def probe_candidate_remote(
     if ssh_identity_env is not None:
         spec.ssh_identity_env = str(ssh_identity_env).strip()
     if ssh_agent is not None:
-        spec.ssh_agent = bool(ssh_agent)
+        spec.ssh_agent = _coerce_bool(ssh_agent, default=True)
+    # Match load_remote: an unsaved probe that ignores HERDR_SSH_AGENT reports
+    # a different agent setting than the seat will use after it is saved.
+    if k == "herdr" and os.environ.get(_ENV_HERDR_SSH_AGENT, "").strip():
+        spec.ssh_agent = _coerce_bool(
+            os.environ.get(_ENV_HERDR_SSH_AGENT), default=spec.ssh_agent
+        )
 
     # "Test" with an empty (or still-placeholder) URL must not fall through to
     # the catalog default and report whatever happens to own that port. Fail
     # fast with the same actionable gap ``check_health`` uses, so the operator
     # is told which field to fill instead of getting a stranger's 404/401.
-    if k != "herdr" and (not str(spec.base_url or "").strip() or is_placeholder_base_url(spec.base_url)):
+    from swarm.core.remote_harness import capabilities_for
+
+    caps = capabilities_for(k)
+    if k != "herdr" and caps.transport == "http" and (not str(spec.base_url or "").strip() or is_placeholder_base_url(spec.base_url)):
         return HealthResult(
             remote=rid,
             ok=False,
@@ -2548,10 +2635,49 @@ def probe_candidate_remote(
             gap=HEALTH_GAP_NO_BASE_URL,
         )
 
-    return _check_health_once(spec, timeout)
+    # Refuse self-nesting before probing so a candidate cannot probe itself.
+    if k == "swarm" and str(spec.base_url or "").strip() and is_this_server_base_url(spec.base_url):
+        return HealthResult(
+            remote=rid,
+            ok=False,
+            state="UNKNOWN",
+            detail="Refusing to nest this server as its own remote.",
+            remote_kind=k,
+        )
+
+    # Custom adapters (including HTTP kinds with bespoke health paths like
+    # paperclip/openmuse) own their health check; fall back to generic HTTP probe.
+    try:
+        from swarm.remotes.registry import create_remote_adapter
+
+        adapter = create_remote_adapter(spec)
+    except Exception:
+        adapter = None
+
+    if caps.transport != "http" and adapter is not None:
+        verdict = adapter.health(timeout)
+        if not getattr(verdict, "remote_kind", ""):
+            verdict.remote_kind = k
+        return verdict
+
+    if k == "hermes":
+        from swarm.core.remote_impls.hermes import gateway_base_url
+
+        spec.base_url = gateway_base_url(spec.base_url)
+
+    try:
+        if adapter is not None and type(adapter).health is not None and type(adapter).__mro__[0].__dict__.get("health"):
+            verdict = adapter.health(timeout)
+        else:
+            verdict = _check_health_once(spec, timeout)
+    except RemoteError as exc:
+        return HealthResult(remote=rid, ok=False, state="UNKNOWN", detail=str(exc), remote_kind=k)
+    if not getattr(verdict, "remote_kind", ""):
+        verdict.remote_kind = k
+    return verdict
 
 
-# #1181: historical name — adapters forward here and tests patch through to
+# historical name — adapters forward here and tests patch through to
 # ``_check_health_once`` (kept as a wrapper so one patch point covers both).
 def _check_health_spec(
     spec: RemoteSpec,
@@ -2566,57 +2692,13 @@ def _check_health_spec(
 
 
 def check_all_health(*, config: dict[str, Any] | None = None, timeout: float = _DEFAULT_TIMEOUT_S) -> list[HealthResult]:
-    """Probe the catalog plus every configured instance (``swarm-2``, …)."""
-    cfg = config if isinstance(config, dict) else None
-    ids = list(REMOTE_IDS)
-    for rid in configured_remote_ids(cfg):
-        if rid not in ids:
-            ids.append(rid)
-    return [check_health(rid, config=config, timeout=timeout) for rid in ids]
+    return [check_health(rid, config=config, timeout=timeout) for rid in REMOTE_IDS]
 
 
-def _latest_trueforge_session(
-    spec: RemoteSpec, timeout: float | None, target: str = ""
-) -> dict[str, Any] | None:
-    """Newest resumable TrueForge session for *spec*, or ``None``.
+def _latest_trueforge_session(spec: RemoteSpec, timeout: float | None, target: str = ""):
+    from swarm.core.remote_impls.trueforge import _latest_trueforge_session as latest
 
-    TrueForge only continues a conversation when ``POST
-    /api/v1/sessions/{id}/turns`` carries that session's id; with no id it
-    mints a brand-new session. So a follow-up turn in the same chat started
-    from scratch and lost its TrueForge context. Reuse the newest existing
-    session instead of minting a second one.
-
-    Strictly scoped to this TrueForge instance (the list call goes to its
-    ``base_url`` only); when the spec wires an agent, only that agent's
-    sessions are eligible — a TrueForge seat never resumes another agent's
-    thread. Never raises: an unreachable or erroring session list returns
-    ``None`` and the caller starts a fresh session exactly as before.
-    """
-    # A send whose target is the remote's own name has no real agent wired:
-    # the adapter refuses before the wire (#1159). Don't probe the session
-    # list first — that HTTP call would violate the "no agent wired makes no
-    # request" contract and there is no agent to scope the resume to.
-    requested = str(target or "").strip()
-    if requested and requested.lower() == str(getattr(spec, "id", "") or "").lower():
-        return None
-    try:
-        rows = R._trueforge_sessions(spec, min(float(timeout or _OPERATE_TIMEOUT_S), 8.0))
-    except Exception:
-        logger.debug("trueforge session auto-resume list failed", exc_info=True)
-        return None
-    if not isinstance(rows, list):
-        return None
-    candidates = [row for row in rows if isinstance(row, dict) and str(row.get("id") or "").strip()]
-    wired = str(getattr(spec, "agent", "") or "").strip()
-    if wired:
-        candidates = [row for row in candidates if str(row.get("agent") or "").strip() == wired]
-    if not candidates:
-        return None
-
-    def _stamp(row: dict[str, Any]) -> str:
-        return str(row.get("updated_at") or row.get("created_at") or "")
-
-    return max(candidates, key=_stamp)
+    return latest(spec, timeout, target)
 
 
 def operate(
@@ -2629,17 +2711,22 @@ def operate(
     timeout: float | None = None,
     session_id: str | None = None,
     query: str = "",
+    thread_id: str = "",
+    send_id: str = "",
+    remote_model: str = "",
+    model_view: str = "",
+    exact_hermes_session: bool = False,
 ) -> OperateResult:
     """List or send a job. Never raises; never crash-loops.
 
-    ``session_id`` is a stored remote thread (#369-style). REQ-65 on-mode
+    ``session_id`` is a stored remote thread (style). REQ-65 on-mode
     agents drop it so each task starts a new remote job. When no session id
     is available, a **TrueForge** send resumes the newest existing session
-    instead of minting a fresh one (#1358) — TrueForge drops history
+    instead of minting a fresh one — TrueForge drops history
     otherwise. ``query`` filters session-capable list results (Open WebUI
     chats, AnythingLLM threads). List stays on the short operate bound; send
     (poll-for-reply) uses the longer send bound so a real remote turn is not
-    aborted as hung (#302).
+    aborted as hung.
     """
     try:
         raise_if_remote_cancelled()
@@ -2648,15 +2735,20 @@ def operate(
             should_resume_external_session,
         )
 
-        resume_id = resume_remote_session_id(remote_id, session_id)
         spec = load_remote(remote_id, config)
         rid = spec.id
         rkind = spec.kind or kind_of_instance(rid, config)
         action = (op or "list").strip().lower()
+        if exact_hermes_session:
+            if rkind != "hermes" or action != "send" or not session_id or target != session_id:
+                return OperateResult(rid, action, False, "Select the exact Hermes conversation again.")
+            resume_id = session_id
+        else:
+            resume_id = resume_remote_session_id(remote_id, session_id)
         if action in ("start", "job", "run"):
             action = "send"
         if timeout is None:
-            timeout = _OPERATE_SEND_TIMEOUT_S if action == "send" else _OPERATE_LIST_TIMEOUT_S
+            timeout = _OPERATE_SEND_TIMEOUT_S if action in ("send", "send-thread", "diagnostic-send") else _OPERATE_LIST_TIMEOUT_S
         if action == "interrogate" and rkind != "herdr":
             return OperateResult(
                 remote=rid,
@@ -2664,18 +2756,22 @@ def operate(
                 ok=False,
                 detail="interrogate is Herdr-only (SSH or local CLI). HTTP remotes use list / send.",
             )
-        from swarm.core.remote_harness import COMPUTER_OPS, computer_operate_stub
+        from swarm.core.remote_harness import COMPUTER_OPS, capabilities_for, computer_operate_stub
 
         if action in COMPUTER_OPS:
             return computer_operate_stub(rid, action)
-        if action not in ("list", "send", "interrogate", "routines", "schedules"):
-            return OperateResult(remote=rid, op=action, ok=False, detail=f"Unknown op '{op}'. Use list, send, or routines.")
+        if (
+            action not in ("list", "models", "bot-models", "set-bot-model", "send", "interrogate", "routines", "schedules", "create-session", "diagnostic-send")
+            and action not in HARNESS_TASK_OPS
+            and action not in NATIVE_THREAD_OPS
+        ):
+            return OperateResult(remote=rid, op=action, ok=False, detail=R._unknown_operate_detail(rkind, op))
         if not is_configured(rid, config):
             return OperateResult(remote=rid, op=action, ok=False, detail=_not_added_message(rid, config))
         # HTTP guards ahead of dispatch (unchanged order from the legacy
         # chain): routines/schedules are TrueForge-only, and the HTTP kinds
-        # refuse a missing or forbidden base URL. Herdr (CLI/SSH) is exempt —
-        # it has never carried a base_url.
+        # refuse a missing or forbidden base URL. Herdr (CLI/SSH) and other
+        # non-HTTP connections are exempt — they never carry a base_url.
         is_herdr = rkind == "herdr"
         if action in ("routines", "schedules"):
             if rkind == "trueforge" or spec.kind == "trueforge" or is_trueforge_remote(rid, config):
@@ -2683,7 +2779,7 @@ def operate(
             from swarm.core.remote_harness import unsupported_routines
 
             return unsupported_routines(rid)
-        if not is_herdr:
+        if not is_herdr and capabilities_for(rkind).transport == "http":
             if not spec.base_url:
                 return OperateResult(remote=rid, op=action, ok=False, detail="base_url is empty")
             if is_placeholder_base_url(spec.base_url):
@@ -2695,7 +2791,38 @@ def operate(
                     ok=False,
                     detail="Refusing to operate against a Fly open-litellm URL",
                 )
-        # #812: every declared kind dispatches through the adapter registry —
+        if action == "diagnostic-send":
+            if rkind != "hermes" or not session_id or target != session_id or remote_id != rid:
+                return OperateResult(rid, action, False, "Select an exact Hermes connection and conversation.")
+            from swarm.core.remote_impls.hermes import send_hermes_diagnostic
+
+            return send_hermes_diagnostic(spec, session_id, prompt, timeout)
+        if action == "create-session":
+            if rkind != "hermes":
+                return OperateResult(rid, action, False, "This connection does not support creating a Hermes conversation.")
+            from swarm.core.remote_impls.hermes import create_hermes_session
+
+            return create_hermes_session(spec, timeout)
+        if action in {"bot-models", "set-bot-model", "models"} or remote_model != "":
+            from swarm.core.remote_models import model_operation
+
+            handled = model_operation(
+                spec, action, timeout, target=target, session_id=session_id, resume_id=resume_id,
+                remote_model=remote_model, model_view=model_view,
+            )
+            if handled is not None:
+                return handled
+        # A harness whose delegated unit is a *task* owns verbs no other
+        # harness has (read one task; request its cancellation). The verb list
+        # and the dispatcher live with the registrations in remote_impls, so a
+        # new task harness adds a capability and an impl method, never another
+        # branch in this function.
+        if action in HARNESS_TASK_OPS:
+            return R._harness_task_operate(
+                rid, action, spec, rkind, timeout=timeout, config=config,
+                target=target, session_id=resume_id,
+            )
+        # every declared kind dispatches through the adapter registry —
         # the per-kind if/elif chain is gone. Adding a harness is now one
         # module + one registration; operate() never grows again.
         # Late import: registry ↔ remotes is a deliberate cycle broken at
@@ -2704,11 +2831,19 @@ def operate(
 
         adapter = create_remote_adapter(spec, config)
         if adapter is not None:
+            if action in NATIVE_THREAD_OPS:
+                return adapter.operate_thread(
+                    action, timeout, target=target, thread_id=thread_id, prompt=prompt, send_id=send_id
+                )
             if action == "list":
                 return adapter.list(timeout, query=query or prompt)
             if action == "send":
                 send_target = target
-                # #1358: no session id was supplied (fresh chat / no stored
+                # Some callers mirror the original session in target. The policy above
+                # can intentionally discard it when a task requires a fresh session.
+                if rkind == "hermes" and target == session_id:
+                    send_target = ""
+                # no session id was supplied (fresh chat / no stored
                 # thread). TrueForge would mint a new session and drop the
                 # conversation, so resume its newest existing one. On-mode
                 # agents (REQ-65) still start fresh — auto-resume is gated on
@@ -2721,7 +2856,7 @@ def operate(
                         or spec.kind == "trueforge"
                         or is_trueforge_remote(rid, config)
                     )
-                    # #1159: a seat with no agent wired refuses before any
+                    # a seat with no agent wired refuses before any
                     # HTTP call. Listing sessions here would break that.
                     and not R._trueforge_unwired_send(spec, send_target)
                 ):
@@ -2732,7 +2867,8 @@ def operate(
                         # The session's own agent is the right name if the
                         # turn 404s and TrueForge must mint a replacement.
                         send_target = send_target or str(latest.get("agent") or "").strip()
-                return adapter.send(prompt, timeout, target=send_target, session_id=resume_id)
+                model_args = {"remote_model": remote_model} if remote_model != "" else {}
+                return adapter.send(prompt, timeout, target=send_target, session_id=resume_id, **model_args)
             if action == "interrogate":
                 return adapter.interrogate(target, timeout, config)
         return OperateResult(
@@ -2828,135 +2964,7 @@ def resume_remote(
         )
 
 
-def _normalize_trueforge_catalog_agents(data: dict[str, Any]) -> list[dict[str, str]]:
-    """Compact ``{id, label, name}`` agent rows from a TrueForge list payload.
-
-    Never copies bulky fields. The rows are TrueForge **agents** — the resume
-    key for a send is always a *session id* (#425), so the picker can never
-    present an agent row as a resumable session.
-    """
-    rows: Any = data.get("agents")
-    if not isinstance(rows, list):
-        rows = data.get("data")
-    if not isinstance(rows, list):
-        return []
-    out: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        agent_id = str(row.get("id") or row.get("agent_id") or row.get("name") or "").strip()
-        if not agent_id or agent_id in seen:
-            continue
-        seen.add(agent_id)
-        label = str(row.get("name") or row.get("title") or row.get("label") or agent_id).strip()
-        out.append({"id": agent_id, "label": label or agent_id, "name": label or agent_id})
-    return out
-
-
-def _normalize_trueforge_catalog_sessions(rows: Any) -> list[dict[str, str]]:
-    """Validate the normalized session rows attached to a TrueForge list."""
-    if not isinstance(rows, list):
-        return []
-    out: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        session_id = str(row.get("id") or row.get("session_id") or "").strip()
-        if not session_id or session_id in seen:
-            continue
-        seen.add(session_id)
-        agent = str(row.get("agent") or "").strip()
-        out.append(
-            {
-                "id": session_id,
-                "title": str(row.get("title") or session_id).strip() or session_id,
-                "snippet": str(row.get("snippet") or agent).strip(),
-                "agent": agent,
-                "created_at": str(row.get("created_at") or "").strip(),
-                "updated_at": str(row.get("updated_at") or "").strip(),
-            }
-        )
-    return out
-
-
-def _trueforge_catalog_payload(
-    remote_id: str,
-    *,
-    ok: bool,
-    detail: str,
-    http_status: int | None = None,
-    agents: list[dict[str, str]] | None = None,
-    sessions: list[dict[str, str]] | None = None,
-    error: str | None = None,
-) -> dict[str, Any]:
-    payload: dict[str, Any] = {
-        "object": "trueforge.catalog",
-        "remote": remote_id,
-        "kind": "trueforge",
-        "ok": bool(ok),
-        "detail": str(detail or ""),
-        "http_status": http_status,
-        "rows_are": "agents",
-        "resume_key": "session_id",
-        "agents": list(agents or []),
-        "sessions": list(sessions or []),
-    }
-    if error:
-        payload["error"] = error
-    return payload
-
-
-def trueforge_catalog(
-    remote_id: str,
-    *,
-    config: dict[str, Any] | None = None,
-    timeout: float | None = None,
-) -> dict[str, Any]:
-    """#1358 — the TrueForge navbar catalog: agents **and** sessions in one read.
-
-    Strictly scoped to a TrueForge instance: a non-TrueForge remote id returns
-    ``ok=False`` with ``error='not_trueforge'`` and empty lists, so a caller can
-    never fan out to another provider or the default inference profile. An
-    unconfigured remote or a down endpoint degrades to empty lists with an
-    honest ``detail`` — this function never raises.
-    """
-    rid = str(remote_id or "").strip()
-    if not rid:
-        return _trueforge_catalog_payload(rid, ok=False, detail="Provide a TrueForge remote id.")
-    try:
-        spec = load_remote(rid, config)
-        real_id = spec.id
-        rkind = spec.kind or kind_of_instance(real_id, config)
-    except RemoteError as exc:
-        return _trueforge_catalog_payload(rid, ok=False, detail=str(exc))
-    if not (rkind == "trueforge" or spec.kind == "trueforge" or is_trueforge_remote(real_id, config)):
-        return _trueforge_catalog_payload(
-            real_id,
-            ok=False,
-            detail=(
-                f"'{real_id}' is not a TrueForge remote — the TrueForge pickers never "
-                "fall back to another provider."
-            ),
-            error="not_trueforge",
-        )
-    kwargs: dict[str, Any] = {}
-    if timeout is not None:
-        kwargs["timeout"] = timeout
-    result = operate(real_id, "list", config=config, **kwargs)
-    data = result.data if isinstance(result.data, dict) else {}
-    return _trueforge_catalog_payload(
-        real_id,
-        ok=result.ok,
-        detail=result.detail,
-        http_status=result.http_status,
-        agents=_normalize_trueforge_catalog_agents(data),
-        sessions=_normalize_trueforge_catalog_sessions(data.get("sessions")),
-    )
-
-
-# #812 slice 5: per-harness bodies live in ``remote_impls`` (see that
+# slice 5: per-harness bodies live in ``remote_impls`` (see that
 # package's docstring for the lazy re-export + patch-safety contract).
 import importlib
 import sys

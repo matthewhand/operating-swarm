@@ -7,7 +7,7 @@ import {
   resolveBoundRemoteId,
   saveAgentRemoteBinding,
 } from '../agentRemote'
-import { configuredRemotes, remoteSelectPlaceholder } from '../remotes'
+import { configuredRemotes, isSendEligible, remoteSelectPlaceholder } from '../remotes'
 import { STARTER_REMOTE_ID } from '../starter-agents'
 
 const OMB = {
@@ -93,5 +93,32 @@ describe('agentRemote binding (Issue #745)', () => {
     expect(isRemoteKindAgent({ selectedKind: 'remote' })).toBe(true)
     expect(isRemoteKindAgent({ blueprintId: 'codey' })).toBe(false)
     expect(isRemoteKindAgent({ blueprintId: 'cli:grok', agentKind: 'cli' })).toBe(false)
+  })
+})
+
+
+describe('remote fallback capability custody', () => {
+  it('retains explicit send refusal when a rail row becomes a connection', () => {
+    const catalog = remotesListForSelect(
+      { object: 'list', kinds: [], configured: [] },
+      [{ id: 'inventory', kind: 'hermes', title: 'Inventory', configured: true, agents: [], capabilities: { send: false } }],
+    )
+    const row = catalog.configured?.[0]
+    expect(row?.capabilities?.send).toBe(false)
+    expect(row).toBeDefined()
+    expect(row && isSendEligible(row)).toBe(false)
+  })
+
+  it('retains legacy eligibility without losing the known Orca restriction', () => {
+    const catalog = remotesListForSelect(
+      { object: 'list', kinds: [], configured: [] },
+      [
+        { id: 'legacy', kind: 'hermes', title: 'Legacy', configured: true, agents: [] },
+        { id: 'native-inventory', kind: 'orca-ide', title: 'Inventory', configured: true, agents: [] },
+      ],
+    )
+    expect(catalog.configured?.map(row => [row.id, isSendEligible(row)])).toEqual([
+      ['legacy', true], ['native-inventory', false],
+    ])
   })
 })

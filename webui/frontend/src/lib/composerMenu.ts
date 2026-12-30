@@ -138,6 +138,6 @@ export function composerMenuCapabilities(seat: ComposerMenuSeat & { rewriteEnabl
     addFiles: declaredAttach ?? { enabled: addFiles, reason: ATTACH_DISABLED_REASON },
     compact: { enabled: compact, reason: compact ? '' : COMPACT_DISABLED_REASON },
     plugins: declaredPlugins ?? { enabled: plugins, reason: PLUGINS_DISABLED_REASON },
-    rewrite: declaredRewrite ?? { enabled: rewrite, reason: REWRITE_DISABLED_REASON },
+    rewrite: rewrite && declaredRewrite ? declaredRewrite : { enabled: rewrite, reason: rewrite ? '' : REWRITE_DISABLED_REASON },
   }
 }

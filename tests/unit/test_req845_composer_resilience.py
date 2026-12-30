@@ -13,11 +13,9 @@ DOCK = REPO / "webui" / "frontend" / "src" / "features" / "chat" / "ChatBottomDo
 CSS = REPO / "webui" / "frontend" / "src" / "index.css"
 
 
-def test_req845_offline_sends_are_queued_not_dropped():
+def test_req845_offline_send_explains_reconnect():
     text = "\n".join(x.read_text(encoding="utf-8") for x in (CHAT, DOCK))
-    # #603: the enqueue carries the attachment-caption fallback, not just the
-    # bare draft — the contract is 'never drop', whatever the send contains.
-    assert "queued.enqueue(fallbackText)" in text
+    # Queue payload and attachment fallback are exercised in the frontend suite.
     assert "status !== 'open'" in text
     assert "Chat is reconnecting" in text
 
@@ -25,7 +23,7 @@ def test_req845_offline_sends_are_queued_not_dropped():
 def test_req845_composer_stays_editable_with_visible_status():
     text = "\n".join(x.read_text(encoding="utf-8") for x in (CHAT, DOCK))
     assert "os-conn-status" in text
-    assert 'data-testid="chat-conn-status"' in text
+    assert "signInRequired ? 'chat-auth-required' : 'chat-conn-status'" in text
     assert "keep typing" in text
     css = CSS.read_text(encoding="utf-8")
     assert ".os-conn-status" in css

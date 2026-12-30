@@ -16,18 +16,19 @@
 import { fetchUserPrefs, saveUserPrefs } from './userPrefs'
 
 export const EXPERIMENTAL_STORAGE_PREFIX = 'swarm_experimental_'
+export const GROUP_CHATS_IN_RAIL_CHANGED = 'swarm:group-chats-in-rail-changed'
 export const EXPERIMENTAL_PREFS_KEY = 'experimental_flags'
 
 export type ExperimentalFeatureId =
   | 'openai_agents'
   | 'openmousbot'
-  | 'daytona'
   | 'robot3d'
   | 'computer_routines'
   | 'prompt_rewrite'
   | 'command_palette'
   | 'chat_message_actions'
   | 'webgpu'
+  | 'group_chats_in_rail'
 
 export interface ExperimentalFeature {
   id: ExperimentalFeatureId
@@ -48,6 +49,14 @@ export interface ExperimentalFeature {
 
 export const EXPERIMENTAL_FEATURES: readonly ExperimentalFeature[] = [
   {
+    id: 'group_chats_in_rail',
+    name: 'Group chats in the sidebar',
+    description: 'List group chats in the sidebar, including pinned group chats.',
+    status: 'Group chats are always available through search and direct links.',
+    defaultEnabled: false,
+    event: GROUP_CHATS_IN_RAIL_CHANGED,
+  },
+  {
     id: 'openai_agents',
     name: 'OpenAI Agents SDK',
     description:
@@ -62,13 +71,6 @@ export const EXPERIMENTAL_FEATURES: readonly ExperimentalFeature[] = [
     description: 'Remote harness and local VM control.',
     status:
       'Depends on custom, unmerged upstream modifications. Off by default for MVP stability.',
-    defaultEnabled: false,
-  },
-  {
-    id: 'daytona',
-    name: 'Daytona sandboxes',
-    description: 'Remote container workspaces without local browser control tooling.',
-    status: 'Cloud sandbox provider; still stabilizing. Off by default for MVP stability.',
     defaultEnabled: false,
   },
   {
@@ -201,7 +203,10 @@ export async function hydrateExperimentalFlags(): Promise<Record<string, boolean
   const server = await fetchUserPrefs()
   const fromServer = parseExperimentalFlags(server?.values?.[EXPERIMENTAL_PREFS_KEY])
   for (const [id, enabled] of Object.entries(fromServer)) {
-    setExperimentalFeatureLocal(id as ExperimentalFeatureId, enabled)
+    const feature = id as ExperimentalFeatureId
+    if (isExperimentalFeatureEnabled(feature) === local[id]) {
+      setExperimentalFeatureLocal(feature, enabled)
+    }
   }
-  return { ...local, ...fromServer }
+  return experimentalFlagsSnapshot()
 }

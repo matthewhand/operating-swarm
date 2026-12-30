@@ -66,6 +66,32 @@ body.os-login .brand-sub {
     font-size: 0.875rem;
     color: var(--text-muted);
 }
+body.os-login .trusted-login {
+    margin-bottom: 1.25rem;
+}
+body.os-login .trusted-login button[type="submit"] {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.25rem 0.75rem;
+    min-height: 2.875rem;
+    background: #f5b526;
+    color: #181410;
+    overflow-wrap: anywhere;
+}
+body.os-login .trusted-login button[type="submit"]:hover {
+    background: #ffca53;
+}
+body.os-login .trusted-login small {
+    font-weight: 500;
+}
+@media (max-height: 36rem) {
+    body.os-login .login-card { padding: 1rem 1.5rem; }
+    body.os-login .brand { margin-bottom: 0.75rem; }
+    body.os-login .brand-mark { width: 2.25rem; height: 2.25rem; margin-bottom: 0.25rem; }
+    body.os-login .trusted-login { margin-bottom: 0.75rem; }
+}
 body.os-login .error-message {
     margin: 0 0 1rem;
     padding: 0.625rem 0.75rem;

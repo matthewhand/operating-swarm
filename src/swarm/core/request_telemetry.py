@@ -1,4 +1,4 @@
-"""#800 — in-process request telemetry for 429 burst forensics.
+"""in-process request telemetry for 429 burst forensics.
 
 A per-client sliding-window ring of recent requests (method, path, status,
 caller provenance) plus the log lines an operator needs to answer "why do we

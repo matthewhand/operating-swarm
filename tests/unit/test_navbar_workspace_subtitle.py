@@ -4,20 +4,22 @@ from pathlib import Path
 
 from helpers.css_rules import declaration, declarations, read_css, rule
 from helpers.source_surface import chat_surface
+from helpers.ts_source import exported_string, function_body
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 INDEX_CSS = REPO_ROOT / "webui" / "frontend" / "src" / "index.css"
 WORKSPACE_TS = REPO_ROOT / "webui" / "frontend" / "src" / "lib" / "agentWorkspace.ts"
 
 
-def test_subtitle_renders_under_agent_name():
-    # #1055: shared chat surface — the identity block lives in ChatHeader now.
+def test_workspace_renders_in_agent_settings_instead_of_the_identity_pill():
     tsx = chat_surface()
-    assert "os-navbar-identity-text" in tsx
-    assert "os-navbar-identity-subtitle" in tsx
-    assert "os-navbar-identity-label" in tsx
-    assert "navbarWorkspaceSubtitle" in tsx
-    assert 'className="os-navbar-identity-subtitle"' in tsx
+    workspace = INDEX_CSS.parent / "features" / "chat" / "workspace" / "ChatWorkspace.tsx"
+    header = INDEX_CSS.parent / "features" / "chat" / "ChatHeader.tsx"
+    assert "folder={workspaceSubtitleAccessible}" in tsx
+    assert "os-navbar-workspace-subtitle" not in header.read_text(encoding="utf-8")
+    panel = workspace.read_text(encoding="utf-8")
+    assert "<dt>Workspace</dt>" in panel
+    assert "<dd>{folder}</dd>" in panel
 
 
 def test_name_label_is_shrinkable_and_faded_not_hard_truncated():
@@ -89,8 +91,53 @@ def test_subtitle_css_truncates_with_ellipsis_and_keeps_name_fade():
     ), "an unconditional mask fades a name that fits; the gate must stay"
 
 
-def test_subtitle_formatter_uses_folder_emdash_branch():
+def test_subtitle_formatter_joins_identity_and_branch_with_the_separator():
+    """The subtitle is `<identity> — <branch>`, read from the parts, not a copy.
+
+    This used to be::
+
+        assert "${path} — branch: ${branch}" in src
+
+    which asserts on a line of source text, and #1900 decomposed that line into
+    named parts — ``formatWorkspaceIdentityFull()`` for the identity half,
+    ``formatBranchSuffix()`` for the branch half, joined by
+    ``BADGE_LABEL_SEPARATOR``. The COMPOSED output did not change: the suite's
+    behavioural test still pins ``acme/app — branch: main`` for this formatter
+    (``webui/frontend/src/lib/__tests__/agentWorkspace.test.ts``). Only the
+    template literal that spelled it out stopped existing, and the needle had no
+    way to follow a string that moved to the constant that owns it.
+
+    So the claim is made on the parts:
+
+    * the separator's VALUE is the em dash with a space either side — read from
+      the declaration, so a rename or a reformat cannot change it and a changed
+      separator does;
+    * the formatter's OWN BODY composes an identity and a branch through that
+      constant. Scoped to the function, because a file-wide substring is
+      satisfied by any other function in a 400-line module.
+
+    What was dropped, and why it is not a loss: the literal spelling
+    ``${path} — branch: ${branch}`` named two specific halves that no longer
+    exist as variables (``path``, ``branch``). Naming the halves is now the job
+    of the two `*()` functions the body is asserted to call, and the rendering is
+    the job of the vitest behavioural pin cited above.
+    """
     src = WORKSPACE_TS.read_text(encoding="utf-8")
-    assert "formatNavbarWorkspaceSubtitle" in src
-    assert "${path} — branch: ${branch}" in src
-    assert "navbarWorkspaceSubtitle" in src
+
+    assert exported_string(src, "BADGE_LABEL_SEPARATOR") == " — ", (
+        "the navbar subtitle no longer joins its halves with an em dash; a caller "
+        "cannot tell where one segment ends and the next begins"
+    )
+
+    body = function_body(src, "formatNavbarWorkspaceSubtitle")
+    assert body is not None, "formatNavbarWorkspaceSubtitle is not a function in agentWorkspace.ts"
+    for callee, why in (
+        ("formatWorkspaceIdentityFull", "the repository/folder half"),
+        ("formatBranchSuffix", "the branch or detached-sha half"),
+        ("BADGE_LABEL_SEPARATOR", "the join between them"),
+    ):
+        assert callee in body, f"the formatter no longer composes {why} ({callee})"
+    assert "navbarWorkspaceSubtitle" in src, (
+        "the per-agent accessor that ChatPage renders is gone; the subtitle is "
+        "now composed from navbarWorkspaceSubtitleParts"
+    )

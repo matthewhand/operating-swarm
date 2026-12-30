@@ -117,5 +117,11 @@ describe('railActive (#542)', () => {
       expect(activeCliRailAgentId(params('?team=t1&cli=agy'))).toBe('')
       expect(activeCliRailAgentId(undefined)).toBe('')
     })
+
+    it('returns "" when team or remote scope wins over a stale cli query', () => {
+      expect(activeCliRailAgentId(params('?team=alpha&blueprint=cli_agent&cli=agy'))).toBe('')
+      expect(activeCliRailAgentId(params('?remote=openmuse&blueprint=cli_agent&cli=agy'))).toBe('')
+      expect(activeCliRailAgentId(params('?team=alpha&remote=openmuse&blueprint=cli_agent&cli=agy'))).toBe('')
+    })
   })
 })

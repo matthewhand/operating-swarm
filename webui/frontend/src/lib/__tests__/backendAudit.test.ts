@@ -1,78 +1,47 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import {
-  BACKEND_AUDIT_MAX,
-  BACKEND_AUDIT_STORAGE_KEY,
-  readBackendAudit,
-  recordBackendUse,
-} from '../backendAudit'
+import { describe, expect, it } from 'vitest'
+import { recentReportedModels, type BackendAuditRow } from '../backendAudit'
+import { catalogueRows } from '../modelCatalogue'
 
-describe('#566 backend audit log', () => {
-  beforeEach(() => {
-    window.localStorage.removeItem(BACKEND_AUDIT_STORAGE_KEY)
-  })
+const at = '2026-12-29T00:00:00Z'
+const row = (over: Partial<BackendAuditRow>): BackendAuditRow => ({
+  id: 'receipt', source: 'assistant_turn', seat: 'api_agent', at,
+  status: 'completed', gateway: 'primary', ...over,
+})
 
-  afterEach(() => {
-    window.localStorage.removeItem(BACKEND_AUDIT_STORAGE_KEY)
-  })
-
-  it('records a send with its resolution source and a human reason', () => {
-    recordBackendUse({
-      agentId: 'codey',
-      agentName: 'Codey',
-      kind: 'cli',
-      backend: 'pi',
-      cliSource: 'declared',
+describe('recent reported models', () => {
+  it('only projects confirmed in-scope model reports in newest-first order', () => {
+    const catalogue = catalogueRows({
+      profiles: [
+        { id: 'route-alias', model: 'exact-model' },
+        { id: 'model-b', model: 'model-b' },
+        { id: 'failed-model', model: 'failed-model' },
+        { id: 'foreign-profile', model: 'foreign-model', namespace: 'cli' },
+      ],
+      extraIds: ['default', 'unverified'],
+      includeRoutingLabels: true,
     })
-    const rows = readBackendAudit()
-    expect(rows).toHaveLength(1)
-    expect(rows[0]).toMatchObject({
-      agentId: 'codey',
-      backend: 'pi',
-      source: 'declared',
-    })
-    expect(rows[0].reason).toMatch(/declares this CLI/)
+    expect(recentReportedModels([
+      row({ actual_model: 'outside-catalogue' }),
+      row({ actual_model: 'exact-model' }),
+      row({ actual_model: 'exact-model' }),
+      row({ actual_model: 'model-b', at: null }),
+      row({ actual_model: 'model-b', gateway: 'fallback' }),
+      row({ actual_model: 'failed-model', status: 'failed' }),
+      row({ actual_model: 'default' }),
+      row({ actual_model: 'route-alias' }),
+      row({ actual_model: 'foreign-model' }),
+      row({ actual_model: 'unverified' }),
+      row({ requested_model: 'failed-model', recorded_model: 'failed-model' }),
+      row({ source: 'provider_switch', actual_model: 'failed-model' }),
+    ], catalogue)).toEqual(['exact-model', 'model-b'])
   })
 
-  it('marks an inferred fallback as inferred in the reason', () => {
-    recordBackendUse({
-      agentId: 'codey',
-      agentName: 'Codey',
-      kind: 'cli',
-      backend: 'qwen',
-      cliSource: 'inferred',
-    })
-    expect(readBackendAudit()[0].reason).toMatch(/inferred fallback/)
-  })
-
-  it('collapses repeat sends to the same seat+backend within 60s', () => {
-    for (let i = 0; i < 3; i += 1) {
-      recordBackendUse({
-        agentId: 'codey',
-        agentName: 'Codey',
-        kind: 'cli',
-        backend: 'pi',
-        cliSource: 'declared',
-      })
-    }
-    expect(readBackendAudit()).toHaveLength(1)
-  })
-
-  it('never grows past the cap', () => {
-    for (let i = 0; i < BACKEND_AUDIT_MAX + 20; i += 1) {
-      recordBackendUse({
-        agentId: `agent-${i}`,
-        agentName: `Agent ${i}`,
-        kind: 'api',
-        backend: 'gpt-5.6-terra',
-      })
-    }
-    expect(readBackendAudit().length).toBeLessThanOrEqual(BACKEND_AUDIT_MAX)
-  })
-
-  it('ignores empty agent ids and junk storage', () => {
-    recordBackendUse({ agentId: '  ', agentName: 'x', kind: 'api', backend: 'm' })
-    expect(readBackendAudit()).toHaveLength(0)
-    window.localStorage.setItem(BACKEND_AUDIT_STORAGE_KEY, 'not json at all')
-    expect(readBackendAudit()).toHaveLength(0)
+  it('keeps the existing limit after excluding unavailable models', () => {
+    const available = Array.from({length: 8}, (_, i) => 'model-' + i)
+    const catalogue = available.map(id => ({ id, isConcreteModel: true }))
+    expect(recentReportedModels([
+      row({ actual_model: 'unavailable' }),
+      ...available.map(id => row({ actual_model: id })),
+    ], catalogue)).toEqual(available.slice(0, 6))
   })
 })

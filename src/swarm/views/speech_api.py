@@ -1,9 +1,12 @@
-"""REST for Settings speech + custom STT/TTS (REQ-77 / #422).
+"""REST for Settings speech + custom STT/TTS (REQ-77).
 
 GET/PATCH ``/v1/speech/`` — per-endpoint source (system|custom), base URL,
 model id, api-key env name only.
 POST ``/v1/speech/transcribe/`` — custom Whisper-style transcription.
-POST ``/v1/speech/speak/`` — custom ``/v1/audio/speech``.
+POST ``/v1/speech/speak/`` — custom ``/v1/audio/speech``, against the endpoint
+:mod:`swarm.core.speech_endpoints` resolves. Which of the configured endpoints
+answered comes back in ``X-Speech-Endpoint-Role``, so a fallback is labelled
+rather than silent.
 
 Empty/off never guesses a host. Responses never include live tokens.
 """
@@ -12,9 +15,9 @@ from __future__ import annotations
 
 import logging
 
+from django.http import HttpResponse
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema, inline_serializer
-from django.http import HttpResponse
 from rest_framework import serializers, status
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
@@ -22,6 +25,7 @@ from rest_framework.views import APIView
 
 from swarm.auth import api_permission_classes
 from swarm.core import speech as speech_core
+from swarm.core.voice_services import public_voice_services
 
 logger = logging.getLogger(__name__)
 
@@ -50,10 +54,19 @@ def _bind_for_request(request, *, settings=None):
 
 
 def _settings_payload(probe: bool = True) -> dict:
+    from swarm.core import speech_endpoints
+
     spec = speech_core.load_settings()
     if probe:
-        return speech_core.probe_status(spec)
+        payload = speech_core.probe_status(spec)
+        payload["services"] = public_voice_services()
+        return payload
     payload = spec.public_dict()
+    payload["services"] = public_voice_services()
+    # Probe-free, so this reports what is *configured* and says so: an
+    # unresolved name still has to reach the operator as a problem rather than
+    # as an empty field.
+    resolution = speech_endpoints.resolve_tts_candidates(settings=spec)
     for kind, endpoint in (("stt", spec.stt), ("tts", spec.tts)):
         row = payload[kind]
         if endpoint.source != speech_core.SOURCE_CUSTOM:
@@ -69,6 +82,8 @@ def _settings_payload(probe: bool = True) -> dict:
             row["detail"] = (
                 f"Custom {kind.upper()} is off. No host is used until you set a base URL."
             )
+    payload["tts"]["problems"] = list(resolution.problems)
+    payload["tts"]["tts_resolution"] = resolution.public_dict()
     return payload
 
 
@@ -140,7 +155,9 @@ class SpeechSettingsView(APIView):
                 {"error": f"failed to persist: {exc}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
+
         payload = speech_core.probe_status(spec)
+        payload["services"] = public_voice_services()
         payload["persisted_to"] = str(path)
         return Response(payload)
 
@@ -214,12 +231,18 @@ class SpeechSpeakView(APIView):
         bind = _bind_for_request(request, settings=spec)
         voice = str(body.get("voice") or bind.voice or "").strip()
         instruction = str(body.get("instruction") or bind.instruction or "").strip()
+        # Which configured endpoint answered is part of the answer, not a detail:
+        # a request served by the fallback must not look identical to one served
+        # by the preferred host, or "we fell back" is invisible.
+        report: dict = {}
         try:
             audio, content_type = speech_core.synthesize_speech(
                 text,
                 voice=voice,
                 instruction=instruction,
                 settings=bind.settings,
+                agent_id=_agent_id_from_request(request),
+                report=report,
             )
         except speech_core.SpeechError as exc:
             return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
@@ -227,4 +250,8 @@ class SpeechSpeakView(APIView):
         response["X-Speech-Path"] = "custom"
         if bind.mode:
             response["X-Speech-Mode"] = bind.mode
+        role = str(report.get("role") or "")
+        if role:
+            response["X-Speech-Endpoint-Role"] = role
+            response["X-Speech-Endpoint-Local"] = "1" if report.get("local") else "0"
         return response

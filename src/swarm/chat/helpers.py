@@ -1,9 +1,9 @@
-"""#855 slice 1 — consumers.py module-level helpers, moved verbatim.
+"""slice 1 — consumers.py module-level helpers, moved verbatim.
 
 ``R`` is a late-bound handle to the ``swarm.consumers`` module: every
 reference to a kernel import, head constant, or sibling helper routes
 through it at call time, so ``patch("swarm.consumers.<name>")`` keeps
-landing even when the caller lives here (same doctrine as the #1000
+landing even when the caller lives here (same doctrine as the
 remote_impls move). The binding is deferred to first attribute access
 so either module can be imported first — no circular import.
 consumers.py rebinds these names eagerly after its class.
@@ -15,6 +15,7 @@ import importlib
 import os
 import time
 from datetime import datetime, timezone  # noqa: F401 — _message_ts (R._message_ts)
+from typing import Any
 
 
 class _ConsumersRef:
@@ -26,7 +27,7 @@ class _ConsumersRef:
 
 R = _ConsumersRef()
 
-# #1170: the chat-side provider gate must not hold a turn (and its agent lock)
+# the chat-side provider gate must not hold a turn (and its agent lock)
 # forever when a bucket stays saturated. Past this cap the gate aborts the turn
 # honestly; override with SWARM_CHAT_GATE_WAIT_CAP_S.
 _PROVIDER_GATE_CAP_ENV = "SWARM_CHAT_GATE_WAIT_CAP_S"
@@ -47,7 +48,7 @@ def _chat_gate_wait_cap_s() -> float:
 
 
 def _is_bootstrap_turn(blueprint_id: str, params) -> bool:
-    """True when this turn should be served by the Bootstrap provider (#893)."""
+    """True when this turn should be served by the Bootstrap provider."""
     try:
         from swarm.core.bootstrap_provider import is_bootstrap_active
 
@@ -70,7 +71,7 @@ async def _expand_model_messages(consumer, messages):
 
 
 async def _attach_operator_profile(consumer, messages):
-    """#1323: prepend the operator About me card when one is saved."""
+    """prepend the operator About me card when one is saved."""
     from swarm.core.operator_profile import messages_with_operator_profile_for_user
 
     try:
@@ -79,6 +80,27 @@ async def _attach_operator_profile(consumer, messages):
         )
     except Exception:
         return messages
+
+
+async def _attach_time_awareness(consumer, messages):
+    """Stamp incoming messages and prepend timezone & offset context."""
+    from swarm.core.time_awareness import apply_time_awareness
+
+    agent_id = str(
+        getattr(consumer, "active_agent", None)
+        or getattr(consumer, "blueprint_id", None)
+        or ""
+    )
+    user = getattr(consumer, "user", None)
+    try:
+        return await R.database_sync_to_async(apply_time_awareness)(
+            messages,
+            agent_id=agent_id,
+            user=user,
+        )
+    except Exception:
+        return apply_time_awareness(messages, agent_id=agent_id, user=user)
+
 
 
 def _message_ts() -> str:
@@ -176,13 +198,48 @@ def _display_rows(consumer):
     )
 
 
+def _install_speaker_pointer():
+    """Install a fresh presenter pointer for this turn.
+
+    Paired with ``_reset_speaker_pointer``. Installed outside the responder's
+    try/finally so a turn that fails before anything else is set still leaves the
+    next one with a clean pointer; the same shape as the other per-turn sessions.
+    """
+    from swarm.core.speaker_attribution import install_presenter
+
+    return install_presenter()
+
+
+def _reset_speaker_pointer(previous) -> None:
+    """Restore the presenter pointer to whatever the enclosing turn held."""
+    from swarm.core.speaker_attribution import reset_presenter
+
+    reset_presenter(previous)
+
+
 def _record_turn(consumer, role, content, **extra):
+    """Append one model turn, with the producer the runtime actually named.
+
+    The producer is **opt-in and defaults to unresolved**. Nothing here
+    derives it from the consumer's seat, because that is the conflation the
+    column exists to prevent: a roster aggregate and a canned reply are
+    recorded by a seat that produced neither. A responder that knows who
+    answered passes ``produced_by=``; every other path leaves it unset, and
+    ``ChatRepository`` writes an empty column that every projection omits.
+    ``speaker_attribution.normalize_id`` is the single normalizer, so a caller
+    that passes the wrong type gets an unresolved row rather than a stored
+    object.
+    """
     from swarm.core.transcript_roles import append_turn
 
     if getattr(consumer, "messages", None) is None:
         consumer.messages = []
     if getattr(consumer, "ui_events", None) is None:
         consumer.ui_events = []
+    if role == "assistant" and not extra.get("tool_calls"):
+        from swarm.core.reply_threads import record_answer
+
+        record_answer(consumer, extra)
     return append_turn(consumer.messages, consumer.ui_events, role, content, **extra)
 
 
@@ -213,7 +270,7 @@ def _conversation_cache_key(user, conversation_id):
 async def _gate_provider_rate_limit(consumer, params=None, blueprint_id=""):
     """REQ-88: wait on the shared provider queue before a send (including test mode).
 
-    #1170: the gate's verdict is now *honored*, visibly, with a cap.
+    the gate's verdict is now *honored*, visibly, with a cap.
 
     1. The wait status is emitted the moment the wait **starts** — the old
        ``on_wait`` hook only fired from inside ``acquire``'s retry loop, so a
@@ -231,7 +288,7 @@ async def _gate_provider_rate_limit(consumer, params=None, blueprint_id=""):
 
     async def on_wait(decision):
         if not wait_started["done"]:
-            # #1170: copy on the wire the moment waiting begins.
+            # copy on the wire the moment waiting begins.
             wait_started["done"] = True
             from swarm.core.provider_rate_limit import format_wait_text
 
@@ -340,6 +397,15 @@ async def _auto_compress_before_send(consumer, params=None, model_id=None):
             model_id=str(mid).strip() if isinstance(mid, str) and mid.strip() else None,
             inference_entry=inference_entry,
         )
+        try:
+            from swarm.core.idle_compaction_runner import stamp_idle_activity
+            await R.database_sync_to_async(stamp_idle_activity)(
+                user=getattr(consumer, "user", None),
+                conversation_id=getattr(consumer, "conversation_id", ""),
+                agent_id=active_id, model_id=mid, context_window=result.max_context,
+            )
+        except Exception:
+            R.logger.debug("idle policy route stamp skipped", exc_info=True)
         if result.info:
             await consumer.send(text_data=R._status_line_html(result.info))
             R._record_status(consumer, result.info, ts=R._message_ts())
@@ -350,7 +416,7 @@ async def _auto_compress_before_send(consumer, params=None, model_id=None):
 
 
 def _apply_pending_api_hop(consumer, conversation_id, messages):
-    """Seed a pending hop at turn assembly (#531 CLI, #900 api/remote).
+    """Seed a pending hop at turn assembly (CLI, api/remote).
 
     The hop API stores pending hops under the **agent id** record; the
     previous lookup keyed by conversation id (and a hardcoded "u0"), so the
@@ -404,7 +470,7 @@ async def _compacted_context(consumer, conversation_id, messages):
 
     Raw ``messages`` stay on the consumer and on disk. Failures fall back
     to the filtered list (status/info never reach the model — REQ-70).
-    ``consumer`` is required: the #900 cross-kind hop seed reads the
+    ``consumer`` is required: the cross-kind hop seed reads the
     active agent off it, and this function used to NameError on exactly
     that call (regression pin: tests/unit/test_consumers_hop_seed.py).
     """
@@ -425,7 +491,7 @@ async def _compacted_context(consumer, conversation_id, messages):
 
 
 def _status_line_html(text: str) -> str:
-    """Bubble-less transcript line (CLI session notice; related to #362)."""
+    """Bubble-less transcript line for a CLI session notice."""
     return (
         '<div id="message-list" hx-swap-oob="beforeend">'
         f'<div class="chat-status-line os-chat-status">{R.escape(text)}</div>'
@@ -465,5 +531,24 @@ def _oob_append_html(contents_div_id: str, text: str) -> str:
         f'<div hx-swap-oob="beforeend:#{contents_div_id}">'
         f"{R.escape(text)}</div>"
     )
+
+
+def _filter_no_action_line(subject: str, verdict: Any) -> str:
+    """The operator-visible line for a filter that decided nothing (#1743).
+
+    A filter that takes no action is not silent: the turn continues, and the
+    operator is told which filter, about what, and why nothing happened. The code
+    is the machine-readable reason category, and the dispatch error — when the
+    filter seat could not even be identified — is appended, because
+    "not_consultable" without "ambiguous_role" is a worse line than no line.
+
+    Carries no configured endpoint: this text reaches the transcript and every
+    status surface derived from it.
+    """
+    label = "in" if subject == "prompt" else "out"
+    code = getattr(verdict, "code", "") or "no reason recorded"
+    dispatch_error = (getattr(verdict, "facts", None) or {}).get("dispatch_error")
+    tail = f": {dispatch_error}" if dispatch_error else ""
+    return f"Filter {label} took no action for this {subject} ({code}{tail})."
 
 

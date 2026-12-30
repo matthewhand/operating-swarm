@@ -214,6 +214,12 @@ src/swarm_log.json.lock
 # Coverage artifacts (JSON format)
 coverage.json
 
+# Measurement output from scripts/measure_gate_flakes.py: one junit-xml report
+# and one provenance record per gate run. These are re-derivable by re-running
+# the script, they are megabytes, and a `git add -A` must not be able to sweep a
+# pile of them into a commit.
+artifacts/gate-flake-runs/
+
 # Node / frontend
 # node_modules matches by name (no trailing slash) so a symlink of that
 # name is ignored too — the directory-only form let one get committed (#630).
@@ -251,7 +257,6 @@ local_manifests/
 *handover*manifest*
 docs/host-notes/
 .secrets/
-.runtime/
 
 docs/screenshots/overlays/
 
@@ -265,3 +270,43 @@ hermes.local/
 .review-acceptance/
 *.bak-*
 *.json.bak-*
+
+# Agent scratch files. Subagents write large intermediate inventories into the
+# working directory because the repo root is the only path they can be sure
+# exists; these are not artefacts and must never reach a commit. Several landed
+# unignored during a fan-out, where a bare `git add -A` would have swept ~200KB
+# of duplicated workflow analysis in.
+.wf_*.tmp.txt
+.zz*.tmp.txt
+*.agent-scratch.*
+
+# Second category of the same hazard: an agent evaluating a module leaves a
+# byte-identical copy of it at the repo root beside a `.REVERTED.` predecessor and a
+# checksum sheet. None of these is caught by the patterns above, because they carry
+# real extensions -- so a bare `git add -A` commits a duplicate module that shadows
+# nothing, imports nothing, and is found only by whoever notices a second copy.
+#
+# These two patterns cover the checksum sheet and the `.REVERTED.` predecessor.
+# They do NOT cover the bare duplicate: ignoring an arbitrary root-level `.py`
+# would hide new top-level modules too, which is a worse failure than the one it
+# prevents. A duplicated module is left visible on purpose -- `git status` showing
+# an unexpected root-level source file is the signal you want, not suppress it.
+/checksums.txt
+/*.REVERTED.*
+/*_scratch.*
+
+# The measured-layout harness builds and serves its own probe page here.
+# It is build output: rebuilt on every gate run, and never committed.
+/webui/frontend/.mobile-chrome-probe/
+/webui/frontend/.mobile-rail-probe/
+/webui/frontend/.add-bot-menu-probe/
+# #1761: the UI recording harness builds, serves and re-encodes here. Build
+# output plus the raw capture; the tracked artifacts are copied out of it.
+/webui/frontend/.role-wiring-capture/
+
+# Test output and runtime media caches
+/playwright-report/
+/avatars/
+
+# Review local recordings before deliberately replacing committed fixtures.
+tests/fixtures/model-replay/*.candidate.json

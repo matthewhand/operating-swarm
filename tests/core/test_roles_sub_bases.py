@@ -56,18 +56,25 @@ def test_taxonomy_support_gate_skeptic_suggestions_engineer_default():
 
 
 def test_taxonomy_admin_supervisor_chief_of_staff():
-    # Admin and CoS hold lifecycle/topology authority over other seats.
+    # Admin, CoS and Primary hold lifecycle/topology authority over other
+    # seats — Primary inherits CoS's authority because it absorbed it.
     assert isinstance(get_role("admin"), SupervisorRole)
     assert isinstance(get_role("chief_of_staff"), SupervisorRole)
+    assert isinstance(get_role("primary"), SupervisorRole)
 
 
 def test_sub_bases_inherit_role_and_registry_unchanged():
     for base in (WorkerRole, VerifierRole, AdvisoryRole, SupervisorRole):
         assert issubclass(base, Role)
     # Registry keys must remain identical to the pre-refactor flat set.
+    # `primary` was added (the day-to-day hub seat); nothing else moved, and
+    # `support` / `chief_of_staff` are still *registered* — they are retired
+    # for new assignment, not unregistered, so an install that already holds
+    # one keeps resolving it.
     assert set(ROLE_REGISTRY) == {
         "admin",
         "default",
+        "primary",
         "support",
         "gate",
         "skeptic",
@@ -75,6 +82,10 @@ def test_sub_bases_inherit_role_and_registry_unchanged():
         "chief_of_staff",
         "engineer",
         "suggestions",
+        # #1743 — the two boolean filter seats, registered through the same
+        # ``@register_role`` seam as everything above.
+        "filter_in",
+        "filter_out",
     }
 
 
@@ -166,6 +177,7 @@ def test_descriptors_expose_category():
         ("advisor", "advisory"),
         ("suggestions", "advisory"),
         ("chief_of_staff", "supervisor"),
+        ("primary", "supervisor"),
         ("admin", "supervisor"),
         ("default", "worker"),
         ("support", "worker"),
@@ -190,6 +202,7 @@ def test_adapters_import_the_four_sub_bases():
         "DefaultRole",
         "EngineerRole",
         "GateRole",
+        "PrimaryRole",
         "SkepticRole",
         "SuggestionsRole",
         "SupportRole",

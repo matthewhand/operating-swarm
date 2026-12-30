@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+# #1828 — "no credential value in this payload", checked structurally.
+from tests.core.credential_payload_assertions import assert_no_credential_value
+
 from swarm.core.llm_task_routing import (
     BUILTIN_FALLBACK,
     TASK_CLASS_AUXILIARY,
@@ -176,7 +179,8 @@ def test_unsaved_auto_picks_are_the_defaults():
     assert payload["default_llm_profile"] == "gpt-5.6-terra"
     assert payload["auto_picks"]["auxiliary"] == "gpt-4o-mini"
     assert payload["auto_picks"]["delegation"] == "o3"
-    assert "api_key" not in json.dumps(payload)
+    # #1828 — the reference and presence are allowed through; a value is not.
+    assert_no_credential_value(payload, "auto-picks payload")
 
 
 def test_public_payload_redacts_secrets():
@@ -193,7 +197,10 @@ def test_public_payload_redacts_secrets():
     payload = settings_public_payload(config)
     blob = json.dumps(payload)
     assert "sk-secret" not in blob
-    assert "api_key" not in blob
+    # #1828 structural: no credential-value *field*, and nothing credential-shaped
+    # anywhere in it. The old `"api_key" not in blob` could not tell a leaked value
+    # from the presence fields this payload is now supposed to carry.
+    assert_no_credential_value(payload, "redacted payload")
     assert any(item["id"] == "gpt-5.6-terra" for item in payload["profiles"])
 
 
@@ -425,7 +432,13 @@ def test_catalog_marks_system1_rows_as_categorizer():
     assert row["model_type"] == "categorizer"
     assert row["namespace"] == "api"
     # The ${SYSTEM1_API_KEY} placeholder is a credential reference, never a value.
+    # #1828 — the row now carries presence (`api_key_env` / `api_key_set`), which is
+    # the feature, so the check is structural: the value field is absent, and the
+    # placeholder itself never reaches the row.
+    assert_no_credential_value(row, "system1 catalog row")
     assert "api_key" not in row
+    assert "${SYSTEM1_API_KEY}" not in json.dumps(row)
+    assert row["api_key_env"] == "SYSTEM1_API_KEY"
 
 
 def test_auto_pick_never_selects_a_system1_categorizer():
@@ -530,10 +543,13 @@ def test_persist_named_llm_profile_round_trips_model_type(tmp_path: Path):
     assert cfg2["llm"]["legacy-gate"]["model_type"] == "categorizer"
     assert "type" not in cfg2["llm"]["legacy-gate"]
 
-    # A chat profile records chat, so the type is never implied.
+    # A chat profile records chat, so the type is never implied. The model id is
+    # a distinct one because two connections may not claim the same catalog id:
+    # reusing `gpt-4o-mini` here would be refused as a collision, which says
+    # nothing about model types — the property this test is about.
     cfg3, _ = persist_named_llm_profile(
         profile_id="chat-only",
-        spec={"provider": "openai", "model": "gpt-4o-mini"},
+        spec={"provider": "openai", "model": "gpt-4o"},
         config_path=config_path,
     )
     assert cfg3["llm"]["chat-only"]["model_type"] == "chat"
@@ -567,5 +583,8 @@ def test_settings_public_payload_exposes_the_model_type_axis():
     # Routes carry the resolved type so the SPA never renders a gate as chat.
     for route in payload["routes"].values():
         assert route["model_type"] in {"chat", "categorizer"}
-    assert "api_key" not in json.dumps(payload)
+    # #1828 — presence fields are expected in this payload; a credential value is
+    # not, and the placeholder form is a reference that must never be echoed back.
+    assert_no_credential_value(payload, "model-type payload")
     assert "${SYSTEM1_API_KEY}" not in json.dumps(payload)
+    assert by_id["system1-filter"]["api_key_env"] == "SYSTEM1_API_KEY"

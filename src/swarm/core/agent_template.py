@@ -1,8 +1,8 @@
-"""Unified agent template packs (#1398).
+"""Unified agent template packs.
 
 A template is a recipe, not a clone. The envelope composes secret-free
-profile (#1388), memory (#1390), skills (#1392), routines (#1394),
-plugins (#1396), and gettingStarted. Routine and plugin sections are the
+profile, memory, skills, routines,
+plugins, and gettingStarted. Routine and plugin sections are the
 domain packs: export reads ``routines_section_for_pack`` and
 ``plugins_section_for_pack``; import writes through those modules and
 leaves routines inactive until an operator enables them.
@@ -12,7 +12,7 @@ calls are skipped when no XAI_API_KEY or GROK_API_KEY is set. Share ids
 and deep links are refused (``grok_share_unsupported``). This module does
 not call xAI or scrape grok.com.
 
-No SPA (#1399). No secrets in packs.
+No SPA. No secrets in packs.
 """
 
 from __future__ import annotations
@@ -242,7 +242,7 @@ def _domain_error_code(exc: Exception, *, fallback: str) -> str:
 def _normalize_domain_routines(
     raw: Any,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Normalize routines through the #1394 pack. Empty stays empty."""
+    """Normalize routines through the pack. Empty stays empty."""
     if isinstance(raw, dict):
         raw = raw.get("routines")
     if raw is None:
@@ -265,7 +265,7 @@ def _normalize_domain_routines(
 
 
 def _template_routine(row: dict[str, Any]) -> dict[str, Any]:
-    """Project a #1394 domain routine row onto the canonical pack shape.
+    """Project a domain routine row onto the canonical pack shape.
 
     The routines pack is the domain's own store view: it always stamps
     ``enabled: false`` (import leaves routines pending enable) and mirrors a
@@ -282,7 +282,7 @@ def _template_routine(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def _normalize_domain_plugins(raw: Any) -> list[dict[str, str]]:
-    """Normalize plugins through the #1396 id-only pack. Empty stays empty."""
+    """Normalize plugins through the id-only pack. Empty stays empty."""
     if isinstance(raw, dict):
         raw = raw.get("plugins") or raw.get("pluginIds") or raw.get("ids")
     if raw is None:
@@ -411,6 +411,7 @@ def _grok_to_raw(raw: dict[str, Any]) -> dict[str, Any]:
         "role": raw.get("role") or nested.get("role") or "",
         "avatar_shape": avatar.get("shape") or nested.get("avatar_shape") or "",
         "avatar_color": avatar.get("color") or nested.get("avatar_color") or "",
+        "avatar_body_shape": avatar.get("body_shape") or nested.get("avatar_body_shape") or "",
         "avatar_path": avatar.get("path") or nested.get("avatar_path"),
     }
     memories = raw.get("memories")
@@ -529,6 +530,7 @@ def to_grok_template(raw: Any) -> dict[str, Any]:
         "avatar": {
             "shape": profile.get("avatar_shape") or "",
             "color": profile.get("avatar_color") or "",
+            "body_shape": profile.get("avatar_body_shape") or "",
             "path": profile.get("avatar_path"),
         },
         "memories": pack["memories"],
@@ -555,7 +557,7 @@ def from_grok_template(raw: Any) -> dict[str, Any]:
 
 
 def _stored_routines(agent_id: str) -> list[Any]:
-    """Domain routines first. Fragments cover packs imported before #1394."""
+    """Domain routines first. Fragments cover packs imported before."""
     section = routines_section_for_pack(agent_id)
     rows = list(section.get("routines") or [])
     if rows:
@@ -564,14 +566,14 @@ def _stored_routines(agent_id: str) -> list[Any]:
 
 
 def _stored_plugins(agent_id: str) -> list[Any]:
-    """Domain plugin ids first. Fragments cover packs imported before #1396."""
+    """Domain plugin ids first. Fragments cover packs imported before."""
     rows = list(plugins_section_for_pack(agent_id) or [])
     if rows:
         return rows
     return list(read_fragments(agent_id).get("plugins") or [])
 
 
-def export_template(agent_id: str) -> dict[str, Any]:
+def export_template(agent_id: str, *, memory_owner: str = "") -> dict[str, Any]:
     """Compose profile, memory, skills, routines, plugins, and gettingStarted."""
     agent = normalize_agent_id(agent_id)
     skills = [
@@ -589,7 +591,7 @@ def export_template(agent_id: str) -> dict[str, Any]:
         "schema": SCHEMA,
         "kind": PACK_KIND,
         "profile": get_profile(agent),
-        "memories": export_memory_fragment(agent).get("memories") or [],
+        "memories": export_memory_fragment(agent, owner=memory_owner).get("memories") or [],
         "skills": skills,
         "gettingStarted": started,
         "routines": _stored_routines(agent),
@@ -598,9 +600,9 @@ def export_template(agent_id: str) -> dict[str, Any]:
     return validate_template(raw)
 
 
-def _replace_pack_memories(agent_id: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _replace_pack_memories(agent_id: str, rows: list[dict[str, Any]], owner: str) -> list[dict[str, Any]]:
     """Replace pack-tier memories. Episode and note rows stay on the seat."""
-    return replace_memory_fragment(agent_id, {"memories": rows})
+    return replace_memory_fragment(agent_id, {"memories": rows}, owner=owner)
 
 
 def _replace_skills(agent_id: str, pack: dict[str, Any]) -> int:
@@ -623,7 +625,7 @@ def _replace_skills(agent_id: str, pack: dict[str, Any]) -> int:
     return 0
 
 
-def import_template(agent_id: str, raw: Any) -> dict[str, Any]:
+def import_template(agent_id: str, raw: Any, *, memory_owner: str = "") -> dict[str, Any]:
     """Write a validated template onto *agent_id*.
 
     Routines are created inactive (pending enable) through the routines
@@ -633,7 +635,7 @@ def import_template(agent_id: str, raw: Any) -> dict[str, Any]:
     """
     agent = normalize_agent_id(agent_id)
     pack = validate_template(raw)
-    memories = _replace_pack_memories(agent, pack["memories"])
+    memories = _replace_pack_memories(agent, pack["memories"], memory_owner)
     replace_profile(agent, pack["profile"])
     skills_imported = _replace_skills(agent, pack)
     pending_enable = False
@@ -693,16 +695,16 @@ def import_template(agent_id: str, raw: Any) -> dict[str, Any]:
 
 
 def create_agent_from_template(
-    raw: Any, *, agent_id: str | None = None
+    raw: Any, *, agent_id: str | None = None, memory_owner: str = ""
 ) -> dict[str, Any]:
     """Validate a pack and create a new agent from it."""
     pack = validate_template(raw)
     display = str(pack["profile"].get("display_name") or "")
     try:
-        agent = allocate_agent_id(display, agent_id)
+        agent = allocate_agent_id(display, agent_id, memory_owner=memory_owner)
     except FragmentError as exc:
         raise TemplateValidationError(str(exc), code=exc.code) from exc
-    result = import_template(agent, pack)
+    result = import_template(agent, pack, memory_owner=memory_owner)
     result["created"] = True
     return result
 

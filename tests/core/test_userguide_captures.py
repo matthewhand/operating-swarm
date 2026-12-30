@@ -7,11 +7,12 @@ import pytest
 def test_userguide_captures_match_scratch():
     """Full-fence mechanical gate: every <!-- from-scratch: xxx --> marker must have exact body == $SCRATCH/xxx (strip). All real-output fences must be marker-bound. Run paste script after captures."""
     SCRATCH = os.environ.get("SCRATCH", "/tmp/grok-goal-4567a1afab94/implementer")
-    with open("USERGUIDE.md") as f:
+    # Relocated with the guide. The marker/fence check is unchanged.
+    with open("docs/guides/user-guide.md", encoding="utf-8") as f:
         content = f.read()
     # Find every from-scratch marker
     markers = re.findall(r'<!--\s*from-scratch:\s*([^\s>]+?)\s*-->', content)
-    assert markers, "no from-scratch markers found in USERGUIDE.md (add markers + run paste script)"
+    assert markers, "no from-scratch markers found in docs/guides/user-guide.md (add markers + run paste script)"
     # Capture artifacts are produced by the paste/capture script in CI/docs jobs —
     # skip when SCRATCH has no captures (normal unit-test runs / other goal scratch dirs).
     if not any(os.path.exists(os.path.join(SCRATCH, fname)) for fname in markers):
@@ -29,7 +30,7 @@ def test_userguide_captures_match_scratch():
         fname = m.group(1).strip()
         body = m.group(2)
         fpath = os.path.join(SCRATCH, fname)
-        with open(fpath) as ff:
+        with open(fpath, encoding="utf-8") as ff:
             expected = ff.read().rstrip("\n")
         # exact match (after common rstrip); tolerate dynamic created ts in models.json and inside smoke.log (which embeds models JSON)
         import re as _re

@@ -1,4 +1,4 @@
-"""#812 — TrueForge adapter (strangler slice 1).
+"""TrueForge adapter (strangler slice 1).
 
 Forwards to the legacy implementations the ``test_trueforge_remote.py``
 suite (47 tests) pins. Behavior unchanged; ``operate()`` now routes

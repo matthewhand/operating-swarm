@@ -1,4 +1,4 @@
-"""#855 slice 3 - agent_router execution engines, moved verbatim.
+"""slice 3 - agent_router execution engines, moved verbatim.
 
 ``RouterEnginesMixin`` carries the execution-engine methods of
 ``AgentRouterBlueprint`` (API/CLI/remote/blueprint/swarm dispatch, CLI
@@ -15,13 +15,17 @@ from __future__ import annotations
 import asyncio
 import importlib
 import os
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from swarm.core.agent_run_timeout import agent_run_timeout
+from swarm.blueprints.common.cli_fusion_support import requested_cli_model as _requested_cli_model
 from swarm.core.operator_profile import (
     apply_operator_profile_to_agent,
     instructions_with_about_me,
 )
+
+if TYPE_CHECKING:  # pragma: no cover - annotation only
+    from swarm.core.delegation_registry import DelegationLeg
 
 try:
     from agents import (  # noqa: F401  (mirror of the blueprint module's optional import)
@@ -46,6 +50,11 @@ class _RouterRef:
 
 
 R = _RouterRef()
+
+
+def name_key(spec: Any, agent_id: str) -> str:
+    """Tool-name suffix for a persona: ``Researcher`` -> ``researcher``."""
+    return str(getattr(spec, "name", agent_id) or agent_id).lower().replace(" ", "_")
 
 
 class RouterEnginesMixin:
@@ -81,7 +90,7 @@ class RouterEnginesMixin:
             async for chunk in self._run_remote_agent(agent, messages, user_content):
                 yield chunk
             return
-        # #1437: a blueprint param selects an API recipe. It must not
+        # a blueprint param selects an API recipe. It must not
         # reclassify a CLI or remote seat — those stay on their own engine
         # even when the request also carries ``blueprint`` (empty backend
         # used to steal the turn into ``_run_blueprint_agent``).
@@ -455,8 +464,12 @@ class RouterEnginesMixin:
         if self._skip_host_cli():
             return
             yield  # pragma: no cover — keep this an async generator
+        from swarm.blueprints.common.cli_fusion_support import async_cli_turn_workdir
+        from swarm.core.agent_folder import AgentFolderError
         from swarm.core.cli_adapter import CliAdapter, CliAdapterError
         from swarm.core.cli_catalog import catalog_entry, installed_catalog_clis
+        from swarm.core.user_preferences import SectionFolderReadError
+        from swarm.core.workdir import WorkdirEscapeError
 
         host = next(
             (n for n in ("grok", "agy", "claude", "gemini") if n in installed_catalog_clis()),
@@ -475,10 +488,20 @@ class RouterEnginesMixin:
                 entry = dict(entry)
                 entry["mcp_servers"] = servers
         try:
-            result = await CliAdapter.from_config(host, entry).run(prompt)
-        except CliAdapterError as exc:
+            seat_id = str(
+                self._params.get("agent_id") or self._params.get("agent")
+                or (getattr(agent, "metadata", None) or {}).get("agent_id") or ""
+            )
+            async with async_cli_turn_workdir(seat_id, self._params) as workdir:
+                result = await CliAdapter.from_config(host, entry).run(prompt, workdir=workdir)
+        except (CliAdapterError, AgentFolderError, WorkdirEscapeError, SectionFolderReadError) as exc:
+            safe_reason = (
+                "Section folder preferences are temporarily unavailable."
+                if isinstance(exc, SectionFolderReadError)
+                else str(exc)
+            )
             yield {
-                "content": f"[{name}] CLI fallback failed: {exc}",
+                "content": f"[{name}] CLI fallback failed: {safe_reason}",
                 "role": "assistant",
                 "agent": name,
             }
@@ -522,7 +545,11 @@ class RouterEnginesMixin:
 
     async def _run_cli_agent(self, agent: Any, user_content: str, cli_name: str | None = None) -> Any:
         """Run a designer CLI agent via CliAdapter (no openai-agents)."""
+        from swarm.blueprints.common.cli_fusion_support import async_cli_turn_workdir
+        from swarm.core.agent_folder import AgentFolderError
         from swarm.core.cli_adapter import CliAdapter, CliAdapterError
+        from swarm.core.user_preferences import SectionFolderReadError
+        from swarm.core.workdir import WorkdirEscapeError
 
         cli_name = cli_name or getattr(agent, "cli", None) or (getattr(agent, "spec", {}) or {}).get("cli")
         agent_name = getattr(agent, "name", cli_name or "CLI")
@@ -536,7 +563,18 @@ class RouterEnginesMixin:
             return
         instructions = getattr(agent, "instructions", "") or ""
         prompt = f"{instructions}\n\n{user_content}".strip() if instructions else user_content
-        model = str(self._params.get("cli_model") or "").strip()
+        # One precedence ladder, most specific first: the request's
+        # ``cli_model`` / ``model`` param, then the **seat's own** pinned model,
+        # then whatever ``cli_agents.<cli>.cmd`` (or the catalog) already runs.
+        # Before the seat rung, a design's ``model`` was stored and never read,
+        # so pinning a free-tier harness model per seat was impossible and the
+        # only lever was a global config override that moved every opencode seat
+        # on the host at once.
+        model = _requested_cli_model(self._params) or str(
+            getattr(agent, "model", "") or ""
+        ).strip()
+        if not model:
+            model = str((getattr(agent, "spec", {}) or {}).get("model") or "").strip()
         if model and ("\n" in model or "\x00" in model):
             model = ""
         model = model[:120]
@@ -571,10 +609,20 @@ class RouterEnginesMixin:
                 entry["mcp_servers"] = servers
         try:
             adapter = CliAdapter.from_config(cli_name, entry)
-            result = await adapter.run(prompt)
-        except CliAdapterError as exc:
+            seat_id = str(
+                self._params.get("agent_id") or self._params.get("agent")
+                or (getattr(agent, "metadata", None) or {}).get("agent_id") or ""
+            )
+            async with async_cli_turn_workdir(seat_id, self._params) as workdir:
+                result = await adapter.run(prompt, workdir=workdir)
+        except (CliAdapterError, AgentFolderError, WorkdirEscapeError, SectionFolderReadError) as exc:
+            safe_reason = (
+                "Section folder preferences are temporarily unavailable."
+                if isinstance(exc, SectionFolderReadError)
+                else str(exc)
+            )
             yield {
-                "content": f"[{agent_name}] CLI failed: {exc}",
+                "content": f"[{agent_name}] CLI failed: {safe_reason}",
                 "role": "assistant",
                 "agent": agent_name,
             }
@@ -592,6 +640,11 @@ class RouterEnginesMixin:
         agent_name = getattr(agent, "name", "Swarm")
         personas = list(getattr(agent, "personas", None) or [])
         coordinator_instructions = getattr(agent, "instructions", "") or ""
+        # The seat's registry key. A leg names a specialist within *a* swarm,
+        # and the same persona name can legitimately exist in two swarms, so
+        # the id has to carry which swarm it came from for the resolver to
+        # find that persona again after a restart.
+        agent_id = str((getattr(agent, "metadata", None) or {}).get("agent_id") or "")
 
         if R.HAS_AGENTS and personas:
             try:
@@ -607,26 +660,21 @@ class RouterEnginesMixin:
                     apply_operator_profile_to_agent(specialist, messages)
                     specialist_agents.append(specialist)
                 tools = []
+                # The coordinator is the seat that starts these delegations, so
+                # it needs the two tools that make a handle actionable. Without
+                # them the consult tool would point at a ``delegation_status``
+                # the coordinator does not have. Wired first, because whether
+                # they exist decides what the consult tool is allowed to say.
+                lifecycle = self._swarm_lifecycle_tools(tools)
                 for specialist in specialist_agents:
-                    def _make(spec=specialist):
-                        def consult(query: str) -> str:
-                            import concurrent.futures
-                            from agents import Runner
-
-                            def _run():
-                                result = Runner.run_sync(starting_agent=spec, input=query)
-                                return result.final_output if hasattr(result, "final_output") else str(result)
-
-                            try:
-                                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                                    return pool.submit(_run).result(timeout=8.0)
-                            except concurrent.futures.TimeoutError:
-                                return f"Error consulting {spec.name}: timed out after 8s"
-                        consult.__name__ = f"consult_{spec.name.lower().replace(' ', '_')}"
-                        consult.__doc__ = f"Consult the {spec.name} persona."
-                        return consult
                     try:
-                        tools.append(R.function_tool(_make()))
+                        tools.append(
+                            R.function_tool(
+                                self._make_swarm_consult_tool(
+                                    specialist, agent_id, lifecycle=lifecycle
+                                )
+                            )
+                        )
                     except Exception:
                         continue
                 coordinator = R.Agent(
@@ -670,3 +718,202 @@ class RouterEnginesMixin:
         if not personas:
             lines.append("This swarm has no personas yet. Edit it in the designer.")
         yield {"content": "\n".join(lines), "role": "assistant", "agent": agent_name}
+
+    def _swarm_lifecycle_tools(self, tools: list) -> bool:
+        """Give a swarm coordinator the two tools a returned handle needs.
+
+        Appends ``delegation_status`` and ``cancel_delegation`` to *tools* and
+        returns whether it managed to. A handle nobody can read or stop is a
+        log line, not a contract, and the consult tool names these two in what
+        it returns — so when a host does not supply the factories, this returns
+        False and the consult tool is told not to mention them rather than
+        pointing the coordinator at a tool it does not have.
+
+        The mixin is composed into the blueprint, which has both factories. A
+        host that exercises the engine slice on its own may not, and it should
+        get a working consult without a dangling reference, not an exception.
+        """
+        for name, blurb, attr in (
+            (
+                "delegation_status",
+                "Read a background delegation's result by the handle a consult returned.",
+                "_create_delegation_lookup_tool",
+            ),
+            (
+                "cancel_delegation",
+                "Cancel one outstanding background delegation by its handle.",
+                "_create_delegation_cancel_tool",
+            ),
+        ):
+            factory = getattr(self, attr, None)
+            if factory is None:
+                return False
+            try:
+                tools.append(
+                    R.function_tool(factory(), name_override=name, description_override=blurb)
+                )
+            except TypeError:
+                # function_tool without the override kwargs.
+                tools.append(R.function_tool(factory()))
+            except Exception:
+                return False
+        return True
+
+    def _make_swarm_consult_tool(
+        self, spec: Any, agent_id: str, *, lifecycle: bool = True
+    ) -> callable:
+        """The ``consult_<persona>`` tool a swarm specialist exposes.
+
+        The consult is a **durable leg with a stable handle**, not a thread
+        this turn is blocked on. It used to be the opposite: a
+        ``ThreadPoolExecutor`` created inside the tool call, with
+        ``fut.result(timeout=8.0)`` on the event-loop thread. Past eight
+        seconds the coordinator was handed the string ``"Error consulting
+        <name>: timed out after 8s"`` — told a slow specialist was a dead
+        one — and the ``with`` block then tore the pool down and *joined* it,
+        killing a child that was still genuinely working. Nothing was
+        persisted, so the expensive part was paid for and thrown away with no
+        handle to reach it by.
+
+        Same registry, same concurrency cap, same resume ceiling as the
+        router's own delegation tool. Only the *work* differs, and that
+        difference is confined to :meth:`_swarm_delegation_resolver`.
+        """
+        # Imported here rather than at module scope: the registry is core and
+        # the engines are a blueprint slice, so the dependency points inward.
+        from swarm.core.delegation_registry import delegations, inline_wait_s
+
+        registry = delegations()
+        registry.configure(self._config)
+        registry.register_resolver(self._swarm_delegation_resolver)
+        parent = self._turn_id
+        config = self._config
+
+        def consult(query: str) -> str:
+            """Consult this specialist persona.
+
+            Returns the reply when it lands within the inline wait. Otherwise
+            returns the delegation handle: the consult keeps running in the
+            background and its result can be read back by that handle, so a
+            slow specialist is never silently discarded.
+            """
+            from agents import Runner
+
+            name = getattr(spec, "name", agent_id)
+            wait = inline_wait_s(config)
+
+            def _work() -> str:
+                result = Runner.run_sync(starting_agent=spec, input=query)
+                return (
+                    result.final_output
+                    if hasattr(result, "final_output")
+                    else str(result)
+                )
+
+            handle = registry.submit(
+                parent=parent,
+                agent_id=f"{agent_id}::{name}",
+                label=name,
+                query=query,
+                work=_work,
+            )
+            # Bounded only because this runs on the event-loop thread and
+            # wait_for cannot cancel a blocking run_sync. Reaching the deadline
+            # decides nothing about the child: the handle does.
+            leg = registry.resolve(handle, wait=wait)
+            if leg is None:
+                R.logger.error(
+                    "Swarm delegation %s to %s vanished from the store", handle, name
+                )
+                return f"Error consulting {name}: delegation {handle} could not be recorded"
+            if leg.status == "done":
+                return f"Response from {name}: {leg.result}"
+            if leg.status == "error":
+                R.logger.error(
+                    "Swarm delegation %s to %s failed: %s", handle, name, leg.error
+                )
+                return f"Error consulting {name}: {leg.error}"
+            if leg.status == "cancelled":
+                return f"Delegation to {name} was cancelled (handle {handle})"
+            # Still running past the wait. Hand back the handle, not an error:
+            # the work is alive and the record is durable.
+            R.logger.info(
+                "Swarm delegation %s to %s still %s after %ss; handle returned so "
+                "the work stays reachable",
+                handle,
+                name,
+                leg.status,
+                wait,
+            )
+            # Name the lifecycle tools only when they are actually on this
+            # coordinator: pointing at a tool it does not have turns a real
+            # contract into a dead end.
+            if lifecycle:
+                follow_up = (
+                    f'Call delegation_status("{handle}") to read the result, '
+                    f'or cancel_delegation("{handle}") to stop it.'
+                )
+            else:
+                follow_up = f"Ask again later for the result under handle {handle}."
+            return (
+                f"Delegation to {name} is still {leg.status} after {wait:g}s. "
+                f"It was NOT abandoned — it continues in the background under "
+                f"handle {handle}. {follow_up}"
+            )
+
+        consult.__name__ = f"consult_{name_key(spec, agent_id)}"
+        consult.__doc__ = f"Consult the {getattr(spec, 'name', agent_id)} persona."
+        return consult
+
+    def _swarm_delegation_resolver(self, leg: DelegationLeg) -> callable | None:
+        """Rebuild a persisted swarm leg's work from its durable fields.
+
+        A worker restart destroys the closure that ran the specialist, so a
+        persisted leg is only resumable if its persona can be found again from
+        ``agent_id`` — which carries both halves, ``<swarm seat>::<persona>``.
+
+        Returning ``None`` is the honest answer when the seat or the persona is
+        not in this process: the registry then settles the leg with a reason
+        rather than pretending it ran. This resolver also returns ``None`` for
+        any leg it does not own, which is what lets the router's own resolver
+        and this one share one process-wide registry.
+        """
+        seat_id, _, persona_name = str(leg.agent_id or "").partition("::")
+        if not persona_name:
+            # Not a swarm leg. The router's resolver owns these.
+            return None
+        seat = self._agents.get(seat_id)
+        if seat is None:
+            return None
+        persona = next(
+            (
+                p
+                for p in (getattr(seat, "personas", None) or [])
+                if str(p.get("name") or "") == persona_name
+            ),
+            None,
+        )
+        if persona is None:
+            return None
+        try:
+            spec = R.Agent(
+                name=persona["name"],
+                model=self._get_model_instance(self._resolve_llm_profile()),
+                instructions=instructions_with_about_me(persona["instructions"]),
+            )
+        except Exception:  # noqa: BLE001 — no usable model means no honest re-issue
+            R.logger.warning(
+                "Swarm leg %s could not be rebuilt: no model available for %s",
+                leg.handle,
+                seat_id,
+                exc_info=True,
+            )
+            return None
+
+        def _work() -> str:
+            from agents import Runner
+
+            result = Runner.run_sync(starting_agent=spec, input=leg.query)
+            return result.final_output if hasattr(result, "final_output") else str(result)
+
+        return _work

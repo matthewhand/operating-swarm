@@ -13,8 +13,10 @@ import {
   CopyPlus,
   Eye,
   EyeOff,
+  Folder,
   FolderInput,
   FolderPlus,
+  FolderX,
   History,
   Lock,
   MessageSquarePlus,
@@ -45,8 +47,12 @@ const ICONS: Record<RailMenuItemId, LucideIcon> = {
   notify: Bell,
   delete: Trash2,
   'section-create': FolderPlus,
+  'section-folder': Folder,
+  'section-folder-clear': FolderX,
   'section-rename': Pencil,
   'section-talk-lock': Lock,
+  'section-set-folder': Folder,
+  'section-clear-folder': FolderX,
   'section-move-up': ArrowUp,
   'section-move-down': ArrowDown,
   'section-delete': Trash2,
@@ -230,6 +236,9 @@ export default function RailContextMenu({
   }
 
   return (
+    // The cap reads `--os-viewport-h`, not `100vh`: `vh` is the LARGE viewport
+    // on mobile Chrome, so a `100vh` ceiling let the menu grow taller than the
+    // screen and pushed its own tail out of reach.
     <ul
       ref={(node) => {
         nodeRef.current = node
@@ -238,7 +247,7 @@ export default function RailContextMenu({
       }}
       role="menu"
       aria-label={`Actions for ${agentName}`}
-      className="menu menu-sm rounded-box fixed z-50 min-w-52 border border-base-300 bg-base-100 p-1 shadow-xl max-h-[calc(100vh-16px)] overflow-y-auto"
+      className="menu menu-sm rounded-box fixed z-50 min-w-52 border border-base-300 bg-base-100 p-1 shadow-xl max-h-[calc(var(--os-viewport-h)-16px)] overflow-y-auto"
       style={{ left: pos.left, top: pos.top }}
       data-testid={testId}
     >

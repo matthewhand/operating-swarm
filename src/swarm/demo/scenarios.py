@@ -1,4 +1,4 @@
-"""Scripted public-demo catalog (REQ-882 / #279). Operating Swarm branding only."""
+"""Scripted public-demo catalog (REQ-882). Operating Swarm branding only."""
 
 from __future__ import annotations
 

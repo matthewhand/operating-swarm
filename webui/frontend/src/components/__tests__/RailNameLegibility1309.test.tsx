@@ -5,6 +5,9 @@
  *      and the #556 fade `calc(100% - 1.25rem)` went negative, so the whole
  *      name was transparent. The fix reclaims narrow-rail chrome, floors the
  *      label/name width, bounds the fade, and drops the empty slot's gap.
+ *      (The fade itself is gone as of #1880: the name is cut with an
+ *      ellipsis, and this suite keeps guarding the widths that made it
+ *      unreadable in the first place.)
  *  D2  `.os-rail-update-chrome` was occluded by the resize handle (left dock)
  *      and pushed the document 5px past the viewport (right dock). The fix
  *      stacks the hostname row above the handle and lets its input shrink.
@@ -13,14 +16,32 @@
  *
  * jsdom has no layout, so this pins the stylesheet contract; the rendered
  * geometry is proven by `e2e/rail-geometry.spec.ts` (1440x900 + 1280x800).
+ *
+ * #1888 — the `51 > 50` under D2
+ * ---------------------------
+ * D2's guard reads two `z-index` numbers and compares them, which is only
+ * meaningful if both belong to the SAME stacking context — a fact about the
+ * ancestor chain, not about two declarations. The hostname row and the handle are
+ * both inside `.os-agent-sidebar`, the rail is a stacking context, so the
+ * comparison is sound. That was an assumption, though, and an assumption is how
+ * `ChatHeaderPillStacking1719.test.ts` came to assert `30 < 50` across two contexts
+ * forever without failing. The rendered check below turns the assumption into the
+ * assertion: it resolves the pair and requires the shared context to BE the rail, so
+ * if either box ever moved out from under it this fails instead of quietly becoming
+ * another decorative comparison.
  */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { fireEvent, render, screen } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { MemoryRouter } from 'react-router-dom'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
-import { describe, expect, it } from 'vitest'
+import AgentSidebar from '../AgentSidebar'
+import { compareStacking, labelOf } from '../../lib/__tests__/helpers/effectiveStacking'
 
 const CSS = readFileSync(path.resolve(__dirname, '../../index.css'), 'utf8')
 
-/** Rule body for an exact selector, up to its closing brace. */
+
 function ruleBody(selector: string): string {
   // Anchor to line start: a bare indexOf also matches descendant-qualified
   // selectors (`.os-agent-sidebar--avatar-only .os-rail-hostname-row {`) that
@@ -31,6 +52,33 @@ function ruleBody(selector: string): string {
   const start = match!.index
   return CSS.slice(start, CSS.indexOf('}', start))
 }
+
+/** The real rail, inside the flex row `App.tsx` renders. */
+function renderRail() {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const view = render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={['/chat']}>
+        <div className="flex min-h-0 flex-1">
+          <AgentSidebar open onClose={() => undefined} onOpenSearch={() => undefined} />
+        </div>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  )
+  return { view, handle: screen.getByTestId('rail-resize-handle') }
+}
+
+beforeEach(() => {
+  localStorage.clear()
+  vi.stubGlobal(
+    'fetch',
+    vi.fn().mockResolvedValue({ ok: true, json: async () => ({ object: 'list', data: [] }) }),
+  )
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
 
 describe('#1309 D1: agent names stay legible at the laptop default', () => {
   it('the label column has a sensible floor instead of collapsing to 0', () => {
@@ -44,12 +92,15 @@ describe('#1309 D1: agent names stay legible at the laptop default', () => {
     expect(body).toMatch(/min-width:\s*2\.5rem/)
   })
 
-  it('the #556 fade stop can never exceed the visible width', () => {
+  it('the name is never faded to nothing — it is cut with an ellipsis', () => {
+    // #1880 retired the #556 fade: the tail was painted progressively
+    // transparent, so the narrow-rail name was half-legible rather than
+    // legibly short. `text-overflow: ellipsis` drops the tail and marks the
+    // cut, and the fade expression that could once exceed the visible width is
+    // gone with it.
     const body = ruleBody('.os-rail-row-name')
-    expect(body).toContain('mask-image')
-    expect(body).toContain('-webkit-mask-image')
-    // Bounded fade: at least ~60% of the element stays opaque at any width.
-    expect(body).toMatch(/min\(0\.5rem,\s*40%\)/)
+    expect(body).toMatch(/text-overflow:\s*ellipsis/)
+    expect(body).not.toContain('mask-image')
     expect(body).not.toContain('calc(100% - 1.25rem)')
   })
 
@@ -88,6 +139,39 @@ describe('#1309 D2: footer update chrome wins the hit-test and stays in-pane', (
     const rowZ = Number(/z-index:\s*(\d+)/.exec(row)?.[1])
     expect(resizerZ, 'resize handle z-index').toBe(50)
     expect(rowZ, 'hostname row must stack above the handle').toBeGreaterThan(resizerZ)
+  })
+
+  it('resolves the hostname row and the handle against the context they share', () => {
+    // #1888. The assertion above is only meaningful because both boxes are inside
+    // the rail, and "both boxes are inside the rail" is not something two
+    // declarations can say. So it is asserted: the resolution must name the rail as
+    // the context the two own levels compete in, and both boxes must place
+    // themselves rather than being carried by an ancestor. Move the row out from
+    // under the rail, or let the rail stop being a stacking context, and this fails
+    // — which is the failure `30 < 50` in the #1719 file never produced.
+    const { view, handle } = renderRail()
+    try {
+      const rail = handle.parentElement as HTMLElement
+      fireEvent.click(screen.getByTestId('os-rail-footer-more'))
+      const rowEl = rail.querySelector('.os-rail-hostname-row') as HTMLElement
+      expect(rowEl, 'the rail renders its footer hostname row').not.toBeNull()
+
+      const comparison = compareStacking(rowEl, handle, 'desktop', CSS)
+      expect(
+        labelOf(comparison.sharedContext!),
+        `${labelOf(rowEl)} and ${labelOf(handle)} must share the rail's stacking context for 51 > 50 to mean anything — ${comparison.reason}`,
+      ).toBe(labelOf(rail))
+      expect(
+        comparison.aPlacesItself && comparison.bPlacesItself,
+        'both boxes are direct members of the rail, so neither level is carried by an ancestor',
+      ).toBe(true)
+      expect(comparison.aLevel, comparison.reason).toBe(51)
+      expect(comparison.bLevel, comparison.reason).toBe(50)
+      expect(comparison.aOverB, comparison.reason).toBe(true)
+      expect(comparison.tie, comparison.reason).toBe(false)
+    } finally {
+      view.unmount()
+    }
   })
 
   it('lets the row controls opt back into pointer events', () => {

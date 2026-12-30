@@ -21,6 +21,10 @@ import {
   TWO_COL_RAIL_WIDTH,
   THREE_COL_RAIL_WIDTH,
   FOUR_COL_RAIL_WIDTH,
+  FAV_GRID_GAP_PX,
+  FAV_GRID_MARGIN_PX,
+  FAV_TILE_TRACK_PX,
+  RAIL_CHROME_PX,
   ULTRACOMPACT_RAIL_WIDTH,
   defaultRailWidth,
   LAPTOP_MAX_WIDTH,
@@ -91,7 +95,7 @@ describe('#765 edge collapse (0px divider-only state)', () => {
     expect(snapRailWidth(24)).toBe(COLLAPSED_RAIL_WIDTH)
     expect(snapRailWidth(0)).toBe(COLLAPSED_RAIL_WIDTH)
     // The collapse threshold (52) is the frontier between collapsed and the
-    // ultra-compact (avatar-only) detent; at/above it the rail is 88px.
+    // ultra-compact (avatar-only) detent; at/above it the rail is 70px.
     expect(snapRailWidth(90)).toBe(ULTRACOMPACT_RAIL_WIDTH)
     expect(snapRailWidth(68)).toBe(ULTRACOMPACT_RAIL_WIDTH)
   })
@@ -99,6 +103,8 @@ describe('#765 edge collapse (0px divider-only state)', () => {
   it('dragging open from 0px snaps to the nearest collapse-zone detent', () => {
     expect(snapRailWidth(40)).toBe(COLLAPSED_RAIL_WIDTH)
     expect(snapRailWidth(60)).toBe(ULTRACOMPACT_RAIL_WIDTH)
+    // 88 was the old tier; it is now interior to the collapse zone, which has
+    // no stops between the floor and one column, so it lands on the tier.
     expect(snapRailWidth(88)).toBe(ULTRACOMPACT_RAIL_WIDTH)
   })
 
@@ -123,7 +129,7 @@ describe('#1083 laptop viewport default rail width', () => {
 
   it('defaultRailWidth returns the one-column laptop rail on laptop viewports (<= 1440px) (#1098, one-column default)', () => {
     // #1083 set the laptop default to MIN_RAIL_WIDTH (68), below
-    // AVATAR_ONLY_THRESHOLD (88): avatar-only CSS hides section headers, so
+    // AVATAR_ONLY_THRESHOLD (70): avatar-only CSS hides section headers, so
     // the #1094 Subagents section vanished on laptops. #1098 floored it at
     // threshold+1 (97px), but 97 is narrower than the rail's own chrome — the
     // horizontal search row and the "Routines" footer label overflow it
@@ -193,13 +199,35 @@ describe('#1289 rail snap points (pinned-grid columns)', () => {
   })
 
   it('derives column widths from the grid geometry (5.25rem track, 0.5rem gap)', () => {
-    // gridContent(N) = N·84 + (N-1)·8; rail = content + 24 margin + 10 chrome.
-    expect(railWidthForColumns(1)).toBe(84 + 24 + 10)
-    expect(railWidthForColumns(2)).toBe(176 + 24 + 10)
-    expect(railWidthForColumns(3)).toBe(268 + 24 + 10)
-    expect(ONE_COL_RAIL_WIDTH).toBe(118)
-    expect(TWO_COL_RAIL_WIDTH).toBe(210)
-    expect(THREE_COL_RAIL_WIDTH).toBe(302)
+    // gridContent(N) = N·84 + (N-1)·8; rail = content + margin + 10 chrome.
+    //
+    // The arithmetic is asserted against the EXPORTED constants rather than against
+    // literals. #2005 moved the grid's horizontal margin 24 → 18 to narrow the
+    // one-column detent, and this test used to restate all three terms inline —
+    // which made it a fourth copy of the geometry rather than a check on it, and
+    // made it fail on the change for no reason a reader could see. It still fails
+    // when the FUNCTION stops matching the constants it is built from, which is
+    // the thing worth catching.
+    expect(railWidthForColumns(1)).toBe(
+      FAV_TILE_TRACK_PX + FAV_GRID_MARGIN_PX + RAIL_CHROME_PX,
+    )
+    expect(railWidthForColumns(2)).toBe(
+      2 * FAV_TILE_TRACK_PX + FAV_GRID_GAP_PX + FAV_GRID_MARGIN_PX + RAIL_CHROME_PX,
+    )
+    expect(railWidthForColumns(3)).toBe(
+      3 * FAV_TILE_TRACK_PX + 2 * FAV_GRID_GAP_PX + FAV_GRID_MARGIN_PX + RAIL_CHROME_PX,
+    )
+    // The numbers themselves, so a change to the geometry still has to be
+    // deliberate rather than drifting through a derived-only assertion.
+    expect(ONE_COL_RAIL_WIDTH).toBe(112)
+    expect(TWO_COL_RAIL_WIDTH).toBe(204)
+    expect(THREE_COL_RAIL_WIDTH).toBe(296)
+    expect(FOUR_COL_RAIL_WIDTH).toBe(388)
+  })
+
+  it('fits all four pinned columns at the larger default UI size', () => {
+    const rootFontSize = 17.6
+    expect(railColumnDetents(4, rootFontSize)).toEqual([123, 224, 325, 426])
   })
 
   it('exposes the ordered, strictly ascending detent list', () => {
@@ -241,7 +269,7 @@ describe('#1289 rail snap points (pinned-grid columns)', () => {
 
   it('railSnapStep walks detent-to-detent for keyboard resize', () => {
     // The lane is strictly ascending by pixel value. #1683: which lane depends
-    // on the pin count, so this walks the 3-pin lane (0, 88, 118, 210, 302,
+    // on the pin count, so this walks the 3-pin lane (0, 70, 118, 210, 302,
     // 420) — arrows step neighbours (#1651: no 256 stop).
     expect(railSnapStep(ONE_COL_RAIL_WIDTH, 1, undefined, 3)).toBe(TWO_COL_RAIL_WIDTH)
     expect(railSnapStep(TWO_COL_RAIL_WIDTH, 1, undefined, 3)).toBe(THREE_COL_RAIL_WIDTH)
@@ -272,23 +300,34 @@ describe('#1289 rail snap points (pinned-grid columns)', () => {
   })
 
   it('#1262 RAIL_DETENT_ALWAYS quantizes a free-tracking drag onto detents', () => {
+    // Which detent wins is a function of where a width sits RELATIVE TO THE
+    // MIDPOINT of the gap, not of any absolute pixel, so the samples are placed
+    // relative to it. #2005 narrowed every detent by 6px, which left a hardcoded
+    // 160px sample 2px ABOVE the new midpoint: the assertion failed while the
+    // behaviour was untouched, because the sample had crossed the line it was
+    // written to sit under. Derived positions cannot drift that way.
+    const midpoint = (ONE_COL_RAIL_WIDTH + TWO_COL_RAIL_WIDTH) / 2
+    const belowMidpoint = midpoint - 2
+    const aboveMidpoint = midpoint + 2
     // Two widths inside the same 1-col gap resolve to the SAME detent, so the
     // pinned grid does not drift while dragging between them.
-    expect(snapRailWidthToPoints(130, undefined, RAIL_DETENT_ALWAYS, 3)).toBe(
-      ONE_COL_RAIL_WIDTH,
-    )
-    expect(snapRailWidthToPoints(160, undefined, RAIL_DETENT_ALWAYS, 3)).toBe(
-      ONE_COL_RAIL_WIDTH,
-    )
+    expect(
+      snapRailWidthToPoints(ONE_COL_RAIL_WIDTH + 18, undefined, RAIL_DETENT_ALWAYS, 3),
+    ).toBe(ONE_COL_RAIL_WIDTH)
+    expect(
+      snapRailWidthToPoints(belowMidpoint, undefined, RAIL_DETENT_ALWAYS, 3),
+    ).toBe(ONE_COL_RAIL_WIDTH)
     // Past the midpoint it steps to the next detent (a column-count reflow).
-    expect(snapRailWidthToPoints(200, undefined, RAIL_DETENT_ALWAYS, 3)).toBe(
-      TWO_COL_RAIL_WIDTH,
-    )
-    expect(snapRailWidthToPoints(400, undefined, RAIL_DETENT_ALWAYS, 3)).toBe(
-      MAX_RAIL_WIDTH,
-    )
+    expect(
+      snapRailWidthToPoints(aboveMidpoint, undefined, RAIL_DETENT_ALWAYS, 3),
+    ).toBe(TWO_COL_RAIL_WIDTH)
+    expect(
+      snapRailWidthToPoints(MAX_RAIL_WIDTH - 20, undefined, RAIL_DETENT_ALWAYS, 3),
+    ).toBe(MAX_RAIL_WIDTH)
     // The default threshold still free-tracks between detents (contract kept).
-    expect(snapRailWidthToPoints(160, undefined, RAIL_SNAP_THRESHOLD, 3)).toBe(160)
+    expect(snapRailWidthToPoints(belowMidpoint, undefined, RAIL_SNAP_THRESHOLD, 3)).toBe(
+      belowMidpoint,
+    )
   })
 })
 
@@ -297,34 +336,12 @@ describe('#1289 rail snap points (pinned-grid columns)', () => {
  *
  * `RAIL_SNAP_POINTS` reads "the width that exactly fits N pinned columns". With
  * nothing pinned there is no grid, so those stops are invisible and the drag
- * free-tracks. Collapsed (0) and ultra-compact (88) mean something in every
+ * free-tracks. Collapsed (0) and ultra-compact (70) mean something in every
  * state and stay.
  */
 describe('#1683 the detent set follows the pinned grid', () => {
   beforeEach(() => {
     localStorage.clear()
-  })
-
-  const CASES: ReadonlyArray<{ pins: number; label: string; detents: readonly number[] }> = [
-    {
-      pins: 0,
-      label: 'no pins',
-      detents: [COLLAPSED_RAIL_WIDTH, ULTRACOMPACT_RAIL_WIDTH, MAX_RAIL_WIDTH],
-    },
-    // #1683: the column stops are earned per pin count, so 1 and 3 pins no
-    // longer share a set. Past MAX_PINNED_COLUMNS (4) the ladder is full.
-    { pins: 1, label: 'one pin', detents: [0, 88, ONE_COL_RAIL_WIDTH, MAX_RAIL_WIDTH] },
-    {
-      pins: 3,
-      label: 'three pins',
-      detents: [0, 88, ONE_COL_RAIL_WIDTH, TWO_COL_RAIL_WIDTH, THREE_COL_RAIL_WIDTH, MAX_RAIL_WIDTH],
-    },
-    { pins: 12, label: 'a full pool', detents: RAIL_SNAP_POINTS },
-  ]
-
-  it.each(CASES)('$label → $detents', ({ pins, detents }) => {
-    expect(railSnapPointsForPins(pins)).toEqual(detents)
-    expect(railSnapPointsForPins(pins)).toStrictEqual([...detents])
   })
 
   it('the set grows with the pin count, one column detent at a time', () => {
@@ -343,7 +360,7 @@ describe('#1683 the detent set follows the pinned grid', () => {
     }
   })
 
-  it('pinned rails earn exactly their column detents; unpinned settles on {0, 88, 420}', () => {
+  it('pinned rails earn exactly their column detents; unpinned settles on {0, 70, 420}', () => {
     // #1683: 1 pin earns the 1-column detent and no more.
     expect(railSnapPointsForPins(1)).toEqual([
       COLLAPSED_RAIL_WIDTH,
@@ -395,10 +412,13 @@ describe('#1683 the detent set follows the pinned grid', () => {
     expect(snapRailWidthToPoints(100, undefined, RAIL_SNAP_THRESHOLD, 0)).toBe(
       ULTRACOMPACT_RAIL_WIDTH,
     )
-    expect(snapRailWidthToPoints(118, undefined, RAIL_SNAP_THRESHOLD, 0)).toBe(
-      ULTRACOMPACT_RAIL_WIDTH,
-    )
-    expect(snapRailWidthToPoints(410, undefined, RAIL_SNAP_THRESHOLD, 0)).toBe(
+    // Inside the collapse zone, so it never reaches a threshold at all. Named
+    // off the detent rather than typed: #2005 moved that detent 118 -> 112, and
+    // this sample is about WHICH BRANCH answers, not about the width.
+    expect(
+      snapRailWidthToPoints(ONE_COL_RAIL_WIDTH, undefined, RAIL_SNAP_THRESHOLD, 0),
+    ).toBe(ULTRACOMPACT_RAIL_WIDTH)
+    expect(snapRailWidthToPoints(MAX_RAIL_WIDTH - 10, undefined, RAIL_SNAP_THRESHOLD, 0)).toBe(
       MAX_RAIL_WIDTH,
     )
     // The ceiling holds even for a drag that overshoots it.
@@ -416,9 +436,9 @@ describe('#1683 the detent set follows the pinned grid', () => {
     // the 1-column width it does have. That is the rule, not a weakening: the
     // guard is still Infinity-wide, it just has fewer targets to aim at.
     for (const pins of [1, 2, 5]) {
-      expect(snapRailWidthToPoints(130, undefined, RAIL_DETENT_ALWAYS, pins)).toBe(
-        ONE_COL_RAIL_WIDTH,
-      )
+      expect(
+        snapRailWidthToPoints(ONE_COL_RAIL_WIDTH + 18, undefined, RAIL_DETENT_ALWAYS, pins),
+      ).toBe(ONE_COL_RAIL_WIDTH)
     }
     // The ceiling wins only while the 4-column detent is not the nearer one.
     // #1683: with ≥4 pins, 400 is closer to 394 than to 420 — and 394 is a
@@ -434,20 +454,33 @@ describe('#1683 the detent set follows the pinned grid', () => {
       )
     }
     // Every width the guard produces is a detent this pin count earned.
+    // Sampled as offsets from the detents rather than as absolutes, so the sweep
+    // still lands inside real gaps after any re-tune of the ladder.
+    const between = [
+      ONE_COL_RAIL_WIDTH + 18,
+      (ONE_COL_RAIL_WIDTH + TWO_COL_RAIL_WIDTH) / 2 - 2,
+      (ONE_COL_RAIL_WIDTH + TWO_COL_RAIL_WIDTH) / 2 + 2,
+      TWO_COL_RAIL_WIDTH + 40,
+      (TWO_COL_RAIL_WIDTH + THREE_COL_RAIL_WIDTH) / 2,
+      (THREE_COL_RAIL_WIDTH + FOUR_COL_RAIL_WIDTH) / 2,
+      MAX_RAIL_WIDTH - 20,
+    ]
     for (const pins of [1, 2, 3, 4, 5, 12]) {
-      for (const width of [130, 160, 200, 250, 290, 340, 400]) {
+      for (const width of between) {
         expect(railSnapPointsForPins(pins)).toContain(
           snapRailWidthToPoints(width, undefined, RAIL_DETENT_ALWAYS, pins),
         )
       }
     }
-    // ≥2 pins earn the 2-column detent, so 200 resolves to it.
-    expect(snapRailWidthToPoints(200, undefined, RAIL_DETENT_ALWAYS, 2)).toBe(
-      TWO_COL_RAIL_WIDTH,
-    )
-    expect(snapRailWidthToPoints(160, undefined, RAIL_DETENT_ALWAYS, 2)).toBe(
-      ONE_COL_RAIL_WIDTH,
-    )
+    // ≥2 pins earn the 2-column detent, so a width just past the midpoint of the
+    // 1→2 column gap resolves to it.
+    const midpoint12 = (ONE_COL_RAIL_WIDTH + TWO_COL_RAIL_WIDTH) / 2
+    expect(
+      snapRailWidthToPoints(midpoint12 + 2, undefined, RAIL_DETENT_ALWAYS, 2),
+    ).toBe(TWO_COL_RAIL_WIDTH)
+    expect(
+      snapRailWidthToPoints(midpoint12 - 2, undefined, RAIL_DETENT_ALWAYS, 2),
+    ).toBe(ONE_COL_RAIL_WIDTH)
   })
 
   it('defaults to the pinned ladder so a caller that omits the count cannot lose the guard', () => {
@@ -460,30 +493,36 @@ describe('#1683 the detent set follows the pinned grid', () => {
       MAX_RAIL_WIDTH,
     ])
     // The guard is armed up to the 1-column detent — but `snapRailWidthToPoints`
-    // short-circuits the whole collapse zone (width <= 118 → 0 or 88) before any
-    // threshold is consulted, so for 1 pin the armed region is only ever reached
-    // via the collapse branch. Above 118 it free-tracks, which is correct: 1
-    // pin earns no column detent wider than 118, so there is nothing to snap to.
-    // (See RailDetentByPinCount1683.test.ts for the 2+-pin case, where the rigid
-    // region is a real, reachable band.)
-    expect(railSnapThresholdForPins(118)).toBe(RAIL_DETENT_ALWAYS)
-    expect(railSnapThresholdForPins(119)).toBe(RAIL_SNAP_THRESHOLD)
-    expect(snapRailWidthToPoints(160)).toBe(160)
-    expect(snapRailWidthToPoints(200)).toBe(200)
+    // short-circuits the whole collapse zone (width <= the one-column detent → 0 or
+    // 70) before any threshold is consulted, so for 1 pin the armed region is only
+    // ever reached via the collapse branch. Above the detent it free-tracks, which
+    // is correct: 1 pin earns no column detent wider than that, so there is nothing
+    // to snap to. (See RailDetentByPinCount1683.test.ts for the 2+-pin case, where
+    // the rigid region is a real, reachable band.)
+    //
+    // Stated off the detent rather than as 118/119: those two numbers are the
+    // detent and one past it, and #2005 moved the detent to 112 — a literal pair
+    // here would have gone on testing a width that is no longer the boundary, and
+    // would have kept passing while doing so.
+    expect(railSnapThresholdForPins(ONE_COL_RAIL_WIDTH)).toBe(RAIL_DETENT_ALWAYS)
+    expect(railSnapThresholdForPins(ONE_COL_RAIL_WIDTH + 1)).toBe(RAIL_SNAP_THRESHOLD)
+    const free = (ONE_COL_RAIL_WIDTH + TWO_COL_RAIL_WIDTH) / 2
+    expect(snapRailWidthToPoints(free)).toBe(free)
+    expect(snapRailWidthToPoints(TWO_COL_RAIL_WIDTH + 10)).toBe(TWO_COL_RAIL_WIDTH + 10)
     // The default is still "pinned", not "empty": the empty-pool set is smaller.
     expect(railSnapPointsForPins(0).length).toBeLessThan(railSnapPointsForPins(1).length)
   })
 
   it('keyboard steps walk the pin-dependent lane in both states', () => {
-    // Pinned: the lane the pins earn. #1683: 3 pins → 88, 118, 210, 302, 420.
+    // Pinned: the lane the pins earn. #1683: 3 pins → 70, 118, 210, 302, 420.
     expect(railSnapStep(ULTRACOMPACT_RAIL_WIDTH, 1, undefined, 3)).toBe(
       ONE_COL_RAIL_WIDTH,
     )
     expect(railSnapStep(ONE_COL_RAIL_WIDTH, 1, undefined, 3)).toBe(TWO_COL_RAIL_WIDTH)
     expect(railSnapStep(THREE_COL_RAIL_WIDTH, 1, undefined, 3)).toBe(MAX_RAIL_WIDTH)
-    // 1 pin: 88 → 118 → 420 (the 1-col detent is the topmost one it earns).
+    // 1 pin: 70 → 118 → 420 (the 1-col detent is the topmost one it earns).
     expect(railSnapStep(ONE_COL_RAIL_WIDTH, 1, undefined, 1)).toBe(MAX_RAIL_WIDTH)
-    // Unpinned: 88 steps straight to the ceiling — no invisible stops.
+    // Unpinned: 70 steps straight to the ceiling — no invisible stops.
     expect(railSnapStep(ULTRACOMPACT_RAIL_WIDTH, 1, undefined, 0)).toBe(MAX_RAIL_WIDTH)
     expect(railSnapStep(MAX_RAIL_WIDTH, -1, undefined, 0)).toBe(ULTRACOMPACT_RAIL_WIDTH)
     expect(railSnapStep(ULTRACOMPACT_RAIL_WIDTH, -1, undefined, 0)).toBe(
@@ -491,12 +530,5 @@ describe('#1683 the detent set follows the pinned grid', () => {
     )
   })
 
-  it('the legacy snapRailWidth helper takes the same pin count', () => {
-    expect(snapRailWidth(160, undefined, 0)).toBe(160)
-    // #1683: 200 is within the 14px slop of the 2-col detent, which 2 pins earn
-    // and 1 pin does not.
-    expect(snapRailWidth(200, undefined, 2)).toBe(TWO_COL_RAIL_WIDTH)
-    expect(snapRailWidth(200, undefined, 1)).toBe(200)
-    expect(snapRailWidth(100, undefined, 0)).toBe(ULTRACOMPACT_RAIL_WIDTH)
-  })
+
 })

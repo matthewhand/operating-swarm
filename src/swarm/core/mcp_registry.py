@@ -1,4 +1,4 @@
-"""Cached Official MCP Registry client (REQ-887 / #292).
+"""Cached Official MCP Registry client (REQ-887).
 
 Primary plugin metadata SoT: ``https://registry.modelcontextprotocol.io``.
 Poll/cache (TTL) — do not query on every keystroke. Last-good cache is

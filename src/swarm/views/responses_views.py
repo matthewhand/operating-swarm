@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from functools import wraps
 from typing import Any
 
@@ -44,6 +45,7 @@ from rest_framework.views import APIView
 
 from swarm.auth import request_principal
 from swarm.core import cancel_registry, responses_store
+from swarm.utils.llm_stream import close_stream
 
 from .chat_views import _chunk_is_final, _extract_message_from_chunk
 from .openai_schema import responses_schema
@@ -323,6 +325,34 @@ class ResponsesView(APIView):
             logger.warning(f"[ReqID: {request_id}] User '{request.user}' denied access to model '{model_name}'.")
             raise PermissionDenied(f"You do not have permission to access the model '{model_name}'.")
 
+        # The instance already carries its configuration: get_blueprint_instance
+        # merged the request params with the seat's own answers (the CLI its rail
+        # id addresses, designed-seat routing, a remote target, the seat's
+        # sandbox opt-in) and handed that dict to set_params. Configuring it
+        # again from the raw request params here would replace that merge with
+        # the request alone, and every blueprint whose set_params assigns rather
+        # than merges would drop the seat it was asked to run.
+        # #1743: the rig's filter_in seat, asked once here, before either handler
+        # reaches the blueprint — so a refusal is still a real HTTP status here
+        # rather than an event inside a stream or a queued background job, and no
+        # model or tool call happens for a withheld prompt. Same seam the
+        # websocket turn and the durable-job worker execute.
+        from swarm.core.filter_dispatch import turn_filter_seats
+        from swarm.core.filter_turn import gate_turn_input
+
+        filter_refusal = await gate_turn_input(
+            seat_id=str(model_name or ""),
+            messages=messages,
+            params=params,
+            seats=turn_filter_seats(blueprint_instance),
+        )
+        if filter_refusal is not None:
+            # ``PermissionDenied``, not ``APIException(code=403)``: DRF's
+            # ``APIException`` keeps its class ``status_code`` and treats ``code``
+            # as a string error code, so the latter would have answered 500 for a
+            # refusal (see ``chat_views.post`` for the same shape).
+            raise PermissionDenied(filter_refusal)
+
         # Async-by-default: the task runs on a background worker (persisted to disk
         # under its response_id) and we wait up to `wait_seconds` for it to finish —
         # returns the result inline (200) if it beats the deadline, else a pollable
@@ -337,17 +367,14 @@ class ResponsesView(APIView):
                 request_id, model_name, messages, params, previous_response_id, wait_seconds,
                 user_id=memory_user_id,
             )
-
-        if hasattr(blueprint_instance, "set_params"):
-            blueprint_instance.set_params(params)
         if stream:
             return await self._handle_streaming(
                 blueprint_instance, messages, request_id, model_name, store, previous_response_id,
-                user_id=memory_user_id,
+                user_id=memory_user_id, blueprint_params=params,
             )
         return await self._handle_non_streaming(
             blueprint_instance, messages, request_id, model_name, store, previous_response_id,
-            user_id=memory_user_id,
+            user_id=memory_user_id, blueprint_params=params,
         )
 
     async def _handle_hybrid(
@@ -360,25 +387,42 @@ class ResponsesView(APIView):
         else the in-progress handle (202) to poll. ``wait_seconds == 0`` returns the
         queued handle immediately (background mode).
         """
+        from rest_framework.exceptions import Throttled
+        from swarm.core.concurrency import max_inflight, release, try_acquire
+
+        # Acquire slot BEFORE persisting the task so a 429-throttled request
+        # never writes a queued record that would execute on server restart.
+        if not try_acquire():
+            raise Throttled(
+                detail=(
+                    f"Too many in-flight requests (limit={max_inflight()}). "
+                    "Retry later or raise SWARM_MAX_INFLIGHT."
+                )
+            )
         response_id = f"resp_{request_id}"
         payload = _build_response_payload(
             request_id, model_name, "", previous_response_id, None, None, status="queued"
         )
         # The _task spec lets a server restart resume this (see resume_pending_responses).
         owner = user_id if user_id is not None else getattr(self, "_owner_principal", None)
-        await sync_to_async(responses_store.save)({
-            "id": response_id, "object": "response", "response": payload, "messages": None,
-            "owner": owner,
-            "_task": _task_spec(
-                request_id, model_name, list(messages), params, previous_response_id, owner=owner,
-            ),
-        })
-        # Daemon thread with its own event loop — decoupled from the request
-        # lifecycle so it survives after we return the response.
-        _spawn_worker(
-            response_id, request_id, model_name, list(messages), params, previous_response_id,
-            user_id=owner,
-        )
+        try:
+            await sync_to_async(responses_store.save)({
+                "id": response_id, "object": "response", "response": payload, "messages": None,
+                "owner": owner,
+                "_task": _task_spec(
+                    request_id, model_name, list(messages), params, previous_response_id, owner=owner,
+                ),
+            })
+            # Daemon thread with its own event loop — decoupled from the request
+            # lifecycle so it survives after we return the response.
+            _spawn_worker(
+                response_id, request_id, model_name, list(messages), params, previous_response_id,
+                acquire=False,
+                user_id=owner,
+            )
+        except Exception:
+            release()
+            raise
         logger.info(f"[ReqID: {request_id}] /v1/responses task {response_id} started (wait={wait_seconds}s, model '{model_name}').")
 
         if wait_seconds <= 0:
@@ -395,15 +439,17 @@ class ResponsesView(APIView):
         rec = await sync_to_async(responses_store.load)(response_id)
         return Response((rec or {}).get("response") or payload, status=status.HTTP_202_ACCEPTED)
 
-    @async_retry(max_attempts=3, base_delay=1.0, backoff_factor=2.0)
     async def _handle_non_streaming(
         self, blueprint_instance, messages, request_id, model_name, store=True,
         previous_response_id=None, user_id: str | None = None,
+        blueprint_params: dict | None = None,
     ) -> Response:
         """Consume the blueprint generator, keep the last message, shape a response object.
 
-        Retries transient (5xx/connection) failures with exponential backoff
-        (up to 3 attempts, 1s then 2s); 4xx client errors fail fast.
+        Dispatches a blueprint at most once per handler call. A provider may
+        have executed tools or accepted the prompt before a transport
+        failure, so blindly retrying here can duplicate side effects.
+        Recovery must reconcile request identity at the job owner layer.
         """
         final_message = None
         backend_meta = None
@@ -411,21 +457,35 @@ class ResponsesView(APIView):
             # user_id scopes memory per authenticated principal (not shared "default").
             run_messages = _messages_for_blueprint(blueprint_instance, messages)
             async_generator = blueprint_instance.run(run_messages, stream=False, user_id=user_id)
-            async for chunk in async_generator:
-                if isinstance(chunk, dict) and chunk.get("meta"):
-                    backend_meta = chunk["meta"]  # which CLI(s) answered (system_fingerprint)
-                message = _extract_message_from_chunk(chunk)
-                if message is None:
-                    continue
-                final_message = message
-                if _chunk_is_final(chunk):
-                    break
+            try:
+                async for chunk in async_generator:
+                    if isinstance(chunk, dict) and chunk.get("meta"):
+                        backend_meta = chunk["meta"]  # which CLI(s) answered (system_fingerprint)
+                    message = _extract_message_from_chunk(chunk)
+                    if message is None:
+                        continue
+                    final_message = message
+                    if _chunk_is_final(chunk):
+                        break
+            finally:
+                await close_stream(async_generator)
 
             if not isinstance(final_message, dict) or final_message.get('content') is None:
                 logger.error(f"[ReqID: {request_id}] Blueprint '{model_name}' did not yield any valid message chunk.")
                 raise APIException("Blueprint did not return valid data.", code=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
             answer = final_message['content']
+            # #1743: the rig's filter_out seat, asked **before** the payload is
+            # built and before ``_persist``. A withheld reply is therefore absent
+            # from the response object *and* from the stored record — the record
+            # keeps the filter's notice instead, which is the truthful outcome for
+            # something polling this response id later.
+            answer, _withheld = await _gate_reply_for_publication(
+                blueprint_instance=blueprint_instance,
+                seat_id=str(model_name or ""),
+                text=answer,
+                params=blueprint_params,
+            )
         except APIException:
             raise
         except Exception as e:
@@ -446,9 +506,21 @@ class ResponsesView(APIView):
     async def _handle_streaming(
         self, blueprint_instance, messages, request_id, model_name, store=True,
         previous_response_id=None, user_id: str | None = None,
+        blueprint_params: dict | None = None,
     ) -> StreamingHttpResponse:
         """Stream ``response.output_text.delta`` SSE events, then a final completed response."""
         response_id = f"resp_{request_id}"
+        # #1743 (A-123): a reply this rig filters cannot be published as deltas —
+        # once one is out, no later verdict retracts it. A gated stream is
+        # buffered, filtered whole, then published once; a rig with no filter_out
+        # seat keeps the exact per-delta pass-through. Resolution only here: no
+        # seat asked, no decision model spent, so the ungated path is unchanged.
+        from swarm.core.filter_dispatch import turn_filter_seats
+        from swarm.core.filter_turn import output_gate_engaged
+
+        gated = output_gate_engaged(
+            str(model_name or ""), seats=turn_filter_seats(blueprint_instance)
+        )
 
         async def event_stream():
             full_text_parts: list[str] = []
@@ -468,6 +540,10 @@ class ResponsesView(APIView):
                     if not delta:
                         continue
                     full_text_parts.append(delta)
+                    if gated:
+                        # Collect only. No delta is emitted before the filter has
+                        # seen the complete reply, so nothing withheld can leak.
+                        continue
                     event = {
                         "type": "response.output_text.delta",
                         "response_id": response_id,
@@ -477,6 +553,22 @@ class ResponsesView(APIView):
                     await asyncio.sleep(0.01)
 
                 final_text = "".join(full_text_parts)
+                if gated:
+                    final_text, _withheld = await _gate_reply_for_publication(
+                        blueprint_instance=blueprint_instance,
+                        seat_id=str(model_name or ""),
+                        text=final_text,
+                        params=blueprint_params,
+                    )
+                    # One delta, published after the verdict: the terminal
+                    # ``response.completed`` and ``[DONE]`` below are unchanged, so
+                    # a client still sees a well-formed stream that ends.
+                    event = {
+                        "type": "response.output_text.delta",
+                        "response_id": response_id,
+                        "delta": final_text,
+                    }
+                    yield f"data: {json.dumps(event)}\n\n"
                 payload = _build_response_payload(request_id, model_name, final_text, previous_response_id, messages, backend_meta)
                 if store:
                     await sync_to_async(_persist)(
@@ -504,6 +596,28 @@ class ResponsesView(APIView):
                         pass
 
         return StreamingHttpResponse(event_stream(), content_type="text/event-stream")
+
+
+async def _gate_reply_for_publication(
+    *, blueprint_instance: Any, seat_id: str, text: str, params: Any = None
+) -> tuple[str, bool]:
+    """``(text_to_publish, withheld)`` for this /v1/responses reply.
+
+    An adapter over :func:`swarm.core.filter_turn.gate_turn_output` — the one
+    seam the websocket turn, this view's streaming half and the durable-job
+    worker also run. It resolves the seat from the blueprint's own agents
+    (:func:`swarm.core.filter_dispatch.turn_filter_seats`), so this view never
+    keeps a second answer about which seats a rig has.
+    """
+    from swarm.core.filter_dispatch import turn_filter_seats
+    from swarm.core.filter_turn import gate_turn_output
+
+    return await gate_turn_output(
+        seat_id=seat_id,
+        text=text,
+        params=params if isinstance(params, Mapping) else None,
+        seats=turn_filter_seats(blueprint_instance),
+    )
 
 
 def _build_response_payload(
@@ -601,6 +715,25 @@ def _assert_owner_access(request: Request, record: dict[str, Any] | None) -> Non
 # effect at the next chunk boundary (fusion/pipeline/planner between CLI calls).
 
 
+_DELETED_IDS: set[str] = set()
+_DELETED_LOCK = threading.Lock()
+
+
+def _mark_deleted(response_id: str) -> None:
+    with _DELETED_LOCK:
+        _DELETED_IDS.add(response_id)
+
+
+def _is_deleted(response_id: str) -> bool:
+    with _DELETED_LOCK:
+        return response_id in _DELETED_IDS
+
+
+def _clear_deleted(response_id: str) -> None:
+    with _DELETED_LOCK:
+        _DELETED_IDS.discard(response_id)
+
+
 def _request_cancel(response_id: str) -> None:
     cancel_registry.request_cancel(response_id)
 
@@ -622,7 +755,7 @@ def _messages_for_blueprint(
     messages: list[dict[str, Any]],
     params: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Conditionally omit prior message history if the provider has server_managed_context (#851)."""
+    """Conditionally omit prior message history if the provider has server_managed_context."""
     server_managed = getattr(blueprint_instance, "server_managed_context", False)
     if not server_managed:
         caps = getattr(blueprint_instance, "capabilities", None)
@@ -658,6 +791,11 @@ def _messages_for_blueprint(
 async def _consume_blueprint(
     blueprint_instance: Any, messages: list[dict[str, Any]], cancel_check: Any = None,
     on_progress: Any = None, user_id: str | None = None,
+    seat_id: str | None = None, params: dict[str, Any] | None = None,
+    scheduled_event: dict[str, Any] | None = None,
+    focused_reply: bool = False,
+    completion_wake: bool = False,
+    role_scope: tuple | None = None,
 ) -> tuple[str, dict | None]:
     """Drive a blueprint to its final answer. Returns (answer, backend_meta).
 
@@ -667,27 +805,135 @@ async def _consume_blueprint(
     structured progress chunk that carries a ``delegation`` payload — used to
     stream per-delegation status into the persisted record.
     ``user_id`` scopes memory per authenticated principal.
+
+    #1743: this is also the **one seam both non-websocket transports execute**
+    — the async ``/v1/responses`` worker below and the durable job worker in
+    ``core/chat_jobs.py`` — so the rig's ``filter_in``/``filter_out`` seats are
+    consulted here once, through
+    :func:`swarm.core.filter_turn.gate_turn_input` / ``gate_turn_output``, the
+    same functions the websocket turn runs. Input is asked *before* ``run`` so a
+    refused prompt costs no model call; output is asked *before* the answer is
+    returned, so a withheld reply reaches neither the response record, nor the
+    job's ``output_text``, nor ``ChatRepository``. ``seat_id`` is the seat the
+    caller addressed; without it no filter applies (A-125), which is what keeps
+    every existing caller of this coroutine byte-identical. A withheld or
+    refused turn raises :class:`~swarm.core.filter_turn.FilterBlocked`, whose
+    message is the operator-visible line, so a job's ``error`` and a response
+    record's failure both attribute the refusal to the filter.
     """
+    from swarm.core.filter_dispatch import turn_filter_seats
+    from swarm.core.filter_turn import FilterBlocked, gate_turn_input, gate_turn_output
+    from swarm.core.job_lifecycle import observe_job
+
     final_message = None
     backend_meta = None
     run_messages = _messages_for_blueprint(blueprint_instance, messages)
-    async for chunk in blueprint_instance.run(run_messages, stream=False, user_id=user_id):
-        if cancel_check is not None and cancel_check():
+    filter_seats = turn_filter_seats(blueprint_instance)
+    # The filter sees the task at user priority. Only the job's canonical
+    # input carries the routine role, and no conversational user row is made.
+    filter_messages = messages
+    if scheduled_event:
+        last = messages[-1] if messages else {}
+        content = last.get("content")
+        if last.get("role") != "routine" or not isinstance(content, str) or not content.strip():
+            raise ValueError("Scheduled event lacks its authorized instruction.")
+        filter_messages = [{"role": "user", "content": "Scheduled routine:\n" + content}]
+    role_turn = None
+    if role_scope and not scheduled_event and not completion_wake:
+        from swarm.core.role_pipeline import RoleTurn, RolePipelineError
+        owner,cid,role_agent,turn_id,original,preserve=role_scope
+        role_turn=await RoleTurn.open(owner,cid,role_agent,turn_id,original)
+    # Filter inference cannot acknowledge a different agent's job.
+    with observe_job(None):
+        refusal=await gate_turn_input(seat_id=seat_id,messages=filter_messages,params=params,seats=filter_seats)
+    if refusal is not None:
+        if role_turn:
+            await role_turn.finish_pending("blocked")
+        raise FilterBlocked(refusal,"filter_in")
+    if role_turn:
+        last_index=next((i for i in range(len(run_messages)-1,-1,-1) if run_messages[i].get("role")=="user"),None)
+        payload=run_messages[last_index].get("content") if last_index is not None else None
+        async def validate_input(text):
+            check=[dict(m) for m in run_messages]
+            check[last_index]["content"]=text
+            with observe_job(None):
+                refusal=await gate_turn_input(seat_id=seat_id,messages=check,params=params,seats=filter_seats)
+            if refusal is not None:
+                raise FilterBlocked(refusal,"filter_in")
+        effective=await role_turn.run("input",payload,preserve=preserve,
+                                      cancel_check=cancel_check,validate=validate_input)
+        if cancel_check and cancel_check():
+            await role_turn.finish_pending("cancelled")
             raise _Cancelled()
-        if isinstance(chunk, dict):
-            if chunk.get("meta"):
-                backend_meta = chunk["meta"]
-            if on_progress is not None and chunk.get("delegation") is not None:
-                on_progress(chunk["delegation"])
-        message = _extract_message_from_chunk(chunk)
-        if message is None:
-            continue
-        final_message = message
-        if _chunk_is_final(chunk):
-            break
+        await role_turn.seal(effective_input_hash=effective)
+        if effective!=payload:
+            run_messages=[dict(m) for m in run_messages]
+            run_messages[last_index]["content"]=effective
+    trusted_context = {"scheduled_event": scheduled_event} if scheduled_event else {}
+    if role_turn:
+        trusted_context["role_pipeline_turn"] = True
+    if focused_reply:
+        trusted_context["focused_reply"] = True
+    if completion_wake:
+        trusted_context["completion_wake"] = True
+        run_messages = messages  # canonical user/assistant context, no fabricated user turn
+    async_generator = blueprint_instance.run(run_messages, stream=False, user_id=user_id, **trusted_context)
+    try:
+        async for chunk in async_generator:
+            if cancel_check is not None and cancel_check():
+                raise _Cancelled()
+            if isinstance(chunk, dict):
+                if chunk.get("meta"):
+                    backend_meta = chunk["meta"]
+                if on_progress is not None and chunk.get("delegation") is not None:
+                    on_progress(chunk["delegation"])
+            message = _extract_message_from_chunk(chunk)
+            if message is None:
+                continue
+            final_message = message
+            if _chunk_is_final(chunk):
+                break
+    except BaseException:
+        if role_turn:
+            await role_turn.finish_pending("interrupted")
+        raise
+    finally:
+        await close_stream(async_generator)
     if not isinstance(final_message, dict) or final_message.get("content") is None:
+        if role_turn:
+            await role_turn.finish_pending("blocked")
         raise RuntimeError("Blueprint did not return valid data.")
-    return final_message["content"], backend_meta
+    if role_turn:
+        from swarm.core.model_text import error_body_message
+        if ((isinstance(backend_meta,dict) and backend_meta.get("dispatch_failed") is True)
+                or error_body_message(str(final_message.get("content") or ""))):
+            await role_turn.finish_pending("blocked")
+            raise RolePipelineError("The main API reply failed; output roles did not run.")
+    with observe_job(None):
+        published, withheld = await gate_turn_output(
+            seat_id=seat_id, text=final_message["content"], params=params, seats=filter_seats
+        )
+    if withheld:
+        if role_turn:
+            await role_turn.finish_pending("blocked")
+        raise FilterBlocked(published, "filter_out")
+    if role_turn:
+        if not isinstance(published,str):
+            await role_turn.finish_pending("blocked")
+            raise RolePipelineError("Role transforms currently support plain text replies only.")
+        raw=published
+        await role_turn.seal(raw_output_hash=raw)
+        async def validate_output(text):
+            with observe_job(None):
+                checked,withheld=await gate_turn_output(seat_id=seat_id,text=text,params=params,seats=filter_seats)
+            if withheld:
+                raise FilterBlocked(checked,"filter_out")
+        published=await role_turn.run("output",raw,validate=validate_output,cancel_check=cancel_check)
+        if cancel_check and cancel_check():
+            await role_turn.finish_pending("cancelled")
+            raise _Cancelled()
+        await role_turn.seal(final_output_hash=published)
+    return published, backend_meta
 
 
 def _task_spec(
@@ -794,6 +1040,14 @@ def _run_background_response_body(
         with progress_lock:
             if progress:
                 payload["progress"] = list(progress)
+        if _is_deleted(response_id):
+            # Record was deleted via DELETE while the worker ran — do not resurrect it.
+            logger.info(
+                "Skipping write for deleted response %s (status=%s)",
+                response_id,
+                payload.get("status"),
+            )
+            return
         existing = responses_store.load(response_id) or {}
         # Cancel endpoint may persist status=cancelled while this worker is
         # still finishing a chunk. Never resurrect a cancelled job via
@@ -824,8 +1078,12 @@ def _run_background_response_body(
         )
         payload["started_at"] = int(started)
         if error is not None:
-            from swarm.utils.env_utils import client_safe_error_message
-            payload["error"] = {"message": client_safe_error_message(error if isinstance(error, Exception) else Exception(str(error)))}
+            from swarm.core.filter_turn import FilterBlocked
+            if isinstance(error, FilterBlocked):
+                payload["error"] = {"message": error.notice or str(error)}
+            else:
+                from swarm.utils.env_utils import client_safe_error_message
+                payload["error"] = {"message": client_safe_error_message(error if isinstance(error, Exception) else Exception(str(error)))}
         _save(payload, transcript)  # no _task: terminal states aren't resumed
 
     def _on_progress(entry: dict) -> None:
@@ -850,8 +1108,9 @@ def _run_background_response_body(
             bp = await get_blueprint_instance(model_name, params=params)
             if bp is None:
                 raise RuntimeError(f"Model '{model_name}' could not be initialized.")
-            if hasattr(bp, "set_params"):
-                bp.set_params(params)
+            # No second set_params here: the resolver already configured this
+            # instance, and repeating it with the raw request params would erase
+            # the seat defaults it merged in.
             # Hard execution ceiling so a hung CLI/LLM (e.g. a stuck claude -p)
             # fails the record instead of pinning the worker forever.
             try:
@@ -865,6 +1124,12 @@ def _run_background_response_body(
                     cancel_check=lambda: _is_cancel_requested(response_id),
                     on_progress=_on_progress,
                     user_id=memory_user_id,
+                    # #1743: the seat this task addressed, so the rig's filter
+                    # seats are consulted on the async transport too. The
+                    # FilterBlocked refusal lands in the ``failed`` terminal
+                    # write below, with the filter's own reason as the error.
+                    seat_id=str(model_name or ""),
+                    params=params,
                 ),
                 timeout=exec_timeout,
             )
@@ -891,6 +1156,7 @@ def _run_background_response_body(
         _terminal("failed", error=e)
     finally:
         _clear_cancel(response_id)
+        _clear_deleted(response_id)
 
 
 def resume_pending_responses() -> int:
@@ -950,8 +1216,11 @@ class ResponsesDetailView(APIView):
     async def delete(self, request: Request, response_id: str, *_a: Any, **_k: Any) -> Response:
         record = await sync_to_async(responses_store.load)(response_id)
         _assert_owner_access(request, record)
+        _mark_deleted(response_id)
+        _request_cancel(response_id)
         deleted = await sync_to_async(responses_store.delete)(response_id)
         if not deleted:
+            _clear_deleted(response_id)
             raise NotFound(f"Response '{response_id}' not found.")
         return Response({"id": response_id, "object": "response.deleted", "deleted": True}, status=status.HTTP_200_OK)
 

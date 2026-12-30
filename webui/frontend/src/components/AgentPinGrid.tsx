@@ -3,6 +3,7 @@ import { Link, useLocation, useSearchParams } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { X } from 'lucide-react'
 import { fetchBlueprints } from '../lib/api'
+import { BLUEPRINTS_STALE_TIME_MS } from '../lib/blueprintsCatalog'
 import type { Blueprint } from '../lib/api/types'
 import { emptyArray } from '../lib/stableEmpty'
 import { agentMarkIndex } from '../lib/hiddenAgents'
@@ -35,6 +36,7 @@ export default function AgentPinGrid() {
   const blueprintsQuery = useQuery({
     queryKey: ['blueprints'],
     queryFn: fetchBlueprints,
+    staleTime: BLUEPRINTS_STALE_TIME_MS,
     retry: 1,
   })
   // `?? []` would allocate a fresh array every render while the query is empty,

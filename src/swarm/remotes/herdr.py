@@ -1,4 +1,4 @@
-"""#812 — Herdr adapter (slice 2). CLI/SSH multiplexer: pane list, send,
+"""Herdr adapter (slice 2). CLI/SSH multiplexer: pane list, send,
 interrogate. Forwards to the legacy impls the herdr suites pin; ``config``
 stays threaded because Herdr resolves its transport (local vs SSH) from it.
 """
@@ -15,6 +15,7 @@ from swarm.remotes.registry import register_remote_adapter
 @register_remote_adapter("herdr")
 class HerdrAdapter(RemoteAdapter):
     def list(self, timeout: float, query: str = "") -> OperateResult:
+        del query
         from swarm.core import remotes
 
         return remotes._herdr_list(self.spec, timeout, self.config)
@@ -27,9 +28,13 @@ class HerdrAdapter(RemoteAdapter):
         target: str = "",
         session_id: str | None = None,
     ) -> OperateResult:
-        from swarm.core import remotes
-
-        return remotes._herdr_send(self.spec, prompt, target, timeout, self.config)
+        del prompt, timeout, target, session_id
+        return OperateResult(
+            self.spec.id,
+            "send",
+            False,
+            "Herdr terminal is read-only; select its native machine and tab.",
+        )
 
     def interrogate(
         self,
@@ -37,10 +42,12 @@ class HerdrAdapter(RemoteAdapter):
         timeout: float,
         config: dict[str, Any] | None = None,
     ) -> OperateResult:
-        from swarm.core import remotes
-
-        return remotes._herdr_interrogate(
-            self.spec, target, timeout, self.config if config is None else config
+        del target, timeout, config
+        return OperateResult(
+            self.spec.id,
+            "interrogate",
+            False,
+            "Use the exact native terminal read operation.",
         )
 
     def health(self, timeout: float, config: dict[str, Any] | None = None):

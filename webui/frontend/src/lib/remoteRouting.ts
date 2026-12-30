@@ -10,10 +10,9 @@
  * | Identity | which agent am I talking to? | route/URL + session | thread, session, seat |
  * | Provider | which backend does this agent use? | persisted binding | nothing else |
  *
- * A `RoutingPathChange` with `changed === 'agent'` arriving while a remote
- * seat is **in the URL** is an identity change (the user is switching remote
- * seats) — navigate + reset. The same shape arriving while a *named agent* is
- | selected is a provider change — inert except for the binding.
+ * In a remote seat, picking a different remote changes identity and resets
+ * the session. Re-picking the current remote preserves the pinned session.
+ * In a named agent, an agent pick changes only the provider binding.
  */
 import type { AgentRemoteBinding } from './agentRemote'
 
@@ -45,9 +44,8 @@ export interface RemoteRoutingDecision {
 export function applyRemoteRoutingChange(input: RemoteRoutingInput): RemoteRoutingDecision {
   const { next, bindingAgentId, remoteFromUrl, configured } = input
 
-  // Identity view: `?remote=` is in the URL, so the picker switches seats.
-  // This is the *existing, correct* behaviour — preserved and pinned.
   if (remoteFromUrl) {
+    if (next.changed === 'agent' && next.agent === remoteFromUrl) return {}
     const decision: RemoteRoutingDecision = { setRemote: next.agent }
     if (next.changed === 'model' && next.model) decision.setSession = next.model
     else if (next.changed === 'agent') decision.deleteSession = true

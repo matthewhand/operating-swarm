@@ -10,8 +10,8 @@
  *
  *  - `role@rig` for a self / home seat, and a BARE role when no rig is known.
  *    A dangling `@` is the defect #1698 §A.2 names.
- *  - `role@rig` NEVER for a group chat or a dedicated chat. #1698 §B.5 and
- *    #1706 §B.5/§D both forbid it, and a group chat owns no role of its own.
+ *  - `role@rig` NEVER for a group or a dedicated chat. #1698 §B.5 and
+ *    #1706 §B.5/§D both forbid it, and a group owns no role of its own.
  *  - The role token reuses the existing badge word, so the address cannot
  *    invent a second role vocabulary.
  *  - The `@rig` half is a rig NAME. Nothing here may resolve a model or a
@@ -20,7 +20,6 @@
  */
 import { describe, expect, it } from 'vitest'
 import {
-  CHAT_NAME_PREFIX,
   defaultChatName,
   isDedicatedChatSession,
   memberDisplayName,
@@ -91,7 +90,7 @@ describe('#1698 §A / #1706 §A — a self / home seat reads role@rig', () => {
   })
 })
 
-describe('#1706 §B — a group chat names its selected member, never role@rig', () => {
+describe('#1706 §B — a group names its selected member, never role@rig', () => {
   const group = { groupName: 'Squad', roleLabel: 'Engineer', roleId: 'engineer', rigName: 'squad' }
 
   it('puts the group name on top and the member underneath', () => {
@@ -105,7 +104,7 @@ describe('#1706 §B — a group chat names its selected member, never role@rig',
     expect(labels.bottom).toBe('Ada')
   })
 
-  it('never emits a role@rig address for a group chat', () => {
+  it('never emits a role@rig address for a group', () => {
     const labels = resolveAgentPillLabels({
       ...group,
       agentName: 'Squad',
@@ -134,7 +133,7 @@ describe('#1706 §B — a group chat names its selected member, never role@rig',
 })
 
 describe('#1706 §C — a dedicated chat names itself, never role@rig', () => {
-  it('defaults a new chat to `chat: <agent name>`', () => {
+  it('omits the redundant default name for a new chat', () => {
     const labels = resolveAgentPillLabels({
       agentName: 'ha-suno-archive',
       roleLabel: 'Engineer',
@@ -145,7 +144,7 @@ describe('#1706 §C — a dedicated chat names itself, never role@rig', () => {
     // #1706 §C.7 — the owner/peer stays on top.
     expect(labels.top).toBe('ha-suno-archive')
     // #1706 §C.9 — the default name for a chat that has not been renamed.
-    expect(labels.bottom).toBe(`${CHAT_NAME_PREFIX}ha-suno-archive`)
+    expect(labels.bottom).toBe('')
     // #1698 §B.5 — explicitly not the current user's role@rig.
     expect(labels.address).toBe('')
     expect(labels.bottom).not.toContain('@')
@@ -160,13 +159,13 @@ describe('#1706 §C — a dedicated chat names itself, never role@rig', () => {
     expect(labels.bottom).toBe('Sunset mixes')
   })
 
-  it('falls back to the default when the assigned name is blank', () => {
+  it('omits the bottom row when assigned name is blank', () => {
     const labels = resolveAgentPillLabels({
       agentName: 'Ada',
       chatSession: true,
       chatName: '   ',
     })
-    expect(labels.bottom).toBe(defaultChatName('Ada'))
+    expect(labels.bottom).toBe('')
   })
 
   it('produces no name for a nameless peer rather than a bare prefix', () => {

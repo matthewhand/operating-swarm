@@ -37,7 +37,11 @@ def test_landing_page_is_styled(page, live_server_url):
     # watermarks), so the network never goes idle — wait for a mounted marker
     # instead of networkidle, and only then measure computed styles.
     page.goto(live_server_url + "/", wait_until="domcontentloaded")
-    page.locator(".os-composer").first.wait_for(state="visible", timeout=15_000)
+    providers = page.get_by_test_id("fleet-dashboard")
+    providers.get_by_role("heading", name="Providers", exact=True).wait_for(
+        state="visible", timeout=15_000
+    )
+    assert _computed(providers, "backgroundColor") not in TRANSPARENT
 
     # Browser-default rendering means the stylesheet never applied.
     font = _computed(page.locator("body"), "fontFamily")
@@ -46,21 +50,24 @@ def test_landing_page_is_styled(page, live_server_url):
         "the built CSS is not applying"
     )
 
-    # `/` is ChatPage (`/?blueprint=support`). SettingsSheet keeps a hidden
-    # `.btn-primary` ("Save retention"), so `.btn-primary`.first is never
-    # visible. Use a visible DaisyUI `.btn` plus the themed composer fill.
-    # Square/circle icon buttons (btn-square/btn-circle) have zero padding by
-    # design — probe only regular buttons.
-    btn = page.locator(
-        "button.btn:not(.btn-square):not(.btn-circle)"
-    ).locator("visible=true").first
+    # Providers is the bare landing page. Exercise its visible handoff to
+    # the composer, keeping both surfaces in the same authenticated browser.
+    btn = providers.get_by_role("link", name="Open chat", exact=True)
     btn.wait_for(state="visible", timeout=10_000)
     pad = _computed(btn, "paddingLeft")
     assert pad not in ("0px", "0"), (
-        f"visible .btn padding-left is {pad!r}; DaisyUI button styles "
+        f"Open chat padding-left is {pad!r}; landing control styles "
         "are missing from the bundle"
     )
 
+    btn.click()
+    page.wait_for_url(live_server_url + "/chat*")
+    # Regular DaisyUI buttons have padding. Square controls have none by design.
+    ordinary = page.locator(
+        "button.btn:not(.btn-square):not(.btn-circle):visible"
+    ).first
+    ordinary.wait_for(state="visible", timeout=10_000)
+    assert _computed(ordinary, "paddingLeft") not in ("0px", "0")
     composer = page.locator(".os-composer").first
     composer.wait_for(state="visible", timeout=10_000)
     bg = _computed(composer, "backgroundColor")
@@ -154,42 +161,24 @@ def test_teams_navbar_has_no_zero_text_links(page, live_server_url):
 
 
 def test_dark_mode_toggle(page, live_server_url):
-    """Clicking the toggle must flip the theme attribute AND visibly change
-    the themed background — proving the DaisyUI theme CSS was compiled in.
+    """A manual theme switches the actual shell background and persists."""
+    from playwright.sync_api import expect
 
-    Note: this SPA carries ``data-theme`` on the app root <div> (App.tsx),
-    not on documentElement, so assert on the actual attribute carrier.
+    # System mode follows the device and hides the manual switch. Choose a
+    # manual preference in Settings first, just as an operator would.
+    page.emulate_media(color_scheme="light")
+    page.goto(live_server_url + "/chat?settings=general", wait_until="domcontentloaded")
+    preference = page.get_by_role("combobox", name="Theme", exact=True)
+    preference.select_option("light")
+    page.wait_for_function("localStorage.getItem('swarm_theme') === 'light'")
 
-    After Django-canonical shell (#254), ``/`` may not mount the SPA at all.
-    Skip cleanly when the SPA toggle is absent instead of timing out CI.
-    """
-    # #1029: give the SPA mount decision a beat before probing the toggle —
-    # with networkidle gone, a short settle keeps the canonical-shell skip path.
-    page.goto(live_server_url + "/", wait_until="domcontentloaded")
-    page.wait_for_timeout(1_000)
-    toggle = page.get_by_label("Toggle dark mode")
-    if toggle.count() == 0:
-        pytest.skip(
-            "SPA dark-mode toggle not present on / "
-            "(Django-canonical shell; SPA theme test N/A)"
-        )
-
-    themed = page.locator("[data-theme]").first
-    themed.wait_for(state="attached", timeout=10_000)
-
-    theme_before = themed.get_attribute("data-theme")
+    page.goto(live_server_url + "/chat", wait_until="domcontentloaded")
+    themed = page.locator(".os-app-viewport[data-theme]").first
+    expect(themed).to_have_attribute("data-theme", "light")
     bg_before = _computed(themed, "backgroundColor")
-
-    toggle.click()
-    page.wait_for_timeout(250)  # let React re-render + CSS vars resolve
-
-    theme_after = themed.get_attribute("data-theme")
-    bg_after = _computed(themed, "backgroundColor")
-
-    assert theme_after != theme_before, (
-        f"data-theme did not change on toggle (still {theme_after!r})"
-    )
-    assert bg_after != bg_before, (
-        f"theme attribute flipped to {theme_after!r} but background stayed "
-        f"{bg_after!r}; the theme CSS is not compiled into the bundle"
-    )
+    page.get_by_role("button", name="Switch to dark theme", exact=True).click()
+    expect(themed).to_have_attribute("data-theme", "dark")
+    expect(themed).not_to_have_css("background-color", bg_before)
+    page.reload(wait_until="domcontentloaded")
+    expect(themed).to_have_attribute("data-theme", "dark")
+    expect(themed).not_to_have_css("background-color", bg_before)

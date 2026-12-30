@@ -5,6 +5,7 @@ import App from './App.tsx'
 import { installDemoRuntime } from './lib/demo/demoMockInference'
 import { isDemoMode } from './lib/demo/mode'
 import { isThrottleError } from './lib/api'
+import { VendorCatalogProvider } from './lib/providerVendors'
 import { installPageTitle } from './lib/pageTitle'
 import { applyAvatarMotionPreference } from './lib/motionPreference'
 import './index.css'
@@ -17,8 +18,9 @@ if (isDemoMode()) {
 // and follows hostname edits live — no reload needed.
 installPageTitle()
 
-// #1244: mirror the stored avatar-motion opt-in onto <html> before first paint
-// so the reduced-motion CSS gate is correct on load, not one frame late.
+// Mirror the avatar-motion preference onto <html> before first paint.
+// The unset default is always, so the reduced-motion CSS gate has to see
+// data-avatar-motion on load, not one frame late.
 applyAvatarMotionPreference()
 
 const queryClient = new QueryClient({
@@ -90,7 +92,13 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <ErrorBoundary>
       <QueryClientProvider client={queryClient}>
-        <App />
+        {/* #1827 — one fetch of the vendor catalogue, at the root, so no leaf
+            chrome component owns a request. Every provider surface reads this
+            context; a component tree with no provider reads an empty catalogue
+            and shows its honest empty state. */}
+        <VendorCatalogProvider>
+          <App />
+        </VendorCatalogProvider>
       </QueryClientProvider>
     </ErrorBoundary>
   </React.StrictMode>,

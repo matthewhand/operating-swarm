@@ -145,8 +145,8 @@ export default function AgentMemoryPanel({ agentId }: AgentMemoryPanelProps) {
         <div>
           <h3 className="text-sm font-semibold">Agent memory</h3>
           <p className="mt-0.5 text-xs text-base-content/60">
-            Standing conventions travel in a template pack. Episodes and notes stay on this host.
-            Do not store credentials — secrets stay in environment variables.
+            Manage this agent’s standing conventions and notes. Profile and log entries travel in a template pack.
+            Account chat memories are available from the chat composer. Do not store credentials.
           </p>
         </div>
         <Button

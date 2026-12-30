@@ -251,7 +251,7 @@ def auto_compact_before_send(
     from swarm.core.agent_kind import classify_agent_kind
 
     raw_agent = agent_id or model_id or ""
-    # #1230: compression is API-only. CLI/remote keep their transcript in the
+    # compression is API-only. CLI/remote keep their transcript in the
     # provider; blueprint seats are no longer folded in (they were only ever a
     # legacy acceptance convenience) so the send-path gate matches the UI's
     # API-only Compact exactly.

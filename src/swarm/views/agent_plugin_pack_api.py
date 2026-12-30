@@ -1,10 +1,10 @@
-"""Per-agent plugin pack API (#1396).
+"""Per-agent plugin pack API.
 
 GET  ``/v1/agents/<id>/plugins/``         current ids + host status
 GET  ``/v1/agents/<id>/plugins/pack/``    pack fragment (marketplace ids only)
 POST ``/v1/agents/<id>/plugins/import/``  install/enable; missing-auth vs missing-plugin
 
-Backend only — SPA picker is #1397. Responses never include tokens,
+Backend only. Responses never include tokens,
 ``url``, ``command``, ``headers``, or env values.
 """
 

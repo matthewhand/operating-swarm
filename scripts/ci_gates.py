@@ -183,7 +183,7 @@ GATES: dict[str, Gate] = {
                 "run",
                 "--frozen",
                 "pytest",
-                "tests/test_tracked_files_sanitization.py",
+                "tests/contracts/repository/test_tracked_files_sanitization.py",
                 "--no-cov",
                 "-q",
             ),
@@ -489,6 +489,7 @@ def migrate_subprocess_env(base: Mapping[str, str], dsn: str) -> dict[str, str]:
     env["DJANGO_DEBUG"] = "true"
     env["DJANGO_ALLOW_ASYNC_UNSAFE"] = "true"
     env["SWARM_SKIP_DOTENV"] = "1"
+    env["SWARM_SKIP_CONFIG_MIGRATE"] = "1"
     env["DJANGO_SETTINGS_MODULE"] = "swarm.settings"
     return env
 
@@ -521,17 +522,31 @@ def barebones_env(base: Mapping[str, str]) -> dict[str, str]:
     env["DJANGO_SECRET_KEY"] = "ci-only-not-a-secret"
     env["DJANGO_ALLOW_ASYNC_UNSAFE"] = "true"
     env["SWARM_SKIP_DOTENV"] = "1"
+    # Import gates must not migrate or refuse on the operator's real config
+    # trees (legacy XDG vs Windows APPDATA can conflict on a developer box).
+    env["SWARM_SKIP_CONFIG_MIGRATE"] = "1"
     env.pop("DATABASE_URL", None)
     env.pop("POSTGRES_HOST", None)
     return env
 
 
+def venv_python(venv: Path) -> Path:
+    """Interpreter path inside a uv/venv tree (Windows vs POSIX layout)."""
+    if sys.platform == "win32":
+        return venv / "Scripts" / "python.exe"
+    return venv / "bin" / "python"
+
+
 def barebones_venv() -> Path:
-    return Path(os.environ.get("TMPDIR", "/tmp")) / "os-ci-gate-barebones"
+    # Prefer TMPDIR when set (CI/Linux); otherwise the platform temp dir so
+    # Windows does not resolve a literal ``/tmp`` to ``\tmp``.
+    base = os.environ.get("TMPDIR") or tempfile.gettempdir()
+    return Path(base) / "os-ci-gate-barebones"
 
 
 def deploy_venv() -> Path:
-    return Path(os.environ.get("TMPDIR", "/tmp")) / "os-ci-gate-deploy"
+    base = os.environ.get("TMPDIR") or tempfile.gettempdir()
+    return Path(base) / "os-ci-gate-deploy"
 
 
 def ensure_profile(venv: Path, spec: str, *, python: str | None = None) -> Path:
@@ -545,9 +560,9 @@ def ensure_profile(venv: Path, spec: str, *, python: str | None = None) -> Path:
     if python:
         argv.extend(["--python", python])
     subprocess.run(argv, cwd=REPO, check=True)
-    py = venv / "bin" / "python"
+    py = venv_python(venv)
     subprocess.run(
-        ["uv", "pip", "install", "-q", "--python", str(py), spec],
+        ["uv", "pip", "install", "-q", "--python", str(py), "--reinstall-package", "os-core", spec],
         cwd=REPO,
         check=True,
     )
@@ -590,6 +605,8 @@ def _run(
         env=None if env is None else dict(env),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     elapsed = time.monotonic() - started
     combined = "\n".join(part.strip() for part in (proc.stdout, proc.stderr) if part and part.strip())
@@ -642,7 +659,7 @@ def ensure_matrix_venv(version: str) -> Path:
     """A side environment for the other CI Python. Does not touch ``.venv``."""
     dest = gate_cache() / f"matrix-{version}"
     dest.parent.mkdir(parents=True, exist_ok=True)
-    py = dest / "bin" / "python"
+    py = venv_python(dest)
     if dest.exists() and not py.exists():
         shutil.rmtree(dest)
     if py.exists():
@@ -679,7 +696,7 @@ def run_py313(*, quick: bool = False, **_kwargs: object) -> tuple[int, str]:
                 str(py),
                 "-m",
                 "pytest",
-                "tests/test_tracked_files_sanitization.py",
+                "tests/contracts/repository/test_tracked_files_sanitization.py",
                 "--no-cov",
                 "-q",
             ]
@@ -826,6 +843,16 @@ def run_barebones_foreign(**_kwargs: object) -> tuple[int, str]:
             elapsed = time.monotonic() - started
             return SKIP_RC, f"SKIP ({elapsed:.0f}s) {unusable}"
         target = foreign_target(platform.machine())
+        # A host without the user-mode emulator or the foreign sysroot cannot
+        # run this gate at all, so it is SKIP with the install remedy named,
+        # on EVERY platform (Linux, macOS and win32 alike), not only Windows.
+        # No Actions workflow installs qemu, and an optional emulator missing
+        # from a developer or CI box must not turn the run red. A SKIP is not
+        # a PASS: main() lists it under SKIPPED and never counts it as passed.
+        # A host that HAS both still runs the import for real below.
+        if find_qemu(target) is None or locate_sysroot(target) is None:
+            elapsed = time.monotonic() - started
+            return SKIP_RC, f"SKIP ({elapsed:.0f}s) {foreign_prereq_message(target)}"
         py = prepare_foreign_barebones(target)
         rc, detail = _run(
             [str(py), IMPORT_SCRIPT],
@@ -1104,9 +1131,15 @@ def main(argv: list[str] | None = None) -> int:
     # redirect the suite or the barebones import at a live server; the migrate
     # gate sets its own loopback DSN in a child environment.
     os.environ.setdefault("SWARM_SKIP_DOTENV", "1")
+    os.environ.setdefault("SWARM_SKIP_CONFIG_MIGRATE", "1")
     os.environ.setdefault("DJANGO_ALLOW_ASYNC_UNSAFE", "true")
     os.environ.pop("DATABASE_URL", None)
     os.environ.pop("POSTGRES_HOST", None)
+
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
     print(f"CI gates: {', '.join(selected)}")
     print("(reproduces CI locally; does not restore the Actions spending limit -- see #1346)\n")

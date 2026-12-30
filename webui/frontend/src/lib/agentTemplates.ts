@@ -31,9 +31,10 @@ export const SHIPPED_STOREFRONT_BEE: AgentTemplatePack = {
     display_name: 'Storefront Bee',
     description: 'Short storefront blurb for the rail and pack card.',
     title: 'Guide',
-    role: 'support',
+    role: 'advisor',
     avatar_shape: 'hexagon',
     avatar_color: '#f59e0b',
+    avatar_body_shape: '',
     avatar_path: '/avatars/bee/bee-profile-worker.svg',
   },
   memories: [
@@ -72,6 +73,7 @@ export const SHIPPED_SWARM_ENGINEER: AgentTemplatePack = {
     role: 'engineer',
     avatar_shape: 'square',
     avatar_color: '#2563eb',
+    avatar_body_shape: '',
     avatar_path: '/avatars/bee/bee-profile-worker.svg',
   },
   memories: [

@@ -13,6 +13,7 @@
  */
 
 import { apiGet } from './api/client'
+import { isSeatKind, type SeatKind } from './api/types'
 import { isRemoteSeatId, peeledSeatId } from './agentKind'
 import {
   formatEngineSwitchWarning,
@@ -23,13 +24,29 @@ import {
 
 /** Params that mark a seat kind; picking one kind clears the others. */
 const SEAT_KIND_PARAMS = ['blueprint', 'cli', 'remote', 'team'] as const
-/** Per-seat state cleared on any seat change so nothing bleeds across (#804). */
-const SEAT_STATE_PARAMS = ['session', 'model'] as const
+/** Per-seat state cleared on any seat change so nothing bleeds across. */
+const SEAT_STATE_PARAMS = ['session', 'model', 'seatView'] as const
 const deleteListFrom = (kinds: readonly string[], set: Record<string, string>): string[] => [
   ...kinds.filter((p) => !(p in set)),
 ]
 
-export type SeatPickKind = 'api' | 'cli' | 'remote' | 'team'
+/**
+ * A cross-kind pick names a seat, so it is a seat and not a second kind list.
+ * Aliased from `api/types`, which owns the vocabulary.
+ */
+export type SeatPickKind = SeatKind
+
+/**
+ * The search param each seat kind reads and writes. `Record` over the whole
+ * vocabulary, so a kind with no param fails to compile rather than routing to a
+ * param nothing reads.
+ */
+export const SEAT_KIND_PARAM: Record<SeatKind, string> = {
+  api: 'blueprint',
+  cli: 'cli',
+  remote: 'remote',
+  team: 'team',
+}
 
 /**
  * #1436: a palette row tagged blueprint (or api) whose id is a remote, CLI,
@@ -86,7 +103,7 @@ export interface SeatPickOpts {
  */
 export function providerReconfigureNotice(
   profile: string,
-  currentKind: 'api' | 'cli' | 'remote' | 'team',
+  currentKind: SeatKind,
 ): string {
   const seatLabel =
     currentKind === 'cli'
@@ -117,16 +134,12 @@ export function seatParamsForPick(
 ): SeatParamPatch {
   const trimmed = (id ?? '').trim()
   const set: Record<string, string> = {}
-  if (kind === 'api') {
-    set.blueprint = trimmed || 'api_agent'
-    if (opts.apiModel) set.model = opts.apiModel
-  } else if (kind === 'cli') {
-    set.cli = trimmed
-  } else if (kind === 'remote') {
-    set.remote = trimmed
-  } else {
-    set.team = trimmed
-  }
+  // The param comes from the exhaustive `SEAT_KIND_PARAM`, not from a branch
+  // per kind. A chain of `else if`s ended in a bare `else` that silently meant
+  // `team`: correct today, and a fifth kind would have landed on `?team=`
+  // without a word from the compiler.
+  set[SEAT_KIND_PARAM[kind]] = kind === 'api' ? trimmed || 'api_agent' : trimmed
+  if (kind === 'api' && opts.apiModel) set.model = opts.apiModel
   const deleteList = deleteListFrom(SEAT_KIND_PARAMS, set)
   deleteList.push(...SEAT_STATE_PARAMS.filter((p) => !(p in set)))
   return { set, delete: deleteList }
@@ -193,15 +206,18 @@ export function isValidHeaderSeatKey(seatKey: string | null | undefined): boolea
   const kind = key.slice(0, colon)
   const id = key.slice(colon + 1).trim()
   if (!id) return false
-  return kind === 'api' || kind === 'cli' || kind === 'remote' || kind === 'team'
+  // The canonical guard, not a restated list: adding a seat kind widens this
+  // automatically, and a hand-written chain is how a kind went missing here.
+  return isSeatKind(kind)
 }
 
-// #815 — canonical seat identity. The URL vocabulary (?blueprint=, ?cli=,
-// ?remote=, ?team=) already routes cross-kind picks (#804); these types name
-// the seat itself so components can hold one descriptor instead of boolean
-// soup. 'design' stays an authoring taxonomy tag under api, never a SeatKind.
-
-export type SeatKind = 'api' | 'cli' | 'remote' | 'team'
+// Canonical seat identity. The URL vocabulary (?blueprint=, ?cli=,
+// ?remote=, ?team=) already routes cross-kind picks; these types name the seat
+// itself so components can hold one descriptor instead of boolean soup.
+// `SeatKind` lives in `api/types` — the one definition every module imports —
+// and is re-exported here because this module is where routing consumers look
+// for it. `design` stays an authoring taxonomy tag under api, never a SeatKind.
+export type { SeatKind }
 
 export interface SeatDescriptor {
   kind: SeatKind
@@ -210,14 +226,6 @@ export interface SeatDescriptor {
   model?: string
   /** Per-seat conversation id; never inherited across seats. */
   session?: string
-}
-
-/** The search param each SeatKind reads/writes. */
-export const SEAT_KIND_PARAM: Record<SeatKind, string> = {
-  api: 'blueprint',
-  cli: 'cli',
-  remote: 'remote',
-  team: 'team',
 }
 
 /** Parse a SeatDescriptor from search params (legacy `?agent=` honoured). */
@@ -349,20 +357,81 @@ export function providerScopeForAgent(input: {
 }
 
 /**
- * #1352 — keep only the agents that belong to `scope`. A `null` scope keeps
- * every row (no provider context: honest "show all", never a default-profile
- * guess). Rows without a declared scope are treated as matching only when no
- * scope is known.
+ * What a provider-scope filter actually did, so a surface can SAY it rather
+ * than leave the operator to infer it from a list.
+ *
+ * The three outcomes are genuinely different and were previously
+ * indistinguishable, because the filter only ever returned a row array:
+ *
+ *  - `scoped` — a scope resolved and rows carry provider stamps. The list is
+ *    filtered, and an empty `rows` means this provider has no seats.
+ *  - `rowsDeclareProvider: false` — no row carries a stamp, so there is
+ *    nothing to filter on. The caller handed over a roster that is already
+ *    scoped by construction (a remote seat lists only its own agents), and
+ *    keeping every row is the fail-open the docstring below promises.
+ *  - otherwise — rows COULD have been filtered and were not, because no scope
+ *    resolved. This is the one that reads as a lie: the pane looks scoped and
+ *    is not. It stays fail-open, and the surface announces it.
+ */
+export interface ProviderScopeFilter<T> {
+  /** Canonical scope key, or `''` when none resolved. */
+  scopeKey: string
+  /** The rows to list. */
+  rows: T[]
+  /** A scope resolved AND rows carry provider stamps, so `rows` is filtered. */
+  scoped: boolean
+  /** At least one row declares a provider stamp. */
+  rowsDeclareProvider: boolean
+}
+
+/**
+ * #1352 — keep only the agents that belong to `scope`, and report which of the
+ * three outcomes above it was, so no caller has to re-derive it from a length.
+ *
+ * Fail-open is deliberate and stays: no scope (or no row declaring one) keeps
+ * every agent, because the list is never derived from the default inference
+ * profile and a picker that silently hides every seat reads as broken. What
+ * changed is that fail-open is no longer silent — `scoped: false` alongside
+ * `rowsDeclareProvider: true` is exactly the "looks scoped, is not" case, and
+ * the surface now names it instead of passing it off as a scoped list.
+ */
+export function agentsForProviderScope<T extends { provider?: string }>(
+  agents: readonly T[],
+  scope: ProviderScope | string | null | undefined,
+): ProviderScopeFilter<T> {
+  const key = typeof scope === 'string' ? scope : scope ? providerScopeKey(scope) : ''
+  // Whether the rows CARRY a stamp is a property of the rows, not of the scope,
+  // so it is reported on every path. Reporting it only when a scope resolved
+  // is what made "no scope, but these rows could have been filtered" — the one
+  // case a surface must admit to — indistinguishable from a roster that was
+  // never stamped in the first place.
+  const declared = agents.filter((a) => Boolean((a.provider ?? '').trim()))
+  const keepAll: ProviderScopeFilter<T> = {
+    scopeKey: '',
+    rows: [...agents],
+    scoped: false,
+    rowsDeclareProvider: declared.length > 0,
+  }
+  if (!key) return keepAll
+  if (declared.length === 0) return keepAll
+  return {
+    scopeKey: key,
+    rows: agents.filter((a) => (a.provider ?? '').trim() === key),
+    scoped: true,
+    rowsDeclareProvider: true,
+  }
+}
+
+/**
+ * #1352 — the rows of {@link agentsForProviderScope}, for callers that need
+ * only the list. Kept as the named entry point because "which rows does this
+ * provider scope admit" is the question most callers ask.
  */
 export function filterAgentsByProviderScope<T extends { provider?: string }>(
   agents: readonly T[],
   scope: ProviderScope | string | null | undefined,
 ): T[] {
-  const key = typeof scope === 'string' ? scope : scope ? providerScopeKey(scope) : ''
-  if (!key) return [...agents]
-  const declared = agents.filter((a) => Boolean((a.provider ?? '').trim()))
-  if (declared.length === 0) return [...agents]
-  return agents.filter((a) => (a.provider ?? '').trim() === key)
+  return agentsForProviderScope(agents, scope).rows
 }
 
 // #1324 — capability delta between two engines, from declared data only.

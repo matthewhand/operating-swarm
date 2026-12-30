@@ -54,31 +54,30 @@ describe('#681 stage transition', () => {
   })
 })
 
-describe('#681 stage 2 — accept default first', () => {
-  it('lists the Use-default row before any specific option', () => {
+describe('#2764 stage 2 — direct model options without Use default row', () => {
+  it('tags the declared default option with isDefault instead of prepending Use default', () => {
     const rows = stage2Rows(providers[0], [
       { id: 'prof-a', label: 'Profile A' },
       { id: 'prof-default', label: 'Default profile' },
     ])
-    expect(rows[0]).toMatchObject({ row: 'default', id: 'prof-default' })
+    expect(rows.every((r) => r.row !== 'default')).toBe(true)
+    expect(rows.find((r) => r.id === 'prof-default')).toMatchObject({ row: 'option', isDefault: true })
     expect(rows.map((r) => r.id)).toContain('prof-a')
-    expect(rows[0].label).toContain('Use default')
   })
 
-  it('a provider without a declared default still offers Use default (empty id = provider fallback)', () => {
+  it('a provider without a declared default returns its options directly', () => {
     const rows = stage2Rows(providers[2], [{ id: 'bot-1', label: 'Bot 1' }])
-    expect(rows[0]).toEqual({ row: 'default', id: '', label: 'Use default' })
+    expect(rows).toEqual([{ row: 'option', id: 'bot-1', label: 'Bot 1' }])
   })
 
-  it('the default row survives any query; specific options filter', () => {
+  it('filters options directly by query without a forced default row', () => {
     const options = [
       { id: 'm-fast', label: 'fast model' },
       { id: 'm-smart', label: 'smart model' },
     ]
     const rows = stage2Rows(providers[0], options, 'smart')
-    expect(rows).toHaveLength(2)
-    expect(rows[0].row).toBe('default')
-    expect(rows[1]).toMatchObject({ id: 'm-smart' })
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ row: 'option', id: 'm-smart' })
   })
 })
 

@@ -6,9 +6,10 @@
     "display_name": "Storefront Bee",
     "description": "Short storefront blurb for the rail and pack card.",
     "title": "Guide",
-    "role": "support",
+    "role": "advisor",
     "avatar_shape": "hexagon",
     "avatar_color": "#f59e0b",
+    "avatar_body_shape": "",
     "avatar_path": "/avatars/bee/bee-profile-worker.svg"
   },
   "memories": [

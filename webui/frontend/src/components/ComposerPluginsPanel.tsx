@@ -8,9 +8,13 @@
  * seats re-reads live without a remount.
  */
 import { useEffect, useMemo, useState } from 'react'
+import { X } from 'lucide-react'
 import { loadPluginCatalog, type PluginCatalogSource, type PluginTool } from '../lib/chatPluginTools'
 import { loadEnabledPluginToolIds, setPluginToolEnabled } from '../lib/chatPluginTools'
 import { useCurrentAgent } from '../lib/currentAgent'
+import { useAgentStore } from '../lib/agent-store'
+import { roleDisplayName } from '../lib/safety'
+import type { AgentRole } from '../lib/api'
 import { PluginToggleRow } from './PluginToggleRow'
 import { openSettingsSheet } from './settings/kernel'
 
@@ -27,6 +31,13 @@ export interface ComposerPluginsPanelProps {
 export function ComposerPluginsPanel({ onClose }: ComposerPluginsPanelProps) {
   const agent = useCurrentAgent()
   const agentId = agent?.id ?? ''
+  const agents = useAgentStore((s) => s.agents)
+  const agentRecord = useMemo(() => agents.find((a) => a.agent_id === agentId), [agents, agentId])
+  const agentDisplayName =
+    agentRecord?.customName ||
+    agentRecord?.name ||
+    (agentId ? roleDisplayName(agentId as AgentRole) || agentId : '')
+
   const [tools, setTools] = useState<PluginTool[]>([])
   const [source, setSource] = useState<PluginCatalogSource>('fixture')
   const [loaded, setLoaded] = useState(false)
@@ -63,16 +74,64 @@ export function ComposerPluginsPanel({ onClose }: ComposerPluginsPanelProps) {
     openSettingsSheet({ section: 'plugins' })
   }
 
+  // Handle Escape key to dismiss panel and return focus
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [onClose])
+
   return (
     <div
       role="menu"
       aria-label="Plugins for this agent"
       data-testid="composer-plugins-panel"
-      className="os-plus-menu os-plus-menu--panel"
+      className="os-plus-menu os-plus-menu--panel flex flex-col"
     >
-      <p className="px-3 pt-2 pb-1 text-[11px] text-base-content/50" data-testid="composer-plugins-source">
-        {sourceCopy(source)} Toggles apply to this agent only.
-      </p>
+      <div className="flex items-center justify-between px-3 pt-2 pb-1.5 border-b border-base-300/60 gap-2">
+        <h4 className="text-xs font-semibold text-base-content truncate" data-testid="composer-plugins-heading">
+          Plugins · {agentDisplayName || 'Current Agent'}
+        </h4>
+        <button
+          type="button"
+          className="btn btn-ghost btn-xs btn-circle h-6 w-6 min-h-0 text-base-content/60 hover:text-base-content shrink-0"
+          aria-label="Close plugins panel"
+          data-testid="composer-plugins-close"
+          onClick={onClose}
+        >
+          <X className="h-3.5 w-3.5" aria-hidden="true" />
+        </button>
+      </div>
+
+      <div className="px-3 pt-1.5 pb-1">
+        {source === 'fixture' ? (
+          <div className="text-[11px] text-base-content/70 bg-base-200/60 rounded px-2 py-1">
+            <span className="font-medium text-base-content/85">Sample tools</span> (no live MCP servers connected)
+          </div>
+        ) : (
+          <div className="text-[11px] text-success/90 bg-success/10 rounded px-2 py-1">
+            <span className="font-medium">{source === 'live' ? 'Live MCP servers' : 'Configured servers'}</span>
+          </div>
+        )}
+      </div>
+
+      <details className="px-3 pb-1 text-[11px] text-base-content/60" data-testid="composer-plugins-source-details">
+        <summary className="cursor-pointer hover:underline text-base-content/75 focus:outline-none">
+          Server and scope details
+        </summary>
+        <p className="mt-1" data-testid="composer-plugins-source">
+          {sourceCopy(source)} Toggles apply to {agentDisplayName || agentId} only.
+        </p>
+      </details>
+
       {!loaded ? (
         <div className="os-search-empty px-3 py-2 text-sm text-base-content/60" role="status">
           Loading plugins…
@@ -85,7 +144,7 @@ export function ComposerPluginsPanel({ onClose }: ComposerPluginsPanelProps) {
           </button>
         </div>
       ) : (
-        <ul role="group" aria-label="Plugin tools" className="max-h-64 overflow-y-auto">
+        <ul role="group" aria-label="Plugin tools" className="max-h-56 overflow-y-auto min-h-0 divide-y divide-base-300/30">
           {tools.map((tool) => (
             <li
               key={tool.id}
@@ -98,11 +157,16 @@ export function ComposerPluginsPanel({ onClose }: ComposerPluginsPanelProps) {
           ))}
         </ul>
       )}
-      <div className="flex items-center justify-between px-3 py-2 border-t border-base-300/60">
-        <span className="text-[11px] text-base-content/50">
-          {agentId ? `For: ${agentId}` : 'No agent selected'}
+
+      <div className="flex items-center justify-between px-3 py-2 border-t border-base-300/60 gap-2 mt-auto">
+        <span
+          className="text-[11px] text-base-content/50 truncate min-w-0"
+          title={agentId ? `Scope: ${agentDisplayName || agentId}` : undefined}
+          data-testid="composer-plugins-scope"
+        >
+          {agentDisplayName ? `For: ${agentDisplayName}` : agentId ? `For: ${agentId}` : 'No agent selected'}
         </span>
-        <button type="button" className="btn btn-ghost btn-xs text-primary" onClick={openManage}>
+        <button type="button" className="btn btn-ghost btn-xs text-primary shrink-0" onClick={openManage}>
           Manage servers
         </button>
       </div>

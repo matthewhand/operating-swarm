@@ -1,6 +1,6 @@
+import { __resetRailPreviewScopeForTests } from '../railPreviewScope'
 import { beforeEach, describe, expect, it } from 'vitest'
 import {
-  AGENT_CHAT_SESSIONS_KEY,
   getOrCreateAgentChatSession,
   loadAgentChatSessions,
   persistableMessages,
@@ -10,7 +10,7 @@ import {
 
 describe('agentChatSessions', () => {
   beforeEach(() => {
-    localStorage.removeItem(AGENT_CHAT_SESSIONS_KEY)
+    localStorage.clear()
   })
 
   it('uses a distinct persisted conversation id per agent', () => {
@@ -63,3 +63,37 @@ describe('agentChatSessions', () => {
     expect(threadKeyForAgent('  support  ')).toBe('support')
   })
 })
+
+it('preserves explicit event and receiver instants through repeated persistence, without optimistic clocks', () => {
+  const eventAt = '2026-12-28T21:00:00Z'
+  const receivedAt = '2026-12-28T21:01:00Z'
+  const rows = persistableMessages([
+    { key: 'a', role: 'assistant', text: 'complete', streaming: false, ts: '2026-12-28T20:59:00Z', railEventAt: eventAt, railReceivedAt: receivedAt },
+    { key: 'pending', role: 'assistant', text: 'streaming', streaming: true, ts: eventAt },
+    { key: 'legacy', role: 'assistant', text: 'unknown', streaming: false, ts: eventAt },
+  ])
+  expect(rows).toEqual([
+    { key: 'a', role: 'assistant', text: 'complete', ts: eventAt, receivedAt },
+    { key: 'legacy', role: 'assistant', text: 'unknown' },
+  ])
+  putAgentChatSession('timestamp-test', { conversationId: 'c', messages: rows })
+  expect(loadAgentChatSessions()['timestamp-test'].messages).toEqual(rows)
+})
+
+it('reconciles a prior receiver observation by exact reply identity only within the same conversation', () => {
+  const receivedAt = '2026-12-28T21:01:00Z'
+  putAgentChatSession('hydrated', { conversationId: 'first', messages: [
+    { key: 'message-response-1', eventId: 'r1', role: 'assistant', text: 'answer', receivedAt },
+  ] })
+  putAgentChatSession('hydrated', { conversationId: 'first', messages: [
+    { key: 'hist-0', eventId: 'r1', role: 'assistant', text: 'answer' },
+    { key: 'hist-1', eventId: 'r2', role: 'assistant', text: 'answer' },
+  ] })
+  expect(loadAgentChatSessions().hydrated.messages.map(m => m.receivedAt)).toEqual([receivedAt, undefined])
+  putAgentChatSession('hydrated', { conversationId: 'second', messages: [
+    { key: 'hist-0', eventId: 'r1', role: 'assistant', text: 'answer' },
+  ] })
+  expect(loadAgentChatSessions().hydrated.messages[0].receivedAt).toBeUndefined()
+})
+
+beforeEach(() => __resetRailPreviewScopeForTests('a'.repeat(64)))

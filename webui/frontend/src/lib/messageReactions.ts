@@ -1,18 +1,23 @@
 /**
  * Chat message emoji reactions (#1411).
  *
- * Small Slack-style palette shared with `swarm.core.message_reactions`.
- * Wire rows store `{ emoji, count, userReacted, agentReacted }`.
+ * Parsing only. Reactions are agent-to-operator acknowledgements, so this
+ * module has no writer: the operator has no palette and no frame, and the
+ * store refuses a `user` author. Wire rows arrive as `{ emoji, count,
+ * userReacted, agentReacted }` and render read-only — including a row the
+ * operator could add before the write path was removed, which is still part of
+ * the transcript record.
  */
 
 import { allReactionEmojis, reactionEmojisForTheme, THEME_REACTION_EMOJIS } from './bubbleThemes/reactions'
 
 export { reactionEmojisForTheme, THEME_REACTION_EMOJIS }
 
-/** Speech palette — the widest theme set. Other themes are subsets. */
+/** Speech palette — the default theme's set, including the punk four. */
 export const REACTION_EMOJIS = THEME_REACTION_EMOJIS.speech
 
-export type ReactionEmoji = (typeof REACTION_EMOJIS)[number]
+export type ReactionEmoji =
+  (typeof THEME_REACTION_EMOJIS)[keyof typeof THEME_REACTION_EMOJIS][number]
 
 export interface MessageReaction {
   emoji: string
@@ -55,7 +60,10 @@ export function parseMessageReactions(value: unknown): MessageReaction[] {
   return out
 }
 
-/** Optimistic toggle of the operator's own reaction on a display row. */
+export const DEFAULT_USER_REACTION_EMOJIS = ['👍', '👎'] as const
+export type UserReactionEmoji = (typeof DEFAULT_USER_REACTION_EMOJIS)[number]
+
+/** Optimistic toggle of the user's reaction on a message. */
 export function toggleUserReaction(
   reactions: MessageReaction[] | undefined,
   emoji: string,
@@ -63,21 +71,42 @@ export function toggleUserReaction(
   if (!isReactionEmoji(emoji)) return reactions ?? []
   const current = parseMessageReactions(reactions)
   const existing = current.find((row) => row.emoji === emoji)
-  if (!existing) {
-    return [...current, { emoji, count: 1, userReacted: true, viewerReacted: true }]
-  }
-  if (existing.userReacted) {
+
+  if (existing && existing.userReacted) {
+    // Clear user reaction
     const nextCount = existing.count - 1
-    if (nextCount <= 0) return current.filter((row) => row.emoji !== emoji)
+    if (nextCount <= 0 && !existing.agentReacted) {
+      return current.filter((row) => row.emoji !== emoji)
+    }
     return current.map((row) =>
       row.emoji === emoji
-        ? { ...row, count: nextCount, userReacted: false, viewerReacted: false }
+        ? { ...row, count: Math.max(0, nextCount), userReacted: false, viewerReacted: false }
         : row,
     )
   }
-  return current.map((row) =>
-    row.emoji === emoji
-      ? { ...row, count: row.count + 1, userReacted: true, viewerReacted: true }
-      : row,
-  )
+
+  // User clicked a new reaction or changed reaction:
+  // Remove user reaction from any other emoji
+  const cleared = current
+    .map((row) => {
+      if (row.userReacted) {
+        const nextCount = row.count - 1
+        if (nextCount <= 0 && !row.agentReacted) return null
+        return { ...row, count: Math.max(0, nextCount), userReacted: false, viewerReacted: false }
+      }
+      return row
+    })
+    .filter((row): row is MessageReaction => row !== null)
+
+  // Add user reaction to the target emoji
+  const target = cleared.find((row) => row.emoji === emoji)
+  if (target) {
+    return cleared.map((row) =>
+      row.emoji === emoji
+        ? { ...row, count: row.count + 1, userReacted: true, viewerReacted: true }
+        : row,
+    )
+  }
+  return [...cleared, { emoji, count: 1, userReacted: true, viewerReacted: true }]
 }
+

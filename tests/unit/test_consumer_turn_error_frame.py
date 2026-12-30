@@ -142,3 +142,28 @@ async def test_error_frame_is_not_appended_to_model_context():
         if isinstance(item, dict)
     ]
     assert not any("provider exploded" in item for item in contents)
+
+
+def test_api_transport_status_is_actionable_and_never_raw():
+    import asyncio
+    import httpx
+    from openai import BadRequestError, APIConnectionError, RateLimitError, AuthenticationError, APITimeoutError
+    from swarm.core.api_transport_status import api_transport_status
+
+    request = httpx.Request("POST","http://127.0.0.1/v1/chat/completions")
+    def error(cls, status):
+        return cls(f"Raw provider body: {SECRET_IN_EXCEPTION}",response=httpx.Response(status,request=request),body={"error":{"message":SECRET_IN_EXCEPTION}})
+    cases = (
+        (error(BadRequestError,400),"HTTP 400","model"),
+        (error(AuthenticationError,401),"HTTP 401","credentials"),
+        (error(RateLimitError,429),"HTTP 429","rate limit"),
+        (APIConnectionError(request=request),"connect","provider"),
+        (APITimeoutError(request=request),"timed out","provider"),
+        (asyncio.TimeoutError("private timeout details"),"timed out","provider"),
+    )
+    for failure, first, second in cases:
+        text=api_transport_status(failure)
+        assert first.lower() in text.lower() and second in text.lower()
+        assert SECRET_IN_EXCEPTION not in text and "Raw provider body" not in text and "private timeout details" not in text
+        assert "no model reply" in text.lower()
+    assert api_transport_status(RuntimeError("An error occurred: model authored prose")) is None

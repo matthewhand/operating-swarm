@@ -21,12 +21,14 @@ export interface SlashItem {
   title: string
   description: string
   iconName?: string
-  /** #641: set when the CLI cannot run this command non-interactively. */
+  /** Why this action is unavailable (OS placeholder or CLI non-interactive limitation). */
   unavailableReason?: string
 }
 
 export const RECENT_SLASH_STORAGE_KEY = 'open_swarm_recent_slash_commands'
 const MAX_RECENT_ITEMS = 10
+
+const UNIMPLEMENTED_OS_ACTION = 'Not implemented by Operating Swarm; a CLI provider may offer its own supported command.'
 
 export const DEFAULT_ACTIONS: SlashItem[] = [
   {
@@ -62,8 +64,9 @@ export const DEFAULT_ACTIONS: SlashItem[] = [
     name: 'clear',
     command: '/clear',
     title: 'Clear',
-    description: 'Clear conversation context or reset current turn',
+    description: 'Not implemented by Operating Swarm',
     iconName: 'Trash2',
+    unavailableReason: UNIMPLEMENTED_OS_ACTION,
   },
   {
     id: 'approval',
@@ -71,8 +74,9 @@ export const DEFAULT_ACTIONS: SlashItem[] = [
     name: 'approval',
     command: '/approval',
     title: 'Approval',
-    description: 'Toggle or display auto-approval mode',
+    description: 'Not implemented by Operating Swarm',
     iconName: 'Shield',
+    unavailableReason: UNIMPLEMENTED_OS_ACTION,
   },
   {
     id: 'history',
@@ -80,8 +84,9 @@ export const DEFAULT_ACTIONS: SlashItem[] = [
     name: 'history',
     command: '/history',
     title: 'History',
-    description: 'Display session command and file history',
+    description: 'Not implemented by Operating Swarm',
     iconName: 'History',
+    unavailableReason: UNIMPLEMENTED_OS_ACTION,
   },
 ]
 
@@ -207,6 +212,27 @@ export function buildSlashCatalog(
   }
 
   return items
+}
+
+/**
+ * One keyboard-navigation source of truth for the slash popup. Disabled actions
+ * remain visible for discoverability, but must not be selected with arrow keys
+ * or activated with Enter/Tab. -1 denotes no usable commands.
+ */
+export function nextSelectableSlashIndex(
+  items: readonly SlashItem[],
+  currentIndex: number,
+  direction: -1 | 1,
+): number {
+  const count = items.length
+  if (count === 0) return -1
+  let start = currentIndex
+  if (start < 0 || start >= count) start = direction === 1 ? -1 : 0
+  for (let step = 1; step <= count; step += 1) {
+    const index = ((start + direction * step) % count + count) % count
+    if (!items[index].unavailableReason) return index
+  }
+  return -1
 }
 
 function formatSkillTitle(name: string): string {

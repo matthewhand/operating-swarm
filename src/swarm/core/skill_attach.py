@@ -30,7 +30,7 @@ def attach_params_for_recipe(
     CLI and Support apply requested skills themselves, so those recipes get an
     empty dict here. :func:`apply_skills_to_messages` still merges a pending
     ``gettingStarted`` skill from the seat, which is how first-run reaches
-    those turns (#1392).
+    those turns.
     """
     if recipe_applies_own:
         return {}
@@ -50,7 +50,7 @@ def apply_skills_to_messages(
 
     When ``agent_id`` is set, a pending ``gettingStarted`` skill is merged in
     and the first-run flag is cleared once that skill's instructions were
-    prepended (#1392).
+    prepended.
     """
     from swarm.blueprints.common.cli_fusion_support import apply_skills_to_prompt
     from swarm.core.agent_skills import consume_applied_first_run, merge_pending_first_run

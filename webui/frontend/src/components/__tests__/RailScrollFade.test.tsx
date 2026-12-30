@@ -3,6 +3,7 @@ import { render, screen, fireEvent } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import AgentSidebar from '../AgentSidebar'
+import { OPEN_PLUGINS_EVENT } from '../../lib/chromeOverlay'
 
 /** Seed the react-query cache the sidebar actually reads (GET /v1/blueprints/). */
 function seedBlueprints(queryClient: QueryClient, blueprints: unknown[]) {
@@ -20,7 +21,7 @@ describe('AgentSidebar Rail Scroll Fade (REQ-99)', () => {
     })
   })
 
-  it('renders fade, plugins button opens modal', async () => {
+  it('keeps the fade mounted when the Plugins overlay opens', async () => {
     seedBlueprints(queryClient, [
       {
         id: 'support_agent',
@@ -64,11 +65,10 @@ describe('AgentSidebar Rail Scroll Fade (REQ-99)', () => {
     const nav = screen.getByRole('navigation', { name: 'Agent list' })
     expect(nav.parentElement).toContainElement(fade)
 
-    // Plugins button is clickable and opens modal
-    const pluginsBtn = screen.getByRole('button', { name: 'Plugins' })
-    expect(pluginsBtn).toBeInTheDocument()
-    fireEvent.click(pluginsBtn)
+    // Plugins now opens through the shared overlay action, not the rail footer.
+    fireEvent(window, new CustomEvent(OPEN_PLUGINS_EVENT))
     expect(await screen.findByRole('dialog', { name: 'Plugins' })).toBeInTheDocument()
+    expect(nav).toBeInTheDocument()
   })
 
   it('activates fade opacity when scrollable list can scroll', () => {

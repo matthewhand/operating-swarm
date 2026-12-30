@@ -22,7 +22,7 @@ describe('imageGenSettings (REQ-83)', () => {
       base_url: 'http://127.0.0.1:9',
       model: 'still-1',
       api_key_env: 'IMAGE_GEN_API_KEY',
-      api_key: 'sk-should-not-be-required',
+      api_key: 'sk-shoulfixture_fixquired',
       avatars: { codey: '/avatars/codey_still.png' },
     })
     expect(parsed.api_key_env).toBe('IMAGE_GEN_API_KEY')

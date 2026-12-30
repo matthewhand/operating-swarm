@@ -23,6 +23,14 @@ FATAL_CONFIG_ERROR_KEY = "fatal_config_error"
 #: history (the retry answered), not a poisoned thread.
 MISSING_SESSION_RECOVERY_KEY = "missing_cli_session_recovered"
 
+#: Stamped on a CLI turn that **ended without an answer**: every candidate
+#: failed, or the seat has no CLI configured. The rendered sentence is a human
+#: message — "All CLI candidates failed (last — …)" — and a durable caller must
+#: not have to parse one to learn that nothing was answered. The CLI turn is the
+#: only place that knows, so it says so here instead of leaving a caller to
+#: infer failure from the absence of a success marker.
+DISPATCH_FAILED_KEY = "dispatch_failed"
+
 # Terminal environment/config copy. Transient provider faults are not listed.
 _FATAL_CONFIG_NEEDLES = (
     "no cli agents are configured",
@@ -32,7 +40,7 @@ _FATAL_CONFIG_NEEDLES = (
     "endpoint not configured",
 )
 
-# #499: needle → Settings section that can actually resolve the failure. The
+# needle → Settings section that can actually resolve the failure. The
 # banner's primary action deep-links there; session actions stay secondary.
 _FATAL_CONFIG_TARGETS: dict[str, dict[str, str]] = {
     "no cli agents are configured": {"section": "cli-agents"},
@@ -44,7 +52,7 @@ _FATAL_CONFIG_TARGETS: dict[str, dict[str, str]] = {
 
 CONFIG_TARGET_KEY = "config_target"
 
-# #1125: an EACCES on a state-dir mkdir (Bun/Node style dumps). The seat is
+# an EACCES on a state-dir mkdir (Bun/Node style dumps). The seat is
 # not broken — its state home is unwritable where the CLI actually runs.
 _STATE_DIR_EACCES_NEEDLES = (
     "eacces: permission denied, mkdir",
@@ -70,17 +78,19 @@ def is_fatal_config_error(content: Any, meta: Mapping[str, Any] | None = None) -
         return True
     if isinstance(content, Mapping) and content.get(FATAL_CONFIG_ERROR_KEY) is True:
         return True
-    blob = _blob(content).lower()
+    blob = _blob(content)
+    lowered = blob.lower()
     if not blob:
         return False
-    if any(needle in blob for needle in _FATAL_CONFIG_NEEDLES):
+    if any(needle in lowered for needle in _FATAL_CONFIG_NEEDLES):
         return True
     # A rejected session id is terminal *here* — the caller is told not to
     # persist the raw copy — but it is recoverable at the call site; see
-    # :func:`is_missing_session_error`.
+    # :func:`is_missing_session_error`. Case is preserved for the same reason as
+    # there: the classifier's structural rule stats the printed path.
     if is_resume_failure_text(blob):
         return True
-    if "not configured" in blob and ("cli" in blob or "harness" in blob):
+    if "not configured" in lowered and ("cli" in lowered or "harness" in lowered):
         return True
     return False
 
@@ -90,6 +100,10 @@ def is_fatal_config_turn(message: Any) -> bool:
     if not isinstance(message, Mapping):
         return False
     if message.get("role") != "assistant":
+        return False
+    # One member's configuration error must not discard another member's
+    # completed answer. Only the roster executor can attest to that answer.
+    if message.get("_roster_has_reply") is True and message.get(FATAL_CONFIG_ERROR_KEY) is not True:
         return False
     return is_fatal_config_error(message, message)
 
@@ -170,7 +184,9 @@ def is_missing_session_error(content: Any, meta: Mapping[str, Any] | None = None
     blob = _blob(content)
     if not blob or is_fatal_credential_or_model_error(blob):
         return False
-    return is_resume_failure_text(blob.lower())
+    # Not ``blob.lower()``: the classifier case-folds only the vocabulary rules
+    # itself, because its structural rule stats the path the harness printed.
+    return is_resume_failure_text(blob)
 
 
 def should_recover_cli_session(error: Any, *, session_id: Any) -> bool:
@@ -205,6 +221,44 @@ def missing_session_notice_text(cli_name: str, *, host: str | None = None) -> st
     )
 
 
+def workspace_gone_notice_text(cli_name: str, *, host: str | None = None) -> str:
+    """Honest one-liner for a turn that skipped a resume proactively.
+
+    Deliberately **not** the same copy as
+    :func:`missing_session_notice_text`. That line says the session is gone;
+    this one says the directory it lived in is, which is the actionable fact —
+    "the seat is broken" and "your workspace was deleted" call for different
+    responses from the operator, and a turn that never attempted a resume must
+    not read as one that did and failed.
+    """
+    name = str(cli_name or "").strip() or "CLI"
+    suffix = f" on {host}" if str(host or "").strip() else ""
+    return (
+        f"The previous {name} session's workspace is gone; "
+        f"started a new {name} session{suffix}."
+    )
+
+
+def forked_native_session_notice_text(cli_name: str, *, host: str | None = None) -> str:
+    """Honest one-liner for a turn that started a **new** thread on purpose.
+
+    Not ``"Started a new …"`` (that is a first turn, and reads like one) and
+    not ``"Resumed …"`` (nothing was resumed). The operator has to be able to
+    tell a deliberate fork from a lost session without reading the process
+    table, because the conversation's own native session is still live and
+    still belongs to the turn that holds it.
+    """
+    name = str(cli_name or "").strip() or "CLI"
+    suffix = f" on {host}" if str(host or "").strip() else ""
+    # Same shape as the two lines above it — "…; started a new <cli> session." —
+    # so one recogniser family covers all four. The first clause already says
+    # why, which is the fact the operator cannot otherwise see.
+    return (
+        f"The live {name} session on this thread is busy; "
+        f"started a separate {name} session{suffix}."
+    )
+
+
 def missing_session_recovery_extra(
     content: Any, meta: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -220,7 +274,7 @@ def missing_session_recovery_extra(
 
 
 def classify_state_dir_eacces(error: str) -> dict[str, str] | None:
-    """#1125: extract {path, remedy} from an EACCES state-dir failure.
+    """extract {path, remedy} from an EACCES state-dir failure.
 
     Bun/Node CLIs (opencode et al.) dump ``EACCES: permission denied, mkdir
     '<path>'`` when their state home is unwritable — e.g. a container whose
@@ -263,7 +317,7 @@ def classify_state_dir_eacces(error: str) -> dict[str, str] | None:
 def fatal_config_error_extra(content: Any, meta: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Kwargs for ``append_turn`` when the reply is a fatal config/CLI failure.
 
-    #499: when the matching needle maps to a Settings section, the target
+    when the matching needle maps to a Settings section, the target
     rides along as ``config_target`` — the banner's primary action deep-links
     there instead of dead-ending on session reshuffles. The bare boolean is
     kept for compatibility: a flag without a target must keep rendering

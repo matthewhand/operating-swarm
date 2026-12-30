@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import stat
 import subprocess
+import sys
 from pathlib import Path
+
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "scripts" / "ensure_swapfile.sh"
@@ -70,6 +73,7 @@ def _run(tmp_path: Path, swap: Path, mb: str | None, *, fallocate: str | None = 
     )
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Linux swapfile / bash script execution")
 def test_larger_swapfile_is_replaced_and_swapoff_runs_first(tmp_path: Path):
     swap = tmp_path / "vol" / "swapfile"
     swap.parent.mkdir()
@@ -88,6 +92,7 @@ def test_larger_swapfile_is_replaced_and_swapoff_runs_first(tmp_path: Path):
     assert log.index("swapoff saw file") < log.index("mkswap ")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Linux swapfile / bash script execution")
 def test_matching_size_is_not_reallocated(tmp_path: Path):
     swap = tmp_path / "swapfile"
     payload = b"KEEP" + b"\0" * (1024 * 1024 - 4)
@@ -103,6 +108,7 @@ def test_matching_size_is_not_reallocated(tmp_path: Path):
     assert "fallocate-called" not in result.stderr
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Linux swapfile / bash script execution")
 def test_leading_zero_is_decimal_not_octal(tmp_path: Path):
     swap = tmp_path / "swapfile"
     result = _run(tmp_path, swap, "01")
@@ -110,6 +116,7 @@ def test_leading_zero_is_decimal_not_octal(tmp_path: Path):
     assert swap.stat().st_size == 1024 * 1024
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Linux swapfile / bash script execution")
 def test_bad_size_does_not_touch_the_existing_file(tmp_path: Path):
     swap = tmp_path / "swapfile"
     swap.write_bytes(b"keep-me")
@@ -122,6 +129,7 @@ def test_bad_size_does_not_touch_the_existing_file(tmp_path: Path):
         assert not log.exists()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Linux swapfile / bash script execution")
 def test_over_half_the_volume_warns_and_still_allocates(tmp_path: Path):
     swap = tmp_path / "swapfile"
     result = _run(
@@ -135,6 +143,7 @@ def test_over_half_the_volume_warns_and_still_allocates(tmp_path: Path):
     assert "mkswap " in (tmp_path / "calls.log").read_text(encoding="utf-8")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Linux swapfile / bash script execution")
 def test_unset_path_is_a_noop(tmp_path: Path):
     result = subprocess.run(
         ["sh", str(SCRIPT)],
@@ -147,6 +156,7 @@ def test_unset_path_is_a_noop(tmp_path: Path):
     assert list(tmp_path.iterdir()) == []
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Linux swapfile / bash script execution")
 def test_fallocate_failure_does_not_enable_swap(tmp_path: Path):
     swap = tmp_path / "swapfile"
     result = _run(
@@ -170,6 +180,10 @@ def test_dockerfile_delegates_to_the_script():
     assert "mb=384" in script
     assert "fallocate -l" in script
     assert "swapoff" in script
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX executable mode bit check")
+def test_swapfile_script_is_executable_on_posix():
     assert SCRIPT.stat().st_mode & 0o111
 
 

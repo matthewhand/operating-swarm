@@ -13,6 +13,35 @@ from .paths import (  # Import XDG path functions
 logger = logging.getLogger("swarm.config")
 
 DEFAULT_CONFIG_FILENAME = "swarm_config.json"
+OPENAI_API_BASE = "https://api.openai.com/v1"
+_LEGACY_STOCK_OPENAI_PROFILE = {
+    "provider": "openai",
+    "model": "gpt-4o",
+    "api_key": "${OPENAI_API_KEY}",
+    "base_url": None,
+}
+
+
+def _resolve_legacy_stock_profile(profile: Any) -> Any:
+    """The old generated null URL means the canonical OpenAI API."""
+    if profile == _LEGACY_STOCK_OPENAI_PROFILE:
+        return {**profile, "base_url": OPENAI_API_BASE}
+    return profile
+
+
+def resolve_config_env_vars(config: Any) -> Any:
+    """Expand a full config after recognizing the old generated profile."""
+    llm = config.get("llm") if isinstance(config, dict) else None
+    if isinstance(llm, dict):
+        def repair_profiles(profiles):
+            return {name: _resolve_legacy_stock_profile(profile) for name, profile in profiles.items()}
+
+        llm = repair_profiles(llm)
+        if isinstance(llm.get("profiles"), dict):
+            llm["profiles"] = repair_profiles(llm["profiles"])
+        config = {**config, "llm": llm}
+    return _substitute_env_vars(config)
+
 
 def _substitute_env_vars(value: Any) -> Any:
     if isinstance(value, str):
@@ -65,7 +94,8 @@ def drop_unresolved_env_values(
     than passing the literal through) matters: a literal ``"${LITELLM_BASE_URL}"``
     is a *valid* string to the OpenAI SDK, so it becomes a request target and
     fails much later as an opaque URL/auth error that never names the variable.
-    Dropping ``api_key`` also restores the SDK's own ``OPENAI_API_KEY`` lookup.
+    Callers must validate the resulting connection before creating an SDK
+    client; missing values must not fall back to another provider's env.
     """
     unresolved = {
         key: profile[key]
@@ -198,7 +228,7 @@ def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
 
     This is the single module-level implementation. A second copy used to
     sit at the bottom of this file and silently shadowed these helpers
-    (#1435 / same class of bug as REQ-893).
+    (same class of bug as REQ-893).
 
     An omitted path uses :func:`find_config_file`. When that discovery
     finds nothing, return ``{}`` so no-arg consumers share one empty
@@ -216,7 +246,7 @@ def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
         config = read_config_json(path)
         logger.info(f"Loaded config from {path}")
         validate_config(config)
-        return _substitute_env_vars(config)
+        return resolve_config_env_vars(config)
     except FileNotFoundError:
         logger.error(
             f"Config not found: {path} | "
@@ -271,7 +301,7 @@ def get_profile_from_config(config: dict[str, Any], profile_name: str) -> dict[s
         )
     if not isinstance(profile_data, dict):
         raise ValueError(f"LLM profile '{profile_name}' not dict.")
-    return _substitute_env_vars(profile_data)
+    return _substitute_env_vars(_resolve_legacy_stock_profile(profile_data))
 
 
 def create_default_config(config_path: str | Path):
@@ -282,7 +312,6 @@ def create_default_config(config_path: str | Path):
                 "provider": "openai",
                 "model": "gpt-4o",
                 "api_key": "${OPENAI_API_KEY}",
-                "base_url": None,
             }
         },
         "settings": {"default_markdown_output": True},
@@ -457,7 +486,7 @@ def load_full_configuration(
     final_config.setdefault("remotes", {})
 
     # 6. Substitute environment variables in the final config
-    final_config = _substitute_env_vars(final_config)
+    final_config = resolve_config_env_vars(final_config)
     logger.debug("Applied final env var substitution.")
 
     return final_config
@@ -466,39 +495,52 @@ def load_full_configuration(
 # --- Centralized LLM profile resolution (to eliminate per-blueprint hacks) ---
 
 def _apply_litellm_overrides(profile_data: dict) -> dict:
-    """
-    Apply LITELLM_* / OPENAI_BASE_URL env var overrides to a profile copy.
-    This centralizes the pattern previously duplicated in chatbot, codey, stewie, blueprint_base, etc.
-    - If LITELLM_BASE_URL (or OPENAI_BASE_URL) is set, override base_url (for local gateway use).
-    - If LITELLM_API_KEY (or OPENAI_API_KEY) is set, override api_key.
-    - If LITELLM_MODEL (or DEFAULT_LLM) is set, override model.
-    Providers in ``PROVIDER_DEFAULTS`` (Mistral) keep their own URL, key, and
-    model. Gateway env must not send those calls at the LiteLLM proxy.
-    Preserves other profile fields (temperature, max_tokens, etc.).
-    Does NOT mutate input.
-    """
-    import os
+    """Fill missing connection fields from this profile's provider only.
 
-    from swarm.core.llm_provider import provider_owns_endpoint
+    The historical name remains import-compatible. Explicit profile values and
+    ${VAR} references now win, including on a profile named ``default``. Legacy
+    env-only clients keep their separate fallback order in ``env_utils``.
+    """
+    from swarm.core.llm_provider import normalize_chat_provider
 
-    if not isinstance(profile_data, dict):
-        profile_data = {}
-    resolved = dict(profile_data)
-    owns_endpoint = provider_owns_endpoint(resolved.get("provider"))
-    base = os.getenv("LITELLM_BASE_URL") or os.getenv("OPENAI_BASE_URL")
-    key = os.getenv("LITELLM_API_KEY") or os.getenv("OPENAI_API_KEY")
-    model = os.getenv("LITELLM_MODEL") or os.getenv("DEFAULT_LLM")
-    if base and not owns_endpoint:
+    resolved = _substitute_env_vars(dict(profile_data or {}))
+    provider = normalize_chat_provider(resolved.get("provider"))
+    if provider == "openai_compat":
+        base = os.getenv("OPENAI_COMPAT_API_BASE")
+        key = os.getenv("OPENAI_COMPAT_API_KEY")
+        model = os.getenv("OPENAI_COMPAT_MODEL")
+    elif provider == "litellm":
+        base = os.getenv("LITELLM_BASE_URL")
+        key = os.getenv("LITELLM_API_KEY") or os.getenv("LITELLM_MASTER_KEY")
+        model = os.getenv("LITELLM_MODEL") or os.getenv("DEFAULT_LLM")
+    elif provider == "openai":
+        base = os.getenv("OPENAI_BASE_URL") or OPENAI_API_BASE
+        key = os.getenv("OPENAI_API_KEY")
+        model = os.getenv("OPENAI_MODEL") or os.getenv("DEFAULT_LLM")
+    else:
+        # Other vendors already have provider-scoped defaults; global gateway
+        # variables must never change them.
+        return resolved
+
+    current_base = resolved.get("base_url")
+    same_connection = "base_url" not in resolved or (
+        isinstance(current_base, str) and isinstance(base, str)
+        and current_base.rstrip("/") == base.rstrip("/")
+    )
+    if "base_url" not in resolved and base:
         resolved["base_url"] = base
-    if key and not owns_endpoint:
-        resolved["api_key"] = key
-    if model and not owns_endpoint:
-        resolved["model"] = model
+    # A second endpoint of the same provider still owns its credential/model.
+    # An explicit blank/unresolved value is not permission to borrow another.
+    if same_connection:
+        if "api_key" not in resolved and key:
+            resolved["api_key"] = key
+        if "model" not in resolved and model:
+            resolved["model"] = model
     return resolved
 
 
 def raw_llm_profile(full_config: dict, profile_name: str | None) -> dict:
-    """Named ``llm`` profile dict *before* LITELLM_MODEL / DEFAULT_LLM steal."""
+    """Named ``llm`` profile dict before substitution and provider defaults."""
     if not profile_name:
         return {}
     llm_section = (full_config or {}).get("llm", {}) or {}
@@ -515,14 +557,13 @@ def named_profile_model(
 ) -> str | None:
     """Model for a named profile.
 
-    Env ``LITELLM_MODEL`` / ``DEFAULT_LLM`` (applied by
-    ``_apply_litellm_overrides``) must not steal ``orchestration`` when tip
-    ``default_llm_profile=orchestration``. Gateway URL/key overrides stay.
+    Explicit profile models win over ambient defaults. A resolved value takes
+    precedence over a raw ${VAR} reference so callers never send placeholders.
     """
     raw = raw_llm_profile(full_config, profile_name)
-    for source in (raw, resolved or {}):
+    for source in (resolved or {}, _substitute_env_vars(raw)):
         model = source.get("model") if isinstance(source, dict) else None
-        if isinstance(model, str) and model.strip():
+        if isinstance(model, str) and model.strip() and "${" not in model:
             return model.strip()
     return None
 
@@ -536,7 +577,7 @@ def get_resolved_llm_profile(
     """
     Centralized resolver for an LLM profile from the (loaded+substituted) full_config.
     Handles both 'llm': {name: {...}} and legacy 'llm': {'profiles': {name: ...}}.
-    Applies env LITELLM overrides automatically for consistent custom gateway usage.
+    Explicit fields win; missing fields use this provider's own environment.
     Returns None (with warning) for 'none' or missing when allow_missing=True.
     Raises clear actionable errors otherwise.
     """
@@ -570,7 +611,7 @@ def get_resolved_llm_profile(
     # overrides, so a missing URL is the vendor endpoint rather than the proxy.
     from swarm.core.llm_provider import apply_provider_defaults
 
-    profile = apply_provider_defaults(profile)
+    profile = apply_provider_defaults(_substitute_env_vars(_resolve_legacy_stock_profile(profile)))
 
     # Apply overrides
     resolved = _apply_litellm_overrides(profile)

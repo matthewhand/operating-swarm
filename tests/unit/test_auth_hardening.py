@@ -171,10 +171,12 @@ class TestTestuserPassword:
 # settings.py boot enforcement (subprocess: clean import, no pytest guard)
 # =============================================================================
 
-def _settings_import_env(**overrides):
+def _settings_import_env(tmp_path: Path, **overrides):
+    from tests.helpers.swarm_subprocess import windows_swarm_paths
+
     env = {
         "PATH": os.environ.get("PATH", ""),
-        "HOME": os.environ.get("HOME", ""),
+        "HOME": str(tmp_path / "home"),
         # Shield from any values in a developer's .env (load_dotenv does not
         # override variables that are already present in the environment).
         "API_AUTH_TOKEN": "",
@@ -185,15 +187,19 @@ def _settings_import_env(**overrides):
         "DJANGO_ALLOWED_HOSTS": "example.com",
         "DJANGO_DEBUG": "false",
     }
+    env.update(windows_swarm_paths(tmp_path))
+    for key in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP"):
+        if key in os.environ:
+            env[key] = os.environ[key]
     env.update(overrides)
     return env
 
 
 @pytest.mark.timeout(60)
-def test_settings_production_boot_refuses_without_api_token():
+def test_settings_production_boot_refuses_without_api_token(tmp_path):
     result = subprocess.run(
         [sys.executable, "-c", "import swarm.settings"],
-        env=_settings_import_env(),
+        env=_settings_import_env(tmp_path),
         capture_output=True,
         text=True,
         cwd=str(REPO_ROOT),
@@ -205,14 +211,14 @@ def test_settings_production_boot_refuses_without_api_token():
 
 
 @pytest.mark.timeout(60)
-def test_settings_production_boot_succeeds_with_api_token():
+def test_settings_production_boot_succeeds_with_api_token(tmp_path):
     result = subprocess.run(
         [
             sys.executable,
             "-c",
             "import swarm.settings as s; print('AUTH', s.ENABLE_API_AUTH, s.SWARM_API_KEY)",
         ],
-        env=_settings_import_env(API_AUTH_TOKEN="prod-token-123"),
+        env=_settings_import_env(tmp_path, API_AUTH_TOKEN="prod-token-123"),
         capture_output=True,
         text=True,
         cwd=str(REPO_ROOT),

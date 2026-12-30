@@ -92,9 +92,11 @@ describe('shouldShowHostCliTip', () => {
 })
 
 describe('copy', () => {
-  it('states the CLI was detected without brand strings', () => {
+  it('identifies Operating Swarm and the server or container discovery scope', () => {
     expect(hostCliTipTitle('opencode')).toBe('opencode detected')
-    expect(hostCliTipBody('opencode')).toContain('opencode')
+    expect(hostCliTipBody('opencode')).toBe(
+      'Operating Swarm found opencode in its server or container environment. Add it as a provider to chat with it — or dismiss this and keep using your API models.',
+    )
     const copy = `${hostCliTipTitle('opencode')} ${hostCliTipBody('opencode')}`
     expect(copy.toLowerCase()).not.toContain('grok bot')
   })

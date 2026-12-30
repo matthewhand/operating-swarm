@@ -106,7 +106,7 @@ async function stubApis(page: import('@playwright/test').Page) {
       body: JSON.stringify({ object: 'list', data: [] }),
     })
   })
-  await page.route('**/health**', async (route) => {
+  await page.route(/\/health(?:\/|\?|$)/, async (route) => {
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
@@ -120,14 +120,14 @@ test('role badge opens the explained definition pane with stub LLM summary', asy
   await page.addInitScript(() => {
     window.localStorage.setItem('swarm_hidden_agents', JSON.stringify([]))
   })
-  await page.goto('/')
+  await page.goto('/chat')
 
-  // Support is the seeded favourite tile, so both the row and its settings
+  // OS Bot is the seeded favourite tile, so both the row and its settings
   // button live in the pin grid rather than the conversation list.
   const pins = page.getByLabel('Pinned agents')
-  const support = pins.getByRole('link', { name: /Support/ })
+  const support = pins.getByRole('link', { name: /OS Bot/ })
   await expect(support).toBeVisible()
-  await support.getByRole('button', { name: 'Open support settings' }).click()
+  await support.getByRole('button', { name: 'Open primary settings' }).click()
 
   const sheet = page.getByRole('dialog', { name: 'Settings' })
   await expect(sheet).toBeVisible()

@@ -65,12 +65,12 @@ export function serializeInferenceList(seats: InferenceSeat[] | string[]): strin
 }
 
 /** Round-robin index for scale-out (new chat per task). Session-scoped. */
-export function nextInferenceIndex(agentId: string, n: number): number {
+export function nextInferenceIndex(agentId: string, n: number, advance = true): number {
   if (n <= 0 || !agentId) return 0
   let i = 0
   try {
     i = Number(sessionStorage.getItem(RR_PREFIX + agentId)) || 0
-    sessionStorage.setItem(RR_PREFIX + agentId, String(i + 1))
+    if (advance) sessionStorage.setItem(RR_PREFIX + agentId, String(i + 1))
   } catch {
     /* jsdom / private mode */
   }

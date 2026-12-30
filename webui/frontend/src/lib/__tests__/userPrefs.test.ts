@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { DEFAULT_IDLE_SETTINGS } from '../idleCompaction'
 import { HIDDEN_AGENTS_STORAGE_KEY } from '../hiddenAgents'
 import { DEFAULT_PINNED_SUPPORT, PINNED_AGENTS_STORAGE_KEY } from '../pinnedAgents'
 import { HOSTNAME_OVERRIDE_KEY } from '../settingsPrefs'
@@ -77,12 +78,14 @@ describe('userPrefs', () => {
       hidden_agents: ['gate', 'skeptic'],
       hostname_override: 'lab-box',
       context_auto_compress_pct: 80,
+      context_idle_compaction: DEFAULT_IDLE_SETTINGS,
       context_strategy: 'compress',
       context_cull_trigger_pct: 90,
       context_cull_fraction_pct: 50,
       theme: undefined,
       theme_navbar_mode: undefined,
       bubble_theme: undefined,
+      rail_sections: undefined,
       hide_unsupported_agent_picker: false,
       hide_unsupported_session_picker: false,
       operator_profile: { name: '', timezone: '', about: '' },

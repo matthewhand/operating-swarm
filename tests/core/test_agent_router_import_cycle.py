@@ -63,13 +63,20 @@ _CHILD = textwrap.dedent(
 )
 
 
-def _run_child(bp_dir: str) -> str:
+def _run_child(bp_dir: str, tmp_path) -> str:
+    from tests.helpers.swarm_subprocess import windows_swarm_paths
+
     env = {
         "PATH": "/usr/bin:/bin:/usr/local/bin",
-        "HOME": __import__("os").environ.get("HOME", "/root"),
+        "HOME": str(tmp_path / "home"),
         "SWARM_TEST_BP_DIR": bp_dir,
         "SWARM_USER_BLUEPRINT_SANDBOX": "false",
     }
+    env.update(windows_swarm_paths(tmp_path))
+    _os = __import__("os")
+    for _k in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP"):
+        if _k in _os.environ:
+            env[_k] = _os.environ[_k]
     proc = subprocess.run(
         [sys.executable, "-c", _CHILD],
         capture_output=True,
@@ -88,7 +95,7 @@ def blueprint_dir() -> str:
     return str(settings.BLUEPRINT_DIRECTORY)
 
 
-def test_discovery_registers_agent_router_with_no_prior_import(blueprint_dir):
+def test_discovery_registers_agent_router_with_no_prior_import(blueprint_dir, tmp_path):
     """The regression: discovery-first used to skip the package entirely.
 
     Reproduces the original bug (a fresh interpreter that has *not* imported
@@ -96,7 +103,7 @@ def test_discovery_registers_agent_router_with_no_prior_import(blueprint_dir):
     now. A regression to an eager package export fails here with
     ``ImportError: cannot import name 'AgentRouterBlueprint'``.
     """
-    out = _run_child(blueprint_dir)
+    out = _run_child(blueprint_dir, tmp_path)
     assert "OK" in out
 
 

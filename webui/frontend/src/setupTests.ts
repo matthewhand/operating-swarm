@@ -52,11 +52,22 @@ afterEach(() => {
 // environments that already expose localStorage skip this branch entirely.
 if (typeof globalThis.localStorage === 'undefined') {
     const store = new Map<string, string>()
-    const shim = {
+    const shim: any = {
         getItem: (key: string) => store.get(key) ?? null,
-        setItem: (key: string, value: string) => { store.set(key, String(value)) },
-        removeItem: (key: string) => { store.delete(key) },
-        clear: () => { store.clear() },
+        setItem: (key: string, value: string) => {
+            store.set(key, String(value))
+            shim[key] = String(value)
+        },
+        removeItem: (key: string) => {
+            store.delete(key)
+            delete shim[key]
+        },
+        clear: () => {
+            for (const key of store.keys()) {
+                delete shim[key]
+            }
+            store.clear()
+        },
         key: (index: number) => [...store.keys()][index] ?? null,
         get length() { return store.size },
     }
@@ -82,5 +93,19 @@ if (!HTMLDialogElement.prototype.close) {
         this.open = false;
         const event = new Event('close');
         this.dispatchEvent(event);
+    };
+}
+// jsdom implements `scrollIntoView` as absent, not as a no-op, so component code
+// that reveals itself — the add-agent wizard bringing its first field into the
+// dialog's own scroll region — throws `TypeError` here and takes every test in
+// the file with it. The stub records nothing and moves nothing, which is the
+// honest shape for an environment with no layout engine: the CALL is a decision
+// the component makes and a test can assert on it, while whether the region
+// actually scrolls is a geometry question for
+// `npm run measure:ci` (`measure-agent-identity-2096`) to answer in Chromium.
+// Guarded, so a jsdom that starts shipping it keeps the real one.
+if (typeof Element !== 'undefined' && !Element.prototype.scrollIntoView) {
+    Element.prototype.scrollIntoView = function () {
+        /* no layout to scroll */
     };
 }

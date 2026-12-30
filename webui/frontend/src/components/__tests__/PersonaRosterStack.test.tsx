@@ -10,6 +10,7 @@ function roster(count: number, names: string[]): DeclaredTeamRoster {
     parsed: true,
     count,
     personas: names.map((name) => ({ name })),
+    seats: [],
   }
 }
 

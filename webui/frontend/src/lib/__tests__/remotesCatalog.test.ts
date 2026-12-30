@@ -3,6 +3,7 @@ import {
   OPENMOUSBOT_LABEL,
   fetchConfiguredRemotes,
   parseRailRemotes,
+  parseRemote,
   remoteDisplayName,
 } from '../remotesCatalog'
 
@@ -102,4 +103,33 @@ describe('remotesCatalog (REQ-68)', () => {
       /health|operate/,
     )
   })
+})
+
+
+describe('remote send capability normalization', () => {
+  it.each([
+    ['unspecified', { health: true }, undefined],
+    ['supported', { send: true }, true],
+    ['unsupported', { send: false }, false],
+  ] as const)('preserves %s send without changing the other capability defaults', (_label, capabilities, expected) => {
+    const row = parseRemote({ id: 'sample', kind: 'hermes', configured: true, capabilities })
+    expect(row).not.toBeNull()
+    expect(row?.capabilities?.send).toBe(expected)
+    expect(row?.capabilities).toMatchObject({ sessions: false, tasks: false, list: false })
+  })
+})
+
+it('keeps named configured remotes when the general catalog is empty or partial', () => {
+  const configured = [
+    { id: 'east', kind: 'rakazo', configured: true, title: 'East' },
+    { id: 'west', kind: 'hermes', configured: true, title: 'West' },
+  ]
+  expect(parseRailRemotes({ data: [], configured }).map(row => row.id)).toEqual(['east', 'west'])
+  const data = [
+    { id: 'default', source: 'default' },
+    { id: 'east', configured: true, title: 'Old' },
+    { id: 'pinned', agents: [{ id: 'a' }] },
+  ]
+  expect(parseRailRemotes({ data, configured }).map(row => row.id)).toEqual(['east', 'pinned', 'west'])
+  expect(parseRailRemotes({ data, configured })[0].title).toBe('East')
 })

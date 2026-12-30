@@ -7,11 +7,25 @@
  * /v1/preferences/ (`rail_sections`, #786) — the server bag wins on
  * hydrate; localStorage is the immediate cache. Pinned favourites are
  * not a section — the pin grid stays above this list.
+ *
+ * #2364 adds one optional per-section field, `folder` — the Section's default
+ * working directory for its member CLI seats. It is part of this same state
+ * object, so it persists and syncs through the same already-permissioned
+ * endpoint and the same debounce as the section's name; there is no second
+ * store and no new request shape. The server side of the default chain lives
+ * in `agent_folder.lookup_agent_folder`; the client only has to say honestly
+ * which sections have one (the header indicator) and never pretend one exists.
  */
+
+import { sanitizeFolderPath } from './agentFolder'
 
 export const RAIL_SECTIONS_STORAGE_KEY = 'swarm_rail_sections'
 export const UNASSIGNED_SECTION_ID = 'unassigned'
 export const NEW_SECTION_TARGET = 'new'
+// A menu action until the operator files the first row. Never auto-qualify
+// a seat from discovery, reachability or the status of a different bot.
+export const PROVEN_SECTION_TARGET = 'new-proven-working'
+export const PROVEN_SECTION_NAME = 'Proven working'
 export const UNASSIGNED_SECTION_NAME = 'Unassigned'
 export const NEW_SECTION_PLACEHOLDER = 'New section'
 export const EMPTY_SECTION_HINT = 'Drag agents here'
@@ -22,6 +36,16 @@ export interface RailSection {
   collapsed?: boolean
   /** Issue #163: members may only message each other. Unassigned is never lockable. */
   internalOnly?: boolean
+  /**
+   * #2364: the Section's default working directory for its member CLI seats.
+   *
+   * A *default*, not an override — the seat's own Folder and an explicit
+   * per-request folder both win over it, and only the server resolves the
+   * chain. `''` (and an absent key, which is what every row written before
+   * #2364 has) means "no folder", and that is exactly the state the header
+   * must render as nothing at all rather than an empty icon.
+   */
+  folder?: string
 }
 
 export interface RailSectionsState {
@@ -49,34 +73,39 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export function parseRailSectionsValue(parsed: unknown): RailSectionsState {
   if (!isRecord(parsed)) return { ...EMPTY_RAIL_SECTIONS, membership: {} }
-    const sections: RailSection[] = []
-    if (Array.isArray(parsed.sections)) {
-      for (const item of parsed.sections) {
-        if (!isRecord(item)) continue
-        if (typeof item.id !== 'string' || item.id.length === 0) continue
-        if (item.id === UNASSIGNED_SECTION_ID) continue
-        const name = typeof item.name === 'string' ? item.name : ''
-        sections.push({
-          id: item.id,
-          name,
-          collapsed: Boolean(item.collapsed),
-          internalOnly: Boolean(item.internalOnly),
-        })
-      }
+  const sections: RailSection[] = []
+  const seen = new Set<string>()
+  if (Array.isArray(parsed.sections)) {
+    for (const item of parsed.sections) {
+      if (!isRecord(item)) continue
+      const id = typeof item.id === 'string' ? item.id.trim() : ''
+      if (!id || id === UNASSIGNED_SECTION_ID || seen.has(id)) continue
+      seen.add(id)
+      const name = typeof item.name === 'string' ? item.name : ''
+      sections.push({
+        id,
+        name,
+        collapsed: Boolean(item.collapsed),
+        internalOnly: Boolean(item.internalOnly),
+        folder: sanitizeFolderPath(typeof item.folder === 'string' ? item.folder : ''),
+      })
     }
-    const membership: Record<string, string> = {}
-    if (isRecord(parsed.membership)) {
-      for (const [agentId, sectionId] of Object.entries(parsed.membership)) {
-        if (!agentId || typeof sectionId !== 'string' || !sectionId) continue
-        if (sectionId === UNASSIGNED_SECTION_ID) continue
-        membership[agentId] = sectionId
-      }
+  }
+  const validSectionIds = new Set(sections.map((s) => s.id))
+  const membership: Record<string, string> = {}
+  if (isRecord(parsed.membership)) {
+    for (const [agentId, sectionId] of Object.entries(parsed.membership)) {
+      const aid = typeof agentId === 'string' ? agentId.trim() : ''
+      const sid = typeof sectionId === 'string' ? sectionId.trim() : ''
+      if (!aid || !sid || sid === UNASSIGNED_SECTION_ID || !validSectionIds.has(sid)) continue
+      membership[aid] = sid
     }
-    return {
-      sections,
-      membership,
-      unassignedCollapsed: Boolean(parsed.unassignedCollapsed),
-    }
+  }
+  return {
+    sections,
+    membership,
+    unassignedCollapsed: Boolean(parsed.unassignedCollapsed),
+  }
 }
 
 export function parseRailSections(raw: string | null): RailSectionsState {
@@ -253,7 +282,8 @@ export function customSectionById(
   state: RailSectionsState,
   sectionId: string,
 ): RailSection | undefined {
-  return state.sections.find((section) => section.id === sectionId)
+  const sid = (sectionId || '').trim()
+  return state.sections.find((section) => section.id === sid)
 }
 
 export function moveAgentToSection(
@@ -399,6 +429,90 @@ export function setSectionInternalOnly(
   })
 }
 
+/* ────────────────────────────────────────────────────────────────────────
+ * #2364 — the Section's default working Folder.
+ *
+ * Assign/change and clear are ONE operation (`setSectionFolder`) rather than
+ * two, so "the dialog was left blank" and "the operator clicked Clear" cannot
+ * diverge: blank sanitizes to '' and '' means unset. That is what makes
+ * clearing actually hide the header indicator rather than leave a folder icon
+ * pointing at nothing.
+ * ──────────────────────────────────────────────────────────────────────── */
+
+/** The stored Folder for a section, or `''`. Never the process cwd. */
+export function sectionFolder(state: RailSectionsState, sectionId: string): string {
+  if (isUnassignedSection(sectionId)) return ''
+  return sanitizeFolderPath(customSectionById(state, sectionId)?.folder ?? '')
+}
+
+/**
+ * True only when this section really has a Folder.
+ *
+ * The header indicator is gated on this and nothing else — no placeholder, no
+ * dashed outline — because a section with no folder must be indistinguishable
+ * from a build that predates the feature.
+ */
+export function sectionHasFolder(state: RailSectionsState, sectionId: string): boolean {
+  return sectionFolder(state, sectionId) !== ''
+}
+
+export function setSectionFolder(
+  state: RailSectionsState,
+  sectionId: string,
+  folder: string | undefined,
+): RailSectionsState {
+  // Unassigned is not a Section and owns no properties; the rail's derived
+  // blocks (OS / Remote / CLI / API / Subagents) are not in `state.sections`
+  // at all, so both cases are already no-ops through this check.
+  const sid = (sectionId || '').trim()
+  if (isUnassignedSection(sid)) return state
+  const clean = sanitizeFolderPath(typeof folder === 'string' ? folder : '')
+  if (!state.sections.some((section) => section.id === sid)) return state
+  return saveRailSections({
+    ...state,
+    sections: state.sections.map((section) =>
+      section.id === sid ? { ...section, folder: clean } : section,
+    ),
+  })
+}
+
+export function clearSectionFolder(
+  state: RailSectionsState,
+  sectionId: string,
+): RailSectionsState {
+  return setSectionFolder(state, sectionId, '')
+}
+
+/**
+ * The default Folder a seat would inherit from its Section, for display.
+ *
+ * This mirrors the server's `section_folder_for_agent` closely enough to label
+ * the setting, and deliberately does NOT resolve the whole chain: a seat with
+ * its own Folder overrides this, and claiming a row "uses" this path would be a
+ * guess about server-side precedence the rail cannot see.
+ */
+export function sectionFolderForAgent(
+  agentId: string,
+  state: RailSectionsState,
+): string {
+  return sectionFolder(state, sectionIdForAgent(agentId, state))
+}
+
+/**
+ * A UI hint for the Django-local API-seat memory picker, never a permission.
+ * Only the server-returned preference bag is eligible; the backend separately
+ * checks the authenticated principal's grant and section membership.
+ * Do not fall back to this browser's local-first rail layout.
+ */
+export function localMemoryProjectForSections(state: RailSectionsState | null | undefined): string {
+  if (!state) return ''
+  const folder = sectionFolderForAgent('api_agent', state)
+  if (!folder || folder.length > 4096 || folder.trim() !== folder ||
+      !folder.startsWith('/') || folder.includes(String.fromCharCode(92)) || folder.includes(String.fromCharCode(0))) return ''
+  if (folder.split('/').slice(1).some((part) => !part || part === '.' || part === '..')) return ''
+  return folder
+}
+
 export function toggleSectionInternalOnly(
   state: RailSectionsState,
   sectionId: string,
@@ -501,6 +615,8 @@ export interface SectionBlock<T extends { id: string }> {
   rows: T[]
   custom: boolean
   internalOnly?: boolean
+  /** #2364: the Section's default Folder, carried to the header indicator. */
+  folder?: string
 }
 
 export function partitionRowsBySection<T extends { id: string }>(
@@ -525,6 +641,7 @@ export function partitionRowsBySection<T extends { id: string }>(
     rows: buckets.get(section.id) ?? [],
     custom: true,
     internalOnly: Boolean(section.internalOnly),
+    folder: sanitizeFolderPath(section.folder ?? ''),
   }))
   return [
     ...custom,
@@ -535,6 +652,10 @@ export function partitionRowsBySection<T extends { id: string }>(
       rows: unassigned,
       custom: false,
       internalOnly: false,
+      // The implicit bucket owns no Folder. Naming the key explicitly, rather
+      // than leaving it off, means "no folder" is a stored fact on every block
+      // instead of an absent property the header has to guess about.
+      folder: '',
     },
   ]
 }

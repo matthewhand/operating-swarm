@@ -9,8 +9,6 @@ const SETTINGS_PAYLOAD = {
   enable_sandbox_tools: false,
   timeout_seconds: 30,
   work_dir: '/tmp',
-  daytona_api_key_env: '',
-  daytona_api_url: '',
   dangerous_confirmed: false,
   providers: [
     { id: 'none', label: 'None', description: 'No execution tools.' },
@@ -21,9 +19,7 @@ const SETTINGS_PAYLOAD = {
       dangerous: true,
       requires: ['confirm_dangerous'],
     },
-    { id: 'daytona', label: 'Daytona', description: 'Cloud microVMs.' },
   ],
-  secrets: { daytona_api_key_env: null, daytona_api_url: null },
 }
 
 function fetchRoute(url: string, init?: RequestInit): Response {
@@ -112,20 +108,48 @@ describe('Sandboxes settings pane', () => {
     expect(result).toHaveTextContent('OK')
   })
 
-  it('shows Daytona-only options only for the daytona provider', async () => {
+  it('offers only None and Bare metal host, and renders no cloud-provider options', async () => {
     vi.stubGlobal('fetch', vi.fn(fetchRoute))
     renderPane()
 
     await screen.findByTestId('sandbox-provider-none')
-    expect(screen.queryByTestId('daytona-options')).not.toBeInTheDocument()
-
-    fireEvent.click(screen.getByTestId('sandbox-provider-daytona'))
-    expect(await screen.findByTestId('daytona-options')).toBeInTheDocument()
+    const radios = screen.getAllByRole('radio')
+    expect(radios.map((r) => r.getAttribute('data-testid'))).toEqual([
+      'sandbox-provider-none',
+      'sandbox-provider-bare_metal',
+    ])
+    fireEvent.click(screen.getByTestId('sandbox-provider-bare_metal'))
+    expect(screen.getByTestId('bare-metal-options')).toBeInTheDocument()
+    expect(screen.getByTestId('sandbox-tools-on-note')).toBeInTheDocument()
   })
 
-  // #1201: a failed Daytona probe must show the classified operator hint —
-  // env-var name + copyable server-side snippet — not just "Failed".
-  it('renders the classification and operator hint when the Daytona probe fails', async () => {
+  it('never sends retired cloud-provider options in the save body', async () => {
+    const fetchMock = vi.fn(fetchRoute)
+    vi.stubGlobal('fetch', fetchMock)
+    renderPane()
+
+    fireEvent.click(await screen.findByTestId('sandbox-provider-bare_metal'))
+    fireEvent.click(screen.getByTestId('sandbox-confirm-dangerous'))
+    fireEvent.click(screen.getByTestId('sandbox-save'))
+    await waitFor(() => expect(screen.getByTestId('sandbox-save-ok')).toBeInTheDocument())
+    const putCall = fetchMock.mock.calls.find(([, init]) => init?.method === 'PUT')
+    const body = JSON.parse(String(putCall?.[1]?.body))
+    expect(Object.keys(body).sort()).toEqual(
+      ['confirm_dangerous', 'enable_sandbox_tools', 'inherit_env', 'provider', 'timeout_seconds'],
+    )
+  })
+
+  it('treats a persisted retired provider reported as none as the default', async () => {
+    // The server normalizes a persisted retired provider to none.
+    vi.stubGlobal('fetch', vi.fn(fetchRoute))
+    renderPane()
+    const none = await screen.findByTestId('sandbox-provider-none')
+    expect(none).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByTestId('sandbox-tools-off-note')).toHaveTextContent('Pick Bare metal host to equip')
+  })
+
+  // A failed probe shows the classified failure and the operator hint, not just "Failed".
+  it('renders the classification and operator hint when a probe fails', async () => {
     const fetchMock = vi.fn((url: string, init?: RequestInit) => {
       if (String(url).includes('/v1/settings/sandbox/test')) {
         return {
@@ -133,11 +157,10 @@ describe('Sandboxes settings pane', () => {
           status: 200,
           json: async () => ({
             ok: false,
-            provider: 'daytona',
-            detail: 'Daytona API key missing — set DAYTONA_API_KEY (or the configured env name)',
-            classification: 'env_name_unset',
-            operator_hint:
-              'Environment variable DAYTONA_API_KEY is not set in the SERVER\'s environment. Operator path: systemctl --user set-environment DAYTONA_API_KEY=<key>',
+            provider: 'bare_metal',
+            detail: 'bare-metal execution failed',
+            classification: 'unknown',
+            operator_hint: 'Check that python is available on the server host.',
           }),
         } as unknown as Response
       }
@@ -147,17 +170,43 @@ describe('Sandboxes settings pane', () => {
     renderPane()
 
     await screen.findByTestId('sandbox-provider-none')
-    fireEvent.click(screen.getByTestId('sandbox-provider-daytona'))
-    await screen.findByTestId('daytona-options')
     fireEvent.click(screen.getByTestId('sandbox-test'))
 
     const result = await screen.findByTestId('sandbox-probe-result')
     expect(result).toHaveTextContent('Failed')
-    expect(screen.getByTestId('sandbox-probe-classification')).toHaveTextContent(
-      'env_name_unset',
-    )
+    expect(screen.getByTestId('sandbox-probe-classification')).toHaveTextContent('unknown')
     const hint = screen.getByTestId('sandbox-probe-hint')
-    expect(hint).toHaveTextContent('DAYTONA_API_KEY')
-    expect(hint).toHaveTextContent('systemctl --user set-environment')
+    expect(hint).toHaveTextContent('python is available')
   })
+})
+
+it('keeps shared login settings visible but read-only', async () => {
+  vi.stubGlobal('fetch', vi.fn(() => Response.json({ ...SETTINGS_PAYLOAD, read_only: true })))
+  try {
+    renderPane()
+    expect(await screen.findByTestId('sandbox-provider-bare_metal')).toBeDisabled()
+    expect(screen.getByTestId('sandbox-timeout-input')).toBeDisabled()
+    expect(screen.getByTestId('sandbox-test')).toBeDisabled()
+    expect(screen.getByTestId('sandbox-save')).toBeDisabled()
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
+it('shows a configured Docker provider as unavailable without selectable fake sandbox or successful None probe',async()=>{
+  const fetchMock=vi.fn((url: string, _init?: RequestInit)=>{
+    if(String(url).includes('/v1/settings/sandbox/test'))return Response.json({provider:'docker',ok:false,classification:'sandbox_provider_unavailable',detail:'Docker sandbox not available',operator_hint:'Configure a verified isolated runtime.'})
+    return Response.json({...SETTINGS_PAYLOAD,unavailable_provider:{id:'docker',label:'Docker',detail:'Docker sandbox not available',operator_hint:'Configure a verified isolated runtime.'}})
+  })
+  vi.stubGlobal('fetch',fetchMock)
+  renderPane()
+  expect(await screen.findByTestId('sandbox-unavailable-provider')).toHaveTextContent('Docker sandbox not available')
+  expect(screen.getByTestId('sandbox-unavailable-provider')).toHaveTextContent('Configure a verified isolated runtime')
+  expect(screen.queryByTestId('sandbox-provider-docker')).not.toBeInTheDocument()
+  fireEvent.click(screen.getByTestId('sandbox-test'))
+  expect(await screen.findByTestId('sandbox-probe-result')).toHaveTextContent('Failed')
+  expect(JSON.parse(String(fetchMock.mock.calls.find(([url])=>String(url).includes('/test'))?.[1]?.body)).provider).toBe('docker')
+  expect(screen.getByTestId('sandbox-save')).toBeDisabled()
+  fireEvent.click(screen.getByTestId('sandbox-provider-none'))
+  expect(screen.getByTestId('sandbox-save')).not.toBeDisabled()
 })

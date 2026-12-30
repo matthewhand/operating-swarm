@@ -23,8 +23,8 @@ const SEED_AGENTS: AddBotMenuAgent[] = [
   { id: 'stewie', label: 'Stewie' },
   { id: 'ada', label: 'Ada' },
   { id: 'skeptic', label: 'Skeptic' },
-  { id: 'cos', label: 'Pat', remoteKind: 'api' },
-  { id: 'hermes-bot', label: 'Hermes Bot', remoteKind: 'hermes' },
+  { id: 'cos', label: 'Pat' },
+  { id: 'hermes-bot', label: 'Hermes Bot' },
 ]
 
 function readTheme(): 'light' | 'dark' {
@@ -110,13 +110,13 @@ export function AddBotMenuProof1674() {
     <QueryClientProvider client={client}>
       <ToastProvider>
         <div
-          className="min-h-screen bg-base-100 text-base-content"
+          className="os-app-viewport-min bg-base-100 text-base-content"
           data-testid="add-bot-1674-proof"
           data-proof-theme={theme}
         >
           <ProofAddressBar href={href} />
           <p className="px-3 py-2 text-sm" data-testid="proof-caption-1674">
-            Add bot menu — Create new agent · Create group chat · your agents. Picking an
+            Add bot menu — Create new agent · Create group · your agents. Picking an
             agent starts a new session with it.
           </p>
           <div className="flex items-start" data-testid="proof-rail-1674">

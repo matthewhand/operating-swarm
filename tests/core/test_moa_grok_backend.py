@@ -74,15 +74,15 @@ async def test_multi_seat_grok_records_separate_consults():
     assert set(result.determination.participant_names) == {"analyst", "critic"}
 
 
-def test_operator_default_backend_is_grok_outside_pytest(monkeypatch):
+def test_operator_requires_explicit_backend_outside_pytest(monkeypatch):
     monkeypatch.setattr(
-        "swarm.blueprints.moa.blueprint_moa.shutil.which",
+        "shutil.which",
         lambda name: "/usr/bin/grok" if name == "grok" else None,
     )
     bp = MoABlueprint(blueprint_id="moa")
     bp._config = {}
     bp.set_params({})
-    assert bp._resolved_kind(testing=False) == "grok"
+    assert bp._resolved_kind(testing=False) == "unconfigured"
     assert bp._resolved_kind(testing=True) == "fake"
 
 
@@ -90,7 +90,7 @@ def test_operator_default_backend_is_grok_outside_pytest(monkeypatch):
 async def test_blueprint_backend_grok_wiring():
     bp = MoABlueprint(blueprint_id="moa")
     bp._config = {"moa": {"backend": "grok", "participants": ["grok"]}}
-    bp.set_params({})
+    bp.set_params({"backend": "grok"})
     backend = bp._backend()
     assert isinstance(backend, GrokParticipantBackend)
     assert bp._participants() == ["grok"]

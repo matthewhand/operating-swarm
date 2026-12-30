@@ -45,7 +45,7 @@ def test_unconfigured_allowlist_refuses_everyone(monkeypatch):
     monkeypatch.delenv("SWARM_OAUTH_ALLOWED_DOMAINS", raising=False)
     monkeypatch.delenv("SWARM_OAUTH_ALLOW_ANY", raising=False)
     with override_settings(SWARM_OAUTH_ALLOW_ANY=None):
-        assert oauth_pipeline.email_allowed("anyone@anywhere.com") is False
+        assert oauth_pipeline.email_allowed("anyone@fixture-domain-1.test") is False
 
 
 def test_exact_email_allowlist(monkeypatch):
@@ -64,9 +64,9 @@ def test_domain_allowlist(monkeypatch):
     with override_settings(SWARM_OAUTH_ALLOW_ANY=None):
         assert oauth_pipeline.email_allowed("anyone@example.com") is True
         # A lookalike domain must not match. Exact equality, not suffix.
-        assert oauth_pipeline.email_allowed("anyone@notexample.com") is False
-        assert oauth_pipeline.email_allowed("anyone@example.com.evil.net") is False
-        assert oauth_pipeline.email_allowed("anyone@sub.example.com") is False
+        assert oauth_pipeline.email_allowed("anyone@fixture-domain-4.test") is False
+        assert oauth_pipeline.email_allowed("anyone@fixture-domain-3.test") is False
+        assert oauth_pipeline.email_allowed("anyone@fixture-domain-5.test") is False
         assert oauth_pipeline.email_allowed("anyone@example.com.") is False
         # Uppercase is intentional (case-insensitive match). Note the local
         # part is deliberately NOT inspected under a domain allowlist -- any
@@ -78,7 +78,7 @@ def test_domain_allowlist(monkeypatch):
 def test_allow_any_opt_out(monkeypatch):
     monkeypatch.setenv("SWARM_OAUTH_ALLOW_ANY", "true")
     with override_settings(SWARM_OAUTH_ALLOW_ANY=None):
-        assert oauth_pipeline.email_allowed("anyone@anywhere.com") is True
+        assert oauth_pipeline.email_allowed("anyone@fixture-domain-1.test") is True
 
 
 @pytest.mark.parametrize(
@@ -98,7 +98,7 @@ def test_allow_any_negative_spellings_stay_closed(monkeypatch, value):
         monkeypatch.setenv("SWARM_OAUTH_ALLOW_ANY", value)
     with override_settings(SWARM_OAUTH_ALLOW_ANY=None):
         assert oauth_pipeline.allow_any() is False
-        assert oauth_pipeline.email_allowed("anyone@anywhere.com") is False
+        assert oauth_pipeline.email_allowed("anyone@fixture-domain-1.test") is False
 
 
 @pytest.mark.parametrize("value", [None, "", "not-an-email", "no-at-sign"])
@@ -118,7 +118,7 @@ def test_restrict_step_halts_for_unapproved_email(monkeypatch):
     monkeypatch.setenv("SWARM_OAUTH_ALLOWED_EMAILS", "me@example.com")
     with pytest.raises(AuthPolicyError):
         oauth_pipeline.restrict_to_approved_email(
-            BACKEND, {"email": "stranger@evil.net"}, {}
+            BACKEND, {"email": "stranger@fixture-domain-2.test"}, {}
         )
 
 
@@ -198,10 +198,10 @@ def test_relogin_of_unapproved_existing_user_is_refused(monkeypatch):
     from social_core.exceptions import AuthPolicyError
 
     monkeypatch.setenv("SWARM_OAUTH_ALLOWED_EMAILS", "me@example.com")
-    user = User(email="stranger@evil.net", username="stranger")
+    user = User(email="stranger@fixture-domain-2.test", username="stranger")
     with pytest.raises(AuthPolicyError):
         oauth_pipeline.restrict_to_approved_email(
-            BACKEND, {"email": "stranger@evil.net"}, {}, user=user
+            BACKEND, {"email": "stranger@fixture-domain-2.test"}, {}, user=user
         )
 
 

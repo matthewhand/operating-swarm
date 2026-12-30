@@ -66,6 +66,15 @@ describe('#502 applyRemoteRoutingChange — provider axis is inert', () => {
 })
 
 describe('#502 applyRemoteRoutingChange — identity axis preserved', () => {
+  it('viewing a remote seat: picking its default leaves the pinned session and seat unchanged', () => {
+    expect(applyRemoteRoutingChange({
+      next: { agent: 'omb', changed: 'agent' },
+      bindingAgentId: '',
+      remoteFromUrl: 'omb',
+      configured: CATALOG,
+    })).toEqual({})
+  })
+
   it('viewing a remote seat: the pick navigates and resets the session (pinned)', () => {
     const result = applyRemoteRoutingChange({
       next: { agent: 'trueforge', changed: 'agent' },

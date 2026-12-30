@@ -14,10 +14,10 @@
  *
  *  - A column detent is only worth having if the operator's own pins ask for
  *    it, so the rigid column stops are `1..min(pins, MAX_PINNED_COLUMNS)`
- *    columns — with 2 pins the 3-column stop (302) describes nothing on screen
+ *    columns — with 2 pins the 3-column stop (296) describes nothing on screen
  *    and is not a detent. See `railSnapPointsForPins`.
  *  - "3 columns" was never a cap, only the last number anyone wrote down:
- *    `railWidthForColumns(4)` = 394px fits inside `MAX_RAIL_WIDTH` (420), and
+ *    `railWidthForColumns(4)` = 388px fits inside `MAX_RAIL_WIDTH` (430), and
  *    the grid really does grow a 4th track. `MAX_PINNED_COLUMNS` states the
  *    measured ceiling (4) instead of inheriting a hand-written 3.
  *  - Above the topmost column detent the rail free-tracks to the ceiling
@@ -30,15 +30,64 @@
  *    `RAIL_DETENT_ALWAYS` still suppresses it.
  */
 
+/**
+ * The rail's declared floor — the narrowest a drag, a restored stored width,
+ * or the resizer's `Home` key may leave the rail at.
+ *
+ * It is a PRODUCT floor, not a measured one. It arrived with the first resizer
+ * (REQ-116) as a hand-written number and has never been re-derived; nothing in
+ * the tier's contents needs it. What the tier actually needs, measured in real
+ * Chromium against the built stylesheet (`scripts/measure-rail-tier.mjs`):
+ *
+ *   1px pane border + 2 × 0.35rem search-row padding + a 2.25rem (36px) search
+ *   circle and a 2.25rem Add circle = 48.2px — the tier's own chrome, and the
+ *   width below which the Add button is pushed out of the pane;
+ *   the row's hit target stays ≥ 24px wide down to a 56px rail (it is
+ *   `rail − 32px`: 16px of scroller padding, the 0.125rem section-capsule
+ *   margin on each side, its 0.15rem padding and 1px border, and 8px of row
+ *   padding), and `COLLAPSE_SNAP_THRESHOLD` (52) already sits below that.
+ *
+ * 68 is therefore conservative by ~20px. It is kept rather than lowered because
+ * nothing in the operator's request asks for a narrower floor, and because
+ * `AVATAR_ONLY_THRESHOLD` has to stay above it — see there for the arithmetic.
+ */
 export const MIN_RAIL_WIDTH = 68
-export const MAX_RAIL_WIDTH = 420
+// Four 5.25rem pinned tiles need 426px at the 110% default root size.
+export const MAX_RAIL_WIDTH = 430
 export const DEFAULT_RAIL_WIDTH = 256
 /**
- * #1350: the ultra-compact (avatar-only) ceiling. Shaved from 96px to 88px
- * (~8.3%) so the compact rail wastes less horizontal room; the avatar face
- * (2.25rem) and icon hit-areas stay untouched, so nothing clips.
+ * The ultra-compact (avatar-only) ceiling: the width the tier IS, and the
+ * detent a drag or an arrow key settles on inside the collapse zone.
+ *
+ * #1350 shaved it 96 → 88 (~8.3%). This shaves it 88 → 70, which is the
+ * operator's ask: 80% of the old tier, ≈70px.
+ *
+ * ## The arithmetic, and why 70 and not 70.4
+ *
+ *     0.8 × 88 = 70.4  →  70        (whole pixels; 70 is 2.4% under the ask)
+ *     70 − 68 (MIN_RAIL_WIDTH)               =  2px of headroom
+ *     70 − 52 (COLLAPSE_SNAP_THRESHOLD)     = 18px
+ *
+ * Those 2px are why this is not "set the constant to 70.4" and why the ceiling
+ * and the floor were weighed together. They are not tight: the floor is a
+ * hand-written product number, and the measurement above shows the tier's
+ * chrome needs 48.2px while its row keeps a 36px-tall hit target at 70. So the
+ * floor did not have to move — it is not what limits the tier — and the band
+ * between them stays live width a restored or `Home`-keyed rail can occupy
+ * while still rendering the tier's chrome (`isAvatarOnlyWidth` is
+ * `width <= AVATAR_ONLY_THRESHOLD`, so 68–70 both show the tier).
+ *
+ * ## What is in the tier at 70, measured
+ *
+ * At 70px: the row is 38.2 × 36 (36px is the 2.25rem row rhythm, so the hit
+ * target's smaller dimension is 36px, well over the 24px floor), the pinned
+ * tile's 2.25rem face is 36 × 36 and unclipped, the search and Add circles are
+ * 36px each inside a 69px content box, and nothing crosses the rail edge. The
+ * only cost is that the row's own 0.25rem padding is consumed: its content box
+ * is 30.2px against a 2rem avatar slot, so the face sits 3.1px from the row
+ * edge rather than 4px. Invisible, and it recovers at any width above ~72.
  */
-export const AVATAR_ONLY_THRESHOLD = 88
+export const AVATAR_ONLY_THRESHOLD = 70
 /** #765: below this dragged width the rail snaps fully shut (0px). */
 export const COLLAPSE_SNAP_THRESHOLD = 52
 /** #765: the fully collapsed divider-only state — border + pill only. */
@@ -49,45 +98,74 @@ export const RAIL_WIDTH_STORAGE_KEY = 'swarm_rail_width'
  * #1289 pinned-grid column snap geometry
  *
  * `.os-fav-grid` (index.css) is `repeat(auto-fill, 5.25rem)` with
- * `gap: 0.5rem` and `margin: 0.35rem 0.75rem 0.5rem`; tiles are a fixed
+ * `gap: 0.5rem` and `margin: 0.35rem 0.5625rem 0.5rem`; tiles are a fixed
  * 5.25rem square centred in their track (`justify-items: center`).
  *
  * At a 16px root, one track = 5.25rem = 84px and one grid gap = 0.5rem = 8px.
  * For N columns the grid's *content* box (inside the rail) must supply:
  *
  *     gridContent(N) = N·TRACK + (N-1)·GAP
- *                    = N·84 + (N-1)·8      → 84 / 176 / 268 px
+ *                    = N·84 + (N-1)·8      → 84 / 176 / 268 / 360 px
  *
- * The grid's border-box adds the horizontal margins (0.75rem × 2 = 24px) and
+ * The grid's border-box adds the horizontal margins (0.5625rem × 2 = 18px) and
  * a conservative chrome reserve (RAIL_CHROME_PX) covering the pane border and
  * the scroll container's `scrollbar-gutter: stable` reserve.
  * Rounding up to whole pixels keeps a full track:
- * 1 col = 118px, 2 cols = 210px, 3 cols = 302px, 4 cols = 394px.
- * All four stay below MAX_RAIL_WIDTH (420px) at the 16px root; a 5th needs
- * 486px and does not. `MAX_PINNED_COLUMNS` counts that rather than assuming it.
+ * 1 col = 112px, 2 cols = 204px, 3 cols = 296px, 4 cols = 388px.
+ * All four stay below MAX_RAIL_WIDTH (430px) at the 16px root; a 5th needs
+ * 480px and does not. `MAX_PINNED_COLUMNS` counts that rather than assuming it.
  *
- * These are the widths the grid *reflows at*, but NOT where it reflows: the
- * rail also carries a pane border and a `scrollbar-gutter: stable` reserve, so
- * the real column boundaries sit ~10px lower (measured: 2 cols at ~201px, 3 at
- * ~295, 4 at ~387 — `scripts/measure-pinned-grid.mjs --by-pins`). `RAIL_CHROME_PX`
- * is exactly that reserve, which is why each detent lands on the desired column
- * count and not one short.
+ * WHY THE 6px CAME OUT OF THE MARGIN (#2005)
+ * ------------------------------------------
+ * The one-column detent was asked to lose ~5% (118 → 112). All four terms of
+ * the sum above can give 6px and they are not interchangeable:
+ *
+ *   - the TRACK is multiplied by the column count, so shrinking it moves the
+ *     2/3/4-column detents by 12px each AND resizes the fixed square avatar
+ *     tile at every width. 5.25rem is sized for a two-digit label at large
+ *     text; the operator did not ask for a smaller avatar;
+ *   - RAIL_CHROME_PX is not slack to spend. It is the reserve that keeps each
+ *     detent ABOVE the width at which the grid actually reflows to the next
+ *     column, and cutting it moves every detent toward that boundary. Measured
+ *     in real Chromium against the built stylesheet, the reserve is doing real
+ *     work: the grid reflows to two columns at ~203px, so the old 210px detent
+ *     carried 7px of headroom above it. Narrowing a safety reserve to hit a
+ *     width target is the same shape of mistake as narrowing a test threshold;
+ *   - the MARGIN is added once, so it moves every detent by exactly the 6px
+ *     that was asked for — 112 / 204 / 296 / 388 — and leaves the tile's own
+ *     box, and the two-digit label it exists for, completely alone.
+ *
+ * So the margin is the one term that does what was asked and nothing else, and
+ * the price is stated rather than absorbed: 3px of the tile's breathing room per
+ * side (12px → 9px). `scripts/measure-rail-chrome.mjs` measures the tile inside
+ * the rail at both text scales and is the gate for it.
  * ──────────────────────────────────────────────────────────────────────── */
 /** One pinned-grid tile track: 5.25rem at a 16px root. */
 export const FAV_TILE_TRACK_PX = 84
 /** `.os-fav-grid` column gap: 0.5rem at a 16px root. */
 export const FAV_GRID_GAP_PX = 8
-/** `.os-fav-grid` horizontal margin (0.75rem left + 0.75rem right). */
-export const FAV_GRID_MARGIN_PX = 24
+/**
+ * `.os-fav-grid` horizontal margin (0.5625rem left + 0.5625rem right).
+ *
+ * #2005: 24 → 18, so the one-column detent lost the 6px the operator asked for
+ * out of the margin rather than out of the tile track or the chrome reserve —
+ * see the block comment above for why those two are the wrong terms. The
+ * cost is 3px of the tile's inset per side, measured rather than assumed.
+ */
+export const FAV_GRID_MARGIN_PX = 18
 /** Conservative chrome reserve: pane border + the `scrollbar-gutter: stable`
  * reserve owned by the scroll container (#1261). */
 export const RAIL_CHROME_PX = 10
 
+const RAIL_BASE_FONT_PX = 16
+
 /** Rail width that exactly fits N pinned-grid columns (see math above). */
-export function railWidthForColumns(columns: number): number {
+export function railWidthForColumns(columns: number, rootFontSize = RAIL_BASE_FONT_PX): number {
   const cols = Math.max(1, Math.floor(columns))
   const gridContent = cols * FAV_TILE_TRACK_PX + (cols - 1) * FAV_GRID_GAP_PX
-  return Math.ceil(gridContent + FAV_GRID_MARGIN_PX + RAIL_CHROME_PX)
+  // Track, gap, and margin are in rem. The pane border and scrollbar reserve are in px.
+  const remScale = Math.max(RAIL_BASE_FONT_PX, rootFontSize) / RAIL_BASE_FONT_PX
+  return Math.ceil((gridContent + FAV_GRID_MARGIN_PX) * remScale + RAIL_CHROME_PX)
 }
 
 /**
@@ -98,8 +176,8 @@ export function railWidthForColumns(columns: number): number {
  * never a cap, it was just the last entry in a hand-maintained list. The grid
  * reflows at every track boundary regardless (it is `repeat(auto-fill, 5.25rem)`),
  * so nothing stopped a 4th column from appearing — the ladder simply stopped
- * *detenting* at 302. Measured: 4 columns need 394px ≤ `MAX_RAIL_WIDTH`, 5 need
- * 486px > it. Four is the ceiling; five is impossible.
+ * *detenting* at 296. Measured: 4 columns need 388px ≤ `MAX_RAIL_WIDTH`, 5 need
+ * 480px > it. Four is the ceiling; five is impossible.
  */
 function countColumnsThatFit(): number {
   let columns = 1
@@ -108,12 +186,12 @@ function countColumnsThatFit(): number {
 }
 export const MAX_PINNED_COLUMNS = countColumnsThatFit()
 
-/** 1 / 2 / 3 / 4 pinned-grid columns → 118 / 210 / 302 / 394 px. */
+/** 1 / 2 / 3 / 4 pinned-grid columns → 112 / 204 / 296 / 388 px. */
 export const ONE_COL_RAIL_WIDTH = railWidthForColumns(1)
 export const TWO_COL_RAIL_WIDTH = railWidthForColumns(2)
 export const THREE_COL_RAIL_WIDTH = railWidthForColumns(3)
-/** #1683: the 4th column the old ladder never detented at — 394px, still inside
- * `MAX_RAIL_WIDTH` (420). */
+/** #1683: the 4th column the old ladder never detented at — 388px, still inside
+ * `MAX_RAIL_WIDTH` (430). */
 export const FOUR_COL_RAIL_WIDTH = railWidthForColumns(4)
 
 /**
@@ -138,12 +216,18 @@ const RAIL_COLUMN_DETENTS: readonly number[] = Array.from(
  * tiles actually rendered) so it can only leave a detent in place when it need
  * not be, never drop one while a tile is on screen.
  */
-export function railColumnDetents(pinnedCount: number): readonly number[] {
+export function railColumnDetents(
+  pinnedCount: number,
+  rootFontSize = RAIL_BASE_FONT_PX,
+): readonly number[] {
   const columns = Math.min(
     Math.max(Math.floor(pinnedCount) || 0, 0),
     MAX_PINNED_COLUMNS,
   )
-  return RAIL_COLUMN_DETENTS.slice(0, columns)
+  const detents = RAIL_COLUMN_DETENTS.slice(0, columns)
+  if (rootFontSize <= RAIL_BASE_FONT_PX) return detents
+  return detents.map((_, index) => railWidthForColumns(index + 1, rootFontSize))
+    .filter((width) => width <= MAX_RAIL_WIDTH)
 }
 
 /** The ultra-compact (avatar-only) detent — one avatar per row. */
@@ -157,7 +241,7 @@ export const ULTRACOMPACT_RAIL_WIDTH = AVATAR_ONLY_THRESHOLD
 export const RAIL_COLUMN_GEOMETRY_CSS = `
   grid-template-columns: repeat(auto-fill, 5.25rem);
   gap: 0.5rem;
-  margin: 0.35rem 0.75rem 0.5rem;
+  margin: 0.35rem 0.5625rem 0.5rem;
   justify-content: start;
   justify-items: center;
 `
@@ -185,10 +269,10 @@ export const RAIL_SNAP_THRESHOLD = 14
  * while some pin is NOT in the first row". Measured against the real rail
  * (`scripts/measure-pinned-grid.mjs`, `--by-pins`):
  *
- *     210→420px, 2 pins : tile x = [13], [105]   ← constant, no wobble
- *     302→420px, 3 pins : tile x = [13], [105], [197]  ← constant
- *     394→420px, 4 pins : tile x = [13], [105], [197], [289]  ← constant
- *     118→209px, 3 pins : tile x = [13], [13, 102.59, 105]  ← MOVES
+ *     204→420px, 2 pins : tile x = [10], [102]   ← constant, no wobble
+ *     296→420px, 3 pins : tile x = [10], [102], [194]  ← constant
+ *     388→420px, 4 pins : tile x = [10], [102], [194], [286]  ← constant
+ *     112→203px, 3 pins : tile x = [10], [10, 99.59, 102]  ← MOVES
  *
  * At or above `railWidthForColumns(pins)` every pin is in row 1 at a fixed
  * column, so extra width only appends empty tracks. Below it, `cols < pins` for
@@ -200,8 +284,8 @@ export const RAIL_DETENT_ALWAYS = Number.POSITIVE_INFINITY
 
 /**
  * #1289 / #1651 the ordered detents the rail drag sticks to, low → high:
- * fully collapsed (0px divider-only) → ultra-compact / avatar-only (88) →
- * one column (118) → two (210) → three (302) → four (394) → max (420).
+ * fully collapsed (0px divider-only) → ultra-compact / avatar-only (70) →
+ * one column (112) → two (204) → three (296) → four (388) → max (420).
  *
  * This is the FULL ladder — every column count the rail can seat. It is the
  * detent set for a pin pool that has earned all of them (`MAX_PINNED_COLUMNS`),
@@ -213,7 +297,7 @@ export const RAIL_DETENT_ALWAYS = Number.POSITIVE_INFINITY
  * *not* in the list: it is an initial/persisted value, not a stop, and
  * previously made drags feel stuck at a ~2.5-column mid-width.
  *
- * #1683: the 4th column (394) is new. It was always geometrically available —
+ * #1683: the 4th column (388) is new. It was always geometrically available —
  * `MAX_PINNED_COLUMNS` counts it, and the grid grows a 4th track at ~387px —
  * it simply had no detent because the ladder stopped at three.
  */
@@ -228,18 +312,18 @@ export const RAIL_SNAP_POINTS: readonly number[] = [
 ]
 
 /**
- * #1683: the detent set for a rail with an EMPTY pin pool — 0 → 88 → 420.
+ * #1683: the detent set for a rail with an EMPTY pin pool — 0 → 70 → 420.
  *
  * Every column detent is derived entirely from pinned-grid geometry: "the rail
  * width that exactly fits N pinned-grid columns". With nothing pinned,
  * `.os-fav-grid` renders `--bare` (no tiles, zero height) and those numbers
- * describe nothing the operator can see — a rail parked at 210px looks exactly
+ * describe nothing the operator can see — a rail parked at 204px looks exactly
  * like one parked at 180px. So the free-track state keeps only the stops that
  * are meaningful in every state:
  *
  * - `COLLAPSED_RAIL_WIDTH` (0) — the divider-only pane;
- * - `ULTRACOMPACT_RAIL_WIDTH` (88) — the one-avatar-per-row tier;
- * - `MAX_RAIL_WIDTH` (420) — the rail's hard ceiling, still a stop.
+ * - `ULTRACOMPACT_RAIL_WIDTH` (70) — the one-avatar-per-row tier;
+ * - `MAX_RAIL_WIDTH` (430) — the rail's hard ceiling, still a stop.
  */
 export const RAIL_UNPINNED_SNAP_POINTS: readonly number[] = [
   COLLAPSED_RAIL_WIDTH,
@@ -248,22 +332,36 @@ export const RAIL_UNPINNED_SNAP_POINTS: readonly number[] = [
 ]
 
 
+export type MinimumLabelledColumns = 1 | 2
+
+/** Restore labelled desktop widths at the first supported labelled tier. */
+export function normalizeTwoColumnRailWidth(width: number, rootFontSize?: number): number {
+  if (width <= COLLAPSED_RAIL_WIDTH) return COLLAPSED_RAIL_WIDTH
+  if (width <= ULTRACOMPACT_RAIL_WIDTH) return Math.max(width, MIN_RAIL_WIDTH)
+  const minimum = railWidthForColumns(2, rootFontSize)
+  if (minimum > MAX_RAIL_WIDTH) return ULTRACOMPACT_RAIL_WIDTH
+  return Math.min(Math.max(width, minimum), MAX_RAIL_WIDTH)
+}
+
 /**
  * #1683: which detents the rail sticks to for a given pin count.
  *
- * THE RULE: the column detents are the widths that exactly fit
+ * By default, the column detents are the widths that exactly fit
  * `1..min(pins, MAX_PINNED_COLUMNS)` columns — nothing more.
  *
- *     0 pins → [0, 88, 420]
- *     1 pin  → [0, 88, 118, 420]
- *     2 pins → [0, 88, 118, 210, 420]
- *     3 pins → [0, 88, 118, 210, 302, 420]
- *     4+     → [0, 88, 118, 210, 302, 394, 420]
+ *     0 pins → [0, 70, 420]
+ *     1 pin  → [0, 70, 112, 420]
+ *     2 pins → [0, 70, 112, 204, 420]
+ *     3 pins → [0, 70, 112, 204, 296, 420]
+ *     4+     → [0, 70, 112, 204, 296, 388, 420]
  *
  * Three things are true in every state and are therefore in every set:
- * collapsed (0, the divider-only pane), ultra-compact (88, the one-avatar-per-row
+ * collapsed (0, the divider-only pane), ultra-compact (70, the one-avatar-per-row
  * tier — the operator explicitly wants it kept), and the ceiling (420, where the
  * free range ends and where `clampRailWidth` forbids going past).
+ *
+ * With a two-column labelled minimum, replace the one-column stop with the
+ * two-column stop even when there are fewer than two pins.
  *
  * The free-tracking region between the topmost column detent and the ceiling is
  * NOT expressed here: it is expressed by the snap *threshold*
@@ -276,13 +374,18 @@ export const RAIL_UNPINNED_SNAP_POINTS: readonly number[] = [
  * tiles actually rendered) so it can only leave a detent in place when it does
  * not need to be, never drop one while a tile is on screen.
  */
-export function railSnapPointsForPins(pinnedCount: number): readonly number[] {
-  const points = [
-    COLLAPSED_RAIL_WIDTH,
-    ULTRACOMPACT_RAIL_WIDTH,
-    ...railColumnDetents(pinnedCount),
-  ]
-  if (points[points.length - 1] !== MAX_RAIL_WIDTH) points.push(MAX_RAIL_WIDTH)
+export function railSnapPointsForPins(
+  pinnedCount: number,
+  minimumLabelledColumns: MinimumLabelledColumns = 1,
+  rootFontSize?: number,
+): readonly number[] {
+  // The desktop sidepane has a two-column labelled tier even with zero or one pin.
+  const columns = minimumLabelledColumns === 2
+    ? railColumnDetents(Math.max(pinnedCount, 2), rootFontSize).slice(1)
+    : railColumnDetents(pinnedCount)
+  const points = [COLLAPSED_RAIL_WIDTH, ULTRACOMPACT_RAIL_WIDTH, ...columns]
+  const canExpand = minimumLabelledColumns === 1 || columns.length > 0
+  if (canExpand && points[points.length - 1] !== MAX_RAIL_WIDTH) points.push(MAX_RAIL_WIDTH)
   return points
 }
 
@@ -295,8 +398,8 @@ export function railSnapPointsForPins(pinnedCount: number): readonly number[] {
  * #1683 empty-pool behaviour, now reached through the same rule as the pinned
  * states instead of a parallel branch.
  */
-export function topColumnDetent(pinnedCount: number): number {
-  const columns = railColumnDetents(pinnedCount)
+export function topColumnDetent(pinnedCount: number, rootFontSize?: number): number {
+  const columns = railColumnDetents(pinnedCount, rootFontSize)
   return columns.length
     ? columns[columns.length - 1]
     : ULTRACOMPACT_RAIL_WIDTH
@@ -318,16 +421,22 @@ export function topColumnDetent(pinnedCount: number): number {
 export function railSnapThresholdForPins(
   width: number,
   pinnedCount: number = 1,
+  rootFontSize?: number,
 ): number {
   if (pinnedCount <= 0) return RAIL_SNAP_THRESHOLD
-  return width > topColumnDetent(pinnedCount)
+  return width > topColumnDetent(pinnedCount, rootFontSize)
     ? RAIL_SNAP_THRESHOLD
     : RAIL_DETENT_ALWAYS
 }
 
 /** #816: a right-docked rail's in-flow detents are its mirror image. */
-function detentsForSide(railSide?: string, pinnedCount = 1): readonly number[] {
-  const points = railSnapPointsForPins(pinnedCount)
+function detentsForSide(
+  railSide: string | undefined,
+  pinnedCount: number,
+  minimumLabelledColumns: MinimumLabelledColumns,
+  rootFontSize?: number,
+): readonly number[] {
+  const points = railSnapPointsForPins(pinnedCount, minimumLabelledColumns, rootFontSize)
   if (railSide !== 'right') return points
   const inFlow = points.filter((point) => point > COLLAPSED_RAIL_WIDTH)
   return [COLLAPSED_RAIL_WIDTH, ...inFlow.slice().reverse()]
@@ -355,16 +464,27 @@ export function snapRailWidthToPoints(
   railSide?: string,
   threshold: number = RAIL_SNAP_THRESHOLD,
   pinnedCount: number = 1,
+  minimumLabelledColumns: MinimumLabelledColumns = 1,
+  rootFontSize?: number,
 ): number {
+  if (minimumLabelledColumns === 2) {
+    if (width < COLLAPSE_SNAP_THRESHOLD) return COLLAPSED_RAIL_WIDTH
+    const minimum = railWidthForColumns(2, rootFontSize)
+    if (minimum > MAX_RAIL_WIDTH) return ULTRACOMPACT_RAIL_WIDTH
+    if (width < minimum) {
+      const midpoint = (ULTRACOMPACT_RAIL_WIDTH + minimum) / 2
+      return width < midpoint ? ULTRACOMPACT_RAIL_WIDTH : minimum
+    }
+  }
   // Collapse zone (below one column) has just two detents — collapsed (0) and
-  // ultra-compact (88). The collapse threshold is their frontier. Both are
+  // ultra-compact (70). The collapse threshold is their frontier. Both are
   // real in every pin state, so this branch is pin-independent by design.
   if (width <= ONE_COL_RAIL_WIDTH) {
     return width < COLLAPSE_SNAP_THRESHOLD
       ? COLLAPSED_RAIL_WIDTH
       : ULTRACOMPACT_RAIL_WIDTH
   }
-  const detents = detentsForSide(railSide, pinnedCount)
+  const detents = detentsForSide(railSide, pinnedCount, minimumLabelledColumns, rootFontSize)
   // The rail has a hard ceiling in every state (`MAX_RAIL_WIDTH`, enforced by
   // `clampRailWidth` on the keyboard/load paths): free-tracking must not park
   // the edge past it just because no detent is near enough to snap to.
@@ -396,8 +516,10 @@ export function railSnapStep(
   delta: number,
   railSide?: string,
   pinnedCount: number = 1,
+  minimumLabelledColumns: MinimumLabelledColumns = 1,
+  rootFontSize?: number,
 ): number {
-  const detents = detentsForSide(railSide, pinnedCount)
+  const detents = detentsForSide(railSide, pinnedCount, minimumLabelledColumns, rootFontSize)
   const lane = detents.slice().sort((a, b) => a - b)
   if (delta > 0) {
     return lane.find((point) => point > width + 0.5) ?? lane[lane.length - 1]
@@ -416,7 +538,7 @@ function snapDragWidth(
 ): number {
   if (width <= ONE_COL_RAIL_WIDTH) {
     // Collapse zone: only two detents live here — collapsed (0) and
-    // ultra-compact (88). Their frontier is the collapse threshold (<52 →
+    // ultra-compact (70). Their frontier is the collapse threshold (<52 →
     // shut); at or above it the rail is the ultra-compact avatar tier.
     if (width < COLLAPSE_SNAP_THRESHOLD) return COLLAPSED_RAIL_WIDTH
     return ULTRACOMPACT_RAIL_WIDTH
@@ -481,12 +603,30 @@ export function loadRailWidth(viewportWidth?: number): number {
         if (parsed <= COLLAPSED_RAIL_WIDTH) return COLLAPSED_RAIL_WIDTH
         const clamped = clampRailWidth(parsed, viewportWidth)
         // AVATAR_ONLY_THRESHOLD < width < ONE_COL_RAIL_WIDTH is a dead
-        // zone the snap physics never settles in (a drag releases to 88 or
-        // 118): there the horizontal chrome is wider than the pane, so the
+        // zone the snap physics never settle in (a drag releases to 70 or
+        // 112): there the horizontal chrome is wider than the pane, so the
         // footer labels bleed past the rail edge. Lift a legacy value (e.g.
         // the old 96px/97px compact rails) to the one-column rail so
         // persisted compact rails stay legible.
         if (clamped > AVATAR_ONLY_THRESHOLD && clamped < ONE_COL_RAIL_WIDTH) {
+          return ONE_COL_RAIL_WIDTH
+        }
+        // #2005: a persisted width is user data, and the one-column detent
+        // MOVED (118 → 112). A value the old ladder treated as that detent is
+        // now stranded just above the new one: still a legal, drag-reachable
+        // width, but 6px off-ladder, so `railSnapStep` walks straight past the
+        // one-column stop and the arrow keys cannot get back to it.
+        //
+        // The window is `RAIL_SNAP_THRESHOLD`, the same slop a drag release
+        // uses, rather than a hand-written number: that makes this a migration
+        // of "widths that were ON the detent" and nothing else. A genuinely
+        // free-tracked width — one the old ladder let go mid-gap, so at least
+        // a threshold away from every detent — is the operator's own setting
+        // and is returned untouched.
+        if (
+          clamped > ONE_COL_RAIL_WIDTH &&
+          clamped - ONE_COL_RAIL_WIDTH <= RAIL_SNAP_THRESHOLD
+        ) {
           return ONE_COL_RAIL_WIDTH
         }
         return clamped
@@ -512,7 +652,7 @@ export function isAvatarOnlyWidth(width: number): boolean {
  * The owner narrowed this to 3 with an explicit "do not grow past 3 columns
  * wide" — 4+ pins wrap onto a second row instead of widening the pane. That is
  * deliberately NOT `MAX_PINNED_COLUMNS` (4, #1683): #1683 removed the ceiling
- * for the DRAG ladder, where 394px is a real geometric stop, while #1712 caps
+ * for the DRAG ladder, where 388px is a real geometric stop, while #1712 caps
  * the one-click expand. The two agree up to 3 and diverge above it, so the cap
  * states itself here rather than being inferred from the ladder.
  */
@@ -522,10 +662,10 @@ export const RAIL_EXPAND_MAX_COLUMNS = 3
  * #1712: the width the expand control opens to for a given pin count —
  * `min(pins, RAIL_EXPAND_MAX_COLUMNS)` pinned-grid columns.
  *
- *     1 pin  → 1 column (118)
- *     2 pins → 2 columns (210)
- *     3 pins → 3 columns (302)
- *     4+     → 3 columns (302) — the 4th pin wraps onto the next row
+ *     1 pin  → 1 column (112)
+ *     2 pins → 2 columns (204)
+ *     3 pins → 3 columns (296)
+ *     4+     → 3 columns (296) — the 4th pin wraps onto the next row
  *
  * This is deliberately NOT `railSnapStep(ULTRACOMPACT, +1)`, which walks to the
  * *next* detent and therefore lands on one column for every pin count — the old
@@ -537,13 +677,13 @@ export const RAIL_EXPAND_MAX_COLUMNS = 3
  * 420px ceiling would be a five-fold widening from one click with nothing to
  * show for it.
  */
-export function railExpandWidthForPins(pinnedCount: number, viewportWidth?: number): number {
-  const columns = Math.min(
-    Math.max(Math.floor(pinnedCount) || 0, 0),
-    RAIL_EXPAND_MAX_COLUMNS,
-  )
-  if (columns < 1) return defaultRailWidth(viewportWidth)
-  return railWidthForColumns(columns)
+export function railExpandWidthForPins(
+  pinnedCount: number,
+  viewportWidth?: number,
+  rootFontSize?: number,
+): number {
+  const columns = railColumnDetents(Math.min(pinnedCount, RAIL_EXPAND_MAX_COLUMNS), rootFontSize)
+  return columns[columns.length - 1] ?? defaultRailWidth(viewportWidth)
 }
 
 /** #765: true only for the exact divider-only state. */

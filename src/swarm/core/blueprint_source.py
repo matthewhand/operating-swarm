@@ -104,6 +104,53 @@ def _confined_dir(base: Path, blueprint_id: str) -> Path | None:
     return candidate
 
 
+def _legacy_alias_directory(blueprint_id: str) -> str | None:
+    """Bundled directory for a model id whose package was removed.
+
+    ``cli_fusion`` and the other MoA legacy ids are discovery aliases, not
+    directories. ``swarm_ensemble`` points at ``cli_fusion``, so it follows
+    the same tree. A real package directory is never rewritten.
+    """
+    from swarm.blueprints.moa.blueprint_moa import LEGACY_ALIASES
+    from swarm.core.blueprint_discovery import BLUEPRINT_ALIASES
+
+    if blueprint_id in LEGACY_ALIASES or blueprint_id == "mixture_of_agents":
+        return "moa"
+    target = BLUEPRINT_ALIASES.get(blueprint_id)
+    if target in LEGACY_ALIASES:
+        return "moa"
+    return None
+
+
+def _has_source_files(bp_dir: Path) -> bool:
+    """True when ``bp_dir`` contains at least one allowed blueprint source file.
+
+    A leftover ``__pycache__``-only directory for a removed legacy alias must
+    not shadow the canonical bundled tree it now aliases to.
+    """
+    try:
+        return any(
+            p.is_file() and p.suffix in ALLOWED_SOURCE_SUFFIXES
+            for p in bp_dir.iterdir()
+        )
+    except OSError:
+        return False
+
+
+def bundled_directory_id(blueprint_id: str) -> str:
+    """Directory name that holds ``blueprint_id``'s bundled tree."""
+    direct = _confined_dir(_bundled_base(), blueprint_id)
+    if direct is not None and direct.is_dir() and _has_source_files(direct):
+        return blueprint_id
+    alias = _legacy_alias_directory(blueprint_id)
+    if alias is None:
+        return blueprint_id
+    aliased = _confined_dir(_bundled_base(), alias)
+    if aliased is not None and aliased.is_dir():
+        return alias
+    return blueprint_id
+
+
 def _library_fns():
     """Prefer api_views so tests can monkeypatch the same symbols as custom CRUD."""
     try:
@@ -170,7 +217,12 @@ def resolve_blueprint_origin(blueprint_id: str) -> str | None:
         return ORIGIN_USER
     if custom_blueprint_item(blueprint_id) is not None:
         return ORIGIN_CUSTOM
-    bundled_dir = _confined_dir(_bundled_base(), blueprint_id)
+    canonical = bundled_directory_id(blueprint_id)
+    # Hiding the canonical recipe hides its aliases. Hiding only an alias
+    # leaves the canonical id loadable.
+    if canonical != blueprint_id and canonical in _tombstones():
+        return None
+    bundled_dir = _confined_dir(_bundled_base(), canonical)
     if bundled_dir is not None and bundled_dir.is_dir():
         return ORIGIN_BUNDLED
     if _marketplace_item(blueprint_id) is not None:
@@ -307,7 +359,7 @@ def load_blueprint_source(
         else:
             payload, code = _payload_from_custom(blueprint_id, item, file_name)
     elif origin == ORIGIN_BUNDLED:
-        bundled_dir = _confined_dir(_bundled_base(), blueprint_id)
+        bundled_dir = _confined_dir(_bundled_base(), bundled_directory_id(blueprint_id))
         assert bundled_dir is not None
         payload, code = _payload_from_dir(blueprint_id, bundled_dir, file_name)
     else:
@@ -344,7 +396,7 @@ def _custom_disk_dir(item: dict[str, Any], blueprint_id: str) -> Path | None:
 
 @dataclass(frozen=True)
 class FormatResult:
-    """Outcome of a formatter pass (#537). A proposal — never a save."""
+    """Outcome of a formatter pass. A proposal — never a save."""
 
     available: bool
     formatted: str | None = None
@@ -381,7 +433,7 @@ def _format_via_ruff(source: str, filename: str) -> str | None:
 
 
 def format_python_source(source: str, filename: str | None = None) -> FormatResult:
-    """Pretty-print Python source for the Definition editor (#537).
+    """Pretty-print Python source for the Definition editor.
 
     A proposal, not a save: the caller fills the draft and the user still
     presses Save (which runs the full ``validate_writable_source`` gate).
@@ -473,7 +525,7 @@ def _sync_custom_code(blueprint_id: str, content: str) -> bool:
         api_views._custom_blueprints_registry.extend(items)
     except Exception:
         pass
-    # #723: the next chat turn must pick up the edited code, not the stale
+    # the next chat turn must pick up the edited code, not the stale
     # cached class from the pre-edit map.
     try:
         from swarm.views.utils import invalidate_blueprint_meta_cache
@@ -514,7 +566,7 @@ def _fork_to_user_dir(blueprint_id: str) -> Path | None:
     source_dir: Path | None = None
     origin = resolve_blueprint_origin(blueprint_id)
     if origin == ORIGIN_BUNDLED:
-        source_dir = _confined_dir(_bundled_base(), blueprint_id)
+        source_dir = _confined_dir(_bundled_base(), bundled_directory_id(blueprint_id))
     elif origin == ORIGIN_MARKETPLACE:
         # A marketplace listing is a single code template, not a tree.
         item = _marketplace_item(blueprint_id)
@@ -648,6 +700,51 @@ def delete_blueprint(blueprint_id: str) -> tuple[dict[str, Any], int]:
     }, 409
 
 
+def _archive_read_errors() -> tuple[type[BaseException], ...]:
+    """Exceptions that mean "the uploaded archive is unusable" (client's fault).
+
+    The handler only caught ``(ValueError, UnicodeDecodeError)`` and
+    ``(OSError, EOFError)``. Neither ``zipfile.BadZipFile`` nor
+    ``tarfile.TarError`` derives from those — both inherit ``Exception``
+    directly — so a corrupt or truncated upload escaped unhandled and answered
+    500 while skipping the ``shutil.rmtree(dest)`` cleanup.
+
+    This is an allow-list of the *codec* failures a malformed upload actually
+    produces (each entry verified by constructing a corrupt archive), not a
+    blanket ``except Exception``: a genuine server fault must still surface as
+    500 rather than being relabelled a client error.
+
+    - ``zipfile.BadZipFile`` — not a zip / truncated / bad CRC-32
+    - ``tarfile.TarError`` — ``ReadError`` and siblings, plus the corrupt-gzip
+      and corrupt-header cases ``tarfile.open(mode="r:*")`` reports
+    - ``zlib.error`` — a DEFLATE member whose compressed bytes are damaged
+      (a CRC check cannot catch a stream that fails to inflate at all)
+    - ``lzma.LZMAError`` — a ZIP_LZMA member / ``.tar.xz`` damaged mid-stream
+    - ``EOFError`` — a compressed stream cut before its end-of-stream marker
+    - ``OSError`` — ``bz2`` "Invalid data stream" and ordinary read failures
+    """
+    import tarfile
+    import zipfile
+    import zlib
+
+    errors: list[type[BaseException]] = [
+        zipfile.BadZipFile,
+        tarfile.TarError,
+        zlib.error,
+        EOFError,
+        OSError,
+    ]
+    try:
+        import lzma
+    except ImportError:  # pragma: no cover - host built without liblzma
+        # zipfile/tarfile degrade to "unsupported codec" without it, so a zip
+        # or tar that needs LZMA cannot reach the extractor at all.
+        pass
+    else:
+        errors.append(lzma.LZMAError)
+    return tuple(errors)
+
+
 def _safe_entry_name(name: str) -> bool:
     """An archive entry name that stays inside the extraction dir."""
     if not name or name.startswith("/") or "\\" in name:
@@ -764,7 +861,10 @@ def upload_blueprint_archive(
     except (ValueError, UnicodeDecodeError) as exc:
         shutil.rmtree(dest, ignore_errors=True)
         return {"error": str(exc)}, 400
-    except (OSError, EOFError) as exc:
+    except _archive_read_errors() as exc:
+        # A corrupt/truncated archive is a client error, so it is a 400 that
+        # says what was wrong — not an unhandled 500. The temp dir is still
+        # torn down on this path.
         shutil.rmtree(dest, ignore_errors=True)
         return {"error": f"could not read the archive: {exc}"}, 400
 

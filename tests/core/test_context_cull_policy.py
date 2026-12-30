@@ -151,14 +151,22 @@ def test_auto_cull_drops_oldest_half_and_keeps_suffix():
     assert result.acted is True
     assert result.reason == "culled"
     assert result.info == AUTO_CULL_INFO.format(fraction=50)
-    assert result.start_offset == 3
+    # The arithmetic offset here is 3, which is the ``assistant`` half of
+    # the ``mid-c`` / ``mid-d`` pair — a payload opening on an assistant turn is
+    # rejected by the provider ("first message must have role 'user'"). The cull
+    # advances to 4, the next user turn. Before the fix this was 3 and every
+    # send after a 50% cull failed with a 400.
+    assert result.start_offset == 4
+    assert result.context[0]["role"] == "user"
     contents = [row.get("content") for row in result.context]
     assert any("keep-e" in str(item) for item in contents)
     assert any("keep-f" in str(item) for item in contents)
     assert not any("old-a" in str(item) for item in contents)
     assert not any("old-b" in str(item) for item in contents)
+    assert not any("mid-c" in str(item) for item in contents)
+    assert not any("mid-d" in str(item) for item in contents)
     meta = load_context_meta(cid)
-    assert meta["start_offset"] == 3
+    assert meta["start_offset"] == 4
     assert meta["last_event"]["kind"] == "cull"
     blob = str(result.context) + str(meta)
     assert "sk-" not in blob
@@ -265,7 +273,10 @@ def test_start_from_here_warns_when_still_over_trigger():
     )
     assert confirmed.acted is True
     assert confirmed.warning is False
-    assert load_context_meta(cid)["start_offset"] == 1
+    # Offset 1 is the ``assistant`` turn, so it advances to the next
+    # user turn (2). Persisting 1 would make every later send a 400.
+    assert load_context_meta(cid)["start_offset"] == 2
+    assert [row.get("content") for row in confirmed.context] == ["also-huge " * 80]
 
 
 @pytest.mark.django_db
@@ -281,9 +292,15 @@ def test_context_start_endpoint_warning_and_confirm():
     client = Client()
     client.login(username="cull-api", password="pw")
     cid = "conv-api-start"
+    # The fixture needs a turn the provider would accept as the first
+    # message, so this exercises the endpoint's warn/confirm plumbing rather than
+    # the "start mid-answer" refusal. Two user/assistant pairs: start_offset 2
+    # opens on ``tail``.
     messages = _turns(
         ("user", "before " * 40),
-        ("assistant", "after " * 40),
+        ("assistant", "middle " * 40),
+        ("user", "tail " * 40),
+        ("assistant", "end " * 40),
     )
     _seed_json(user, "jeeves", messages, cid)
     from swarm.core.context_compress_policy import estimate_context_tokens
@@ -295,7 +312,7 @@ def test_context_start_endpoint_warning_and_confirm():
             "conversation_id": cid,
             "agent": "jeeves",
             "messages": messages,
-            "start_offset": 1,
+            "start_offset": 2,
             "confirm": False,
             "context_length": max(10, estimated),
         },
@@ -311,7 +328,7 @@ def test_context_start_endpoint_warning_and_confirm():
             "conversation_id": cid,
             "agent": "jeeves",
             "messages": messages,
-            "start_offset": 1,
+            "start_offset": 2,
             "confirm": True,
         },
         content_type="application/json",
@@ -319,8 +336,11 @@ def test_context_start_endpoint_warning_and_confirm():
     assert posted.status_code == 200
     body = posted.json()
     assert body["applied"] is True
-    assert body["start_offset"] == 1
-    assert [row.get("content") for row in body["context"]] == [messages[1]["content"]]
+    assert body["start_offset"] == 2
+    assert [row.get("content") for row in body["context"]] == [
+        messages[2]["content"],
+        messages[3]["content"],
+    ]
     assert "sk-" not in str(body)
 
 

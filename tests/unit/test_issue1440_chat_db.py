@@ -404,8 +404,8 @@ def test_swarm_migration_graph_has_one_leaf(db):  # noqa: ARG001
 
     loader = MigrationLoader(connection, ignore_no_migrations=True)
     leaves = [node for node in loader.graph.leaf_nodes() if node[0] == "swarm"]
-    # Exact parents of this leaf are locked in tests/core/test_swarm_migration_graph.py.
-    assert leaves == [("swarm", "0026_chatconversation_purged_at")]
+    # The exact parent chain is covered in tests/core/test_swarm_migration_graph.py.
+    assert len(leaves) == 1
 
 
 def test_attachment_bytes_stay_on_disk():

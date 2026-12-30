@@ -104,7 +104,7 @@ export function HostCliTipProof1703() {
     <QueryClientProvider client={client}>
       <ToastProvider>
         <div
-          className="min-h-screen bg-base-100 text-base-content"
+          className="os-app-viewport-min bg-base-100 text-base-content"
           data-testid="host-cli-tip-1703-proof"
           data-proof-theme={theme}
         >

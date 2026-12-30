@@ -34,6 +34,8 @@ vi.mock('../../../lib/spaSocket', () => ({
   spaStatus: () => 'open' as SpaStatus,
   spaLastCloseCode: () => null,
   onSpaStatus: (): SpaSubscription => ({ release: () => {} }),
+  onSpaConversationError: (): SpaSubscription => ({ release: () => {} }),
+  reconnectSpaSocket: () => {},
   subscribeSpa: (
     conversationId: string,
     _listener: (event: ChatWsEvent) => void,

@@ -125,7 +125,7 @@ async function stubApis(page: import('@playwright/test').Page) {
       body: JSON.stringify({ object: 'list', kinds: [], configured: [], data: [] }),
     })
   })
-  await page.route('**/health**', async (route) => {
+  await page.route(/\/health(?:\/|\?|$)/, async (route) => {
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
@@ -157,7 +157,7 @@ async function stubApis(page: import('@playwright/test').Page) {
       body: JSON.stringify({
         provider: 'none',
         display: null,
-        reason: 'provider_not_daytona',
+        reason: 'no_sandbox_configured',
         available: false,
       }),
     })

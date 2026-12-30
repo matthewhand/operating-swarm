@@ -47,6 +47,7 @@ const PUBLISHED_CAPABILITY_KEYS = [
   'interrogate',
   'routines',
   'sessions',
+  'agents',
   'transport',
   'server_managed_context',
 ] as const
@@ -72,13 +73,18 @@ describe('#1672 the published remote capabilities carry no `operate`', () => {
           interrogate: false,
           routines: false,
           sessions: true,
+          agents: kind !== 'openmuse',
           transport: 'http',
           server_managed_context: false,
         },
       })
       expect(row).not.toBeNull()
+      // `tasks` is normalised down alongside the others: the navbar reads it
+      // to keep native session/streaming controls off a task harness. The
+      // assertion stays exhaustive on purpose — a key the SPA starts acting on
+      // has to appear here, not arrive silently.
       expect(Object.keys(row!.capabilities ?? {}).sort()).toEqual(
-        ['list', 'send', 'sessions'].sort(),
+        ['agents', 'list', 'send', 'sessions', 'tasks'].sort(),
       )
     },
   )
@@ -95,7 +101,7 @@ describe('#1672 the published remote capabilities carry no `operate`', () => {
       agents: [],
       capabilities: { list: true, send: true, health: true, operate: true, sessions: false },
     })
-    expect(row?.capabilities).toEqual({ list: true, send: true, sessions: false })
+    expect(row?.capabilities).toEqual({ list: true, send: true, sessions: false, tasks: false })
     expect('operate' in (row?.capabilities ?? {})).toBe(false)
   })
 
@@ -140,5 +146,39 @@ describe('#1672 the published remote capabilities carry no `operate`', () => {
     expect(yes?.capabilities?.sessions).toBe(true)
     expect(no?.capabilities?.sessions).toBe(false)
     expect(absent?.capabilities?.sessions).toBe(false)
+  })
+
+  it('`capabilities.agents` — the sessions-only signal — normalises too', () => {
+    // Tri-state, unlike its strict-boolean siblings: the navbar decides
+    // between an unmounted control and a mounted one on this key, so a
+    // backend that predates it must read as "never said" and not as a
+    // declaration that would take the control away from every remote at once.
+    const declined = parseRemote({
+      id: 'openmuse',
+      kind: 'openmuse',
+      title: 'OpenMuse',
+      configured: true,
+      agents: [],
+      capabilities: { list: true, send: true, health: true, sessions: true, agents: false },
+    })
+    const kept = parseRemote({
+      id: 'hermes',
+      kind: 'hermes',
+      title: 'Hermes',
+      configured: true,
+      agents: [],
+      capabilities: { list: true, send: true, health: true, sessions: true, agents: true },
+    })
+    const absent = parseRemote({
+      id: 'hermes',
+      kind: 'hermes',
+      title: 'Hermes',
+      configured: true,
+      agents: [],
+      capabilities: { list: true, send: true, health: true, sessions: true },
+    })
+    expect(declined?.capabilities?.agents).toBe(false)
+    expect(kept?.capabilities?.agents).toBe(true)
+    expect('agents' in (absent?.capabilities ?? {})).toBe(false)
   })
 })

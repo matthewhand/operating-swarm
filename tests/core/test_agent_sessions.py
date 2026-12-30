@@ -127,13 +127,12 @@ def test_compact_does_not_leak_across_sessions(db, tmp_path, monkeypatch):
 
 
 def test_default_title_is_a_renderable_label(db, tmp_path, monkeypatch):
-    """`DEFAULT_TITLE` is what an untitled session is *displayed* as.
+    """`DEFAULT_TITLE` stays a non-empty stored sentinel, distinct from `NEW_TITLE`.
 
-    It earned an assertion here because the tautology above referenced it
-    without checking it, and a blank default is a real user-visible defect:
     `get_or_create_session` stores `title or DEFAULT_TITLE`, so an empty
-    constant writes an empty title and the picker renders a nameless row.
-    Whitespace-only is equally bad, so the check is on the stripped value.
+    constant writes an empty title. The picker no longer renders that sentinel
+    as the visible name; the stored value still has to be a real label so the
+    retitle gate can tell a defaulted row from a new empty one.
     """
     monkeypatch.setenv("SWARM_CHAT_DIR", str(tmp_path))
     user = _user(db, "default-title")
@@ -143,13 +142,110 @@ def test_default_title_is_a_renderable_label(db, tmp_path, monkeypatch):
         f"an untitled session should fall back to NEW_TITLE, got {row.title!r}"
     )
     assert DEFAULT_TITLE.strip(), (
-        "DEFAULT_TITLE must be a visible label; it is stored verbatim by "
-        "get_or_create_session and rendered in the session picker"
+        "DEFAULT_TITLE must be a visible stored sentinel; get_or_create_session "
+        "writes it verbatim when a session has no title yet"
     )
     assert DEFAULT_TITLE != NEW_TITLE, (
         "a new empty session and a defaulted one must be distinguishable, or "
         "#731's retitle gate cannot tell them apart"
     )
+
+
+def test_picker_labels_come_from_canonical_messages_without_a_write(db, tmp_path, monkeypatch):
+    """Placeholder rows must not share one title, and listing must not restamp them.
+
+    The picker used to render every untitled conversation as "Session 1".
+    A stored user line is the name; an assistant-only thread uses its first
+    line; a row with no message text gets a stable id suffix. The stored
+    title and ``updated_at`` stay put — opening the list is not activity.
+    """
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from swarm.core.agent_sessions import session_to_dict
+    from swarm.models import ChatConversation, ChatMessage
+
+    monkeypatch.setenv("SWARM_CHAT_DIR", str(tmp_path))
+    user = _user(db, "labels-2324")
+    empty = ChatConversation.objects.create(
+        student=user,
+        conversation_id="sess-labels-aaaaaa",
+        agent_id="jeeves",
+        title=DEFAULT_TITLE,
+        snippet="",
+    )
+    named = ChatConversation.objects.create(
+        student=user,
+        conversation_id="sess-labels-bbbbbb",
+        agent_id="jeeves",
+        title=DEFAULT_TITLE,
+        snippet="",
+    )
+    assistant_only = ChatConversation.objects.create(
+        student=user,
+        conversation_id="sess-labels-cccccc",
+        agent_id="jeeves",
+        title=NEW_TITLE,
+        snippet="",
+    )
+    curated = ChatConversation.objects.create(
+        student=user,
+        conversation_id="sess-labels-dddddd",
+        agent_id="jeeves",
+        title="Orchard notes",
+        snippet="kept preview",
+    )
+    past = timezone.now() - timedelta(days=2)
+    ChatConversation.objects.filter(pk=empty.pk).update(updated_at=past, created_at=past)
+    ChatMessage.objects.create(conversation=named, sender="user", content="plan the orchard visit")
+    ChatMessage.objects.create(
+        conversation=assistant_only, sender="assistant", content="the greenhouse is ready"
+    )
+    ChatMessage.objects.create(conversation=curated, sender="user", content="different opener")
+    ChatMessage.objects.create(
+        conversation=curated, sender="assistant", content="should not replace the preview", produced_by="other-seat"
+    )
+
+    empty.refresh_from_db()
+    named.refresh_from_db()
+    assistant_only.refresh_from_db()
+    curated.refresh_from_db()
+    stamps = {
+        row.conversation_id: (row.updated_at, row.title, row.snippet)
+        for row in (empty, named, assistant_only, curated)
+    }
+
+    first = list_agent_sessions(user, "jeeves", include_default=False)
+    second = list_agent_sessions(user, "jeeves", include_default=False)
+    assert [row.conversation_id for row in first] == [row.conversation_id for row in second]
+    assert len(first) == 4
+
+    presented = {row.conversation_id: session_to_dict(row) for row in first}
+    assert presented["sess-labels-bbbbbb"]["title"] == "plan the orchard visit"
+    assert presented["sess-labels-cccccc"]["title"] == "the greenhouse is ready"
+    assert presented["sess-labels-dddddd"]["title"] == "Orchard notes"
+    assert presented["sess-labels-dddddd"]["snippet"] == "kept preview"
+    empty_title = presented["sess-labels-aaaaaa"]["title"]
+    assert empty_title != DEFAULT_TITLE
+    assert empty_title != presented["sess-labels-bbbbbb"]["title"]
+    assert "aaaaaa" in empty_title
+    assert presented["sess-labels-aaaaaa"]["updated_at"] != presented["sess-labels-bbbbbb"]["updated_at"]
+    assert presented["sess-labels-aaaaaa"]["empty"] is True
+    assert presented["sess-labels-bbbbbb"]["empty"] is False
+
+    for row in (empty, named, assistant_only, curated):
+        row.refresh_from_db()
+        updated_at, title, snippet = stamps[row.conversation_id]
+        assert row.updated_at == updated_at
+        assert row.title == title
+        assert row.snippet == snippet
+        assert row.chat_messages.filter(produced_by="other-seat").count() == (
+            1 if row.conversation_id == curated.conversation_id else 0
+        )
+
+    opened = len(list_agent_sessions(user, "jeeves"))
+    assert len(list_agent_sessions(user, "jeeves")) == opened
 
 
 # ---- #731: session retitling via tiny/auxiliary override chain ----
@@ -239,3 +335,74 @@ def test_schedule_session_retitle_treats_raw_truncation_as_uncurated(db, monkeyp
     monkeypatch.setattr(agent_sessions, "_schedule_background_task", lambda fn: scheduled.append(fn))
     agent_sessions.schedule_session_retitle(chat, messages=messages)
     assert len(scheduled) == 1, "raw truncation title must still be retitled"
+
+
+def test_history_reuses_replacement_and_protects_explicit_sessions(db, tmp_path, monkeypatch):
+    import uuid
+    from django.utils import timezone
+    from swarm.core.agent_sessions import get_or_create_session, session_to_dict
+
+    monkeypatch.setenv("SWARM_CHAT_DIR", str(tmp_path))
+    user = _user(db)
+    retired = ensure_default_session(user, "alpha")
+    retired.purged_at = timezone.now()
+    retired.save()
+    replacement = ensure_default_session(user, "alpha")
+    assert replacement.pk != retired.pk
+    assert all(ensure_default_session(user, "alpha").pk == replacement.pk for _ in range(4))
+    blank = get_or_create_session(user, str(uuid.uuid4()), agent_id="alpha")
+    assert session_to_dict(blank)["unused_browser_session"]
+    assert not session_to_dict(blank, active_ids=[blank.pk])["unused_browser_session"]
+    assert not session_to_dict(create_empty_session(user, "alpha"))["unused_browser_session"]
+    from swarm.models import ChatJob
+
+    job = ChatJob.objects.create(
+        owner=user, conversation=blank, request_id=uuid.uuid4(), model="test", lease_expires_at=timezone.now(),
+    )
+    assert not session_to_dict(blank)["unused_browser_session"]
+    job.delete()
+    uncertain = get_or_create_session(user, "abcd1234-abcdefghij", agent_id="alpha")
+    assert not session_to_dict(uncertain)["unused_browser_session"]
+    blank.title = "Keep me"
+    assert not session_to_dict(blank)["unused_browser_session"]
+
+
+def test_history_get_is_read_only_on_new_seat(api_client, db, tmp_path, monkeypatch):
+    from swarm.models import ChatConversation
+
+    monkeypatch.setenv("SWARM_CHAT_DIR", str(tmp_path))
+    user = _user(db)
+    api_client.force_authenticate(user=user)
+    for _ in range(3):
+        response = api_client.get("/v1/agents/codey/sessions/")
+        assert response.status_code == 200
+        assert response.json()["sessions"] == []
+    assert not ChatConversation.objects.filter(student=user).exists()
+
+
+def test_project_read_reopens_unpersisted_replacement(api_client, db, tmp_path, monkeypatch):
+    from django.utils import timezone
+    from swarm.models import ChatConversation
+
+    monkeypatch.setenv("SWARM_CHAT_DIR", str(tmp_path))
+    user = _user(db)
+    user.is_staff = True
+    user.save(update_fields=["is_staff"])
+    api_client.force_authenticate(user=user)
+    retired = ensure_default_session(user, "project-agy")
+    retired.purged_at = timezone.now()
+    retired.save()
+    url = "/v1/agents/project-agy/sessions/"
+    address = api_client.get(url).json()["default_conversation_id"]
+    assert address and address != retired.pk
+    assert api_client.get(url, {"conversation_id": address}).json()["conversation_id"] == address
+    assert not ChatConversation.objects.filter(conversation_id=address).exists()
+    assert api_client.get(url, {"conversation_id": retired.pk}).status_code == 404
+    ChatConversation.objects.create(
+        conversation_id=address, student=user, agent_id="project-agy", purged_at=timezone.now(),
+    )
+    next_address = api_client.get(url).json()["default_conversation_id"]
+    assert next_address and next_address not in {address, retired.pk}
+    assert api_client.get(url).json()["default_conversation_id"] == next_address
+    assert not ChatConversation.objects.filter(conversation_id=next_address).exists()
+    assert api_client.get(url, {"conversation_id": address}).status_code == 404

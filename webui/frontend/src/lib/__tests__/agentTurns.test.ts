@@ -10,6 +10,7 @@ import {
   applyTurnFrame,
   getTurnSnapshot,
   isAgentTurnActive,
+  isConversationTurnActive,
   recordToolPhaseFrame,
   recordTurnFrame,
   resetTurnRegistry,
@@ -267,10 +268,10 @@ describe('tool phase reducer (#1684)', () => {
     let snap = applyTurnFrame({}, started('t1', 'jeeves'))
     snap = applyTurnFrame(snap, toolFrame('a', 'read_file', 'running', 'jeeves'))
     snap = applyTurnFrame(snap, toolFrame('b', 'read_file', 'running', 'jeeves'))
+    snap = applyTurnFrame(snap, toolFrame('b', 'read_file', 'backgrounded', 'jeeves'))
+    // The latest call detached but the earlier same-name foreground call remains.
+    expect(snap['t1'].activeTool).toEqual({ toolId: 'a', name: 'read_file' })
     snap = applyTurnFrame(snap, toolFrame('a', 'read_file', 'done', 'jeeves'))
-    // `b` is still running: the badge must survive `a`'s terminal frame.
-    expect(snap['t1'].activeTool).toEqual({ toolId: 'b', name: 'read_file' })
-    snap = applyTurnFrame(snap, toolFrame('b', 'read_file', 'done', 'jeeves'))
     expect(snap['t1'].activeTool).toBeNull()
   })
 
@@ -435,5 +436,121 @@ describe('tool phase through the global registry and the whole-SPA tap (#1684)',
     recordToolPhaseFrame(toolFrame('c1', 'read_file', 'done', 'jeeves'))
     expect(history.length).toBe(3)
     unsub()
+  })
+})
+
+/**
+ * Conversation provenance — the second question the same registry answers.
+ *
+ * The registry already recorded the conversation of every bookend it was handed;
+ * what is pinned here is that the provenance is kept, that a later observation of
+ * the SAME running turn can only add it, and that the seat-scoped reader is
+ * untouched by any of it — the rail and the chat header must keep animating a
+ * background turn whatever conversation it belongs to.
+ */
+describe('conversation provenance', () => {
+  beforeEach(() => {
+    resetTurnRegistry()
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    resetTurnRegistry()
+  })
+
+  it('records the conversation the bookend was observed in', () => {
+    const snap = applyTurnFrame({}, started('t1', 'codey'), 'conv-a')
+    expect(snap['t1']).toEqual({
+      turnId: 't1',
+      agentId: 'codey',
+      state: 'running',
+      activeTool: null,
+      conversationId: 'conv-a',
+    })
+    expect(isConversationTurnActive('conv-a', 'codey', snap)).toBe(true)
+    expect(isConversationTurnActive('conv-b', 'codey', snap)).toBe(false)
+  })
+
+  it('records nothing for a blank conversation rather than an empty id', () => {
+    // An envelope carrying a blank id names no conversation, and an untrimmed one
+    // would silently never match the trimmed id a caller holds.
+    const snap = applyTurnFrame({}, started('t1', 'codey'), '   ')
+    expect('conversationId' in snap['t1']!).toBe(false)
+    expect(isConversationTurnActive('   ', 'codey', snap)).toBe(false)
+    expect(isConversationTurnActive('', 'codey', snap)).toBe(false)
+    expect(isConversationTurnActive(undefined, 'codey', snap)).toBe(false)
+    // The seat-scoped reader is unaffected: the rail still lights.
+    expect(isAgentTurnActive('codey', snap)).toBe(true)
+  })
+
+  it('lets a second observation of the same turn add provenance, and only add it', () => {
+    // Two taps feed this registry and nothing orders them, so the one that knows
+    // the conversation has to be able to complete the one that did not.
+    const withoutContext = applyTurnFrame({}, started('t1', 'codey'))
+    const repaired = applyTurnFrame(withoutContext, started('t1', 'codey'), 'conv-a')
+    expect(repaired['t1']!.conversationId).toBe('conv-a')
+    // A replay of the same bookend with the same conversation is a no-op, so a
+    // redelivered frame cannot churn a keyed snapshot.
+    expect(applyTurnFrame(repaired, started('t1', 'codey'), 'conv-a')).toBe(repaired)
+    // A contradictory conversation for the SAME turn id is not adopted: the first
+    // observation stands rather than being rewritten by a later frame.
+    expect(applyTurnFrame(repaired, started('t1', 'codey'), 'conv-b')['t1']!.conversationId).toBe(
+      'conv-a',
+    )
+  })
+
+  it('keeps provenance on the entry a turn_finished retires', () => {
+    let snap = applyTurnFrame({}, started('t1', 'codey'), 'conv-a')
+    snap = applyTurnFrame(snap, finished('t1', 'codey'), 'conv-a')
+    expect(snap['t1']!.state).toBe('finished')
+    expect(snap['t1']!.conversationId).toBe('conv-a')
+    expect(isConversationTurnActive('conv-a', 'codey', snap)).toBe(false)
+  })
+
+  it('records the conversation from the whole-SPA tap, and leaves seat liveness alone', () => {
+    const spy = vi.spyOn(spaSocket, 'onSpaFrame')
+    const { unmount } = renderHook(() => useAgentTurns())
+    const handler = spy.mock.calls[0][0] as (
+      event: TurnBookendFrame | ToolPhaseFrame,
+      conversationId: string,
+    ) => void
+
+    act(() => {
+      handler(started('bg-1', 'stewie'), 'conv-background')
+    })
+    // The tap still folds a conversation this page never mounted, and now says
+    // which one it was — so the rail animates AND a transcript can tell.
+    expect(isAgentTurnActive('stewie')).toBe(true)
+    expect(isConversationTurnActive('conv-background', 'stewie')).toBe(true)
+    expect(isConversationTurnActive('conv-elsewhere', 'stewie')).toBe(false)
+
+    act(() => {
+      handler(finished('bg-1', 'stewie'), 'conv-background')
+    })
+    expect(isAgentTurnActive('stewie')).toBe(false)
+    expect(isConversationTurnActive('conv-background', 'stewie')).toBe(false)
+
+    unmount()
+  })
+
+  it('resolves the seat through its id spellings and refuses a nameless one', () => {
+    const snap = applyTurnFrame({}, started('t1', 'team:demo-team#codey'), 'conv-a')
+    expect(isConversationTurnActive('conv-a', 'codey', snap)).toBe(true)
+    expect(isConversationTurnActive('conv-a', 'team:demo-team#codey', snap)).toBe(true)
+    // A member turn does not paint the whole team as working.
+    expect(isConversationTurnActive('conv-a', 'team:demo-team', snap)).toBe(false)
+    expect(isConversationTurnActive('conv-a', '', snap)).toBe(false)
+    expect(isConversationTurnActive('conv-a', null, snap)).toBe(false)
+  })
+
+  it('refuses to read one turn as another conversation\'s work', () => {
+    // A's turn ended; the same seat is already running in B. Seat-scoped liveness
+    // is true and irrelevant to A's transcript.
+    let snap = applyTurnFrame({}, started('turn-a', 'codey'), 'conv-a')
+    snap = applyTurnFrame(snap, finished('turn-a', 'codey'), 'conv-a')
+    snap = applyTurnFrame(snap, started('turn-b', 'codey'), 'conv-b')
+    expect(isAgentTurnActive('codey', snap)).toBe(true)
+    expect(isConversationTurnActive('conv-a', 'codey', snap)).toBe(false)
+    expect(isConversationTurnActive('conv-b', 'codey', snap)).toBe(true)
   })
 })

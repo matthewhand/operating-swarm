@@ -140,7 +140,7 @@ sequenceDiagram
     BP-->>Client: synthesized answer
 ```
 
-Live proof: [`docs/proofs/tri_cli_fusion_run.txt`](./proofs/tri_cli_fusion_run.txt).
+Live proof: internal reference omitted from source export.
 
 ---
 
@@ -168,7 +168,7 @@ sequenceDiagram
     end
 ```
 
-Live proof: [`docs/proofs/orchestrator_escalation_run.txt`](./proofs/orchestrator_escalation_run.txt).
+Live proof: internal reference omitted from source export.
 
 ---
 

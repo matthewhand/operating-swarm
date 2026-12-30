@@ -1,3 +1,4 @@
+import { __resetRailPreviewScopeForTests } from '../railPreviewScope'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   FOCUS_AGENT_EVENT,
@@ -253,3 +254,5 @@ describe('agentNotifications permission + popup (REQ-98)', () => {
     window.removeEventListener(FOCUS_AGENT_EVENT, onFocus)
   })
 })
+
+beforeEach(() => __resetRailPreviewScopeForTests('a'.repeat(64)))

@@ -9,12 +9,15 @@
  */
 import type { Blueprint, CliRailAgent, HerdrAgent } from '../../lib/api'
 import type { DynamicSubagent } from '../../lib/dynamicSubagents'
-import type { NotifyEnableOutcome } from '../../lib/agentNotifications'
+import { seatAvatarSrc } from '../../lib/seatAvatar'
+import { chatHrefForRowId, type NotifyEnableOutcome } from '../../lib/agentNotifications'
+import { isAgyProjectSeatId } from '../../lib/cliAgentContext'
 import { herdrChatHref } from '../../lib/railHotkeys'
 import { agentChatHref } from '../../lib/agentChat'
 import type { MemberSession } from '../../lib/sessionPicker'
-import type { CliProviderSession } from '../../lib/cliSessions'
+import type { CliProviderSession, CliSessionListState } from '../../lib/cliSessions'
 import type { AgentSession } from '../../lib/scaleOutSessions'
+import type { OsSessionListState } from '../../lib/agentSessions'
 import type { TeamRoster } from '../../lib/teamRosters'
 import type { RemoteEntry } from '../../lib/remotesCatalog'
 import type { RailMenuKind } from '../../lib/railContextMenu'
@@ -66,15 +69,20 @@ export interface CliPickerState {
   agentName: string
   cli: string
   sessions: CliProviderSession[]
-  canList: boolean
-  emptyReason: string | null
-  loading: boolean
+  /**
+   * The one honest answer for this list, resolved by `cliSessionListState`.
+   * Replaces the old `canList` / `emptyReason` / `loading` triple, which could
+   * not tell a failed request from an empty store.
+   */
+  listState: CliSessionListState
 }
 
 export interface SessionPickerState {
   agentId: string
   agentName: string
   sessions: AgentSession[]
+  /** Resolved by `osSessionListState`; `rows: null` until the fetch lands. */
+  listState: OsSessionListState
 }
 
 /**
@@ -103,6 +111,10 @@ export interface NotifyOutcomeHint {
   requestFailed: boolean
 }
 
+export function railSeatChatHref(agentId: string): string {
+  return isAgyProjectSeatId(agentId) ? chatHrefForRowId(agentId) : agentChatHref(agentId)
+}
+
 export function sidebarHref(agent: {
   id: string
   kind?: string | null
@@ -113,7 +125,10 @@ export function sidebarHref(agent: {
   // the row menu, not from stealing the row's primary click.
   if (isHerdrAgent(agent)) return herdrChatHref(agent.id)
   const cli = typeof agent.cli === 'string' ? agent.cli.trim() : ''
-  const href = agentChatHref(agent.id)
+  // A project avatar selects the server's active conversation. The seat's
+  // declared engine is a fallback after any saved or explicit engine choice.
+  if (isAgyProjectSeatId(agent.id)) return railSeatChatHref(agent.id)
+  const href = railSeatChatHref(agent.id)
   // A derived per-CLI rail row (`<name>_agent`) is classified as an API seat
   // client-side, so route it through the explicit blueprint+cli query; every
   // other CLI seat carries its declared `cli` on the normal href.
@@ -128,6 +143,7 @@ export function toSidebarCli(row: CliRailAgent): SidebarAgent {
     id: row.id,
     object: 'blueprint',
     name: row.name,
+    avatar_path: seatAvatarSrc(row),
     description:
       kind === 'cli' && !row.installed ? `${row.description} (not on PATH)` : row.description,
     abbreviation: null,
@@ -203,8 +219,8 @@ export function toSidebarHerdr(row: HerdrAgent): SidebarAgent {
   return {
     id: `herdr:${row.name}`,
     object: 'blueprint',
-    name: row.name,
-    description: row.remote ? `Herdr · ${row.remote}` : 'Herdr · localhost',
+    name: 'herdr',
+    description: 'Saved history',
     abbreviation: null,
     required_mcp_servers: [],
     tags: [],
@@ -231,7 +247,13 @@ export function toSidebarDynamic(subagent: DynamicSubagent): SidebarAgent {
     role: subagent.role || 'subagent',
     kind: 'subagent',
     rail: true,
-    avatar_path: subagent.avatar_path,
+    // #1692: one avatar contract. `DynamicSubagent` is a `[key: string]: unknown`
+    // bag assembled from a spawn event, so it can carry its face under any of
+    // the four spellings `lib/seatAvatar` owns. Copying `avatar_path` alone
+    // dropped the other three here, at the producer, so the rail — which
+    // resolves through `seatAvatarSrc` — fell back to the themed default for a
+    // subagent that every other surface showed a face for.
+    avatar_path: seatAvatarSrc(subagent),
     // #843: spawn/execution time feeds the rail's time slot — previously
     // dropped here, which is why subagent rows never showed a timestamp.
     last_message_at: subagent.timestamp ?? null,

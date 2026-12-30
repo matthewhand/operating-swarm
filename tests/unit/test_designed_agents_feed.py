@@ -60,3 +60,19 @@ def test_designs_feed_reflects_deletion(designs_file):
     assert delete.status_code == 200
     listed = client.get("/v1/agents/designs/").json()
     assert listed["data"] == []
+
+
+def test_designs_feed_requires_auth_when_enabled(designs_file, django_user_model, settings):
+    settings.ENABLE_API_AUTH = True
+    upsert_design({"kind": "cli", "name": "Private Project", "cli": "agy"})
+    path = "/v1/agents/designs/"
+    client = Client()
+
+    denied = client.get(path)
+    assert denied.status_code == 403
+    assert "Private Project" not in denied.content.decode()
+
+    client.force_login(django_user_model.objects.create_user(username="designer"))
+    allowed = client.get(path)
+    assert allowed.status_code == 200
+    assert allowed.json()["data"][0]["name"] == "Private Project"

@@ -34,7 +34,7 @@ Set one override:
 Copy [`.env.example`](../.env.example) — placeholders only. No hostname is
 hard-coded in `src/swarm/settings.py`.
 
-Oracle native deploy ([ORACLE_DEPLOY.md](./ORACLE_DEPLOY.md)) stays on the
+Oracle native deploy (ORACLE_DEPLOY.md) stays on the
 unit’s `DJANGO_DB_NAME` SQLite path unless **you** set `DATABASE_URL`. This
 change does **not** point oracle or Fly at Neon.
 
@@ -44,7 +44,7 @@ Do **not** use Neon as the implied default for compose, oracle, or Fly.
 
 - Free-tier always-on typically exhausts compute around **day 17**.
 - Quota exhaustion used to crash-loop systemd (`Restart=always`) — see
-  [RUNBOOK_NEON_QUOTA_CRASH_LOOP.md](./RUNBOOK_NEON_QUOTA_CRASH_LOOP.md).
+  RUNBOOK_NEON_QUOTA_CRASH_LOOP.md.
 - Optional for CI experiments. Default GitHub `pytest` does **not** require
   live Neon (or any cloud Postgres).
 
@@ -88,6 +88,6 @@ Do not add a Neon hostname or secret to CI.
 
 ## Related
 
-- [CONFIGURATION.md](../CONFIGURATION.md) — env table
+- [CONFIGURATION.md](reference/configuration.md) — env table
 - [ADR-002](./adr/002-config-ownership.md) — config ownership (DB location)
 - [`.env.example`](../.env.example) — copy-paste knobs

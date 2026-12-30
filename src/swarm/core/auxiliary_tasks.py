@@ -1,4 +1,4 @@
-"""#818 — the auxiliary-task registry.
+"""the auxiliary-task registry.
 
 Background/auxiliary LLM work (context compaction, advisor notes, session
 naming…) used to run invisibly: a runaway loop burned tokens with no surface

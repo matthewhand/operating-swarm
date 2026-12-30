@@ -1,8 +1,8 @@
-"""Roles package (REQ-852 / #206) — Role base, registry, and adapters.
+"""Roles package (REQ-852) — Role base, registry, and adapters.
 
 ``swarm.core.agent_roles`` remains the import hub for backward compatibility;
 new code should import from here. See ``docs/adr/010-role-agent-invocation-modes.md``
-for invocation modes and issue #206 for the phased migration plan.
+for invocation modes and for the phased migration plan.
 """
 
 from __future__ import annotations

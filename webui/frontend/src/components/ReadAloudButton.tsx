@@ -1,6 +1,7 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Volume2, VolumeX } from 'lucide-react'
+import MixTrackButton from './MixTrackButton'
 import { useActionRowLabels } from '../lib/actionRowLabelsContext'
 import { EMPTY_SPEECH, fetchSpeechSettings } from '../lib/api'
 import {
@@ -39,6 +40,7 @@ export default function ReadAloudButton({
   const [speaking, setSpeaking] = useState(false)
   const [pathUsed, setPathUsed] = useState<'system' | 'custom' | null>(null)
   const stopRef = useRef<(() => void) | null>(null)
+  const requestRef = useRef<AbortController | null>(null)
   const settingsQuery = useQuery({
     queryKey: SPEECH_QUERY_KEY,
     queryFn: () => fetchSpeechSettings(false),
@@ -50,14 +52,29 @@ export default function ReadAloudButton({
     bind,
   )
 
+  useEffect(() => {
+    setSpeaking(false)
+    return () => {
+      const controller = requestRef.current
+      requestRef.current = null
+      controller?.abort()
+      stopRef.current?.()
+      stopRef.current = null
+    }
+  }, [text, agentId, bind.speech_mode, bind.tts_voice, bind.tts_voice_instruction,
+    settings.tts.source, settings.tts.base_url, settings.tts.model, settings.tts.api_key_env])
+
   const stop = () => {
+    const controller = requestRef.current
+    requestRef.current = null
+    controller?.abort()
     stopRef.current?.()
     stopRef.current = null
     setSpeaking(false)
   }
 
   const handleClick = async () => {
-    if (speaking) {
+    if (requestRef.current || speaking) {
       stop()
       return
     }
@@ -68,12 +85,20 @@ export default function ReadAloudButton({
       info('Read aloud', ttsUnavailableMessage(settings))
       return
     }
+    const controller = new AbortController()
+    requestRef.current = controller
+    setSpeaking(true)
+    const finished = () => {
+      if (requestRef.current !== controller) return
+      requestRef.current = null
+      stopRef.current = null
+      setSpeaking(false)
+    }
     try {
       if (path === 'system') {
-        const handle = speakSystem(spoken)
+        const handle = speakSystem(spoken, window, finished)
         stopRef.current = handle.stop
         setPathUsed('system')
-        setSpeaking(true)
         info('Read aloud', `Using ${describeSpeechPath('system', 'tts')}.`)
         return
       }
@@ -82,13 +107,19 @@ export default function ReadAloudButton({
         voice: request.voice,
         instruction: request.instruction,
         agentId: request.agent_id,
+        signal: controller.signal,
+        onFinished: finished,
       })
+      if (requestRef.current !== controller) {
+        handle.stop()
+        return
+      }
       stopRef.current = handle.stop
       setPathUsed('custom')
-      setSpeaking(true)
       info('Read aloud', `Using ${describeSpeechPath('custom', 'tts')}.`)
     } catch (err) {
-      stop()
+      if (controller.signal.aborted) return
+      finished()
       toastError(
         'Read aloud',
         err instanceof Error ? err.message : 'Could not speak this message.',
@@ -118,6 +149,7 @@ export default function ReadAloudButton({
         )}
         {labels ? (speaking ? 'Stop' : 'Read aloud') : null}
       </button>
+      <MixTrackButton text={text} />
       {pathUsed ? (
         <span className="sr-only" data-testid="tts-path">
           Read-aloud used {describeSpeechPath(pathUsed, 'tts')}

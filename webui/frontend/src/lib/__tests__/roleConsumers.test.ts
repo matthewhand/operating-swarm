@@ -4,6 +4,7 @@
  */
 import { describe, expect, it, beforeEach } from 'vitest'
 import {
+  ROLE_ASSIGNMENTS_CACHE_KEY,
   ROLE_CONSUMERS_CHANGED_EVENT,
   ROLE_CONSUMERS_KEY,
   loadAllRoleConsumerEdges,
@@ -43,6 +44,9 @@ describe('roleConsumers (#532)', () => {
     toggleRoleConsumer('charles', 'skeptic', 'codey')
     expect(toggleRoleConsumer('charles', 'skeptic', 'codey')).toEqual(['codey'])
     expect(toggleRoleConsumer('charles', 'skeptic', 'codey')).toEqual([])
+    // Unwiring leaves nothing behind: neither the read cache the loaders use nor
+    // the legacy migration key, so a later hydrate cannot resurrect the edge.
+    expect(window.localStorage.getItem(ROLE_ASSIGNMENTS_CACHE_KEY)).toBeNull()
     expect(window.localStorage.getItem(ROLE_CONSUMERS_KEY)).toBeNull()
   })
 

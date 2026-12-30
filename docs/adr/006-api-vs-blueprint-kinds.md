@@ -303,5 +303,5 @@ Suggested child titles (not created here):
 - [GLOSSARY — Blueprint / Team / Profiles](../GLOSSARY.md)
 - [ADR-005 kind bases](https://github.com/matthewhand/open-swarm/pull/578) (PR #578)
 - [REQ-58 — Blueprint is a picker on an agent](https://github.com/matthewhand/open-swarm/issues/382)
-- [CONFIGURATION.md](../../CONFIGURATION.md) — LLM profiles (`base_url`, model, `${KEY}` placeholders)
+- [CONFIGURATION.md](../reference/configuration.md) — LLM profiles (`base_url`, model, `${KEY}` placeholders)
 - [docs/technical/blueprint_guide.md](../technical/blueprint_guide.md)

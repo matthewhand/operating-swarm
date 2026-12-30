@@ -54,7 +54,7 @@ def test_apply_model_pins_pi_without_an_end_of_options_marker():
     # front of, and the prompt is on stdin rather than in argv.
     assert c.MODEL_FLAG["pi"] == "--model"
     entry = c.catalog_entry("pi")
-    assert entry["cmd"][entry["cmd"].index("--model") + 1] == "litellm-fly/orchestration"
+    assert "--model" not in entry["cmd"]
     out = c.apply_model(entry, "pi", "openai/gpt-4o")
     cmd = out["cmd"]
     assert cmd.count("--model") == 1

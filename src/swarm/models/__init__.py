@@ -9,7 +9,7 @@ class ChatConversation(models.Model):
 
     Messages, info-blocks, and compact summaries belong to this row — not
     a loose agent-global blob. ``cli_session_id`` binds a CLI provider id
-    when #468 imports; this model does not list provider sessions.
+    when imports; this model does not list provider sessions.
     """
 
     conversation_id = models.CharField(max_length=255, primary_key=True)
@@ -22,11 +22,11 @@ class ChatConversation(models.Model):
     labels = models.JSONField(blank=True, default=list)
     cli_session_id = models.CharField(max_length=128, blank=True, default="")
     context_meta = models.JSONField(blank=True, default=dict)
-    # #1440: side-channel chrome. Attachment bytes stay on disk.
+    # side-channel chrome. Attachment bytes stay on disk.
     ui_events = models.JSONField(blank=True, default=list)
-    # #1440: Settings trash. Null means the thread is active.
+    # Settings trash. Null means the thread is active.
     trashed_at = models.DateTimeField(blank=True, null=True)
-    # #1721: hard-delete tombstone. ``empty_trash`` retires the id instead of
+    # hard-delete tombstone. ``empty_trash`` retires the id instead of
     # dropping the row, because "the row is gone" is indistinguishable from
     # "this thread never existed" — and the one-way ``chat_store`` JSON import
     # treats an empty DB thread as never-existed, so a deleted conversation
@@ -56,11 +56,45 @@ class ChatMessage(models.Model):
     sender = models.CharField(max_length=50)
     content = models.TextField()
     # Default only — callers may pass a historical ``ts``. auto_now_add would
-    # overwrite that on insert and scramble restore order (#1440).
+    # overwrite that on insert and scramble restore order.
     timestamp = models.DateTimeField(default=timezone.now)
     tool_call_id = models.CharField(max_length=255, blank=True, null=True)
-    # #1440: restore metadata (ts, edited, seq, kind, …). Django is SoT.
+    # restore metadata (ts, edited, seq, kind, …). Django is SoT.
     extra = models.JSONField(blank=True, default=dict)
+    # --- Speaker attribution: the PRODUCER of this row's text. ---
+    #
+    # Provenance: which seat's turn generated the text, which is not the same
+    # question as which seat the operator is talking to. A team row, a handoff
+    # chain and a delegated leg each have a producer and a presenter that can
+    # disagree, so they are two columns with two names rather than one
+    # agent-shaped field that makes them indistinguishable.
+    #
+    # Defaults to ``""`` and ``""`` means *unresolved*, not *unknown seat*:
+    # every projection omits the key instead of substituting a value. A roster
+    # aggregate has N producers and so no single one; a canned reply has none.
+    # Silence is a valid answer and a plausible wrong name is not.
+    # ``speaker_attribution`` is the single home for the key.
+    #
+    # No index and no uniqueness: nothing queries by producer, and tying a row
+    # to (conversation, producer) would collapse two rows from the same seat —
+    # a real case, and the one an instance-distinguishing overlay has to be
+    # free to render.
+    produced_by = models.CharField(max_length=255, blank=True, default="")
+    # --- Speaker attribution: the PRESENTER of this row. ---
+    #
+    # Which seat the operator is addressed by here. That is the conversation's own
+    # seat unless a handoff moved it, and it is what the bubble's avatar should
+    # answer to. Distinct from ``produced_by`` above on purpose: a seat graph
+    # answers as one of its nodes while the operator is talking to the seat, and
+    # the two disagree for every non-entry node. After a handoff they agree --
+    # which is the one case where collapsing them would have looked harmless.
+    #
+    # Blank is a real state and means "not recorded": a row written before this
+    # column existed, or a turn on a socket that could not name its seat.
+    # Projections omit the key rather than substituting, because the substitution
+    # a reader is tempted to make -- "the seat I already have open" -- is the defect
+    # this column removes.
+    speaker_agent_id = models.CharField(max_length=255, blank=True, default="")
 
     class Meta:
         ordering = ["timestamp", "id"]
@@ -124,7 +158,7 @@ class ConversationSummary(models.Model):
         null=True,
     )
     body = models.TextField()
-    # #214: unticked = transcript stays for humans, but the summary (and its
+    # unticked = transcript stays for humans, but the summary (and its
     # span) stops feeding model context — a lightweight "new chat".
     include_in_context = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -151,8 +185,16 @@ from swarm.models.core_models import (  # noqa: E402
 from swarm.models.activity import ActivityEventRow  # noqa: E402
 from swarm.models.company import Company  # noqa: E402
 from swarm.models.herdr import HerdrAgent  # noqa: E402
-from swarm.models.preferences import UserPreference  # noqa: E402
+from swarm.models.preferences import RemoteBotPreference, UserPreference  # noqa: E402
 from swarm.models.shared_library import SharedLibraryItem  # noqa: E402
+from swarm.models.chat_jobs import ChatJob  # noqa: E402
+from swarm.models.idea_goals import IdeaGoal  # noqa: E402
+from swarm.models.background_tools import BackgroundToolReceipt, DirectSocketTurn  # noqa: E402
+from swarm.models.music_jobs import MusicJob, MusicWorkerLease, MusicSettingsRecord  # noqa: E402
+from swarm.models.chat_rooms import ChatRoom, ChatRoomParticipant, ChatRoomEvent  # noqa: E402
+from swarm.models.memory import GlobalMemory, ProjectMemory  # noqa: E402
+from swarm.models.local_memory import LocalMemory, LocalMemoryGrant  # noqa: E402
+from swarm.models.role_pipeline import ConversationRolePlan, ConversationRoleTurn, ConversationRoleStageReceipt, ConversationRoleEvent  # noqa: E402
 
 __all__ = [
     "ChatConversation",
@@ -164,8 +206,33 @@ __all__ = [
     "MarketplaceIndex",
     "HerdrAgent",
     "UserPreference",
+    "RemoteBotPreference",
     "Company",
     "ActivityEventRow",
     "SharedLibraryItem",
+    "ChatJob",
+    "IdeaGoal",
+    "BackgroundToolReceipt",
+    "DirectSocketTurn",
+    "MusicJob",
+    "MusicWorkerLease",
+    "MusicSettingsRecord",
+    "ChatRoom",
+    "ChatRoomParticipant",
+    "ChatRoomEvent",
+    "GlobalMemory",
+    "ProjectMemory",
+    "LocalMemory",
+    "LocalMemoryGrant",
 ]
 
+
+class RememberedOwnerBrowser(models.Model):
+    """Revocable proof of a browser previously enrolled by password login."""
+    user = models.ForeignKey("auth.User", on_delete=models.CASCADE)
+    token_hash = models.CharField(max_length=64, unique=True)
+    auth_hash = models.CharField(max_length=128)
+    staff = models.BooleanField(default=False)
+    superuser = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField(db_index=True)

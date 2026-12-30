@@ -176,4 +176,67 @@ describe('#856 slice D: useComposerAttachments', () => {
     act(() => result.current.enqueueComposerFiles([file('ok.txt')]))
     await waitFor(() => expect(result.current.readyAttachIds).toEqual(['srv-9']))
   })
+
+  it('#2315 retries failed attachment retaining the same file and localId', async () => {
+    uploadChatAttachment.mockRejectedValueOnce(new Error('Network offline'))
+    const { result } = renderHook(() => useComposerAttachments(makeDeps()))
+    act(() => result.current.enqueueComposerFiles([file('retry-me.txt')]))
+
+    await waitFor(() => {
+      expect(result.current.pendingAttachments[0]?.status).toBe('error')
+      expect(result.current.pendingAttachments[0]?.error).toBe('Network offline')
+    })
+
+    const localId = result.current.pendingAttachments[0]?.localId as string
+
+    // Now upload succeeds on retry
+    uploadChatAttachment.mockResolvedValueOnce({ id: 'srv-retry-success' })
+    act(() => result.current.retryAttachment(localId))
+
+    await waitFor(() => {
+      expect(result.current.pendingAttachments[0]?.status).toBe('ready')
+      expect(result.current.pendingAttachments[0]?.uploadId).toBe('srv-retry-success')
+      expect(result.current.pendingAttachments[0]?.error).toBeUndefined()
+      expect(result.current.pendingAttachments[0]?.localId).toBe(localId)
+    })
+  })
+
+  it('clears files on a same-seat draft scope change and rejects a stale reservation', async () => {
+    let release!: (allowed: boolean) => void
+    const ready = new Promise<boolean>(resolve => { release = resolve })
+    const beforeAddFiles = vi.fn().mockResolvedValueOnce(true).mockReturnValueOnce(ready)
+    const { result, rerender } = renderHook(
+      ({ draftScope }) => useComposerAttachments({ ...makeDeps(), agentId: 'same-seat', draftScope, beforeAddFiles }),
+      { initialProps: { draftScope: 'account-a:session-1' } },
+    )
+    act(() => result.current.enqueueComposerFiles([file('first.txt')]))
+    await waitFor(() => expect(result.current.readyAttachIds).toEqual(['srv-default']))
+    act(() => result.current.enqueueComposerFiles([file('in-flight.txt')]))
+    rerender({ draftScope: 'account-a:session-2' })
+    expect(result.current.readyAttachIds).toEqual([])
+    expect(result.current.pendingAttachments).toEqual([])
+    expect(revokePreviewUrl).toHaveBeenCalledWith('blob:first.txt')
+    await act(async () => { release(true) })
+    expect(result.current.pendingAttachments).toEqual([])
+    expect(uploadChatAttachment).toHaveBeenCalledTimes(1)
+    rerender({ draftScope: 'account-b:session-2' })
+    expect(result.current.readyAttachIds).toEqual([])
+  })
+
+  it('#2315 clears queue and revokes previews when active agent changes', () => {
+    uploadChatAttachment.mockReturnValue(new Promise(() => {}))
+    let agentId = 'agent-1'
+    const { result, rerender } = renderHook(
+      ({ agent }) => useComposerAttachments({ ...makeDeps(), agentId: agent }),
+      { initialProps: { agent: agentId } },
+    )
+
+    act(() => result.current.enqueueComposerFiles([file('agent-doc.pdf')]))
+    expect(result.current.pendingAttachments).toHaveLength(1)
+
+    // Switch agent
+    rerender({ agent: 'agent-2' })
+    expect(result.current.pendingAttachments).toHaveLength(0)
+    expect(revokePreviewUrl).toHaveBeenCalledWith('blob:agent-doc.pdf')
+  })
 })

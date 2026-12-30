@@ -13,10 +13,21 @@ from typing import Any
 
 QUESTION_FENCE = "question"
 
-_FENCE_RE = re.compile(
-    r"```question\s*\n(.*?)```",
-    re.DOTALL | re.IGNORECASE,
-)
+_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})([^\n]*)\n", re.MULTILINE)
+
+
+def _question_fence(text):
+    pos = 0
+    while opening := _OPEN_RE.search(text, pos):
+        marker, info = opening.groups()
+        close = re.compile(r"^ {0,3}" + re.escape(marker[0]) + r"{" + str(len(marker)) + r",}[ \t]*$", re.MULTILINE)
+        closing = close.search(text, opening.end())
+        if not closing:
+            return None
+        if info.strip().lower() == QUESTION_FENCE:
+            return opening.start(), closing.end(), text[opening.end():closing.start()]
+        pos = closing.end() + 1
+    return None
 
 
 def format_decision_question(
@@ -25,6 +36,8 @@ def format_decision_question(
     choices: list[str],
     other: str = "Other",
     question_id: str = "q",
+    kind: str | None = None,
+    replaces: dict[str, str] | None = None,
 ) -> str:
     """Laconic ```question fence any agent can emit."""
     cleaned = [str(item).strip() for item in choices if str(item).strip()]
@@ -36,21 +49,30 @@ def format_decision_question(
         "choices": cleaned,
         "other": (other or "Other").strip() or "Other",
     }
-    return f"```{QUESTION_FENCE}\n{json.dumps(payload, ensure_ascii=False)}\n```"
+    if kind == "team_setup":
+        payload["kind"] = kind
+    if replaces:
+        payload["replaces"] = replaces
+    encoded = json.dumps(payload, ensure_ascii=False).replace("`", r"\u0060")
+    return f"```{QUESTION_FENCE}\n{encoded}\n```"
 
 
 def parse_decision_question(text: str) -> dict[str, Any] | None:
     """Return {id, ask, choices, other} or None when the fence is missing/invalid."""
     if not text:
         return None
-    match = _FENCE_RE.search(text)
+    match = _question_fence(text)
     if not match:
         return None
     try:
-        raw = json.loads(match.group(1))
+        raw = json.loads(match[2])
     except (TypeError, ValueError):
         return None
     if not isinstance(raw, dict):
+        return None
+    if not isinstance(raw.get("ask"), str) or not isinstance(raw.get("choices"), list):
+        return None
+    if any(not isinstance(item, str) or not item.strip() for item in raw["choices"]):
         return None
     ask = str(raw.get("ask") or "").strip()
     choices_raw = raw.get("choices")
@@ -64,6 +86,8 @@ def parse_decision_question(text: str) -> dict[str, Any] | None:
         "ask": ask,
         "choices": choices,
         "other": str(raw.get("other") or "Other").strip() or "Other",
+        **({"replaces": raw["replaces"]} if isinstance(raw.get("replaces"), dict) else {}),
+        **({"kind": "team_setup"} if raw.get("kind") == "team_setup" and raw.get("id") == "team-setup" else {}),
     }
 
 
@@ -71,4 +95,5 @@ def strip_decision_question(text: str) -> str:
     """Prose around the fence (usually empty — keep cards laconic)."""
     if not text:
         return ""
-    return _FENCE_RE.sub("", text).strip()
+    match = _question_fence(text)
+    return (text[:match[0]] + text[match[1]:]).strip() if match else text.strip()

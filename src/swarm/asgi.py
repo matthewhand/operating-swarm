@@ -6,7 +6,7 @@ Exposes the ``application`` referenced by ``settings.ASGI_APPLICATION``:
   ``whitenoise.middleware.WhiteNoiseMiddleware`` (see ``settings.MIDDLEWARE``),
   which works with ``DEBUG=false`` as well as in development — so uvicorn
   answers ``/static/*.css`` whether or not a proxy sits in front of it.
-  Before #423 this branch was wrapped in ``ASGIStaticFilesHandler`` only when
+  Before this branch was wrapped in ``ASGIStaticFilesHandler`` only when
   ``DEBUG``, which left production with a Django 404 HTML page for every asset.
 - ``websocket`` -> Channels routing for the chat consumer, wrapped in
   ``SwarmWebsocketOriginValidator`` (same-origin LAN Host/Origin, plus
@@ -42,6 +42,7 @@ from channels.auth import AuthMiddlewareStack  # noqa: E402
 from channels.routing import ProtocolTypeRouter, URLRouter  # noqa: E402
 
 from swarm.routing import websocket_urlpatterns  # noqa: E402
+from swarm.trusted_login import TrustedSocketGate  # noqa: E402
 from swarm.ws_origin import SwarmWebsocketOriginValidator  # noqa: E402
 
 
@@ -57,7 +58,7 @@ def build_application() -> ProtocolTypeRouter:
         {
             "http": get_asgi_application(),
             "websocket": SwarmWebsocketOriginValidator(
-                AuthMiddlewareStack(URLRouter(websocket_urlpatterns))
+                AuthMiddlewareStack(TrustedSocketGate(URLRouter(websocket_urlpatterns)))
             ),
         }
     )

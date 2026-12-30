@@ -1,4 +1,4 @@
-"""#812 slice 5 — OpenMousBot (omb) impl bodies, moved verbatim out of
+"""slice 5 — OpenMousBot (omb) impl bodies, moved verbatim out of
 ``swarm.core.remotes``. References to other moved names go
 through ``R`` (the remotes module object) so monkeypatching on
 ``remotes`` still lands: behaviorally this is the same code.
@@ -40,7 +40,7 @@ def _omb_turn_start_index(msgs: list[Any], *, after_id: str = "", prompt: str = 
     """Index of the first message row that belongs to the turn just submitted.
 
     Anything before it is history — a previous turn's failure must never be
-    attributed to the new one (#471).
+    attributed to the new one.
     """
     if after_id:
         for i, msg in enumerate(msgs):
@@ -67,7 +67,7 @@ def _omb_turn_error(
 
     ``_omb_is_bot_text`` deliberately skips activity rows, so without this the
     poller could only run out its deadline and report a misleading timeout while
-    the cause sat on the thread (#471). Only rows after the submitted turn count;
+    the cause sat on the thread. Only rows after the submitted turn count;
     the newest failure wins.
     """
     msgs = [m for m in messages if isinstance(m, dict)]
@@ -84,16 +84,6 @@ def _omb_turn_error(
             name = name.split(":", 1)[1].strip() or "unknown error"
         detail = name
     return detail
-R._HERMES_POLL_INTERVAL_S = 0.4
-R._HERMES_POLL_HTTP_TIMEOUT_S = 8.0
-R._ANYTHINGLLM_SEND_TIMEOUT_S = 90.0
-R._FLOWISE_SEND_TIMEOUT_S = 90.0
-R._N8N_SEND_TIMEOUT_S = 30.0
-R._TRUEFORGE_SEND_TIMEOUT_S = 180.0
-R._TRUEFORGE_DONE_STATES = frozenset({"done", "completed", "finished", "success"})
-R._TRUEFORGE_ERROR_STATES = frozenset(
-    {"error", "failed", "cancelled", "canceled", "crashed", "aborted", "killed", "timeout", "timed_out"}
-)
 
 
 
@@ -278,7 +268,7 @@ def _omb_poll_assistant(
     """Poll OMB until a bot text exists after the user turn.
 
     Returns ``(text, thread_id, error, message_id)``. Follow-ups on the same
-    thread are not waited for here — ``omb_session_watch`` (issue #125).
+    thread are not waited for here — ``omb_session_watch``.
     """
     headers = R._auth_headers(spec)
     base_url = (spec.base_url or "").rstrip("/")
@@ -317,7 +307,7 @@ def _omb_poll_assistant(
         if last_activity in ("dead", "no-signal"):
             return "", thread_id, f"OpenMousBot turn {last_activity.replace('-', ' ')}", ""
         settled = last_activity == "waiting-on-you" or (saw_bot and not busy)
-        # #471: a failed turn ends with an error activity row, not bot text, so
+        # a failed turn ends with an error activity row, not bot text, so
         # the loop used to burn its whole budget and say "timed out" while the
         # cause was on the thread all along. A reply (if one arrives) wins.
         turn_error = "" if reply else _omb_turn_error(messages, after_id=after_id, prompt=prompt)
@@ -343,7 +333,7 @@ _OMB_PAIRING_MARKERS = ("loopback host required", "pair this device", "device pa
 
 
 def _pairing_policy_reason(result: HttpResult) -> str:
-    """The harness's own pairing/loopback reason, or '' (#541).
+    """The harness's own pairing/loopback reason, or ''.
 
     Lets health keep reachability and authorisation as separate facts: "up but
     unpaired" must be distinguishable from "down" at a glance.
@@ -357,7 +347,7 @@ def _pairing_policy_reason(result: HttpResult) -> str:
 
 
 def _omb_auth_rejection_detail(spec: RemoteSpec, result: HttpResult, op_label: str) -> str:
-    """Honest sentence for an OMB 401/403 — names the real cause (#541).
+    """Honest sentence for an OMB 401/403 — names the real cause.
 
     - The harness's own reason is carried through when the body carries one;
       our text is fallback only.
@@ -382,7 +372,7 @@ def _omb_auth_rejection_detail(spec: RemoteSpec, result: HttpResult, op_label: s
             "(loopback), or front it with a proxy. Your key is not the problem."
         )
     if not key_set:
-        # #494: the field only accepts an env-var name (or ${PLACEHOLDER}) —
+        # the field only accepts an env-var name (or ${PLACEHOLDER}) —
         # never a literal key. Name the variable to set, not the field to fill.
         return (
             f"OpenMousBot {op_label} requires auth. Name the env var in "
@@ -408,7 +398,7 @@ def _omb_list(spec: RemoteSpec, timeout: float) -> OperateResult:
     if result.status in R._UP:
         bots = summarize_omb_bots(result.body)
         return R.OperateResult(
-            remote="omb",
+            remote=spec.id,
             op="list",
             ok=True,
             detail=f"OpenMousBot listed {len(bots)} bot(s) via GET {R._OMB_LIST_PATH}",
@@ -417,21 +407,21 @@ def _omb_list(spec: RemoteSpec, timeout: float) -> OperateResult:
         )
     if result.status in R._AUTH:
         return R.OperateResult(
-            remote="omb",
+            remote=spec.id,
             op="list",
             ok=False,
-            # #541: distinguish "key missing" from "policy refused this host"
+            # distinguish "key missing" from "policy refused this host"
             # instead of always claiming the config is at fault.
             detail=_omb_auth_rejection_detail(spec, result, "list"),
             http_status=result.status,
             data=result.body,
             gap=R.OMB_BOT_REQUIRED_GAP,
-            # #494: only the missing-key case is fixed by Settings. A policy
+            # only the missing-key case is fixed by Settings. A policy
             # refusal must not send the operator to a settings field.
-            action=None if _pairing_policy_reason(result) else R._settings_action("omb"),
+            action=None if _pairing_policy_reason(result) else R._settings_action(spec.id),
         )
     return R.OperateResult(
-        remote="omb",
+        remote=spec.id,
         op="list",
         ok=False,
         detail=result.error or f"OpenMousBot list failed (http {result.status})",
@@ -443,13 +433,33 @@ def _omb_list(spec: RemoteSpec, timeout: float) -> OperateResult:
 
 def _omb_send(spec: RemoteSpec, prompt: str, target: str, timeout: float) -> OperateResult:
     if not prompt.strip():
-        return R.OperateResult(remote="omb", op="send", ok=False, detail="prompt is required")
+        return R.OperateResult(remote=spec.id, op="send", ok=False, detail="prompt is required")
     bot_id = _omb_bot_target(target)
     headers = R._auth_headers(spec)
     base_url = (spec.base_url or "").rstrip("/")
     timeout_s = min(float(timeout or R._OPERATE_TIMEOUT_S), 10.0)
     minted = False
-    if bot_id:
+    if R.normalize_instance_id(spec.id) != "omb":
+        # A named connection can expose a different roster than the default.
+        # Require the selected ID to be current on that exact instance. Never
+        # resolve a stale ID as a display name or create a replacement bot.
+        if bot_id and bot_id != spec.id:
+            listed = _omb_list(spec, timeout_s)
+            if not listed.ok:
+                return R.OperateResult(
+                    remote=spec.id, op="send", ok=False, detail=listed.detail,
+                    http_status=listed.http_status, gap=listed.gap, action=listed.action,
+                )
+            found = _omb_find_bot(listed.data, bot_id)
+        else:
+            found = None
+        if not found or str(found.get("id") or "") != bot_id:
+            return R.OperateResult(
+                remote=spec.id, op="send", ok=False,
+                detail="Select a current OpenMousBot agent on this connection.",
+                gap=R.OMB_BOT_REQUIRED_GAP,
+            )
+    elif bot_id:
         listed = _omb_list(spec, timeout_s)
         if listed.ok:
             found = _omb_find_bot(listed.data, bot_id)
@@ -472,7 +482,7 @@ def _omb_send(spec: RemoteSpec, prompt: str, target: str, timeout: float) -> Ope
                 minted = True
             if not bot_id:
                 return R.OperateResult(
-                    remote="omb",
+                    remote=spec.id,
                     op="send",
                     ok=False,
                     detail=(
@@ -493,9 +503,9 @@ def _omb_send(spec: RemoteSpec, prompt: str, target: str, timeout: float) -> Ope
     )
     if result.status not in R._UP:
         if result.status in R._AUTH:
-            # #541: same honest classification as list — pairing policy vs key.
+            # same honest classification as list — pairing policy vs key.
             return R.OperateResult(
-                remote="omb",
+                remote=spec.id,
                 op="send",
                 ok=False,
                 detail=_omb_auth_rejection_detail(spec, result, "send"),
@@ -503,7 +513,7 @@ def _omb_send(spec: RemoteSpec, prompt: str, target: str, timeout: float) -> Ope
                 data=result.body or result.text,
             )
         return R.OperateResult(
-            remote="omb",
+            remote=spec.id,
             op="send",
             ok=False,
             detail=R._unreachable_detail(result, "OpenMousBot send"),
@@ -522,7 +532,7 @@ def _omb_send(spec: RemoteSpec, prompt: str, target: str, timeout: float) -> Ope
     )
     if text:
         return R.OperateResult(
-            remote="omb",
+            remote=spec.id,
             op="send",
             ok=True,
             detail="OpenMousBot reply",
@@ -536,13 +546,13 @@ def _omb_send(spec: RemoteSpec, prompt: str, target: str, timeout: float) -> Ope
             },
         )
     return R.OperateResult(
-        remote="omb",
+        remote=spec.id,
         op="send",
         ok=False,
         detail=err or "OpenMousBot reply timed out",
         http_status=result.status,
         data={"bot_id": bot_id, "thread_id": thread_id},
-        # #471: the remote named a cause — keep it distinct from a real timeout.
+        # the remote named a cause — keep it distinct from a real timeout.
         gap=(
             "omb_turn_error"
             if (err or "").startswith(R.OMB_TURN_ERROR_PREFIX)

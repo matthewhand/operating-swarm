@@ -1,8 +1,11 @@
 import type { Blueprint } from './api'
+import { PRIMARY_ROLE_ID, isPrimarySeatRole } from './supportAgent'
 
-export const SUPPORT_ROLE = 'support'
+/** The seat's role. Imported, not re-spelled: `supportAgent` declares it once. */
+export const SUPPORT_ROLE = PRIMARY_ROLE_ID
 export const GATE_ROLE = 'gate'
 export const SKEPTIC_ROLE = 'skeptic'
+/** A directory-discovered blueprint id — a different namespace from the role. */
 export const SUPPORT_ID = 'support'
 
 export type SpecialAgentRole = typeof SUPPORT_ROLE | typeof GATE_ROLE | typeof SKEPTIC_ROLE
@@ -16,7 +19,11 @@ const ROLE_RANK: Record<string, number> = {
 export function agentRole(agent: Pick<Blueprint, 'id' | 'role'> | null | undefined): string {
   if (!agent) return ''
   const role = String(agent.role || '').trim().toLowerCase()
-  if (role) return role
+  // The seat's role resolves, so a seat stored before the rename still reads as
+  // the hub. What is deliberately NOT done here is rewriting the returned
+  // spelling: `roleBadgeLabel` reads this, and re-labelling a stored `support` to
+  // `primary` is the silent re-label `roles/registry.py` warns against.
+  if (role) return isPrimarySeatRole(role) ? SUPPORT_ROLE : role
   const id = String(agent.id || '').trim().toLowerCase()
   if (id === SUPPORT_ID || id === GATE_ROLE || id === SKEPTIC_ROLE) return id
   return ''

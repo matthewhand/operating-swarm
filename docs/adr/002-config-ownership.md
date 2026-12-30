@@ -3,7 +3,7 @@
 - **Status:** Accepted (implemented for Settings coverage in #776)
 - **Date:** 2026-09-04
 - **Issue:** [#541](https://github.com/matthewhand/open-swarm/issues/541) (REQ-145); addendum [#776](https://github.com/matthewhand/open-swarm/issues/776)
-- **Related:** [#540](https://github.com/matthewhand/open-swarm/issues/540) (REQ-144 prefs), [#508](https://github.com/matthewhand/open-swarm/issues/508) (REQ-123 Postgres compose), [#554](https://github.com/matthewhand/open-swarm/issues/554) / [ADR-003](./003-desktop-packaging.md) (desktop profile paths), [CONFIGURATION.md](../../CONFIGURATION.md)
+- **Related:** [#540](https://github.com/matthewhand/open-swarm/issues/540) (REQ-144 prefs), [#508](https://github.com/matthewhand/open-swarm/issues/508) (REQ-123 Postgres compose), [#554](https://github.com/matthewhand/open-swarm/issues/554) / [ADR-003](./003-desktop-packaging.md) (desktop profile paths), [CONFIGURATION.md](../reference/configuration.md)
 - **Supersedes:** none. Complements [ADR-001](../ADR-001-primary-ui.md) (UI chrome), not config SoT.
 
 **Decision:** **hybrid** (not pure A, not pure B). Secrets stay env-only.
@@ -78,7 +78,7 @@ A sync engine would paper over (1)–(4). This ADR rejects that.
 
 Called from `src/swarm/settings.py`, `src/manage.py`, `src/swarm/wsgi.py`,
 `src/swarm/management/commands/runserver.py`. Canonical variable list:
-[CONFIGURATION.md § Environment Variables](../../CONFIGURATION.md#environment-variables).
+[CONFIGURATION.md § Environment Variables](../reference/configuration.md#environment-variables).
 
 **Substitution (read into JSON):** `${VAR}` in `swarm_config.json` is expanded
 by the package reader `config_loader.load_config` (`_substitute_env_vars` /
@@ -289,7 +289,7 @@ everyday path — A’s seed + override — but A alone has no recovery story wh
 the volume is garbage.
 
 **Why not pure B.** Putting topology in Django as the everyday SoT fights
-`swarm-cli` and hand-edited JSON ([CONFIGURATION.md](../../CONFIGURATION.md)).
+`swarm-cli` and hand-edited JSON ([CONFIGURATION.md](../reference/configuration.md)).
 B’s “env can force-override” is the right **recovery** lever, not the everyday
 reader. Making env win every boot (current remotes) *is* B-everyday and
 misleads operators who just saved Settings.
@@ -333,7 +333,7 @@ SQL; Settings rewriting `.env`; Neon as a config store.
 ### Why not DB-only topology? (B taken too far)
 
 Feasible but rejected: `swarm-cli` and hand-edited JSON are first-class
-([CONFIGURATION.md](../../CONFIGURATION.md)). Remotes/LLM persist already
+([CONFIGURATION.md](../reference/configuration.md)). Remotes/LLM persist already
 target the file. Moving topology into Django would create the sync hell this
 Issue forbids unless CLI became a DB client. Keep JSON as topology SoT.
 B’s recovery flag still applies **to that file**, not only to SQL.
@@ -361,7 +361,7 @@ with the container; without the data volume, SQLite + chat JSON die.
 config mount from the base file.
 
 Stale docs: `DEVELOPMENT.md` still describes mounting `./swarm_config.json` —
-compose no longer does that ([docs/debt/qa-wave3-structure-root.md](../debt/qa-wave3-structure-root.md)).
+compose no longer does that (internal reference omitted from source export).
 
 ---
 

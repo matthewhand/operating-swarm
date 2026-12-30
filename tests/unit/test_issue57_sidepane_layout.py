@@ -42,7 +42,7 @@ def test_team_stack_shows_all_up_to_three_then_two_plus_n():
     assert "b.startedAt - a.startedAt" in src
 
 
-def test_alt_n_and_ctrl_k_hints_are_hover_only():
+def test_alt_n_hint_is_hover_only_and_ctrl_k_also_supports_keyboard_focus():
     css = INDEX_CSS.read_text(encoding="utf-8")
     sidebar = SIDEBAR.read_text(encoding="utf-8")
     assert ".os-fav-tile:hover .os-fav-tile__shortcut" in css
@@ -50,8 +50,9 @@ def test_alt_n_and_ctrl_k_hints_are_hover_only():
     # #500 moved the hover/row swap out of the sidebar (RailRowSlot owns the
     # slot now; the Alt-swap class was retired outright).
     assert "group-hover/row" not in sidebar
-    assert "event.currentTarget.blur()" in sidebar
+    assert "event.currentTarget.blur()" not in sidebar
     assert ".os-rail-search:hover .os-rail-search__kbd" in css
+    assert ".os-rail-search:focus-visible .os-rail-search__kbd" in css
     assert ".os-rail-search:focus-within .os-rail-search__kbd" not in css
 
 

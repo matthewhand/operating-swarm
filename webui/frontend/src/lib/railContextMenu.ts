@@ -19,10 +19,12 @@
 import { BUBBLE_THEME_LABELS, BUBBLE_THEMES } from './bubbleTheme'
 import { conversationIdForAgent, peekConversationIdForAgent } from './agentChat'
 import { loadAgentChatSessions } from './agentChatSessions'
-import { parseRailChatRowId } from './railChatRows'
+import { newChatLabel, parseRailChatRowId } from './railChatRows'
 import {
   NEW_SECTION_PLACEHOLDER,
   NEW_SECTION_TARGET,
+  PROVEN_SECTION_NAME,
+  PROVEN_SECTION_TARGET,
   UNASSIGNED_SECTION_ID,
   UNASSIGNED_SECTION_NAME,
   type RailMoveToDestination,
@@ -53,6 +55,10 @@ export type RailMenuItemId =
   | 'section-create'
   | 'section-rename'
   | 'section-talk-lock'
+  | 'section-set-folder'
+  | 'section-clear-folder'
+  | 'section-folder'
+  | 'section-folder-clear'
   | 'section-move-up'
   | 'section-move-down'
   | 'section-delete'
@@ -99,6 +105,12 @@ export interface RailMenuMoveTo {
 
 export interface RailMenuOptions {
   kind: RailMenuKind
+  /**
+   * The SEAT's display name, for the one action that names its destination.
+   * Omitted for a seat the caller cannot name, which falls back to the generic
+   * label rather than to an empty interpolation.
+   */
+  seatName?: string
   pinned: boolean
   hidden: boolean
   unread: boolean
@@ -111,9 +123,18 @@ export interface RailMenuOptions {
   cliRunning?: boolean
   /** REQ-209: existing sections for the Move to submenu. */
   moveTo?: RailMenuMoveTo
-  /** #724: the agent's current bubble-theme override (for the check mark). */
+  /**
+   * The target's OWN bubble theme — the value this row writes. A chat row
+   * passes its session's, a seat row its seat's. `undefined` means the row
+   * has no choice of its own and follows the fallback below.
+   */
   bubbleTheme?: string
-  /** #724: the chat-wide default, so 'Default (x)' can be labelled honestly. */
+  /**
+   * What the target would FALL BACK TO, so `Default (x)` is honest rather than
+   * decorative: a chat row whose seat overrides to `irc` offers `Default (irc)`,
+   * not its own value and not the global one. Comes from the same resolver the
+   * transcript renders through (`bubbleThemeLayers`).
+   */
   bubbleThemeDefault?: string
 }
 
@@ -233,7 +254,13 @@ export function railMenuItems(opts: RailMenuOptions): RailMenuItemSpec[] {
     if (spec) items.push(spec)
   }
   if (opts.hasNewSession) {
-    const spec = capabilityItem(opts.kind, 'new-session', 'New session', 0)
+    // The action names its destination, not its mechanism: every seat offered
+    // the identical "New session", so the menu could not say what it was about
+    // to open. `newChatLabel` builds it from the SEAT name (a chat row's menu
+    // passes its seat's name too — "New session" from a chat row means another
+    // chat with the same agent, and the chat's own title would read as a seat
+    // called "Thread 3").
+    const spec = capabilityItem(opts.kind, 'new-session', newChatLabel(opts.seatName), 0)
     if (spec) items.push(spec)
   }
   if (opts.pinned) {
@@ -322,6 +349,13 @@ export function moveToMenuItem(moveTo?: RailMenuMoveTo): RailMenuItemSpec {
       checked: current === UNASSIGNED_SECTION_ID,
     })
   }
+  // Live rail menus provide destinations. A saved section already appears
+  // there, including after a rename that only changes the casing.
+  if (moveTo?.destinations && !children.some((item) =>
+    item.id === PROVEN_SECTION_TARGET || item.label.trim().toLowerCase() === PROVEN_SECTION_NAME.toLowerCase(),
+  )) {
+    children.push({ id: PROVEN_SECTION_TARGET, label: PROVEN_SECTION_NAME })
+  }
   children.push({
     id: NEW_SECTION_TARGET,
     label: NEW_SECTION_PLACEHOLDER,
@@ -337,9 +371,13 @@ export function moveToMenuItem(moveTo?: RailMenuMoveTo): RailMenuItemSpec {
 }
 
 /**
- * #724: per-agent bubble-theme picker as a rail submenu. 'Default (x)' is the
- * honest no-override entry; the rest are the registered themes from
- * BUBBLE_THEMES. Dispatch happens in AgentSidebar via setAgentBubbleTheme.
+ * #724: bubble-theme picker as a rail submenu. 'Default (x)' is the honest
+ * no-override entry and x is what the target INHERITS — for a chat row that is
+ * its seat's choice, for a seat row the global one — so the row never offers to
+ * revert to the value already in effect. The check mark is the target's own
+ * value. The rest are the registered themes from BUBBLE_THEMES. Dispatch
+ * happens in the rail menu command hook, which writes the same level (the chat
+ * row's session, the seat row's seat) that this submenu describes.
  */
 export function bubbleThemeMenuItem(
   current?: string,
@@ -372,8 +410,12 @@ export function sectionMenuItems(opts: {
   canMoveUp: boolean
   canMoveDown: boolean
   internalOnly?: boolean
+  folder?: string
+  /** #2364: true when this section already has a default working Folder. */
+  hasFolder?: boolean
 }): RailMenuItemSpec[] {
-  return [
+  const hasFolder = Boolean(opts.folder?.trim() || opts.hasFolder)
+  const items: RailMenuItemSpec[] = [
     { id: 'section-create', label: 'New section', group: 0 },
     { id: 'section-rename', label: 'Rename', group: 0 },
     {
@@ -385,6 +427,20 @@ export function sectionMenuItems(opts: {
       label: opts.internalOnly ? 'Enable inter-agent awareness' : 'Isolate members',
       group: 0,
     },
+    {
+      id: 'section-set-folder',
+      label: hasFolder ? 'Change folder…' : 'Assign folder…',
+      group: 0,
+    },
+  ]
+  if (hasFolder) {
+    items.push({
+      id: 'section-clear-folder',
+      label: 'Clear folder',
+      group: 0,
+    })
+  }
+  items.push(
     {
       id: 'section-move-up',
       label: 'Move up',
@@ -400,7 +456,8 @@ export function sectionMenuItems(opts: {
       reason: opts.canMoveDown ? undefined : 'Already at the bottom',
     },
     { id: 'section-delete', label: 'Delete', group: 2, danger: true },
-  ]
+  )
+  return items
 }
 
 /**

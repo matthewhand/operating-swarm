@@ -52,7 +52,7 @@ test.describe('#1403 Open PR tool defaults', () => {
     await page.route('**/v1/models**', (route) =>
       route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ data: [] }) }),
     )
-    await page.route('**/health**', (route) =>
+    await page.route(/\/health(?:\/|\?|$)/, (route) =>
       route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: 'ok' }) }),
     )
     await page.route('**/v1/agents/**/routines/**', async (route) => {

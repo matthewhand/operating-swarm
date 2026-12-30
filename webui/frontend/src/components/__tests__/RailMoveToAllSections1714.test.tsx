@@ -10,11 +10,13 @@
  * Subagents blocks. Every auto section was therefore missing from the menu,
  * even while being a visible, droppable rail section.
  */
+import { __resetRailPreviewScopeForTests } from '../../lib/railPreviewScope'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import AgentSidebar from '../AgentSidebar'
+import { setExperimentalFeatureLocal } from '../../lib/experimentalFeatures'
 import { HIDDEN_AGENTS_STORAGE_KEY } from '../../lib/hiddenAgents'
 import { PINNED_AGENTS_STORAGE_KEY } from '../../lib/pinnedAgents'
 import {
@@ -77,7 +79,8 @@ function mockFetch(blueprints: Blueprint[], rosters: unknown = { data: [] }) {
           data: blueprints.map((b) => ({
             object: 'blueprint',
             description: 'd',
-            last_message_at: yesterday,
+            rail_cache_scope: 'a'.repeat(64), last_message_at: yesterday,
+            last_message: 'Recorded reply',
             rail: true,
             ...b,
           })),
@@ -149,6 +152,7 @@ function moveToEntries(submenu: HTMLElement) {
 
 describe('#1714 Move to lists every section the rail renders', () => {
   beforeEach(() => {
+    __resetRailPreviewScopeForTests('a'.repeat(64))
     localStorage.clear()
     localStorage.setItem(PINNED_AGENTS_STORAGE_KEY, '[]')
     localStorage.setItem(HIDDEN_AGENTS_STORAGE_KEY, '[]')
@@ -311,6 +315,7 @@ describe('#1714 Move to lists every section the rail renders', () => {
   })
 
   it('Unassigned is offered for a team row, which no auto group claims', async () => {
+    setExperimentalFeatureLocal('group_chats_in_rail', true)
     // A team row has no seat-kind group (`autoSectionOfRow` returns null for
     // `kind: 'team'`), so Unassigned really is a filing choice for it and must
     // stay clickable — this is the guard against over-disabling.

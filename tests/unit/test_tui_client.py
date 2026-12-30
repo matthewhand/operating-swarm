@@ -498,8 +498,13 @@ def test_fetch_thread_session_gated_302_html_is_named():
     message = str(exc.value)
     assert "login-gated" in message
     assert "session cookie" in message
-    assert "no cookie jar" in message
-    assert "Wave 3b skipped" in message
+    # The client can now carry a session, so the refusal names the credential
+    # that was actually offered and the way to supply one. The old wording
+    # ("no cookie jar", "Wave 3b skipped") asserted a roadmap state that is no
+    # longer true, so it is replaced rather than kept as decoration.
+    assert "no session cookie was configured" in message
+    assert "SWARM_SESSION_FILE" in message
+    assert "no cookie jar" not in message
     assert "lands in Wave 3b" not in message
 
 

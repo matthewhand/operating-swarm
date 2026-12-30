@@ -1,11 +1,11 @@
-"""REQ-138 / #531 — cross-tool session hop (quota hop; no copy-paste).
+"""REQ-138 — cross-tool session hop (quota hop; no copy-paste).
 
 Every CLI/API dropdown switch starts a **new** backend session and seeds it
 with condensed prior context from the swarm thread. Switching back is also a
 new session — never resume or patch the earlier native session.
 
 Manual switch only. No automated quota failover. Secrets and tool noise are
-omitted from the injected blob. Provider list/resume (#795 / #807) stays the
+omitted from the injected blob. Provider list/resume stays the
 way to *attach* a native session; hop is the way to *leave* one.
 """
 
@@ -14,7 +14,13 @@ from __future__ import annotations
 import json
 import logging
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
+from hashlib import sha256
 from typing import Any, Callable
+from uuid import uuid4
+
+from filelock import FileLock
 
 from swarm.core import chat_store, cli_catalog
 from swarm.core.cli_sessions import (
@@ -110,11 +116,13 @@ def is_tool_noise(row: Any) -> bool:
     return False
 
 
-def turns_for_injection(messages: list[dict[str, Any]] | None) -> list[dict[str, str]]:
+def turns_for_injection(
+    messages: list[dict[str, Any]] | None, *, include_sequence: bool = False
+) -> list[dict[str, Any]]:
     """User/assistant/system turns only. Chrome, tools, and empty rows dropped."""
     from swarm.core.transcript_roles import is_chrome_message, is_ui_only_item
 
-    out: list[dict[str, str]] = []
+    out: list[dict[str, Any]] = []
     for row in messages or []:
         if not isinstance(row, dict):
             continue
@@ -126,7 +134,11 @@ def turns_for_injection(messages: list[dict[str, Any]] | None) -> list[dict[str,
         content = redact_injection_text(str(row.get("content") or "")).strip()
         if not content:
             continue
-        out.append({"role": role, "content": content})
+        turn = {"role": role, "content": content}
+        seq = row.get("seq")
+        if include_sequence and isinstance(seq, int) and not isinstance(seq, bool):
+            turn["seq"] = seq
+        out.append(turn)
     return out
 
 
@@ -150,7 +162,7 @@ def _header(from_cli: str, to_cli: str, mode: str) -> str:
     )
 
 
-def _render_turns(turns: list[dict[str, str]]) -> str:
+def _render_turns(turns: list[dict[str, Any]]) -> str:
     if not turns:
         return ""
     if len(turns) == 1:
@@ -172,19 +184,44 @@ def build_injection_payload(
     budget = resolve_token_budget(hop_mode, token_budget)
     source = str(from_cli or "").strip() or "prior"
     target = str(to_cli or "").strip() or "next"
-    header = _header(source, target, hop_mode)
-    turns = turns_for_injection(messages)
-    kept: list[dict[str, str]] = []
+    header = redact_injection_text(_header(source, target, hop_mode))
+
+    def fits(text: str) -> bool:
+        # The byte limit also bounds unbroken text when token counting falls
+        # back to words or the destination uses a different tokenizer.
+        return (
+            len(text.encode("utf-8", errors="replace")) <= budget * 4
+            and estimate_tokens(text) <= budget
+        )
+
+    if not fits(header):
+        header = _header("prior", "next", hop_mode)
+    turns = turns_for_injection(messages, include_sequence=True)
+    kept: list[dict[str, Any]] = []
+    clipped_sequence = None
+    clipped = False
+    text = header
     # Newest turns first so a budget cut keeps the end of the task.
     for row in reversed(turns):
         candidate = [row, *kept]
-        text = f"{header}\n\n{_render_turns(candidate)}"
-        if kept and estimate_tokens(text) > budget:
-            continue
-        kept = candidate
-    body = _render_turns(kept)
-    text = f"{header}\n\n{body}".strip() if body else header
-    text = redact_injection_text(text)
+        rendered = f"{header}\n\n{_render_turns(candidate)}"
+        if fits(rendered):
+            kept, text = candidate, rendered
+        elif not kept:
+            # Redaction already ran on the full turn, so clipping halfway
+            # through a credential cannot leave a fragment in the seed.
+            content = row["content"]
+            low, high = 1, min(len(content), budget * 4)
+            while low <= high:
+                end = (low + high) // 2
+                clipped = content[:end].rstrip()
+                if fits(rendered := f"{header}\n\n{clipped} […]"):
+                    kept, text = [{**row, "content": f"{clipped} […]"}], rendered
+                    clipped_sequence = row.get("seq")
+                    clipped = True
+                    low = end + 1
+                else:
+                    high = end - 1
     tokens = estimate_tokens(text)
     return {
         "text": text,
@@ -192,10 +229,14 @@ def build_injection_payload(
         "tokens": tokens,
         "token_budget": budget,
         "turn_count": len(kept),
+        "source_sequences": [turn["seq"] for turn in kept if "seq" in turn],
+        "clipped_sequence": clipped_sequence,
+        "clipped": clipped,
+        "omitted_turn_count": len(turns) - len(kept),
         "omitted": list(_OMITTED),
         "from_cli": source,
         "to_cli": target,
-        "empty": not bool(body),
+        "empty": not bool(kept),
     }
 
 
@@ -231,7 +272,7 @@ def carried_summary_record(
 ) -> dict[str, Any] | None:
     """The inspectable body of a hop, or ``None`` when nothing was carried.
 
-    #1694. This is the half of the boundary marker that used to be missing: the
+    This is the half of the boundary marker that used to be missing: the
     notice says *that* context was carried, this says *what*. It is recorded on
     the ``context_carried`` ui event rather than on a model turn, because it is
     a boundary marker — it must never be re-sent to the model, and
@@ -312,7 +353,10 @@ def normalize_cli_hop(raw: Any) -> dict[str, Any] | None:
         if isinstance(raw_warning, str)
         else ""
     )
+    hop_id = sanitize_cli_session_id(raw.get("hop_id"))
+    nonce = str(raw.get("nonce") or "").strip()
     return {
+        **({"hop_id": hop_id} if hop_id else {}),
         "from_cli": from_cli,
         "to_cli": to_cli,
         "mode": mode,
@@ -323,6 +367,9 @@ def normalize_cli_hop(raw: Any) -> dict[str, Any] | None:
         "kind": str(raw.get("kind") or "cli"),
         "omitted": list(raw.get("omitted") or _OMITTED),
         "capability_warning": warning or None,
+        **({"nonce": nonce} if nonce else {}),
+        **({"consumed": True} if raw.get("consumed") else {}),
+        **({"approved_route": raw["approved_route"]} if isinstance(raw.get("approved_route"), dict) else {}),
     }
 
 
@@ -443,18 +490,304 @@ def _load_thread(
     conversation_id: str = "",
     base_dir=None,
 ) -> dict[str, Any]:
-    record = None
-    if conversation_id:
-        record = chat_store.load(
-            user_key, agent_id, conversation_id=conversation_id, base_dir=base_dir
-        )
-    if record is None:
-        record = chat_store.load(user_key, agent_id, base_dir=base_dir)
-    return record or chat_store.empty_record(
-        user_key=user_key,
-        agent_id=agent_id,
-        conversation_id=conversation_id,
+    # A hop owns an exact cache record. The webhook read-through can return
+    # (and refresh) an installation-global file under a different owner.
+    record = chat_store._load_record(
+        user_key, agent_id, conversation_id=conversation_id, base_dir=base_dir
     )
+    if not record or record.get("user_key", user_key) != user_key:
+        return {}
+    if conversation_id and record.get("conversation_id") != conversation_id:
+        return {}
+    return record
+
+
+def conversation_cli(user_key: str, agent_id: str, conversation_id: str) -> str | None:
+    """Read the CLI route for an already authorized, exact conversation."""
+    if not user_key or not conversation_id:
+        return None
+    record = _load_thread(user_key, agent_id, conversation_id=conversation_id)
+    hop = _routed_hop(record)
+    if hop:
+        return str(hop["to_cli"]) if hop["kind"] == "cli" else None
+    return str(record.get("active_cli") or "").strip() or None
+
+
+def _owned_db_thread(user: Any, cid: str, seat: str, record: dict[str, Any]):
+    """Prove ownership of the exact DB thread before reading its turns or summaries."""
+    if user is None or not getattr(user, "is_authenticated", False) or not cid:
+        return None
+    from swarm.core.chat_db import conversation_agent_mismatch, is_retired
+    from swarm.models import ChatConversation
+
+    chat = ChatConversation.objects.filter(conversation_id=cid).first()
+    if chat is not None and (
+        chat.student_id != user.pk
+        or is_retired(chat)
+        or conversation_agent_mismatch(chat, seat)
+        or (not chat.agent_id and not record)
+    ):
+        raise ValueError("Conversation is unavailable for this seat.")
+    return chat
+
+
+def _hop_lock(user_key: str, seat: str, cid: str, base_dir) -> FileLock:
+    scope = f"conversation:{cid}" if cid else f"seat:{seat}"
+    key = sha256(f"{user_key}\n{scope}".encode()).hexdigest()
+    directory = chat_store.store_dir(base_dir=base_dir) / "hop-locks"
+    directory.mkdir(parents=True, exist_ok=True)
+    return FileLock(str(directory / f"{key}.lock"), timeout=5)
+
+
+class PendingCliHopChanged(Exception):
+    """A turn's selected CLI no longer matches the conversation route."""
+
+
+def _routed_hop(record: dict[str, Any]) -> dict[str, Any] | None:
+    hop = normalize_cli_hop(record.get("cli_hop"))
+    if hop and (hop["pending"] or hop.get("consumed")):
+        return hop
+    return None
+
+
+_preference_claim: ContextVar[list[tuple[str, str]] | None] = ContextVar("cli_preference_claim", default=None)
+
+
+@contextmanager
+def claim_preference_route(user_key: str, cid: str):
+    """Serialize preference commits with explicit CLI invocations across workers."""
+    from filelock import Timeout
+
+    claim = _preference_claim.get()
+    if not cid or (claim is not None and (user_key, cid) in claim):
+        yield True
+        return
+    key = sha256(f"{user_key}\n{cid}".encode()).hexdigest()
+    directory = chat_store.store_dir() / "hop-locks"
+    directory.mkdir(parents=True, exist_ok=True)
+    lock = FileLock(str(directory / f"dispatch-{key}.lock"), timeout=0)
+    try:
+        lock.acquire()
+    except Timeout:
+        yield False
+        return
+    claim = [(user_key, cid)]
+    token = _preference_claim.set(claim)
+    try:
+        yield True
+    finally:
+        # A generator can be finalized from another context. Revoke the
+        # inherited claim there too, and never leave the file lock held.
+        claim.clear()
+        try:
+            _preference_claim.reset(token)
+        except ValueError:
+            logger.debug("CLI preference claim finalized in another context")
+        finally:
+            lock.release()
+
+
+def approved_cli_route(user_key: str, agent: str, cid: str) -> dict[str, Any] | None:
+    hop = _routed_hop(_load_thread(user_key, agent, conversation_id=cid)) if cid else None
+    if hop and hop.get("approved_route"):
+        return {**hop["approved_route"], "target": hop["to_cli"], "id": hop.get("hop_id")}
+    return None
+
+
+def hop_digest(value: Any) -> str:
+    return sha256(json.dumps(value, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def approved_adapter_digest(adapter) -> str:
+    from dataclasses import asdict
+
+    return hop_digest(asdict(adapter.config))
+
+
+def record_preference_outcome(user_key: str, cid: str, event_id: str, *, state: str, native_id: str | None) -> None:
+    from django.db import transaction
+    from swarm.core.chat_db import user_from_key
+    from swarm.models import ChatConversation
+
+    owner = user_from_key(user_key)
+    if owner is None:
+        return
+    with transaction.atomic():
+        chat = ChatConversation.objects.select_for_update().filter(pk=cid, student=owner).first()
+        if chat is None:
+            return
+        for event in chat.ui_events or []:
+            receipt = event.get("provider_switch") if isinstance(event, dict) else None
+            if isinstance(receipt, dict) and receipt.get("id") == event_id:
+                receipt["state"] = state
+                from django.utils import timezone
+
+                receipt["outcome_at"] = timezone.now().isoformat()
+                if native_id := sanitize_cli_session_id(native_id):
+                    receipt["destination_native_session"] = native_id
+                chat.save(update_fields=["ui_events"])
+                return
+
+
+def restore_preference_cache(user, user_key: str, agent: str, cid: str) -> bool:
+    """Rebuild a missing derived route from a canonical switch receipt."""
+    from swarm.core.quick_workspace import host_workspace_key
+
+    existing = _load_thread(user_key, agent, conversation_id=cid)
+    if existing:
+        route = (_routed_hop(existing) or {}).get("approved_route")
+        if route and route.get("host_workspace") != host_workspace_key():
+            raise ValueError("The saved provider route belongs to a different execution host.")
+        return True
+    chat = _owned_db_thread(user, cid, agent, {})
+    if chat is None:
+        return False
+
+    for event in reversed(chat.ui_events or []):
+        if not isinstance(event, dict) or event.get("kind") != "provider_switch":
+            continue
+        receipt = event.get("provider_switch") or {}
+        route = receipt.get("route_binding") or {}
+        source = receipt.get("from_cli")
+        target = receipt.get("to_cli")
+        if not route or not source or not target:
+            return False
+        if route.get("host_workspace") != host_workspace_key():
+            raise ValueError("The saved provider route belongs to a different execution host.")
+        workspace = route["workspace"]
+        seed = receipt.get("seed") or ""
+        state = receipt.get("state")
+        if state == "awaiting_turn" and hop_digest(seed) != receipt.get("seed_digest"):
+            return False
+        pending = bool(seed and state == "awaiting_turn")
+        sessions = {}
+        if receipt.get("source_native_session"):
+            sessions[source] = receipt["source_native_session"]
+        if state == "completed" and receipt.get("destination_native_session"):
+            sessions[target] = receipt["destination_native_session"]
+        hop = {
+            "hop_id": receipt["id"], "from_cli": source, "to_cli": target,
+            "mode": "summary" if receipt.get("strategy") in {"configured", "previous"} else "full",
+            "kind": "cli", "text": seed if pending else "",
+            "tokens": receipt.get("tokens", 0), "pending": pending, "announced": True,
+            "consumed": not pending, "approved_route": route,
+        }
+        if not pending and target not in sessions:
+            hop["nonce"] = "recovery-required"
+        return chat_store.save(
+            user_key, agent, None, conversation_id=cid, session_id=cid, active_cli=target,
+            cli_sessions=sessions, cli_hop=hop, ui_events=chat.ui_events,
+            cli_session_workspaces={
+                source: receipt.get("source_workspace") or workspace,
+                target: workspace, "quick_workspace": workspace,
+                host_workspace_key(): workspace,
+            },
+        ) is not None
+    return False
+
+
+def preference_destination(config, agent: str, target: str, model: str):
+    """Resolve an installed exact workspace-capable route without inference."""
+    from swarm.blueprints.common.cli_fusion_support import _configured_cli_model, build_registry
+    from swarm.core.quick_workspace import local_workspace_supported
+    from swarm.core.context_compress_policy import resolve_model_context_max
+
+    registry = build_registry(config)
+    if target not in registry.names() or not local_workspace_supported(
+        config, agent, target, mode_override="raw", handoff=True
+    ):
+        raise ValueError("The destination has no verified local workspace route.")
+    adapter = registry.get(target)
+    configured_model = _configured_cli_model(target, adapter.config.cmd)
+    if not configured_model:
+        raise ValueError("The destination has no explicitly configured model.")
+    if model and model != configured_model:
+        raise ValueError("The configured destination model changed. Retry the switch.")
+    if target == "codex":
+        from dataclasses import replace
+        from swarm.core.cli_adapter import CliAdapter
+
+        argv = list(adapter.config.cmd)
+        if len(argv) < 2 or argv[1] != "exec":
+            raise ValueError("Codex must use its native exec command.")
+        if "--json" not in argv:
+            argv.insert(2, "--json")
+        if "{prompt}" in argv:
+            argv[argv.index("{prompt}")] = "-"
+        elif adapter.config.prompt_mode != "stdin":
+            raise ValueError("The Codex command does not support a verified stdin prompt.")
+        adapter = CliAdapter(replace(adapter.config, cmd=argv, prompt_mode="stdin", parse="jsonl:codex.final"))
+    if target == "opencode":
+        from dataclasses import replace
+        from swarm.core.cli_adapter import CliAdapter
+
+        argv = list(adapter.config.cmd)
+        if len(argv) < 2 or argv[1] != "run":
+            raise ValueError("OpenCode must use its native run command.")
+        if "--format" in argv and argv[argv.index("--format") + 1:argv.index("--format") + 2] != ["json"]:
+            raise ValueError("OpenCode must report structured native session receipts.")
+        if "--format" not in argv and "--format=json" not in argv:
+            argv[2:2] = ["--format", "json"]
+        if argv[-2:] == ["--", "{prompt}"]:
+            del argv[-2:]
+        elif argv[-1:] == ["{prompt}"]:
+            argv.pop()
+        elif adapter.config.prompt_mode != "stdin" or any("{prompt}" in arg for arg in argv):
+            raise ValueError("OpenCode must accept the handoff prompt on stdin.")
+        adapter = CliAdapter(replace(adapter.config, cmd=argv, parse="jsonl:opencode.final", prompt_mode="stdin"))
+    if not adapter.is_available() or not adapter.can_resume():
+        raise ValueError("The selected CLI cannot start and resume a native session.")
+    entry = ((config or {}).get("cli_agents") or {}).get(target) or {}
+    model = model or _configured_cli_model(target, adapter.config.cmd)
+    window = resolve_model_context_max(
+        inference_entry=(entry.get("model_contexts") or {}).get(model),
+        profile=entry, model_id=model, config=config,
+    )
+    reserve = min(16000, max(1024, window // 4)) if window else None
+    return adapter, min(MAX_TOKEN_BUDGET, window - reserve) if window else DEFAULT_TOKEN_BUDGET
+
+
+def require_project_cli_route(
+    user_key: str,
+    agent_id: str,
+    cli_name: str,
+    *,
+    conversation_id: str = "",
+    allow_pending: bool = True,
+) -> None:
+    """Check an explicit Project send against the exact saved route."""
+    record = _load_thread(user_key, agent_id, conversation_id=conversation_id)
+    hop = _routed_hop(record)
+    current = hop["to_cli"] if hop else record.get("active_cli")
+    if current and current != chat_store.normalize_agent_id(cli_name):
+        raise PendingCliHopChanged
+    if hop and (
+        (not allow_pending and hop["pending"])
+        or (hop.get("approved_route") and hop.get("consumed") and hop.get("nonce"))
+    ):
+        raise PendingCliHopChanged
+
+
+def stamp_project_cli_if_unset(
+    user_key: str, agent_id: str, cli_name: str, *, conversation_id: str = ""
+) -> None:
+    """Stamp a Project's first route without undoing a concurrent switch."""
+    agent = chat_store.normalize_agent_id(agent_id)
+    if not conversation_id:
+        record = _load_thread(user_key, agent, base_dir=None)
+        conversation_id = str(record.get("conversation_id") or "")
+    with _hop_lock(user_key, agent, conversation_id, None):
+        record = _load_thread(user_key, agent, conversation_id=conversation_id)
+        if record.get("active_cli") or _routed_hop(record):
+            return
+        chat_store.save(
+            user_key,
+            agent,
+            None,
+            conversation_id=conversation_id,
+            session_id=chat_store.session_stem_for_conversation(user_key, agent, conversation_id),
+            active_cli=cli_name,
+        )
 
 
 def hop_backend(
@@ -468,6 +801,7 @@ def hop_backend(
     token_budget: Any = None,
     import_session_id: str | None = None,
     imported_messages: list[dict[str, Any]] | None = None,
+    strict_transcript_import: bool = False,
     kind: str = "cli",
     to_kind: str | None = None,
     to_label: str | None = None,
@@ -478,15 +812,19 @@ def hop_backend(
     announced: bool = True,
     base_dir=None,
     user: Any = None,
+    preference_phase: str = "",
+    proof: str = "",
+    destination_model: str = "",
+    preference_strategy: str = "direct",
 ) -> dict[str, Any]:
     """Switch backends on the same swarm conversation: new session + seed.
 
     Never mints a new Django conversation (that is Select session / design A).
     Never resumes ``to_cli``'s prior native id — including a hop back.
-    When ``user`` is provided the final thread is mirrored into Django
-    ChatMessage rows (#901) so switch-away context handoff reads the local
-    DB snapshot instantly — no export_argv subprocess, no remote calls.
-    #900: ``to_kind`` generalizes the destination beyond CLIs — ``api`` and
+    For an authenticated caller, prefer the owned canonical transcript and
+    its saved summaries. An explicitly imported transcript supplies seed
+    context without replacing the conversation's stored turns.
+    ``to_kind`` generalizes the destination beyond CLIs — ``api`` and
     ``remote`` destinations consume the pending seed through
     :func:`apply_cross_kind_hop_messages` at their turn-assembly sites.
     ``from_agent`` reads the source thread from another seat's record
@@ -501,7 +839,7 @@ def hop_backend(
     from swarm.core.seat_kind import resolve_hop_kind
 
     kind_raw = str(to_kind if to_kind is not None else kind or "").strip().lower()
-    # #1436: a hardcoded ``api`` (or a ``blueprint`` tag) follows the
+    # a hardcoded ``api`` (or a ``blueprint`` tag) follows the
     # destination seat. Remote and CLI targets stay remote and CLI.
     hop_kind = resolve_hop_kind(kind_raw, target)
     if not source or not target:
@@ -509,36 +847,92 @@ def hop_backend(
     if source == target and not import_session_id and not imported_messages:
         raise ValueError("from_cli and to_cli must differ")
 
+    source_agent = chat_store.normalize_agent_id(from_agent) if from_agent else agent
     record = _load_thread(
-        user_key, agent, conversation_id=conversation_id, base_dir=base_dir
+        user_key, source_agent, conversation_id=conversation_id, base_dir=base_dir
     )
     cid = conversation_id or str(record.get("conversation_id") or "")
-    # #900: cross-kind hops read the source thread from the seat that owns
-    # the context (the destination seat's own record is usually empty).
-    if from_agent:
-        source_agent = chat_store.normalize_agent_id(from_agent)
-        if source_agent and source_agent != agent:
-            record = _load_thread(
-                user_key, source_agent, conversation_id=conversation_id, base_dir=base_dir
-            )
-    export_warning = None
-    import_source = "swarm"
-    imported: list[dict[str, Any]] | None = None
-    db_user = user
-    if db_user is None:
+    db_chat = _owned_db_thread(user, cid, source_agent, record)
+    if conversation_id and not (record or db_chat is not None):
+        raise ValueError("Conversation is unavailable for this seat.")
+
+    from swarm.core.chat_db import _thread_turns
+
+    record_messages = list(record.get("messages") or [])
+    db_turns = _thread_turns(db_chat) if db_chat is not None else []
+    source_messages = db_turns or record_messages
+    guarded = preference_phase in {"preview", "confirm"}
+    if not guarded and (_routed_hop(record) or {}).get("approved_route"):
+        raise ValueError("Use Preferences to switch this conversation's CLI.")
+    approved_route = None
+    binding = None
+    if guarded:
+        from swarm.core.quick_workspace import host_workspace_key, provider_workspace, validate_workspace
+        from swarm.core.cli_session_stores import provider_store_dir
+        from swarm.core.agent_folder import AgentFolderError
+
+        if (
+            db_chat is None or agent != source_agent or not conversation_id or not record
+            or hop_kind != "cli" or source == target or import_session_id or imported_messages is not None
+        ):
+            raise ValueError("An owned conversation and a different CLI destination are required.")
+        sessions = chat_store.normalize_cli_sessions(record.get("cli_sessions"))
+        workspaces = chat_store.normalize_cli_session_workspaces(record.get("cli_session_workspaces"))
+        current_hop = _routed_hop(record) or {}
+        if current_hop.get("pending") or current_hop.get("consumed") and current_hop.get("nonce"):
+            raise ValueError("The current handoff must finish before switching again.")
+        if record.get("active_cli") not in (None, "", source) or not sessions.get(source):
+            raise ValueError("The source native session or route could not be verified.")
+        root = cli_catalog.list_sessions_store_dir(source, config) or provider_store_dir(source)
+        native_folder = provider_workspace(source, sessions[source], root)
         try:
-            from swarm.core.chat_db import user_from_key
+            folder = validate_workspace(workspaces.get(source) or native_folder)
+        except AgentFolderError:
+            raise ValueError("The source working folder is unavailable.") from None
+        if folder != native_folder:
+            raise ValueError("The source native session belongs to a different working folder.")
+        from swarm.blueprints.common.cli_fusion_support import _configured_cli_model
 
-            db_user = user_from_key(user_key)
-        except Exception:
-            db_user = None
+        source_adapter, _ = preference_destination(config, agent, source, "")
+        adapter, budget = preference_destination(config, agent, target, destination_model)
+        destination_model = destination_model or _configured_cli_model(target, adapter.config.cmd) or ""
+        if budget < MIN_TOKEN_BUDGET:
+            raise ValueError("The destination has insufficient context capacity.")
+        mode, token_budget = "full", budget
+        approved_route = {
+            "source": source, "source_id": sessions[source], "workspace": folder,
+            "model": destination_model, "execution": approved_adapter_digest(adapter),
+            "token_budget": budget, "host_workspace": host_workspace_key(),
+            "source_execution": approved_adapter_digest(source_adapter),
+        }
+        binding = {
+            "owner": str(user.pk), "user_key": user_key, "agent": agent, "cid": cid,
+            "source": source, "target": target, "route": approved_route,
+            "revision": hop_digest([record, source_messages, db_chat.updated_at]),
+        }
+    export_warning = None
+    import_source = "db_mirror" if db_turns and not record_messages else "swarm"
+    imported: list[dict[str, Any]] | None = None
+    if imported_messages is not None and (strict_transcript_import or imported_messages):
+        if strict_transcript_import and import_session_id:
+            raise ValueError("Choose a single transcript source.")
+        imported = turns_for_injection(imported_messages)
+        if strict_transcript_import and not imported:
+            raise ValueError("The supplied transcript contains no usable turns.")
+    elif import_session_id and source == "agy":
+        from swarm.core.cli_session_stores import read_provider_transcript
 
-    if imported_messages:
-        imported = parse_exported_messages(json.dumps(imported_messages))
+        sid = sanitize_cli_session_id(import_session_id)
+        if not sid:
+            raise ValueError("session_id is not a storeable CLI session id")
+        if not (record or db_chat is not None):
+            raise ValueError("Conversation is unavailable for this seat.")
+        provider = read_provider_transcript(
+            source, sid, cli_catalog.list_sessions_store_dir(source, config)
+        )
+        imported = turns_for_injection((provider or {}).get("turns"))
         if not imported:
-            imported = [row for row in imported_messages if isinstance(row, dict)]
-        if imported:
-            import_source = "transcript"
+            export_warning = "The AGY transcript could not be read; used the swarm thread."
     elif import_session_id:
         imported, export_warning = export_provider_transcript(
             source,
@@ -546,23 +940,23 @@ def hop_backend(
             config=config,
             run_export=run_export,
         )
-        if imported:
-            import_source = "transcript"
-    elif not (record.get("messages") or []) and db_user is not None:
-        # #901: no native export requested and the JSON thread is empty —
-        # fall back to the Django mirror (kept fresh by turn completion and
-        # switch-away flushes). Instant, local, zero subprocess/remote calls.
-        try:
-            from swarm.core.thread_load import messages_from_db
+    if strict_transcript_import and import_session_id and not imported:
+        provider = "AGY" if source == "agy" else "provider"
+        raise ValueError(f"No usable {provider} transcript is available for the selected session.")
+    if imported:
+        import_source = "transcript"
+        source_messages = imported
+    elif db_chat is not None and normalize_hop_mode(mode) == "summary":
+        from swarm.core.chat_compact import context_for_conversation
 
-            db_rows = messages_from_db(db_user, cid)
-            if db_rows:
-                imported = turns_for_injection(db_rows)
-                import_source = "db_mirror"
-        except Exception:
-            logger.debug("hop DB-mirror fallback failed for %s", cid, exc_info=True)
+        # Keep offsets aligned to saved summaries while suppressing tool
+        # rows whose provider-specific kind would be lost by the projection.
+        summary_input = [
+            {**row, "content": ""} if is_tool_noise(row) else row
+            for row in source_messages
+        ]
+        source_messages = context_for_conversation(cid, summary_input)
 
-    source_messages = imported if imported else list(record.get("messages") or [])
     payload = build_injection_payload(
         source_messages,
         from_cli=source,
@@ -570,6 +964,109 @@ def hop_backend(
         mode=mode,
         token_budget=token_budget,
     )
+    if guarded:
+        from django.core.signing import BadSignature, TimestampSigner
+
+        if payload["empty"]:
+            raise ValueError("No usable context fits the destination budget.")
+        from swarm.core.context_compress_policy import context_length_from_mapping
+        from swarm.core.provider_handoff_summary import configured_handoff_summarizer, summarize_handoff
+
+        from swarm.core.provider_handoff_previous import previous_route, summarize_previous
+
+        summarizer = configured_handoff_summarizer(config)
+        previous = previous_route(config, agent, source, sessions[source], folder, root, source_messages, db_chat)
+        binding["previous"] = previous.binding
+        binding["payload"] = hop_digest(payload)
+        binding["summarizer"] = hop_digest(summarizer) if summarizer else None
+        signer = TimestampSigner(salt="swarm.cli-hop.preference.v1")
+        if preference_phase == "preview":
+            from swarm.core.transcript_roles import message_timestamp
+
+            activity = next((
+                message_timestamp(row) for row in reversed(source_messages)
+                if row.get("role") in {"user", "assistant"} and row.get("rail_time_unknown") is not True
+                and message_timestamp(row)
+            ), None)
+            return {
+                "proof": signer.sign_object({**binding, "preview_id": uuid4().hex}), "token_budget": payload["token_budget"],
+                "tokens": payload["tokens"],
+                "source_tokens": estimate_tokens(_render_turns(turns_for_injection(source_messages))),
+                "last_activity": activity,
+                "previous": previous.public,
+                "destination_model": destination_model or None,
+                "summarizer": (
+                    {"profile": summarizer[0], "model": summarizer[1]["model"]}
+                    if summarizer else None
+                ),
+            }
+        try:
+            approved = signer.unsign_object(proof, max_age=300)
+        except (BadSignature, ValueError):
+            raise ValueError("The handoff preview is invalid or expired.") from None
+        preview_id = approved.pop("preview_id", None) if isinstance(approved, dict) else None
+        if approved != binding or not preview_id:
+            raise ValueError("The source, destination or context changed. Retry the switch.")
+        if preference_strategy == "previous":
+            from swarm.core.provider_handoff_summary import reserve_summary_attempt
+
+            if not previous.binding:
+                raise ValueError(previous.public["reason"])
+            reserve_summary_attempt(db_chat, preview_id)
+            summary, receipt = summarize_previous(previous, db_chat, sessions[source], folder)
+            summary = redact_injection_text(summary).strip()
+            carried_turns = turns_for_injection(source_messages, include_sequence=True)
+            payload = build_injection_payload(
+                [{"role": "system", "content": (
+                    "Summary from the previous provider, OpenCode. "
+                    f"The original conversation is retained in Swarm.\n\n{summary}"
+                )}],
+                from_cli=source, to_cli=target, mode="summary", token_budget=token_budget,
+            )
+            if not summary or payload["empty"] or payload["clipped"]:
+                raise ValueError("The native summary is empty or does not fit the destination.")
+            payload.update(
+                source_sequences=[row["seq"] for row in carried_turns if "seq" in row],
+                summarizer=receipt,
+            )
+        elif preference_strategy == "configured":
+            if summarizer is None:
+                raise ValueError("No exact Compaction profile is configured for this handoff.")
+            from swarm.core.provider_handoff_summary import reserve_summary_attempt
+
+            summary_profile, summary_route = summarizer
+            reserve_summary_attempt(db_chat, preview_id)
+            summary_window = context_length_from_mapping(summary_route)
+            input_budget = min(MAX_TOKEN_BUDGET, summary_window - 1536) if summary_window else DEFAULT_TOKEN_BUDGET
+            if input_budget < MIN_TOKEN_BUDGET:
+                raise ValueError("The Compaction model has insufficient context capacity.")
+            summary_input = build_injection_payload(
+                source_messages, from_cli=source, to_cli=target, mode="full", token_budget=input_budget,
+            )
+            summary = redact_injection_text(summarize_handoff(summary_route, summary_input["text"])).strip()
+            payload = build_injection_payload(
+                [{"role": "system", "content": (
+                    f"Compaction summary from the configured profile {summary_profile}. "
+                    f"The original conversation is retained in Swarm.\n\n{summary}"
+                )}],
+                from_cli=source, to_cli=target, mode="summary", token_budget=token_budget,
+            )
+            if payload["empty"] or payload["clipped"]:
+                raise ValueError("The handoff summary does not fit the destination. Choose a different strategy.")
+            payload.update(
+                source_sequences=summary_input["source_sequences"],
+                clipped_sequence=summary_input["clipped_sequence"],
+                omitted_turn_count=summary_input["omitted_turn_count"],
+                summarizer={"profile": summary_profile, "model": summary_route["model"],
+                            "input_estimate": summary_input["tokens"], "input_budget": input_budget},
+            )
+        elif preference_strategy != "direct":
+            raise ValueError("Unknown provider switch strategy.")
+    if payload["empty"]:
+        if strict_transcript_import and (import_session_id or imported_messages is not None):
+            raise ValueError("The selected transcript has no context that can be carried.")
+        if import_session_id and source == "agy":
+            raise ValueError("No usable AGY transcript or conversation context to carry.")
     notice = hop_notice_text(
         (from_label or "").strip() or source,
         (to_label or "").strip() or target,
@@ -578,7 +1075,7 @@ def hop_backend(
         empty=bool(payload["empty"]),
         export_warning=export_warning,
     )
-    # #1324: warn when the destination engine drops declared capabilities.
+    # warn when the destination engine drops declared capabilities.
     # Never blocks the hop. CLI hop-row compare is CLI→CLI only.
     from swarm.core.engine_switch_capabilities import engine_switch_capability_warning
 
@@ -599,9 +1096,13 @@ def hop_backend(
         capability_warning = redact_injection_text(capability_warning)
         notice = f"{notice} {capability_warning}"
 
-    sessions = chat_store.normalize_cli_sessions(record.get("cli_sessions"))
-    sessions.pop(target, None)
+    hop_id = uuid4().hex
+    if guarded:
+        labels = {"agy": "AGY", "codex": "Codex", "opencode": "OpenCode", "grok": "Grok"}
+        notice = f"Switched from {labels.get(source, source)} to {labels.get(target, target)}"
     hop = None if payload["empty"] else {
+        "hop_id": hop_id,
+        "nonce": uuid4().hex,
         "from_cli": source,
         "to_cli": target,
         "mode": payload["mode"],
@@ -614,71 +1115,108 @@ def hop_backend(
         # Kept so an unannounced hop can rebuild the live notice with the
         # same loss sentence. normalize_cli_hop redacts it on save.
         "capability_warning": capability_warning,
+        **({"approved_route": approved_route} if guarded else {}),
     }
 
     from swarm.core.transcript_roles import append_event
 
-    turns = list(source_messages)
-    events = list(record.get("ui_events") or [])
-    # #1694: the notice alone says *that* context was carried, never *what*.
-    # Until now the body lived only in the pending ``cli_hop`` record, which
-    # ``consume_pending_hop`` clears on the very next turn — so the moment the
-    # user sent their next message, the record of what that message was built
-    # on was gone, and a reload could not recover it either. Recording it on
-    # the boundary marker itself puts it in the chat's own history (the
-    # ``context_carried`` ui event, stored in ``ChatConversation.ui_events``),
-    # where it reads back on the next turn, after a handoff, and on reload.
-    #
-    # Only the REDACTED text is recorded: ``build_injection_payload`` already
-    # ran it through ``redact_injection_text``, and this is a second durable
-    # copy, so storing the unredacted source would make the redaction
-    # guarantee a lie at rest. An empty hop records nothing — the transcript
-    # must not advertise context that does not exist.
-    append_event(
-        turns,
-        events,
-        "status",
-        notice,
-        kind=CONTEXT_KIND,
-        carried_summary=carried_summary_record(
-            payload,
-            from_cli=(from_label or "").strip() or source,
-            to_cli=(to_label or "").strip() or target,
-        ),
-    )
+    with _hop_lock(user_key, agent, cid, base_dir):
+        # Seed construction can read and redact a long transcript, so it
+        # stays outside the lock. Allocate the history event from the latest
+        # owned state once earlier hops finish writing their event.
+        record = _load_thread(user_key, source_agent, conversation_id=cid, base_dir=base_dir)
+        db_chat = _owned_db_thread(user, cid, source_agent, record)
+        if cid and not (record or db_chat is not None):
+            raise ValueError("Conversation is unavailable for this seat.")
+        turns = (_thread_turns(db_chat) if db_chat is not None else []) or list(
+            record.get("messages") or []
+        )
+        db_events = list(db_chat.ui_events or []) if db_chat is not None else []
+        events = db_events or list(record.get("ui_events") or [])
+        sessions = chat_store.normalize_cli_sessions(record.get("cli_sessions"))
+        workspaces = chat_store.normalize_cli_session_workspaces(record.get("cli_session_workspaces"))
+        if not guarded and (
+            (_routed_hop(record) or {}).get("approved_route")
+            or any(item.get("kind") == "provider_switch" for item in events if isinstance(item, dict))
+        ):
+            raise ValueError("Use Preferences to switch this conversation's CLI.")
+        if guarded:
+            if db_chat is None or hop_digest([record, turns, db_chat.updated_at]) != binding["revision"]:
+                raise ValueError("The conversation changed. Retry the switch.")
+            from swarm.core.quick_workspace import host_workspace_key
 
-    chat_store.save(
-        user_key,
-        agent,
-        turns,
-        conversation_id=cid,
-        session_id=str(record.get("session_id") or ""),
-        cli_sessions=sessions,
-        ui_events=events,
-        cli_hop=hop,
-        active_cli=target,
-        base_dir=base_dir,
-    )
-    if db_user is not None:
-        try:
-            from swarm.core.agent_sessions import mirror_thread_to_db
-
-            mirror_thread_to_db(
-                db_user,
-                cid,
-                turns,
-                agent_id=agent,
-                ui_events=events,
-            )
-        except Exception:
-            logger.debug("mirror_thread_to_db failed after hop for %s", cid, exc_info=True)
-    clear_cli_session(
-        user_key,
-        agent,
-        target,
-        conversation_id=cid,
-        base_dir=base_dir,
-    )
+            prior_target_workspace = workspaces.get(target)
+            workspaces[target] = approved_route["workspace"]
+            workspaces["quick_workspace"] = approved_route["workspace"]
+            workspaces[host_workspace_key()] = approved_route["workspace"]
+            source_refs = [row["seq"] for row in turns if isinstance(row.get("seq"), int)]
+            receipt = {
+                "id": hop_id, "from_cli": source, "to_cli": target,
+                "source_native_session": approved_route["source_id"],
+                "previous_target_native_session": sessions.get(target),
+                "previous_target_workspace": prior_target_workspace,
+                "destination_model": destination_model or None,
+                "strategy": preference_strategy, "token_budget": payload["token_budget"],
+                **({"summarizer": payload["summarizer"]} if "summarizer" in payload else {}),
+                "tokens": payload["tokens"],
+                "source_seq": [min(source_refs), max(source_refs)] if source_refs else None,
+                "carried_sequences": payload["source_sequences"],
+                "clipped_sequence": payload["clipped_sequence"],
+                "omitted_turn_count": payload["omitted_turn_count"],
+                "payload_digest": hop_digest(payload), "state": "awaiting_turn",
+                "route_binding": approved_route,
+                "seed": payload["text"], "seed_digest": hop_digest(payload["text"]),
+            }
+        sessions.pop(target, None)
+        # The pending hop is consumed on the next turn. Keep its redacted
+        # context on the durable event so the transcript can show the source
+        # of the new session's prompt even after the pending record is gone.
+        append_event(
+            turns,
+            events,
+            "status",
+            notice,
+            kind="provider_switch" if guarded else CONTEXT_KIND,
+            provider_switch=receipt if guarded else None,
+            carried_summary=None if guarded else carried_summary_record(
+                payload,
+                from_cli=(from_label or "").strip() or source,
+                to_cli=(to_label or "").strip() or target,
+            ),
+        )
+        saved = chat_store.save(
+            user_key,
+            agent,
+            turns,
+            conversation_id=cid,
+            session_id=chat_store.session_stem_for_conversation(
+                user_key, agent, cid, base_dir=base_dir
+            ),
+            cli_sessions=sessions,
+            cli_session_workspaces=workspaces,
+            ui_events=events,
+            cli_hop=hop,
+            active_cli=target,
+            base_dir=base_dir,
+        )
+        if saved is None:
+            raise OSError("Could not persist hop in the conversation.")
+        if guarded:
+            return {
+                "object": HOP_OBJECT, "agent_id": agent, "conversation_id": cid,
+                "from_cli": source, "to_cli": target, "kind": "cli", "cli_session_id": None,
+                "mode": payload["mode"], "tokens": payload["tokens"],
+                "token_budget": payload["token_budget"], "omitted": payload["omitted"],
+                "empty": payload["empty"], "status": notice, "event_id": hop_id,
+                "destination_model": destination_model or None,
+            }
+        clear_cli_session(
+            user_key,
+            agent,
+            target,
+            conversation_id=cid,
+            base_dir=base_dir,
+        )
     try:
         from swarm.core.agent_settings import set_cli_session_id, stored_cli_session_id
 
@@ -703,7 +1241,7 @@ def hop_backend(
         "empty": payload["empty"],
         "status": notice,
         "export_warning": export_warning,
-        "import": import_source if imported else "swarm",
+        "import": import_source,
         "capability": source_cap,
         "target_capability": target_cap,
         "capability_warning": capability_warning,
@@ -737,6 +1275,55 @@ def pending_hop(
     return hop
 
 
+def _consume_pending_hop(
+    user_key: str,
+    agent_id: str,
+    cli_name: str,
+    *,
+    conversation_id: str = "",
+    base_dir=None,
+    expected_hop: dict[str, Any] | None = None,
+    keep_receipt: bool = False,
+) -> dict[str, Any] | None:
+    """Claim a matching hop under the lock, optionally leaving a receipt."""
+    if pending_hop(
+        user_key, agent_id, cli_name, conversation_id=conversation_id, base_dir=base_dir
+    ) is None:
+        return None
+    if not conversation_id:
+        record = _load_thread(user_key, agent_id, base_dir=base_dir)
+        conversation_id = str(record.get("conversation_id") or "")
+    agent = chat_store.normalize_agent_id(agent_id)
+    target = chat_store.normalize_agent_id(cli_name)
+    with _hop_lock(user_key, agent, conversation_id, base_dir):
+        hop = pending_hop(
+            user_key, agent_id, cli_name, conversation_id=conversation_id, base_dir=base_dir
+        )
+        if hop is None or (expected_hop is not None and hop != expected_hop):
+            return None
+        receipt = None
+        if keep_receipt:
+            # Each attempt gets its own nonce. Keep the seed only in memory
+            # while dispatch is in flight.
+            hop = {**hop, "nonce": uuid4().hex}
+            receipt = {**hop, "text": "", "pending": False, "consumed": True}
+        saved = chat_store.save(
+            user_key,
+            agent_id,
+            None,
+            conversation_id=conversation_id,
+            session_id=chat_store.session_stem_for_conversation(
+                user_key, agent_id, conversation_id, base_dir=base_dir
+            ),
+            cli_hop=receipt,
+            active_cli=target,
+            base_dir=base_dir,
+        )
+        if saved is None:
+            raise OSError("Could not consume hop in the conversation.")
+        return hop
+
+
 def consume_pending_hop(
     user_key: str,
     agent_id: str,
@@ -744,31 +1331,88 @@ def consume_pending_hop(
     *,
     conversation_id: str = "",
     base_dir=None,
+    expected_hop: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Return and clear a matching pending hop."""
-    hop = pending_hop(
+    """Return and clear the matching hop, optionally only the one observed earlier."""
+    return _consume_pending_hop(
         user_key,
         agent_id,
         cli_name,
         conversation_id=conversation_id,
         base_dir=base_dir,
+        expected_hop=expected_hop,
     )
-    if hop is None:
-        return None
-    record = _load_thread(
-        user_key, agent_id, conversation_id=conversation_id, base_dir=base_dir
-    )
-    chat_store.save(
+
+
+def claim_pending_hop(
+    user_key: str,
+    agent_id: str,
+    cli_name: str,
+    *,
+    conversation_id: str = "",
+    base_dir=None,
+    expected_hop: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Claim a hop for a blueprint turn, leaving a nonce receipt behind."""
+    return _consume_pending_hop(
         user_key,
         agent_id,
-        None,
-        conversation_id=conversation_id or str(record.get("conversation_id") or ""),
-        session_id=str(record.get("session_id") or ""),
-        cli_hop=None,
-        active_cli=chat_store.normalize_agent_id(cli_name),
+        cli_name,
+        conversation_id=conversation_id,
         base_dir=base_dir,
+        expected_hop=expected_hop,
+        keep_receipt=True,
     )
-    return hop
+
+
+def settle_claimed_hop(
+    user_key: str,
+    agent_id: str,
+    cli_name: str,
+    hop: dict[str, Any],
+    *,
+    retry: bool,
+    conversation_id: str = "",
+    base_dir=None,
+) -> None:
+    """Clear this claim, or rearm it if the prompt was proven unsent."""
+    nonce = hop.get("nonce")
+    target = chat_store.normalize_agent_id(cli_name)
+    if not nonce or hop.get("to_cli") != target:
+        return
+    if not conversation_id:
+        record = _load_thread(user_key, agent_id, base_dir=base_dir)
+        conversation_id = str(record.get("conversation_id") or "")
+    agent = chat_store.normalize_agent_id(agent_id)
+    with _hop_lock(user_key, agent, conversation_id, base_dir):
+        record = _load_thread(
+            user_key, agent_id, conversation_id=conversation_id, base_dir=base_dir
+        )
+        current = normalize_cli_hop(record.get("cli_hop"))
+        if (
+            not current
+            or not current.get("consumed")
+            or current.get("nonce") != nonce
+            or current.get("to_cli") != target
+        ):
+            return
+        saved = chat_store.save(
+            user_key,
+            agent_id,
+            None,
+            conversation_id=conversation_id,
+            session_id=chat_store.session_stem_for_conversation(
+                user_key, agent_id, conversation_id, base_dir=base_dir
+            ),
+            cli_hop=(
+                {**hop, "pending": True}
+                if retry and record.get("active_cli") == target
+                else {**current, "nonce": ""} if current.get("approved_route") else None
+            ),
+            base_dir=base_dir,
+        )
+        if saved is None:
+            raise OSError("Could not settle hop in the conversation.")
 
 
 def maybe_implicit_hop(
@@ -793,7 +1437,7 @@ def maybe_implicit_hop(
     # the empty check would read the record as a switch *away from* ``_default``
     # and fire a phantom hop, which forces ``resume_id=None`` (a fresh host
     # session on every turn) and replaces the user's prompt with a summary
-    # injection (#1690).
+    # injection.
     raw_previous = str(record.get("active_cli") or "").strip()
     previous = chat_store.normalize_agent_id(raw_previous) if raw_previous else ""
     target = chat_store.normalize_agent_id(cli_name)
@@ -833,20 +1477,25 @@ def prepare_cli_turn(
     token_budget: Any = None,
     config: dict[str, Any] | None = None,
     base_dir=None,
+    consume_hop: bool = True,
+    allow_implicit_hop: bool = True,
 ) -> dict[str, Any]:
     """Force a new session and seed the prompt when a hop is pending or implied."""
-    maybe_implicit_hop(
-        user_key,
-        agent_id,
-        cli_name,
-        messages,
-        conversation_id=conversation_id,
-        mode=mode,
-        token_budget=token_budget,
-        config=config,
-        base_dir=base_dir,
-    )
-    hop = consume_pending_hop(
+    # A caller that yields before dispatch can defer the claim until it resumes.
+    if allow_implicit_hop:
+        maybe_implicit_hop(
+            user_key,
+            agent_id,
+            cli_name,
+            messages,
+            conversation_id=conversation_id,
+            mode=mode,
+            token_budget=token_budget,
+            config=config,
+            base_dir=base_dir,
+        )
+    read_hop = consume_pending_hop if consume_hop else pending_hop
+    hop = read_hop(
         user_key,
         agent_id,
         cli_name,
@@ -936,7 +1585,7 @@ def apply_cross_kind_hop_messages(
     conversation_id: str = "",
     base_dir=None,
 ) -> list[dict[str, Any]]:
-    """Consume a pending hop for a cross-kind destination (#900).
+    """Consume a pending hop for a cross-kind destination.
 
     API and remote turn-assembly sites call this instead of the CLI-specific
     prompt injection: the carried seed rides in as a ``system`` turn ahead of
@@ -971,3 +1620,98 @@ def apply_cross_kind_hop_messages(
                 return out
     out.insert(0, {"role": "system", "content": seed})
     return out
+
+
+def restore_preference_source(user, user_key: str, agent: str, cid: str, event_id: str, config: dict) -> dict:
+    """Explicitly restore the original native binding after a failed delivery."""
+    from swarm.core.quick_workspace import host_workspace_key, provider_workspace, validate_workspace
+    from swarm.core.cli_session_stores import provider_store_dir
+    from swarm.core.agent_folder import AgentFolderError
+    from swarm.core.chat_db import _thread_turns
+    from swarm.core.transcript_roles import append_event
+    from swarm.blueprints.common.cli_fusion_support import _configured_cli_model
+
+    if not cid or not event_id or not getattr(user, "is_authenticated", False):
+        raise ValueError("An owned handoff receipt is required.")
+    with _hop_lock(user_key, agent, cid, None):
+        record = _load_thread(user_key, agent, conversation_id=cid)
+        chat = _owned_db_thread(user, cid, agent, record)
+        if chat is None:
+            raise ValueError("Conversation unavailable.")
+        events = list(chat.ui_events or [])
+        event = next((row for row in reversed(events) if isinstance(row, dict) and row.get("kind") == "provider_switch"), None)
+        receipt = (event or {}).get("provider_switch") or {}
+        original = receipt.get("from_cli")
+        current = receipt.get("to_cli")
+        if (
+            receipt.get("id") != event_id or receipt.get("state") not in {"failed", "dispatching"}
+            or not original or not current or record.get("active_cli") != current
+            or (receipt.get("route_binding") or {}).get("host_workspace") != host_workspace_key()
+        ):
+            raise ValueError("This failed handoff is no longer the current route.")
+        sessions = chat_store.normalize_cli_sessions(record.get("cli_sessions"))
+        source_id = sessions.get(original)
+        path = provider_workspace(
+            original, source_id,
+            cli_catalog.list_sessions_store_dir(original, config) or provider_store_dir(original),
+        )
+        try:
+            folder = validate_workspace(path)
+        except AgentFolderError:
+            raise ValueError("The original native working folder is unavailable.") from None
+        if not source_id or source_id != receipt.get("source_native_session") or folder != (receipt.get("route_binding") or {}).get("workspace"):
+            raise ValueError("The original native session binding changed.")
+        adapter, budget = preference_destination(config, agent, original, "")
+        if approved_adapter_digest(adapter) != (receipt.get("route_binding") or {}).get("source_execution"):
+            raise ValueError("The original provider command changed after this handoff.")
+        previous_target = sanitize_cli_session_id(receipt.get("previous_target_native_session"))
+        previous_folder = receipt.get("previous_target_workspace")
+        if previous_target and previous_folder == provider_workspace(
+            current, previous_target,
+            cli_catalog.list_sessions_store_dir(current, config) or provider_store_dir(current),
+        ):
+            try:
+                previous_folder = validate_workspace(previous_folder)
+            except AgentFolderError:
+                previous_target = None
+        else:
+            previous_target = None
+        model = _configured_cli_model(original, adapter.config.cmd) or ""
+        new_id = uuid4().hex
+        route = {
+            "source": current, "source_id": source_id, "workspace": folder, "model": model,
+            "execution": approved_adapter_digest(adapter), "token_budget": budget,
+            "host_workspace": host_workspace_key(),
+        }
+        notice = f"Restored the original {original} session"
+        turns = _thread_turns(chat)
+        append_event(
+            turns, events, "status", notice, kind="provider_switch",
+            provider_switch={
+                "id": new_id, "from_cli": current, "to_cli": original, "state": "completed",
+                "strategy": "restore_source", "restores_event": event_id,
+                "destination_native_session": source_id, "destination_model": model or None,
+                "source_native_session": previous_target,
+                "source_workspace": previous_folder if previous_target else None,
+                "route_binding": route,
+            },
+        )
+        workspaces = chat_store.normalize_cli_session_workspaces(record.get("cli_session_workspaces"))
+        workspaces.update({original: folder, "quick_workspace": folder, host_workspace_key(): folder})
+        if previous_target:
+            sessions[current] = previous_target
+            workspaces[current] = previous_folder
+        else:
+            sessions.pop(current, None)
+            workspaces.pop(current, None)
+        saved = chat_store.save(
+            user_key, agent, turns, conversation_id=cid, ui_events=events,
+            session_id=chat_store.session_stem_for_conversation(user_key, agent, cid),
+            cli_sessions=sessions, cli_session_workspaces=workspaces, active_cli=original,
+            cli_hop={"hop_id": new_id, "from_cli": current, "to_cli": original, "kind": "cli",
+                     "pending": False, "consumed": True, "announced": True, "approved_route": route},
+        )
+        if saved is None:
+            raise OSError("Could not persist the original native route.")
+        return {"event_id": new_id, "status": notice, "to_cli": original, "conversation_id": cid,
+                "destination_model": model or None}

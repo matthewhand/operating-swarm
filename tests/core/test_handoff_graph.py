@@ -73,13 +73,13 @@ def test_pipeline_declared_and_live_edges_match():
     assert graph.declared_edges() == PIPELINE_EDGES
     agents = build_agents(graph)
     assert set(agents) == {"ba", "engineer", "tester"}
-    assert live_edges(agents) == PIPELINE_EDGES
+    assert live_edges(agents, channel="handoff") == PIPELINE_EDGES
     assert_edges_match(graph, agents)
-    live = live_edges(agents)
+    live = live_edges(agents, channel="handoff")
     for forbidden in PIPELINE_FORBIDDEN:
         assert forbidden not in live
-    assert graph.outgoing("tester") == ()
-    assert graph.outgoing("ba") == ("engineer",)
+    assert graph.outgoing("tester", channel="handoff") == ()
+    assert graph.outgoing("ba", channel="handoff") == ("engineer",)
 
 
 def test_skeptic_loop_punt_back_to_engineer():
@@ -88,9 +88,9 @@ def test_skeptic_loop_punt_back_to_engineer():
     assert graph.declared_edges() == SKEPTIC_EDGES
     agents = build_agents(graph)
     assert "skeptic" in agents
-    assert live_edges(agents) == SKEPTIC_EDGES
+    assert live_edges(agents, channel="handoff") == SKEPTIC_EDGES
     assert_edges_match(graph, agents)
-    live = live_edges(agents)
+    live = live_edges(agents, channel="handoff")
     for forbidden in SKEPTIC_FORBIDDEN:
         assert forbidden not in live
     assert ("skeptic", "engineer") in live

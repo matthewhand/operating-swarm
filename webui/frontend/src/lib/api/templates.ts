@@ -1,6 +1,6 @@
 /** #1399 — agent template pack APIs from #1398. SPA gallery / installer only. */
 
-import { apiGet, apiPost } from './client'
+import { apiGet, apiPost, postAsOwner } from './client'
 
 export interface AgentTemplateProfile {
   display_name: string
@@ -9,6 +9,7 @@ export interface AgentTemplateProfile {
   role: string
   avatar_shape: string
   avatar_color: string
+  avatar_body_shape: string
   avatar_path: string | null
 }
 
@@ -96,18 +97,18 @@ function agentPath(agentId: string): string {
 }
 
 export function fetchAgentTemplate(agentId: string): Promise<AgentTemplatePack> {
-  return apiGet<AgentTemplatePack>(`/v1/agents/${agentPath(agentId)}/template/`)
+  return apiGet<AgentTemplatePack>(`/v1/agents/${agentPath(agentId)}/template/`, { credential: 'session' })
 }
 
 export function fetchAgentTemplateGrok(agentId: string): Promise<GrokBotTemplate> {
-  return apiGet<GrokBotTemplate>(`/v1/agents/${agentPath(agentId)}/template/grok/`)
+  return apiGet<GrokBotTemplate>(`/v1/agents/${agentPath(agentId)}/template/grok/`, { credential: 'session' })
 }
 
 export function importAgentTemplate(
   agentId: string,
   pack: TemplatePayload,
 ): Promise<AgentTemplateImportResult> {
-  return apiPost<AgentTemplateImportResult>(
+  return postAsOwner<AgentTemplateImportResult>(
     `/v1/agents/${agentPath(agentId)}/template/import/`,
     pack,
   )
@@ -124,5 +125,5 @@ export function fromGrokTemplate(pack: TemplatePayload): Promise<AgentTemplatePa
 export function createAgentFromTemplate(
   pack: TemplatePayload,
 ): Promise<AgentTemplateImportResult> {
-  return apiPost<AgentTemplateImportResult>('/v1/agent-templates/import/', pack)
+  return postAsOwner<AgentTemplateImportResult>('/v1/agent-templates/import/', pack)
 }

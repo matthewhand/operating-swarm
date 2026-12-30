@@ -49,7 +49,7 @@ class TestUserDataDirectory:
         override_path = "/custom/swarm/data"
         with patch.dict(os.environ, {"SWARM_USER_DATA_DIR": override_path}):
             path = get_user_data_dir_for_swarm()
-            assert str(path) == override_path
+            assert path == Path(override_path)
 
     def test_get_user_data_dir_for_swarm_path_type(self):
         """Test that user data directory returns Path object."""
@@ -334,7 +334,7 @@ class TestPlatformDirsIntegration:
         mock_user_data_dir.return_value = "/mock/data/dir"
         with patch.dict(os.environ, {}, clear=True):
             path = get_user_data_dir_for_swarm()
-            assert str(path) == "/mock/data/dir"
+            assert path == Path("/mock/data/dir")
             mock_user_data_dir.assert_called_once_with(
                 appname=APP_NAME, appauthor=APP_AUTHOR
             )
@@ -344,7 +344,7 @@ class TestPlatformDirsIntegration:
         """Test that get_user_cache_dir_for_swarm calls platformdirs correctly."""
         mock_user_cache_dir.return_value = "/mock/cache/dir"
         path = get_user_cache_dir_for_swarm()
-        assert str(path) == "/mock/cache/dir"
+        assert path == Path("/mock/cache/dir")
         mock_user_cache_dir.assert_called_once_with(
             appname=APP_NAME, appauthor=APP_AUTHOR
         )
@@ -396,4 +396,4 @@ class TestCrossPlatformMocks:
         mock_user_data_dir.return_value = "/home/test/.local/share/swarm"
         with patch.dict(os.environ, {}, clear=True):
             path = get_user_data_dir_for_swarm()
-            assert str(path) == "/home/test/.local/share/swarm"
+            assert path == Path("/home/test/.local/share/swarm")

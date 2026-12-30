@@ -301,10 +301,8 @@ def test_trueforge_list_documents_the_resume_key(tf_server, monkeypatch):
     assert "agent" in listed.detail.lower() and "session" in listed.detail.lower()
 
 
-def test_trueforge_send_recovers_when_the_key_is_an_agent_id(tf_server, monkeypatch):
-    """#425: the SPA forwards a list row id as ``session_id``, and the rows are
-    agents, so ``404 Session not found`` must recover by starting a session for
-    that agent instead of failing the send."""
+def test_trueforge_explicit_invalid_session_never_mints_another(tf_server, monkeypatch):
+    """An explicit resume identity cannot become an agent or a new session."""
     host, port, router = tf_server
     router.routes = {
         ("POST", "/api/v1/sessions/agent-1/turns"): (
@@ -332,12 +330,12 @@ def test_trueforge_send_recovers_when_the_key_is_an_agent_id(tf_server, monkeypa
         "trueforge", "send", prompt="hi", session_id="agent-1", config=cfg
     )
 
-    assert sent.ok is True, sent.detail
-    assert sent.detail == "Recovered."
-    assert sent.data["session_id"] == "sess-new"
-    assert sent.data["session_created_for"] == "agent-1"
-    sess_req = next(b for m, p, b in router.received_bodies if p == "/api/v1/sessions")
-    assert sess_req["agent"]["name"] == "agent-1"
+    assert not sent.ok
+    assert sent.gap == "trueforge_no_session"
+    assert sent.data["requested_session_id"] == "agent-1"
+    assert "no new session" in sent.detail.lower()
+    assert "history" in sent.detail.lower()
+    assert [p for m,p,_ in router.received_bodies if m=="POST"] == ["/api/v1/sessions/agent-1/turns"]
 
 
 def test_trueforge_send_says_no_session_to_resume_instead_of_a_raw_404(
@@ -417,7 +415,8 @@ def test_trueforge_send_turn_and_poll_events(tf_server, monkeypatch):
             {
                 "data": [
                     {"type": "user.message", "content": "What is the status?"},
-                    {"type": "model.message", "content": "All systems operational."},
+                    {"type": "model.message", "thread_id": "main", "content": "All systems operational."},
+                    {"type":"model.message","thread_id":"child","content":"Unrelated child report"},
                 ]
             },
         ),
@@ -1093,7 +1092,7 @@ def test_normalize_base_url_keeps_basic_auth_userinfo(monkeypatch):
     )
 
 
-def test_hermes_send_refused_names_url(monkeypatch):
+def test_hermes_send_refused_redacts_endpoint(monkeypatch):
     monkeypatch.setenv("SWARM_REWRITE_LOOPBACK", "0")
     sent = remotes_core.operate(
         "hermes",
@@ -1103,8 +1102,9 @@ def test_hermes_send_refused_names_url(monkeypatch):
         config={"remotes": {"hermes": {"base_url": "http://127.0.0.1:1"}}},
     )
     assert sent.ok is False
-    assert "127.0.0.1:1" in sent.detail
-    assert "refused" in sent.detail.lower()
+    assert "127.0.0.1:1" not in sent.detail
+    assert sent.gap == "hermes_send_unconfirmed"
+    assert "did not confirm" in sent.detail.lower()
 
 
 
@@ -1165,7 +1165,7 @@ def test_all_gateway_aliases_rewrite(monkeypatch):
     monkeypatch.setenv("SWARM_HOST_GATEWAY_EXTERNAL", "box.example.test")
     for alias in (
         "host.docker.internal",
-        "gateway.docker.internal",
+        "fixture-domain-1.test",
         "host.containers.internal",
     ):
         assert remotes_core._normalize_base_url(
@@ -1196,7 +1196,7 @@ def test_gateway_rewrite_preserves_userinfo_path_query(monkeypatch):
     _gateway_reset(monkeypatch)
     monkeypatch.setenv("SWARM_HOST_GATEWAY_EXTERNAL", "box.example.test")
     out = remotes_core._normalize_base_url(
-        "http://user:pw@gateway.docker.internal:9000/a/b?x=1&y=2"
+        "http://user:pw@fixture-domain-1.test:9000/a/b?x=1&y=2"
     )
     assert out == "http://user:pw@box.example.test:9000/a/b?x=1&y=2"
 
@@ -1288,7 +1288,7 @@ def test_trueforge_send_with_no_reply_text_never_renders_payload_json(tf_server,
     monkeypatch.delenv("TRUEFORGE_BASE_URL", raising=False)
     cfg = {"remotes": {"trueforge": {"base_url": f"http://{host}:{port}"}}}
     sent = remotes_core.operate("trueforge", "send", prompt="hi", config=cfg)
-    assert sent.ok is True
+    assert sent.ok is False
 
     from swarm.blueprints.remote_harness.blueprint_remote_harness import _render_operate
 
@@ -1297,7 +1297,8 @@ def test_trueforge_send_with_no_reply_text_never_renders_payload_json(tf_server,
     assert "{" not in rendered
     assert '"events"' not in rendered
     assert "user.message" not in rendered
-    assert rendered == "TrueForge turn completed"
+    assert "did not return a root assistant reply" in rendered
+    assert "do not resend" in rendered
 
 
 # --- #810: the session switcher needs real sessions, not agent names ----------
@@ -1480,9 +1481,8 @@ def test_trueforge_load_remote_reads_the_agent_key():
     assert spec.agent == "garruk"
 
 
-def test_trueforge_wired_agent_fixes_the_recover_mint(tf_server, monkeypatch):
-    """#1159 uplift: the #425 recovery path derives its mint agent from the
-    resume key; a wired agent outranks that raw id."""
+def test_trueforge_wired_agent_cannot_replace_explicit_missing_session(tf_server, monkeypatch):
+    """A configured expert cannot override an explicit selected session."""
     host, port, router = tf_server
     router.routes = {
         ("POST", "/api/v1/sessions/trueforge-demo/turns"): (
@@ -1518,13 +1518,9 @@ def test_trueforge_wired_agent_fixes_the_recover_mint(tf_server, monkeypatch):
         "trueforge-demo", "send", prompt="hi", session_id="trueforge-demo", config=cfg
     )
 
-    assert result.ok is True
-    mint_bodies = [
-        body
-        for method, path, body in router.received_bodies
-        if method == "POST" and path == "/api/v1/sessions"
-    ]
-    assert mint_bodies and mint_bodies[0]["agent"]["name"] == "garruk"
+    assert not result.ok
+    assert result.gap == "trueforge_no_session"
+    assert [p for m,p,_ in router.received_bodies if m=="POST"] == ["/api/v1/sessions/trueforge-demo/turns"]
 
 
 # ---------------------------------------------------------------------------
@@ -1715,3 +1711,33 @@ def test_trueforge_send_surfaces_paused_ask_user_question(tf_server, monkeypatch
     assert "What would you like me to dig into?" in rendered
     assert '"events"' not in rendered
     assert "chatcmpl-tool" not in rendered
+
+
+@pytest.mark.parametrize("update", [
+    lambda path: remotes_core.persist_agent_team(["hermes"], config_path=path),
+    lambda path: remotes_core.place_team_member("hermes", config_path=path),
+    lambda path: remotes_core.unplace_team_member("hermes", config_path=path),
+])
+def test_team_writes_preserve_unreadable_configuration(tmp_path, update):
+    path = tmp_path / "swarm_config.json"
+    original = '{"agent_team":'
+    path.write_text(original)
+    with pytest.raises(remotes_core.RemoteError, match="could not be read"):
+        update(path)
+    assert path.read_text() == original
+
+
+def test_concurrent_remote_membership_updates_keep_both_members(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / "swarm_config.json"
+    original = {"agent_team": {"members": [], "name": "Dispatch"}}
+    path.write_text(json.dumps(original))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writes = [pool.submit(remotes_core.place_team_member, kind, config_path=path)
+                  for kind in ("hermes", "trueforge")]
+        for write in writes:
+            write.result()
+    updated = json.loads(path.read_text())
+    assert set(updated["agent_team"]["members"]) == {"hermes", "trueforge"}
+    assert updated["agent_team"]["name"] == "Dispatch"

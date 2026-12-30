@@ -10,6 +10,7 @@
 
 import { parseStartedAt } from './avatarStack'
 import { ApiThrottleError, coalescedRemotesFetch, isThrottleError } from './api'
+import { humanizeRemoteAgentLabel } from './remoteAgentLabels' // #1876
 
 export const REMOTES_URL = '/v1/remotes/'
 /** Optional local fixture (no LAN). Checked before GET /v1/remotes/. */
@@ -32,6 +33,10 @@ export interface RemoteEntry {
   id: string
   kind: string
   title: string
+  base_url?: string
+  /** UI-only group projection; route IDs remain exact native registrations. */
+  profileIds?: string[]
+  routeProfileId?: string
   configured: boolean
   /**
    * Server's combined answer: added *and* holding a probeable address. Optional
@@ -42,15 +47,29 @@ export interface RemoteEntry {
   usable?: boolean
   agents: RemoteAgent[]
   /**
-   * Only the keys the SPA acts on are carried through: `sessions` gates the
-   * session picker, `list` / `send` state the live verbs. Everything else the
-   * server sends is dropped, including a stale `operate` from a backend older
-   * than #1672 — the SPA has no computer-control control to gate it on, so
-   * reading it would only be a lie waiting to be believed.
+   * Only the keys the SPA acts on are carried through: `agents` and `sessions`
+   * gate the navbar pickers, `list` / `send` state the live verbs. Everything
+   * else the server sends is dropped, including a stale `operate` from a
+   * backend that still sends `operate` — the SPA has no computer-control
+   * control to gate it on, so reading it would only be a lie waiting to be
+   * believed.
+   *
+   * `agents` is the one key kept TRI-STATE, unlike its strict-boolean
+   * siblings. Absent means "this server never said", and reading that as
+   * `false` would take the Agents control away from every remote the moment an
+   * older backend answers. So a declared `false` (a sessions-only harness) and
+   * a missing key stay distinguishable, and `remoteListsAgents` falls back to
+   * its kind mirror only for the second.
    */
-  capabilities?: { sessions?: boolean; list?: boolean; send?: boolean }
+  /**
+   * `tasks` is strict-boolean like `sessions`: a declared `false` means "this
+   * server says its delegated unit is not a task", and that has to stay
+   * distinguishable from an older backend that never published the key.
+   */
+  capabilities?: { agents?: boolean; sessions?: boolean; tasks?: boolean; list?: boolean; send?: boolean; native_queue?: boolean }
   /** #601: server-stamped activity instant (epoch ms), absent when unknown. */
   lastMessageAt?: number
+  rail_cache_scope?: string
   /** #844: server-derived recent-activity snippet, absent when unknown. */
   lastMessage?: string
   /** #1441: ``error`` when lastMessage is a failure preview. */
@@ -74,7 +93,16 @@ export function remoteDisplayName(remote: {
 }): string {
   const id = String(remote.id || remote.kind || '').trim().toLowerCase()
   if (OPENMOUSBOT_IDS.has(id)) return OPENMOUSBOT_LABEL
-  const raw = String(remote.title || remote.name || remote.id || '').trim()
+  // The first NON-BLANK of title, name, id — and `||` is not that chain. A title of
+  // `'   '` is truthy, so it short-circuits the fallback, trims to nothing, and every
+  // remote carrying a whitespace-only title is painted the literal `'Remote'`: two
+  // instances of one kind, both blank, become two rows reading the same word, which is
+  // the defect #1752 reports. A missing title already fell through to the id, so the
+  // blank one was the odd case out — the one where the fallback stopped working.
+  const raw =
+    [remote.title, remote.name, remote.id]
+      .map((value) => String(value ?? '').trim())
+      .find((value) => value !== '') ?? ''
   if (!raw) return 'Remote'
   if (OPENMOUSBOT_IDS.has(raw.toLowerCase()) || /^omb$/i.test(raw) || /openmausbot/i.test(raw)) {
     return OPENMOUSBOT_LABEL
@@ -86,15 +114,27 @@ export function remoteHideId(remoteId: string): string {
   return `remote:${remoteId}`
 }
 
+/**
+ * A remote agent's display name, from the row's own fields.
+ *
+ * #1876: the name is whatever the harness named the agent, humanised by
+ * `humanizeRemoteAgentLabel`; the id is only ever a fallback, and a machine
+ * handle — `run_4711`, or the ULID TrueForge keys `GET /api/v1/agents` on —
+ * falls back to something that says it is a fallback instead of to itself.
+ * Reading `remoteDisplayName({ id, title })` here put the raw id on screen
+ * whenever the row carried no name, which is how a ULID came to be presented
+ * as an agent's name.
+ */
+function agentDisplayName(id: string, row: Record<string, unknown>): string {
+  return humanizeRemoteAgentLabel(id, row)
+}
+
 function parseAgent(raw: unknown, index: number): RemoteAgent | null {
   const rec = asRecord(raw)
   if (!rec) return null
   const id = typeof rec.id === 'string' ? rec.id.trim() : ''
   if (!id) return null
-  const name =
-    typeof rec.name === 'string' && rec.name.trim()
-      ? rec.name.trim()
-      : remoteDisplayName({ id, title: typeof rec.title === 'string' ? rec.title : '' })
+  const name = agentDisplayName(id, rec)
   const role = typeof rec.role === 'string' ? rec.role : undefined
   const started =
     rec.started_at ?? rec.startedAt ?? rec.created_at ?? rec.updated_at ?? index
@@ -148,9 +188,13 @@ export function parseRemote(raw: unknown): RemoteEntry | null {
   const capsRec = asRecord(rec.capabilities)
   const capabilities = capsRec
     ? {
+        // Tri-state on purpose — see the field comment.
+        ...(typeof capsRec.agents === 'boolean' ? { agents: capsRec.agents } : {}),
         sessions: capsRec.sessions === true,
+        tasks: capsRec.tasks === true,
+        ...(capsRec.native_queue === true ? {native_queue: true} : {}),
         list: capsRec.list === true,
-        send: capsRec.send === true,
+        ...(typeof capsRec.send === 'boolean' ? { send: capsRec.send } : {}),
       }
     : undefined
   const description = typeof rec.description === 'string' ? rec.description.trim() : ''
@@ -158,10 +202,12 @@ export function parseRemote(raw: unknown): RemoteEntry | null {
     id,
     kind,
     title,
+    ...(typeof rec.base_url === "string" ? {base_url:rec.base_url} : {}),
     configured,
     usable,
     agents,
     capabilities,
+    ...(typeof rec.rail_cache_scope === 'string' ? {rail_cache_scope: rec.rail_cache_scope} : {}),
     ...parseLastMessageAt(rec),
     ...parseLastMessageText(rec),
     ...parseLastMessageClass(rec),
@@ -225,7 +271,16 @@ export function parseRemotes(payload: unknown): RemoteEntry[] {
 }
 
 export function parseRailRemotes(payload: unknown): RemoteEntry[] {
-  return parseRemotes(payload).filter(isRailRemote)
+  // The general catalog can omit named instances. Preserve rows with
+  // dependents and let the configured instance win on an exact ID match.
+  const rows = parseRemotes(payload).filter(isRailRemote)
+  const catalog = asRecord(payload)
+  if (!Array.isArray(catalog?.data) || !Array.isArray(catalog.configured)) return rows
+  const byId = new Map(rows.map(row => [row.id, row]))
+  for (const row of parseRemotes(catalog.configured)) {
+    if (isRailRemote(row)) byId.set(row.id, row)
+  }
+  return [...byId.values()]
 }
 
 /**
@@ -251,11 +306,12 @@ export async function fetchConfiguredRemotes(): Promise<RemoteEntry[]> {
     const payload = await coalescedRemotesFetchWithThrottleRetry()
     return parseRailRemotes(payload)
   } catch (err) {
-    // #680: a swallowed 429 used to be cached by react-query as a truthful
-    // empty list — the rail's Remotes section stayed missing until a manual
-    // reload. Re-throw so the query lands in the error state (retryable),
-    // never fabricate an empty result from a failure.
-    if (isThrottleError(err)) throw err
+    // Re-throw rate limits, auth failures, and server errors so react-query
+    // lands in a retryable error state instead of caching an empty rail.
+    const status = (err as { status?: number } | null)?.status
+    if (isThrottleError(err) || status === 401 || status === 403 || (typeof status === 'number' && status >= 500)) {
+      throw err
+    }
     return []
   }
 }

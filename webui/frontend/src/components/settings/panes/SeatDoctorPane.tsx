@@ -42,6 +42,7 @@ import {
   summariseSeatDoctor,
   type SeatDoctorState,
 } from '../../../lib/seatDoctor'
+import { relativeAge } from '../../../lib/relativeTime'
 import type { SeatDoctorRow } from '../../../lib/api/seatDoctor'
 
 /** Filter options. `all` is the default — a filter must never hide a fault. */
@@ -64,14 +65,6 @@ function clock(at: number): string {
   } catch {
     return ''
   }
-}
-
-function relative(at: number, now: number): string {
-  if (!at) return ''
-  const seconds = Math.max(0, Math.round((now - at) / 1000))
-  if (seconds < 60) return `${seconds}s ago`
-  const minutes = Math.round(seconds / 60)
-  return `${minutes}m ago`
 }
 
 /**
@@ -375,7 +368,7 @@ export function SeatDoctorPane() {
               </span>
             ) : null}
             <span className="text-base-content/50">
-              run {relative(state.lastSuccessAt, Date.now())}
+              run {relativeAge(state.lastSuccessAt, Date.now())}
               {state.report.deep ? ' · deep' : ''}
               {state.report.read_only ? ' · read-only' : ''}
             </span>

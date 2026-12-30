@@ -26,12 +26,12 @@ text go to ``Runner.run(coordinator)`` so CoS can call
 Structured multi-turn (``quote`` then a later freeform turn) remains
 supported.
 
-Tip quirk (Issue #150): ``bool(self._params)`` treated any non-empty
+Tip quirk: ``bool(self._params)`` treated any non-empty
 params — including workdir-only — as deterministic and skipped Runner.
-Chatty Commander #854 worked around that by omitting ``params.workdir``.
+Chatty Commander worked around that by omitting ``params.workdir``.
 That workaround is no longer required.
 
-**FS-locality (Issue #148):** ``read_file`` / ``list_files`` /
+**FS-locality:** ``read_file`` / ``list_files`` /
 ``write_file`` default to the **API-host filesystem**. A local
 ``params.workdir`` on dev-worker-max (:8002) cannot see dev-worker-gpu paths
 such as ``~/chatty-commander``. Point ``params.workdir`` at
@@ -84,7 +84,7 @@ logger = logging.getLogger(__name__)
 
 # Params that select the deterministic seat/action router (Issue 136 e2e).
 # Workspace/context keys must not appear here — workdir-only used to skip
-# Runner via ``bool(self._params)`` (Issue #150 / Chatty Commander #854).
+# Runner via ``bool(self._params)`` (Chatty Commander).
 _ROUTING_PARAM_KEYS: frozenset[str] = frozenset({"seat", "action"})
 
 # Grammar verbs that stay on the deterministic seat router (no LLM).
@@ -464,7 +464,7 @@ class SoftwareDevBlueprint(BlueprintBase):
         if head in ("review", "verdict"):
             return SEAT_SKEPTIC, "review", rest
         # Issue-first bodies and other non-grammar prompts are live CoS turns.
-        # Mapping them to quote/status used to skip Runner.run (Issue #150).
+        # Mapping them to quote/status used to skip Runner.run.
         return SEAT_COS, ACTION_CHAT, text
 
     def _status_text(self) -> str:

@@ -6,15 +6,19 @@
  * now grouped into tab panels with a vertical tab rail (the editor is
  * tall, not wide):
  *
- *   Identity          — name, avatar, persona avatars
+ *   Basics            — avatar, name, prompt/instructions
+ *   Subagents         — parent history, only when the seat can spawn or has runs
+ *   Routines          — this seat's routines
+ *   Connectors        — MCP tool grants, skills and packs
+ *   Model / Provider  — blueprint, inference order, per-kind LLM override
  *   Role & wiring     — the #532 role picker, wire-up, mailbox ACL
- *   Model & inference — blueprint, inference order, per-kind LLM override
+ *   Media             — gallery, still avatar, persona avatars
  *   Memory            — #1391 conventions + template export preview
- *   Advanced          — skills, voice, workspace, toggles, context detail
+ *   Advanced          — title, chrome, voice, workspace, toggles, context detail
  *
  * Inactive panels stay mounted-but-hidden so in-progress edits and the
- * hydration contract (#592) survive tab switches. The selected tab persists
- * across open/close within the session.
+ * hydration contract (#592) survive tab switches. Opening the editor lands
+ * on Basics; a stored tab is not restored.
  */
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -104,14 +108,15 @@ describe('#1127 vertical tab rail', () => {
     expect(rail).toHaveAttribute('role', 'tablist')
     expect(rail).toHaveAttribute('aria-orientation', 'vertical')
     const tabs = within(rail).getAllByRole('tab')
-    // #1678 added Media between Identity and Role & wiring. The list is still
-    // pinned exactly, in order — a new section has to be added here, not
-    // smuggled past this assertion.
+    // Subagents sits next to Basics only when the seat can spawn or already
+    // has history. This default seat has neither, so the pinned list stays exact.
     expect(tabs.map((tab) => tab.textContent)).toEqual([
-      'Identity',
-      'Media',
+      'Basics',
+      'Routines',
+      'Connectors',
+      'Model / Provider',
       'Role & wiring',
-      'Model & inference',
+      'Media',
       'Memory',
       'Advanced',
     ])
@@ -124,20 +129,16 @@ describe('#1127 vertical tab rail', () => {
     expect(panel.closest('[role="tabpanel"]')).not.toHaveAttribute('hidden')
   })
 
-  it('opens on Identity: name is visible with no clicks, avatar panel active', async () => {
+  it('opens on Basics: name is visible with no clicks, avatar body picker panel active (#2564)', async () => {
     renderEditor()
-    // Name is the editor's primary field — shared header, always visible.
-    // #1677 turned it into a click-to-edit control: idle it is a labelled
-    // button carrying the current value, not a permanently-open input. The
-    // claim under test ("visible with no clicks") is unchanged.
     const nameTrigger = screen.getByTestId('agent-field-name-trigger')
     expect(nameTrigger).toBeVisible()
     await waitFor(() => expect(nameTrigger).toHaveTextContent('Charles'))
     expect(screen.queryByLabelText('Name')).not.toBeInTheDocument()
     const avatarPanel = screen
-      .getByTestId('agent-editor-avatar')
+      .getByTestId('agent-avatar-body-picker')
       .closest('[role="tabpanel"]')
-    expect(avatarPanel).toHaveAttribute('aria-labelledby', 'agent-editor-tab-identity')
+    expect(avatarPanel).toHaveAttribute('aria-labelledby', 'agent-editor-tab-basics')
     expect(avatarPanel).not.toHaveAttribute('hidden')
   })
 
@@ -150,13 +151,13 @@ describe('#1127 vertical tab rail', () => {
     expect(rolePanel).toHaveAttribute('hidden')
   })
 
-  it('selected tab persists across close/reopen within the session', () => {
+  it('always reopens on Basics when closed and reopened without initialSection (#2564)', () => {
     const first = renderEditor()
-    fireEvent.click(within(screen.getByTestId('agent-editor-tabs')).getByRole('tab', { name: 'Model & inference' }))
+    fireEvent.click(within(screen.getByTestId('agent-editor-tabs')).getByRole('tab', { name: 'Model / Provider' }))
     first.unmount()
     renderEditor()
     const active = within(screen.getByTestId('agent-editor-tabs')).getByRole('tab', { selected: true })
-    expect(active).toHaveTextContent('Model & inference')
+    expect(active).toHaveTextContent('Basics')
   })
 })
 
@@ -177,20 +178,19 @@ describe('#1127 section placement (contracts preserved)', () => {
     expect(screen.getByTestId('role-consumer-wireup').closest('[role="tabpanel"]')).toBe(rolePanel)
   })
 
-  it('Model & inference owns the blueprint picker; overrides live in Advanced', () => {
+  it('Model / Provider owns the blueprint picker and LLM overrides (#2564)', () => {
     renderEditor('codey')
-    fireEvent.click(within(screen.getByTestId('agent-editor-tabs')).getByRole('tab', { name: 'Model & inference' }))
+    fireEvent.click(within(screen.getByTestId('agent-editor-tabs')).getByRole('tab', { name: 'Model / Provider' }))
     const blueprint = screen.getByLabelText('Blueprint')
     const panel = blueprint.closest('[role="tabpanel"]')
     expect(panel).not.toHaveAttribute('hidden')
-    // The per-kind provider/model override is reachable under Advanced.
-    fireEvent.click(within(screen.getByTestId('agent-editor-tabs')).getByRole('tab', { name: 'Advanced' }))
-    const advancedPanel = screen.getByLabelText('Speech mode').closest('[role="tabpanel"]')
-    expect(within(advancedPanel as HTMLElement).getAllByText(/LLM override/i).length).toBeGreaterThan(0)
+    expect(within(panel as HTMLElement).getAllByText(/LLM override/i).length).toBeGreaterThan(0)
   })
 
-  it('Identity owns the avatar editor', () => {
+  it('Basics owns the avatar body picker and Media owns the still avatar generator (#2564)', () => {
     renderEditor('charles')
+    expect(screen.getByTestId('agent-avatar-body-picker').closest('[role="tabpanel"]')).not.toHaveAttribute('hidden')
+    fireEvent.click(within(screen.getByTestId('agent-editor-tabs')).getByRole('tab', { name: 'Media' }))
     expect(screen.getByTestId('agent-editor-avatar').closest('[role="tabpanel"]')).not.toHaveAttribute('hidden')
   })
 })

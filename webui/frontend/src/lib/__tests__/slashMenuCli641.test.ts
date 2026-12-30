@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest'
 import {
   buildSlashCatalog,
   filterSlashItems,
+  nextSelectableSlashIndex,
   type CliSlashCommandSpec,
 } from '../slashMenu'
 
@@ -46,6 +47,23 @@ describe('#641 buildSlashCatalog with CLI commands', () => {
     expect(ids[0].kind).toBe('cli')
   })
 
+  it('marks unimplemented OS actions unavailable without suppressing native CLI support', () => {
+    const osItems = buildSlashCatalog()
+    for (const verb of ['clear', 'approval', 'history']) {
+      const osAction = osItems.find((item) => item.id === verb)
+      expect(osAction?.kind).toBe('action')
+      expect(osAction?.unavailableReason).toMatch(/not implemented/i)
+
+      const nativeItems = buildSlashCatalog(undefined, [
+        { name: verb, description: 'Provider implementation', available: true },
+      ])
+      const matches = nativeItems.filter((item) => item.command === `/${verb}`)
+      expect(matches).toHaveLength(1)
+      expect(matches[0].kind).toBe('cli')
+      expect(matches[0].unavailableReason).toBeUndefined()
+    }
+  })
+
   it('adds no CLI items when the payload is absent (API seats unchanged)', () => {
     const items = buildSlashCatalog(undefined, undefined)
     expect(items.some((i) => i.kind === 'cli')).toBe(false)
@@ -75,5 +93,43 @@ describe('#641 filterSlashItems keeps CLI items query-reachable', () => {
   it('filters out unrelated CLI commands', () => {
     const filtered = filterSlashItems(catalog, 'zzzz', [])
     expect(filtered.some((i) => i.kind === 'cli')).toBe(false)
+  })
+})
+
+describe('slash picker keyboard selection', () => {
+  it('starts on a usable command and skips disabled Operating Swarm placeholders', () => {
+    const items = filterSlashItems(buildSlashCatalog(), '', [])
+    const compact = items.findIndex((item) => item.id === 'compact')
+    const help = items.findIndex((item) => item.id === 'help')
+    const model = items.findIndex((item) => item.id === 'model')
+    const firstSkill = items.findIndex((item) => item.kind === 'skill')
+    const lastSkill = items.map((item) => item.kind).lastIndexOf('skill')
+
+    expect(items[0].id).toBe('approval')
+    expect(items[0].unavailableReason).toBeTruthy()
+    expect(nextSelectableSlashIndex(items, -1, 1)).toBe(compact)
+    expect(nextSelectableSlashIndex(items, compact, 1)).toBe(help)
+    expect(nextSelectableSlashIndex(items, help, 1)).toBe(model)
+    // The catalog includes skills after OS actions. Do not mistake the end of
+    // the action group for the end of the keyboard-selectable catalog.
+    expect(nextSelectableSlashIndex(items, model, 1)).toBe(firstSkill)
+    expect(nextSelectableSlashIndex(items, lastSkill, 1)).toBe(compact)
+    expect(nextSelectableSlashIndex(items, compact, -1)).toBe(lastSkill)
+  })
+
+  it('reports no keyboard target when all matches are unavailable', () => {
+    const items = filterSlashItems(buildSlashCatalog(), 'approval', [])
+    expect(items).toHaveLength(1)
+    expect(nextSelectableSlashIndex(items, -1, 1)).toBe(-1)
+    expect(nextSelectableSlashIndex(items, 0, -1)).toBe(-1)
+  })
+
+  it('can select a CLI-native action that replaces a disabled OS entry', () => {
+    const items = filterSlashItems(buildSlashCatalog(undefined, [
+      { name: 'approval', available: true, description: 'Provider-native approval' },
+    ]), 'approval', [])
+    expect(items).toHaveLength(1)
+    expect(items[0].kind).toBe('cli')
+    expect(nextSelectableSlashIndex(items, -1, 1)).toBe(0)
   })
 })

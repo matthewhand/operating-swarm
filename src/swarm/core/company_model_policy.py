@@ -1,8 +1,8 @@
-"""Company model policy (#1315).
+"""Company model policy.
 
 A Company stores which model ids its bots may use. Evaluation is fail-closed
 for blank ids and secret-shaped values. Bot-create enforcement lives in
-``company_attach`` (#1317).
+``company_attach``.
 
 Modes:
 
@@ -181,7 +181,7 @@ def _canonicalize_model_policy(raw: Any | None) -> dict[str, Any]:
             code="invalid_policy",
         )
     # A typo such as ``deny_models`` used to be dropped, leaving an empty deny
-    # list (allow every model). #1492 refuses a corrupt bag on attach, so
+    # list (allow every model). refuses a corrupt bag on attach, so
     # rejecting the key here stays fail-closed.
     unknown = sorted(str(key) for key in raw if str(key) not in POLICY_KEYS)
     if unknown:

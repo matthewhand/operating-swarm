@@ -21,7 +21,6 @@ import {
   NAVBAR_PICKER_PREFS_CHANGED_EVENT,
   loadNavbarPickerPrefs,
   saveHideUnsupportedAgentPicker,
-  saveHideUnsupportedSessionPicker,
   type NavbarPickerPrefs,
 } from '../../../lib/navbarPickerPrefs'
 import {
@@ -38,8 +37,19 @@ import {
   saveAvatarMotionPreference,
   useAvatarMotionPreference,
 } from '../../../lib/motionPreference'
+import {
+  saveAnimatedAvatarsPreference,
+  useAnimatedAvatarsPreference,
+} from '../../../lib/animatedAvatar/preference'
 import { ViewportActionsVisibilityControl } from './ViewportActionsVisibilityControl'
 import { ViewportComposerAffordancesControl } from './ComposerAffordancesControl'
+import { RailFooterModeControl } from './RailFooterModeControl'
+import { HeaderIdentityModeControl } from './HeaderIdentityModeControl'
+import { SidePaneBottomLayoutControl } from './SidePaneBottomLayoutControl'
+import { FloatingBadgeFieldsControl } from './FloatingBadgeFieldsControl'
+import { ChatWidthControl } from './ChatWidthControl'
+import { ChatReactionEmojisControl } from './ChatReactionEmojisControl'
+import { ComposerTargetTintControl } from './ComposerTargetTintControl'
 
 export function AestheticsPane() {
   const [bubbleTheme, setBubbleThemePref] = useState<BubbleTheme>(loadBubbleTheme)
@@ -56,6 +66,7 @@ export function AestheticsPane() {
   const [customFont, setCustomFont] = useState<string>(loadCustomFontFamily)
   // #1244: opt avatar motion back in when the host broadcasts reduced motion.
   const avatarMotion = useAvatarMotionPreference()
+  const animatedAvatars = useAnimatedAvatarsPreference()
 
   useEffect(() => {
     const onFontFamilyChanged = () => {
@@ -131,6 +142,8 @@ export function AestheticsPane() {
           Chat presentation: bubble theme and message action buttons.
         </p>
       </div>
+
+      <ChatWidthControl />
 
       <section aria-labelledby="os-aesthetics-font-heading" className="space-y-4">
         <h5
@@ -218,8 +231,12 @@ export function AestheticsPane() {
           </p>
         </div>
 
-        {/* #676: enabled only when some agent overrides the default with a
-            different theme; clicking brings every agent onto this default. */}
+        {/* #676: enabled only when some seat OR chat overrides the default with a
+            different theme; clicking brings every one of them onto this
+            default. Both layers are counted, because both are cleared — a count
+            that named only seats would under-report what the press does, and a
+            chat stuck on its own theme would survive the one control whose whole
+            promise is that it does not. */}
         <div className="space-y-1">
           <button
             type="button"
@@ -233,7 +250,7 @@ export function AestheticsPane() {
           <p className="text-xs text-base-content/60" data-testid="aesthetics-apply-all-hint">
             {overrideCount === 0
               ? 'Every agent already follows the default.'
-              : `${overrideCount} agent${overrideCount === 1 ? '' : 's'} use a different theme — applying brings them onto the default.`}
+              : `${overrideCount} ${overrideCount === 1 ? 'override differs' : 'overrides differ'} — applying brings every agent and chat onto the default.`}
           </p>
         </div>
       </section>
@@ -268,6 +285,18 @@ export function AestheticsPane() {
         </div>
       </section>
 
+      <ChatReactionEmojisControl />
+
+      <section aria-labelledby="os-aesthetics-composer-heading" className="space-y-4">
+        <h5
+          id="os-aesthetics-composer-heading"
+          className="text-base font-semibold border-b border-base-200 pb-1"
+        >
+          Composer
+        </h5>
+        <ComposerTargetTintControl />
+      </section>
+
       <section aria-labelledby="os-aesthetics-motion-heading" className="space-y-4">
         <h5
           id="os-aesthetics-motion-heading"
@@ -294,6 +323,36 @@ export function AestheticsPane() {
             reduced motion. Off respects the system setting.
           </p>
         </div>
+        <div className="form-control w-full max-w-xs space-y-1">
+          <label htmlFor="os-animated-avatars-mode" className="label py-0">
+            <span className="label-text font-medium">Animated avatars</span>
+          </label>
+          <select
+            id="os-animated-avatars-mode"
+            aria-label="Animated avatars"
+            className="select select-bordered w-full"
+            value={animatedAvatars}
+            onChange={(event) =>
+              saveAnimatedAvatarsPreference(
+                event.target.value === 'calm' || event.target.value === 'off'
+                  ? event.target.value
+                  : 'on',
+              )
+            }
+            data-testid="animated-avatars-mode"
+          >
+            <option value="on">On</option>
+            <option value="calm">Calm</option>
+            <option value="off">Off</option>
+          </select>
+          <p className="text-xs text-base-content/60">
+            Sphere-head faces that turn, blink and follow the pointer. State
+            effects (orbit, progress, radar, bang) swish in when On. Calm
+            skips the swish. Small faces skip the long spins. Off restores
+            the theme faces. Reduced motion draws one still frame and a
+            static state badge when Animate avatars is off.
+          </p>
+        </div>
       </section>
 
       <section aria-labelledby="os-aesthetics-navbar-heading" className="space-y-4">
@@ -304,9 +363,7 @@ export function AestheticsPane() {
           Navbar pickers
         </h5>
         <p className="text-xs text-base-content/60">
-          An Agent / Session selector the active provider cannot support stays
-          visible but greyed by default. Turn a toggle on to unmount the
-          unsupported control and reclaim navbar space.
+          Session history appears in the navbar when supported by the active seat.
         </p>
         <div className="form-control">
           <label className="label cursor-pointer justify-start gap-4">
@@ -323,21 +380,21 @@ export function AestheticsPane() {
             <span className="label-text">Hide unsupported Agent selector</span>
           </label>
         </div>
-        <div className="form-control">
-          <label className="label cursor-pointer justify-start gap-4">
-            <input
-              type="checkbox"
-              className="toggle"
-              checked={navbarPrefs.hideUnsupportedSessionPicker}
-              onChange={(e) =>
-                setNavbarPrefs(saveHideUnsupportedSessionPicker(e.target.checked))
-              }
-              aria-label="Hide unsupported Session selector"
-              data-testid="hide-unsupported-session-picker-toggle"
-            />
-            <span className="label-text">Hide unsupported Session selector</span>
-          </label>
-        </div>
+      </section>
+
+      {/* #1901: what the floating agent badge paints, per tier. Its own section
+          rather than another row of "Navbar pickers", because that section is
+          about UNMOUNTING a control to reclaim navbar space and these are a
+          view filter over content — the two are different instruments, and the
+          copy above would have been the wrong one for them. */}
+      <section aria-labelledby="os-aesthetics-badge-heading" className="space-y-4">
+        <h5
+          id="os-aesthetics-badge-heading"
+          className="text-base font-semibold border-b border-base-200 pb-1"
+        >
+          Floating agent badge
+        </h5>
+        <FloatingBadgeFieldsControl />
       </section>
 
       <section aria-labelledby="os-aesthetics-viewport-heading" className="space-y-4">
@@ -358,6 +415,17 @@ export function AestheticsPane() {
         {/* #1215 / #1219: per-tier visibility of the provider/model routing
             picker in the message input. */}
         <ViewportComposerAffordancesControl />
+
+
+        <SidePaneBottomLayoutControl />
+
+        <HeaderIdentityModeControl />
+
+        {/* The rail footer's collapsed/popout presentation. The
+            first case the "every view-mode difference is overridable" doctrine
+            names, and the difference it replaces was the one this pane could not
+            previously reach at all. */}
+        <RailFooterModeControl />
       </section>
     </div>
   )

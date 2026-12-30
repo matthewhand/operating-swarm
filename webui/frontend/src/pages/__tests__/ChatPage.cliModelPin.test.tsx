@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -129,7 +129,6 @@ describe('ChatPage CLI model pin (REQ-171C-3)', () => {
     })
     // #681: the combined pill opens the two-stage dialog; the warning rides
     // in it (same surface the flat palette used to provide).
-    fireEvent.click(await screen.findByTestId('routing-pill-agent'))
     expect(await screen.findByTestId('routing-model-warning')).toHaveTextContent(
       "grok: CLI not installed (no 'grok' on PATH)",
     )
@@ -139,14 +138,12 @@ describe('ChatPage CLI model pin (REQ-171C-3)', () => {
 
   it('sends params.model from a live probe id, not list_models argv', async () => {
     stubChat({ models: ['grok-4.5', 'grok-4.6'] })
-    renderChat('/chat?blueprint=cli_agent&mode=cli&cli=grok')
+    // #1812: the model is bound on agent config, not the composer — the
+    // `list_models` argv form ('grok models') must still never reach params.
+    renderChat('/chat?blueprint=cli_agent&mode=cli&cli=grok&model=grok-4.5')
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
-    // #681/#682: descend into the CLI provider; probed models are its rows.
-    fireEvent.click(await screen.findByTestId('routing-pill-agent'))
-    fireEvent.click(await screen.findByText('grok'))
-    fireEvent.click((await screen.findAllByText('grok-4.5')).at(-1)!)
     const composer = screen.getByRole('textbox', { name: 'Chat message' })
     fireEvent.change(composer, { target: { value: 'pin the next run' } })
     fireEvent.submit(composer.closest('form')!)
@@ -158,24 +155,28 @@ describe('ChatPage CLI model pin (REQ-171C-3)', () => {
     })
   })
 
+  it('the composer opens on the probed models of the bound CLI', async () => {
+    stubChat({ models: ['grok-4.5', 'grok-4.6'] })
+    renderChat('/chat?blueprint=cli_agent&mode=cli&cli=grok')
+    await act(async () => {
+      MockWebSocket.instances[0]?.open()
+    })
+    const dialog = await screen.findByRole('combobox', {name:'Model'})
+    expect(screen.queryByTestId('navbar-routing-picker')).toBeNull()
+    expect(within(dialog).getByText('grok-4.5')).toBeTruthy()
+    expect(within(dialog).getByText('grok-4.6')).toBeTruthy()
+  })
+
   it('pi model pick pins provider/model on params.model (#103)', async () => {
     stubChat(
       { models: ['openai/gpt-4o', 'anthropic/claude-sonnet-4-6'] },
       'pi',
     )
-    renderChat('/chat?blueprint=cli_agent&mode=cli&cli=pi')
-    await act(async () => {
+    // #504 + #103: the full provider/model id pins verbatim — no family split.
+    renderChat('/chat?blueprint=cli_agent&mode=cli&cli=pi&model=openai%2Fgpt-4o')
+await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
-    fireEvent.click(await screen.findByTestId('routing-pill-agent'))
-    expect(screen.queryByRole('menuitem', { name: 'openai' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('menuitem', { name: 'default' })).not.toBeInTheDocument()
-    // #504 + #103: the full provider/model id pins verbatim — no family split.
-    // #681: descend into the pi provider first.
-    fireEvent.click(await screen.findByText('pi'))
-    // The dialog row and the pill's leaf label share the text (#757);
-    // pick the dialog row (the last match rendered inside the dialog).
-    fireEvent.click((await screen.findAllByText('openai/gpt-4o')).at(-1)!)
     const composer = screen.getByRole('textbox', { name: 'Chat message' })
     fireEvent.change(composer, { target: { value: 'pin pi' } })
     fireEvent.submit(composer.closest('form')!)

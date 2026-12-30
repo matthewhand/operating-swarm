@@ -1,13 +1,13 @@
-"""Auto-route a signed-in principal to the Company model (#1317).
+"""Auto-route a signed-in principal to the Company model.
 
-#1315 stores the Company policy. This module resolves that policy into routing
+stores the Company policy. This module resolves that policy into routing
 parameters (``provider`` / ``model``) after organisation sign-in. It never
 selects a seat and never returns a ``blueprint_id``.
 
 When the Company model is missing from the available provider/model list,
 routing falls back deterministically via ``inference_profile.resolve`` and
 records a ``company_model_fallback`` row on the operator activity log
-(#1314). An empty policy (no Company, or no ``default_model``) leaves
+. An empty policy (no Company, or no ``default_model``) leaves
 routing unchanged.
 """
 
@@ -250,10 +250,9 @@ def clear_available_cache() -> None:
 
 def _discover_available_models() -> list[dict[str, Any]]:
     try:
-        from swarm.core.config_loader import load_swarm_config
-        from swarm.core.llm_task_routing import discover_and_collect
+        from swarm.core.llm_task_routing import discover_and_collect, load_swarm_config
 
-        catalog, _cli_lists, _source, _warnings = discover_and_collect(load_swarm_config())
+        catalog, _cli_lists, _source, _warnings = discover_and_collect(load_swarm_config(), probe=False)
     except Exception:
         logger.debug("available model discovery skipped", exc_info=True)
         return []
@@ -485,17 +484,39 @@ def apply_company_route(
 ) -> tuple[dict[str, Any], str]:
     """Fill routing params from the Company route.
 
-    The returned blueprint id is always ``blueprint_id``. An explicit model
-    pick is left alone. Policy-off returns the original params.
+    The returned blueprint id is always ``blueprint_id``. A request pick or
+    an allowed explicit persisted agent model is left alone. Company routing
+    supplies a missing default, not a replacement for the agent's own model.
+    Policy-off returns the original params.
     """
     kept_blueprint = str(blueprint_id or "")
     merged = dict(params or {})
-    if _explicit_model(merged) or _blocks_autoroute(merged, kept_blueprint):
+    if _explicit_model(merged) or _blocks_autoroute(merged, kept_blueprint) or not principal:
         return merged, kept_blueprint
+    catalog = companies if companies is not None else load_companies()
+    company = select_company(principal, catalog)
+    if company is None:
+        return merged, kept_blueprint
+
+    # The per-agent default is stored before dispatch, not in params. Inserting
+    # a Company default here turns it into a request override, which wins over
+    # that persisted model later on and can select an entirely different API
+    # provider. Leave an allowed agent choice to its existing execution ladder;
+    # keep the Company route for an unset choice or one its policy now denies.
+    try:
+        from swarm.core.agent_model_default import agent_default_pair
+        from swarm.core.agent_settings import get_settings
+
+        _provider, agent_model = agent_default_pair(get_settings(kept_blueprint))
+        if agent_model and evaluate_model_policy(_policy_of(company), agent_model).allowed:
+            return merged, kept_blueprint
+    except (OSError, ValueError, RuntimeError):
+        logger.debug("Could not read the explicit agent model for Company auto-routing", exc_info=True)
+
     route = resolve_company_route(
         principal,
         available,
-        companies=companies,
+        companies=catalog,
         record=record,
     )
     if not route.applied:

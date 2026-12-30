@@ -1,3 +1,4 @@
+import { __resetRailPreviewScopeForTests } from '../../lib/railPreviewScope'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
@@ -43,7 +44,8 @@ function mockFetch() {
               object: 'blueprint',
               name: 'Codey',
               description: 'Code assistant',
-              last_message_at: yesterday,
+              rail_cache_scope: 'a'.repeat(64), last_message_at: yesterday,
+              last_message: 'Recorded reply',
               rail: true,
             },
             {
@@ -51,7 +53,8 @@ function mockFetch() {
               object: 'blueprint',
               name: 'Stewie',
               description: 'Helpful agent',
-              last_message_at: yesterday,
+              rail_cache_scope: 'a'.repeat(64), last_message_at: yesterday,
+              last_message: 'Recorded reply',
               rail: true,
             },
             {
@@ -166,7 +169,31 @@ async function chooseMoveTo(target: string | RegExp) {
 }
 
 describe('REQ-209 sidepane agent sections', () => {
+  it('creates Proven working only on an explicit move, reuses it and restores it', async () => {
+    const first = renderRail()
+    await openAgentMenu(/Codey/)
+    expect(screen.queryByText('Proven working')).toBeNull()
+    await chooseMoveTo('Proven working')
+    const group = () => screen.getAllByTestId('rail-section').find((section) =>
+      within(section).queryByText('Proven working'),
+    )!
+    await waitFor(() => expect(within(group()).getByRole('link', { name: /Codey/ })).toBeInTheDocument())
+    expect(within(group()).queryByRole('link', { name: /Rakazo/ })).toBeNull()
+    await openAgentMenu(/Rakazo/)
+    await chooseMoveTo('Proven working')
+    first.unmount()
+    renderRail()
+    await loadedList()
+    await waitFor(() => expect(within(group()).getByRole('link', { name: /Rakazo/ })).toBeInTheDocument())
+    expect(within(group()).getByRole('link', { name: /Codey/ })).toBeInTheDocument()
+    expect(screen.getAllByText('Proven working')).toHaveLength(1)
+    await openAgentMenu(/Codey/)
+    await chooseMoveTo('Unassigned')
+    await waitFor(() => expect(within(group()).queryByRole('link', { name: /Codey/ })).toBeNull())
+  })
+
   beforeEach(() => {
+    __resetRailPreviewScopeForTests('a'.repeat(64))
     localStorage.clear()
     localStorage.setItem(PINNED_AGENTS_STORAGE_KEY, '[]')
     localStorage.setItem(HIDDEN_AGENTS_STORAGE_KEY, '[]')
@@ -345,6 +372,124 @@ describe('REQ-209 sidepane agent sections', () => {
     expect(within(sectionById('sec_stuff')!).getByTestId('rail-section-count')).toHaveTextContent('1')
   })
 
+  it('keeps collapse across wide, compact, wide, expand, and compact again', async () => {
+    localStorage.setItem(
+      RAIL_SECTIONS_STORAGE_KEY,
+      JSON.stringify({
+        sections: [{ id: 'sec_stuff', name: 'stuff', collapsed: false }],
+        membership: { rakazo: 'sec_stuff' },
+        unassignedCollapsed: false,
+      }),
+    )
+    localStorage.setItem(PINNED_AGENTS_STORAGE_KEY, JSON.stringify([{ id: 'codey', name: 'Codey' }]))
+    const view = renderRail()
+    await loadedList()
+    const rail = screen.getByTestId('os-agent-rail')
+    expect(rail).toHaveAttribute('data-avatar-only', 'false')
+    const resizer = screen.getByRole('separator', { name: 'Resize agent sidebar' })
+
+    fireEvent.click(within(sectionById('sec_stuff')!).getByRole('button', { name: /Collapse stuff/ }))
+    fireEvent.click(screen.getByRole('button', { name: /Collapse Remote/ }))
+    fireEvent.click(screen.getByRole('button', { name: /Collapse Unassigned/ }))
+    await waitFor(() => {
+      expect(sectionById('sec_stuff')).toHaveAttribute('data-collapsed', 'true')
+      expect(sectionById('remote')).toHaveAttribute('data-collapsed', 'true')
+      expect(sectionById(UNASSIGNED_SECTION_ID)).toHaveAttribute('data-collapsed', 'true')
+    })
+    expect(within(sectionById('sec_stuff')!).queryByRole('link', { name: /Rakazo/ })).not.toBeInTheDocument()
+    expect(within(sectionById('remote')!).queryByRole('link', { name: /TrueForge/ })).not.toBeInTheDocument()
+    expect(within(sectionById(UNASSIGNED_SECTION_ID)!).queryByRole('link', { name: /Stewie/ })).not.toBeInTheDocument()
+    expect(within(screen.getByTestId('agent-fav-grid')).getByRole('link', { name: 'Codey' })).toBeInTheDocument()
+
+    fireEvent.keyDown(resizer, { key: 'Home' })
+    await waitFor(() => {
+      expect(rail).toHaveAttribute('data-avatar-only', 'true')
+    })
+    const hiddenIds = screen.queryAllByTestId('rail-section').map((node) => node.getAttribute('data-section-id'))
+    expect(hiddenIds).not.toContain('sec_stuff')
+    expect(hiddenIds).not.toContain('remote')
+    expect(hiddenIds).not.toContain(UNASSIGNED_SECTION_ID)
+    const compactList = screen.getByTestId('agent-list-drop').querySelector('ul.os-rail-sections')
+    for (const item of Array.from(compactList?.children ?? [])) {
+      expect(item.getAttribute('data-section-id')).not.toBe('sec_stuff')
+      expect(item.getAttribute('data-section-id')).not.toBe('remote')
+      expect(item.getAttribute('data-section-id')).not.toBe(UNASSIGNED_SECTION_ID)
+      if (item.getAttribute('data-collapsed') === 'true') {
+        throw new Error('a collapsed section node is still mounted in avatar-only')
+      }
+    }
+    expect(screen.queryByRole('link', { name: /Rakazo/ })).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: /TrueForge/ })).not.toBeInTheDocument()
+    expect(within(screen.getByTestId('agent-fav-grid')).getByRole('link', { name: 'Codey' })).toBeInTheDocument()
+    expect(JSON.parse(localStorage.getItem(RAIL_SECTIONS_STORAGE_KEY) || '{}').sections[0].collapsed).toBe(true)
+    expect(JSON.parse(localStorage.getItem(RAIL_SECTIONS_STORAGE_KEY) || '{}').unassignedCollapsed).toBe(true)
+
+    fireEvent.keyDown(resizer, { key: 'End' })
+    await waitFor(() => {
+      expect(rail).toHaveAttribute('data-avatar-only', 'false')
+      expect(sectionById('sec_stuff')).toHaveAttribute('data-collapsed', 'true')
+      expect(sectionById('remote')).toHaveAttribute('data-collapsed', 'true')
+      expect(sectionById(UNASSIGNED_SECTION_ID)).toHaveAttribute('data-collapsed', 'true')
+    })
+    expect(within(sectionById('sec_stuff')!).getByRole('button', { name: /Expand stuff/ })).toBeInTheDocument()
+    expect(within(sectionById('sec_stuff')!).queryByRole('link', { name: /Rakazo/ })).not.toBeInTheDocument()
+    expect(within(sectionById('remote')!).queryByRole('link', { name: /TrueForge/ })).not.toBeInTheDocument()
+    expect(within(screen.getByTestId('agent-fav-grid')).getByRole('link', { name: 'Codey' })).toBeInTheDocument()
+
+    fireEvent.click(within(sectionById('sec_stuff')!).getByRole('button', { name: /Expand stuff/ }))
+    fireEvent.click(within(sectionById('remote')!).getByRole('button', { name: /Expand Remote/ }))
+    fireEvent.click(within(sectionById(UNASSIGNED_SECTION_ID)!).getByRole('button', { name: /Expand Unassigned/ }))
+    await waitFor(() => {
+      expect(sectionById('sec_stuff')).toHaveAttribute('data-collapsed', 'false')
+      expect(within(sectionById('sec_stuff')!).getByRole('link', { name: /Rakazo/ })).toBeInTheDocument()
+      expect(within(sectionById('remote')!).getByRole('link', { name: /TrueForge/ })).toBeInTheDocument()
+      expect(within(sectionById(UNASSIGNED_SECTION_ID)!).getByRole('link', { name: /Stewie/ })).toBeInTheDocument()
+    })
+
+    fireEvent.keyDown(resizer, { key: 'Home' })
+    await waitFor(() => {
+      expect(rail).toHaveAttribute('data-avatar-only', 'true')
+    })
+    const expandedStuff = sectionById('sec_stuff')
+    expect(expandedStuff).toBeTruthy()
+    expect(expandedStuff).toHaveAttribute('data-collapsed', 'false')
+    expect(within(expandedStuff!).getByRole('link', { name: /Rakazo/ })).toBeInTheDocument()
+    expect(within(sectionById('remote')!).getByRole('link', { name: /TrueForge/ })).toBeInTheDocument()
+    expect(within(screen.getByTestId('agent-fav-grid')).getByRole('link', { name: 'Codey' })).toBeInTheDocument()
+    expect(within(sectionById(UNASSIGNED_SECTION_ID)!).queryByRole('link', { name: 'Codey' })).not.toBeInTheDocument()
+
+    // Automatic buckets are component flags: they survive this mounted width
+    // trip, and a remount starts them expanded again. Custom and Unassigned
+    // collapse stay in the sections bag. The header only exists at wide width.
+    fireEvent.keyDown(resizer, { key: 'End' })
+    await waitFor(() => {
+      expect(rail).toHaveAttribute('data-avatar-only', 'false')
+    })
+    fireEvent.click(within(sectionById('remote')!).getByRole('button', { name: /Collapse Remote/ }))
+    await waitFor(() => {
+      expect(sectionById('remote')).toHaveAttribute('data-collapsed', 'true')
+    })
+    fireEvent.keyDown(resizer, { key: 'Home' })
+    await waitFor(() => {
+      expect(rail).toHaveAttribute('data-avatar-only', 'true')
+      expect(
+        screen.queryAllByTestId('rail-section').map((node) => node.getAttribute('data-section-id')),
+      ).not.toContain('remote')
+    })
+    fireEvent.keyDown(resizer, { key: 'End' })
+    await waitFor(() => {
+      expect(rail).toHaveAttribute('data-avatar-only', 'false')
+      expect(sectionById('remote')).toHaveAttribute('data-collapsed', 'true')
+    })
+    view.unmount()
+    renderRail()
+    await loadedList()
+    expect(sectionById('remote')).toHaveAttribute('data-collapsed', 'false')
+    expect(within(sectionById('remote')!).getByRole('link', { name: /TrueForge/ })).toBeInTheDocument()
+    expect(sectionById('sec_stuff')).toHaveAttribute('data-collapsed', 'false')
+    expect(JSON.parse(localStorage.getItem(RAIL_SECTIONS_STORAGE_KEY) || '{}').sections[0].collapsed).toBe(false)
+  })
+
   it('empty custom section shows Drag agents here; section menu rename / move / delete', async () => {
     localStorage.setItem(
       RAIL_SECTIONS_STORAGE_KEY,
@@ -459,6 +604,7 @@ describe('REQ-209 sidepane agent sections', () => {
 
 describe('#802 / #801 — pinning never erases section membership', () => {
   beforeEach(() => {
+    __resetRailPreviewScopeForTests('a'.repeat(64))
     localStorage.clear()
     localStorage.setItem(PINNED_AGENTS_STORAGE_KEY, '[]')
     localStorage.setItem(HIDDEN_AGENTS_STORAGE_KEY, '[]')

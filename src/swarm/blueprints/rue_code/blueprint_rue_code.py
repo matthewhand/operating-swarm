@@ -310,8 +310,7 @@ class RueCodeBlueprint(BlueprintBase):
     """
     metadata = {
         **unavailable.placeholder_metadata(),
-        "name": "rue_code",
-        "category": "tools",
+        "name": "RueCode",
         "title": "Rue Code (tool seat — not wired to a model)",
         "description": (
             "Fileops / shell / cost tools, not yet attached to an agent. This "

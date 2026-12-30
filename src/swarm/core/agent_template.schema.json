@@ -78,6 +78,7 @@
       "role": "profile.role",
       "avatar.shape": "profile.avatar_shape",
       "avatar.color": "profile.avatar_color",
+      "avatar.body_shape": "profile.avatar_body_shape",
       "avatar.path": "profile.avatar_path",
       "memories": "memories",
       "skills": "skills",
@@ -107,6 +108,10 @@
         "role": {"type": "string"},
         "avatar_shape": {"type": "string"},
         "avatar_color": {"type": "string"},
+        "avatar_body_shape": {
+          "type": "string",
+          "enum": ["", "sphere", "blob", "cube", "capsule", "star"]
+        },
         "avatar_path": {"type": ["string", "null"]}
       }
     },

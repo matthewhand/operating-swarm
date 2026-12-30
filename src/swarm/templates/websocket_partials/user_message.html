@@ -1,5 +1,5 @@
 <div id="message-list" hx-swap-oob="beforeend">
-    <div class="user-message chatbot-text-system mb-2">
+    <div class="user-message chatbot-text-system mb-2"{% if link %} data-message-id="{{ link.id }}"{% if link.parent %} data-parent-id="{{ link.parent }}" data-root-id="{{ link.root }}" data-submission="{{ submission }}"{% endif %}{% endif %}>
         {{ message_text }}
     </div>
 </div>

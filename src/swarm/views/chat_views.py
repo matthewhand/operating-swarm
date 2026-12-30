@@ -4,8 +4,10 @@ import asyncio
 import json
 import logging
 import sys
+import threading
 import time
 import uuid
+from collections.abc import Mapping
 from typing import Any
 
 # Utility to wrap sync functions for async execution
@@ -52,6 +54,59 @@ from .utils import (
 logger = logging.getLogger(__name__)
 # Specific logger for debug prints, potentially configured differently
 print_logger = logging.getLogger('print_debug')
+
+
+# ==============================================================================
+# #1743 — the rig's filter seats on this transport
+# ==============================================================================
+#
+# Thin adapters over :mod:`swarm.core.filter_turn`, the one seam the websocket
+# turn and the durable-job worker also execute. Each REST view owns its own wire
+# shape, so each owns its own way of *reporting* a refusal; none of them decides
+# whether a reply may be published.
+
+
+async def _filter_refusal_for_turn(
+    *,
+    seat_id: str,
+    messages: list[dict[str, Any]],
+    params: Any,
+    blueprint_instance: Any,
+) -> str | None:
+    """The refusal line if this seat's rig withholds the prompt, else ``None``.
+
+    ``None`` is the overwhelmingly common answer and is not a guess: it is what a
+    rig with no filter seat returns (A-125), so an install that never configured a
+    filter reaches the model exactly as before.
+    """
+    from swarm.core.filter_dispatch import turn_filter_seats
+    from swarm.core.filter_turn import gate_turn_input
+
+    return await gate_turn_input(
+        seat_id=seat_id,
+        messages=messages,
+        params=params if isinstance(params, Mapping) else None,
+        seats=turn_filter_seats(blueprint_instance),
+    )
+
+
+async def _filter_reply_for_publication(
+    *,
+    seat_id: str,
+    text: str,
+    params: Any,
+    blueprint_instance: Any,
+) -> tuple[str, bool]:
+    """``(text_to_publish, withheld)`` — see :func:`swarm.core.filter_turn.gate_turn_output`."""
+    from swarm.core.filter_dispatch import turn_filter_seats
+    from swarm.core.filter_turn import gate_turn_output
+
+    return await gate_turn_output(
+        seat_id=seat_id,
+        text=text,
+        params=params if isinstance(params, Mapping) else None,
+        seats=turn_filter_seats(blueprint_instance),
+    )
 
 # Bridge module aliasing between 'swarm' and 'src.swarm' so test patches hit the correct module
 try:
@@ -159,18 +214,67 @@ def backend_fingerprint(model_name: str, meta: dict[str, Any] | None) -> str:
 
 
 class HealthCheckView(APIView):
-    """Liveness, resolved config root (#1434), and OS-peer identity."""
+    """ Simple health check endpoint. """
     permission_classes = [AllowAny]
     def get(self, request, *_args, **_kwargs):
-        """Returns ok + config root + advertised version so a parent OS-peer
-        can negotiate compatibility."""
-        from swarm.core.app_version import get_app_version
+        """ Returns 'ok' plus the resolved config root."""
         from swarm.core.paths import config_root
-        from swarm.core.swarm_peer import health_payload
 
-        body = health_payload(get_app_version())
-        body["config_root"] = str(config_root())
-        return Response(body)
+        return Response({"status": "ok", "config_root": str(config_root())})
+
+_REST_LIFECYCLE_LOCK = threading.Lock()
+
+
+def persist_rest_subagent_lifecycle(
+    *,
+    user_key: str,
+    agent_id: str,
+    conversation_id: str,
+    payload: dict,
+    base_dir=None,
+    mirror_db: bool = True,
+) -> None:
+    """Write one lifecycle payload onto that conversation's thread file.
+
+    ``conversation_id`` is metadata. The file is chosen by the session stem.
+    A save that passes only the conversation id rewrites the agent's default
+    thread and relabels it.
+    """
+    from swarm.core import chat_store
+    from swarm.core.subagent_lifecycle import persist_subagent_lifecycle_message
+
+    caller = str(agent_id or "").strip()
+    user = str(user_key or "").strip()
+    if not caller or not user:
+        return
+    cid = str(conversation_id or "").strip()
+    with _REST_LIFECYCLE_LOCK:
+        stem = chat_store.session_stem_for_conversation(
+            user, caller, cid, base_dir=base_dir
+        )
+        record = chat_store.load_or_django(
+            user,
+            caller,
+            conversation_id=cid,
+            session_id=stem,
+            base_dir=base_dir,
+        )
+        if record is None:
+            record = chat_store.empty_record(user_key=user, agent_id=caller)
+        turns = list(record.get("messages") or [])
+        events = list(record.get("ui_events") or [])
+        persist_subagent_lifecycle_message(turns, payload, events=events)
+        chat_store.save(
+            user,
+            caller,
+            turns,
+            conversation_id=str(cid or record.get("conversation_id") or ""),
+            session_id=stem,
+            ui_events=events,
+            base_dir=base_dir,
+            mirror_db=mirror_db,
+        )
+
 
 class ChatCompletionsView(APIView):
     """
@@ -183,7 +287,19 @@ class ChatCompletionsView(APIView):
     # Default permission classes are likely set in settings.py
     # permission_classes = [IsAuthenticated] # Example default
 
-    # --- Internal Helper Methods (Unchanged) ---
+    async def _cleanup_rest_subagents(self, blueprint_instance, request_id: str, completed_normally: bool) -> None:
+        try:
+            from swarm.core.spawn_subagents import cancel_children_for_turn
+
+            ctx = getattr(blueprint_instance, "_spawn_subagents_context", None)
+            cancel_ev = getattr(blueprint_instance, "_rest_cancel_event", None) or getattr(
+                ctx, "cancel_event", None
+            )
+            if not completed_normally and cancel_ev is not None and hasattr(cancel_ev, "set"):
+                cancel_ev.set()
+            await cancel_children_for_turn(str(request_id or ""))
+        except Exception:
+            logger.debug("REST subagent cleanup skipped", exc_info=True)
 
     async def _gate_provider_rate_limit(self, model_name, messages, blueprint_params):
         """REQ-88: shared provider queue for API sends. Emits delay reason + seconds."""
@@ -219,6 +335,17 @@ class ChatCompletionsView(APIView):
             logger.debug("provider rate-limit gate skipped", exc_info=True)
             return None
 
+    async def _api_memory_kwargs(self, blueprint, model):
+        principal = getattr(self, "_durable_memory_principal", None)
+        if not principal or getattr(blueprint, "kind", None) != "api":
+            return {}
+        from swarm.core.durable_turn_memory import resolve_turn_scope
+
+        scope = await resolve_turn_scope(
+            principal, model, account_id=getattr(self, "_durable_memory_account_id", None),
+        )
+        return {"durable_memory_scope": scope}
+
     async def _handle_non_streaming(
         self,
         blueprint_instance,
@@ -227,6 +354,7 @@ class ChatCompletionsView(APIView):
         model_name: str,
         user_id: str | None = None,
         rate_limit_wait: dict | None = None,
+        blueprint_params: dict | None = None,
     ) -> Response:
         """ Handles non-streaming requests. """
         logger.info(f"[ReqID: {request_id}] Processing non-streaming request for model '{model_name}'.")
@@ -234,7 +362,17 @@ class ChatCompletionsView(APIView):
         backend_meta = None
         start_time = time.time()
         async_generator = None
+        completed_normally = False
+        desktop_pool_lease_mgr = None
         try:
+            try:
+                from swarm.core.desktop_pool import DesktopPoolTurnLease
+
+                desktop_pool_lease_mgr = DesktopPoolTurnLease(str(model_name or ""))
+                await desktop_pool_lease_mgr.__aenter__()
+            except Exception:
+                logger.warning("[ReqID: %s] Failed to acquire desktop-pool lease for '%s'", request_id, model_name, exc_info=True)
+                desktop_pool_lease_mgr = None
             # The blueprint's run method should be an async generator. Blueprints
             # yield progress chunks (spinner frames like "Generating.") BEFORE the
             # real answer, so we must consume the WHOLE generator and keep the
@@ -242,7 +380,10 @@ class ChatCompletionsView(APIView):
             # Chunks carrying an explicit final marker (AgentInteraction.final)
             # short-circuit the scan.
             # user_id scopes memory per authenticated principal (not shared "default").
-            async_generator = blueprint_instance.run(messages, stream=False, user_id=user_id)
+            async_generator = blueprint_instance.run(
+                messages, stream=False, user_id=user_id,
+                **await self._api_memory_kwargs(blueprint_instance, model_name),
+            )
             async for chunk in async_generator:
                 if isinstance(chunk, dict) and chunk.get("meta"):
                     backend_meta = chunk["meta"]  # which CLI(s) answered (system_fingerprint)
@@ -279,12 +420,26 @@ class ChatCompletionsView(APIView):
                 )
             final_message = {**final_message, "content": content}
 
+            # #1743: the rig's filter_out seat, asked **before** the payload is
+            # built. A withheld reply never reaches this response body, so the
+            # body carries the filter's own notice instead of the text it refused
+            # (A-123). ``finish_reason`` stays ``stop``: the turn ended, with the
+            # filter's decision rather than the model's.
+            content, _withheld = await _filter_reply_for_publication(
+                seat_id=str(model_name or ""),
+                text=content,
+                params=blueprint_params,
+                blueprint_instance=blueprint_instance,
+            )
+            final_message = {**final_message, "content": content}
+
             p_tok, c_tok, t_tok = usage_counts(messages, final_message.get("content"), model_name)
             response_payload = { "id": f"chatcmpl-{request_id}", "object": "chat.completion", "created": int(time.time()), "model": model_name, "choices": [{"index": 0, "message": final_message, "logprobs": None, "finish_reason": "stop"}], "usage": {"prompt_tokens": p_tok, "completion_tokens": c_tok, "total_tokens": t_tok}, "system_fingerprint": backend_fingerprint(model_name, backend_meta) }
             if rate_limit_wait:
                 response_payload["rate_limit_wait"] = rate_limit_wait
             end_time = time.time()
             logger.info(f"[ReqID: {request_id}] Non-streaming request completed in {end_time - start_time:.2f}s.")
+            completed_normally = True
             return Response(response_payload, status=status.HTTP_200_OK)
         except APIException:
             raise
@@ -297,11 +452,16 @@ class ChatCompletionsView(APIView):
             ) from e
         finally:
             # Avoid "Task was destroyed but it is pending" when we break early.
-            if async_generator is not None and hasattr(async_generator, "aclose"):
-                try:
-                    await async_generator.aclose()
-                except Exception:
-                    pass
+            try:
+                if async_generator is not None and hasattr(async_generator, "aclose"):
+                    try:
+                        await async_generator.aclose()
+                    except Exception:
+                        pass
+            finally:
+                if desktop_pool_lease_mgr is not None:
+                    await desktop_pool_lease_mgr.__aexit__(None, None, None)
+                await self._cleanup_rest_subagents(blueprint_instance, request_id, completed_normally)
 
     async def _handle_streaming(
         self,
@@ -311,36 +471,85 @@ class ChatCompletionsView(APIView):
         model_name: str,
         user_id: str | None = None,
         rate_limit_wait: dict | None = None,
+        blueprint_params: dict | None = None,
     ) -> StreamingHttpResponse:
         """ Handles streaming requests using SSE. """
         logger.info(f"[ReqID: {request_id}] Processing streaming request for model '{model_name}'.")
+        # #1743 (A-123): a reply this rig filters cannot be published as partials.
+        # Once a delta is on the wire no later verdict retracts it, so a **gated**
+        # stream is buffered and published once, after the filter has seen the
+        # complete reply. A rig with no filter_out seat keeps the exact chunk-by-
+        # chunk pass-through below — resolution only, no seat asked, no decision
+        # model spent — so the no-filter stream path is byte-identical.
+        from swarm.core.filter_dispatch import turn_filter_seats
+        from swarm.core.filter_turn import output_gate_engaged
+
+        filter_seats = turn_filter_seats(blueprint_instance)
+        gated = output_gate_engaged(str(model_name or ""), seats=filter_seats)
         async def event_stream():
             start_time = time.time()
             chunk_index = 0
             backend_meta = None
             async_generator = None
+            completed_normally = False
+            desktop_pool_lease_mgr = None
             try:
+                try:
+                    from swarm.core.desktop_pool import DesktopPoolTurnLease
+
+                    desktop_pool_lease_mgr = DesktopPoolTurnLease(str(model_name or ""))
+                    await desktop_pool_lease_mgr.__aenter__()
+                except Exception:
+                    logger.warning("[ReqID: %s] Failed to acquire desktop-pool lease for '%s'", request_id, model_name, exc_info=True)
+                    desktop_pool_lease_mgr = None
                 if rate_limit_wait:
                     yield f"data: {json.dumps({'object': 'open_swarm.rate_limit_wait', **rate_limit_wait})}\n\n"
                 logger.debug(f"[ReqID: {request_id}] Getting async generator from blueprint.run()...")
                 # user_id scopes memory per authenticated principal (not shared "default").
-                async_generator = blueprint_instance.run(messages, stream=True, user_id=user_id)
+                async_generator = blueprint_instance.run(
+                    messages, stream=True, user_id=user_id,
+                    **await self._api_memory_kwargs(blueprint_instance, model_name),
+                )
                 logger.debug(f"[ReqID: {request_id}] Got async generator. Starting iteration...")
-                async for chunk in async_generator:
-                    logger.debug(f"[ReqID: {request_id}] Received stream chunk {chunk_index}: {chunk}")
-                    if isinstance(chunk, dict) and chunk.get("meta"):
-                        backend_meta = chunk["meta"]  # which CLI(s) answered
-                    message = _extract_message_from_chunk(chunk)
-                    if message is None:
-                        logger.warning(f"[ReqID: {request_id}] Skipping invalid chunk format: {chunk}")
-                        continue
-                    delta = {"role": "assistant", "content": message["content"]}
+                if gated:
+                    # Collect, do not publish. Nothing above this line has emitted
+                    # model text, so the withheld bytes stay withheld.
+                    parts: list[str] = []
+                    async for chunk in async_generator:
+                        if isinstance(chunk, dict) and chunk.get("meta"):
+                            backend_meta = chunk["meta"]
+                        message = _extract_message_from_chunk(chunk)
+                        if message is None:
+                            continue
+                        parts.append(str(message.get("content") or ""))
+                    complete = "".join(parts)
+                    published, _withheld = await _filter_reply_for_publication(
+                        seat_id=str(model_name or ""),
+                        text=complete,
+                        params=blueprint_params,
+                        blueprint_instance=blueprint_instance,
+                    )
+                    delta = {"role": "assistant", "content": published}
                     response_chunk = { "id": f"chatcmpl-{request_id}", "object": "chat.completion.chunk", "created": int(time.time()), "model": model_name, "choices": [{"index": 0, "delta": delta, "logprobs": None, "finish_reason": None}], "system_fingerprint": backend_fingerprint(model_name, backend_meta) }
-                    logger.debug(f"[ReqID: {request_id}] Sending SSE chunk {chunk_index}")
                     yield f"data: {json.dumps(response_chunk)}\n\n"
                     chunk_index += 1
-                    await asyncio.sleep(0.01)
+                else:
+                    async for chunk in async_generator:
+                        logger.debug(f"[ReqID: {request_id}] Received stream chunk {chunk_index}: {chunk}")
+                        if isinstance(chunk, dict) and chunk.get("meta"):
+                            backend_meta = chunk["meta"]  # which CLI(s) answered
+                        message = _extract_message_from_chunk(chunk)
+                        if message is None:
+                            logger.warning(f"[ReqID: {request_id}] Skipping invalid chunk format: {chunk}")
+                            continue
+                        delta = {"role": "assistant", "content": message["content"]}
+                        response_chunk = { "id": f"chatcmpl-{request_id}", "object": "chat.completion.chunk", "created": int(time.time()), "model": model_name, "choices": [{"index": 0, "delta": delta, "logprobs": None, "finish_reason": None}], "system_fingerprint": backend_fingerprint(model_name, backend_meta) }
+                        logger.debug(f"[ReqID: {request_id}] Sending SSE chunk {chunk_index}")
+                        yield f"data: {json.dumps(response_chunk)}\n\n"
+                        chunk_index += 1
+                        await asyncio.sleep(0.01)
                 logger.debug(f"[ReqID: {request_id}] Finished iterating stream. Sending [DONE].")
+                completed_normally = True
                 yield "data: [DONE]\n\n"
                 end_time = time.time()
                 logger.info(f"[ReqID: {request_id}] Streaming request completed in {end_time - start_time:.2f}s.")
@@ -360,11 +569,16 @@ class ChatCompletionsView(APIView):
             finally:
                 # Client disconnect / aclose — push GeneratorExit into blueprint so
                 # CliAdapter.stream_run can _terminate orphaned CLI subprocesses.
-                if async_generator is not None and hasattr(async_generator, "aclose"):
-                    try:
-                        await async_generator.aclose()
-                    except Exception:
-                        pass
+                try:
+                    if async_generator is not None and hasattr(async_generator, "aclose"):
+                        try:
+                            await async_generator.aclose()
+                        except Exception:
+                            pass
+                finally:
+                    if desktop_pool_lease_mgr is not None:
+                        await desktop_pool_lease_mgr.__aexit__(None, None, None)
+                    await self._cleanup_rest_subagents(blueprint_instance, request_id, completed_normally)
         return StreamingHttpResponse(event_stream(), content_type="text/event-stream")
 
     # --- Restore Custom dispatch method (wrapping perform_authentication) ---
@@ -435,6 +649,14 @@ class ChatCompletionsView(APIView):
         print_logger.debug(f"[ReqID: {request_id}] User in post: {getattr(request, 'user', 'N/A')}, Auth: {getattr(request, 'auth', 'N/A')}")
         # Stamp owner for async/background store records (IDOR protection on GET poll).
         self._owner_principal = request_principal(request)
+        from swarm.middleware import is_shared_preview_user
+
+        self._durable_memory_principal = (
+            None if is_shared_preview_user(request.user) else self._owner_principal
+        )
+        self._durable_memory_account_id = (
+            request.user.pk if request.user.is_authenticated else None
+        )
 
         # --- Request Body Parsing & Validation ---
         try:
@@ -513,7 +735,7 @@ class ChatCompletionsView(APIView):
         try:
             from swarm.core.agent_mailbox import install_mailbox_for_runtime
 
-            install_mailbox_for_runtime(
+            await sync_to_async(install_mailbox_for_runtime)(
                 blueprint_instance,
                 caller_id=str(model_name or ""),
                 user=getattr(request, "user", None),
@@ -553,6 +775,64 @@ class ChatCompletionsView(APIView):
             )
         except Exception:
             logger.exception("Failed to install CoS section/topology tools")
+        try:
+            from swarm.core.primary_superpower import install_primary_superpower_for_runtime
+
+            install_primary_superpower_for_runtime(
+                blueprint_instance,
+                caller_id=str(model_name or ""),
+                user=getattr(request, "user", None),
+                params=blueprint_params if isinstance(blueprint_params, dict) else {},
+            )
+        except Exception:
+            logger.exception("Failed to install Primary session review tools")
+        try:
+            from swarm.core.spawn_subagents import install_spawn_subagents_for_runtime
+
+            rest_cancel_event = asyncio.Event()
+            blueprint_instance._rest_cancel_event = rest_cancel_event
+            blueprint_instance._spawn_lifecycle_events = []
+            rest_params = blueprint_params if isinstance(blueprint_params, dict) else {}
+            rest_conv_id = str(
+                rest_params.get("conversation_id") or rest_params.get("conversation") or ""
+            ).strip()
+            req_user = getattr(request, "user", None)
+
+            def _persist_rest_lifecycle(payload_dict: dict) -> None:
+                if not rest_conv_id and not getattr(req_user, "is_authenticated", False):
+                    return
+                try:
+                    from swarm.core import chat_store
+
+                    user_key = (
+                        chat_store.user_key_for(req_user)
+                        if getattr(req_user, "is_authenticated", False)
+                        else "default"
+                    )
+                    persist_rest_subagent_lifecycle(
+                        user_key=user_key,
+                        agent_id=str(model_name or ""),
+                        conversation_id=rest_conv_id,
+                        payload=payload_dict,
+                    )
+                except Exception:
+                    logger.debug("REST subagent lifecycle persist skipped", exc_info=True)
+
+            async def _emit_rest_spawn_payload(payload):
+                if isinstance(payload, dict):
+                    blueprint_instance._spawn_lifecycle_events.append(payload)
+                    await sync_to_async(_persist_rest_lifecycle)(payload)
+
+            install_spawn_subagents_for_runtime(
+                blueprint_instance,
+                caller_id=str(model_name or ""),
+                params=rest_params,
+                emit=_emit_rest_spawn_payload,
+                cancel_event=rest_cancel_event,
+                cancel_key=str(request_id or ""),
+            )
+        except Exception:
+            logger.exception("Failed to install spawn_subagents tools")
 
         # Only after confirming existence, enforce permission check result
         if not access_granted:
@@ -618,6 +898,25 @@ class ChatCompletionsView(APIView):
             model_name, messages, blueprint_params
         )
 
+        # #1743: the rig's filter_in seat is asked once, here, before either
+        # handler touches the blueprint. One placement covers all wire shapes
+        # (non-streaming, streaming, and REST background), and it is the only
+        # place where a refusal can still be a real HTTP status instead of an
+        # event inside a stream or an un-intercepted background job.
+        filter_refusal = await _filter_refusal_for_turn(
+            seat_id=str(model_name or ""),
+            messages=messages,
+            params=blueprint_params,
+            blueprint_instance=blueprint_instance,
+        )
+        if filter_refusal is not None:
+            # PermissionDenied, not APIException(code=403): DRF's
+            # APIException keeps its class status_code and treats code
+            # as a string error code, so the latter would have answered 500 for a
+            # refusal. 403 is the truthful status and DRF renders the filter's own
+            # line as the body.
+            raise PermissionDenied(filter_refusal)
+
         # --- Async fire-and-forget: return a queued handle immediately, run in a
         #     background worker, poll via GET /v1/responses/{id}. Reuses the
         #     Responses async machinery. (Streaming is always inline.) ---
@@ -637,6 +936,7 @@ class ChatCompletionsView(APIView):
                 model_name,
                 user_id=memory_user_id,
                 rate_limit_wait=rate_limit_wait,
+                blueprint_params=blueprint_params,
             )
         else:
             return await self._handle_non_streaming(
@@ -646,27 +946,46 @@ class ChatCompletionsView(APIView):
                 model_name,
                 user_id=memory_user_id,
                 rate_limit_wait=rate_limit_wait,
+                blueprint_params=blueprint_params,
             )
 
     async def _handle_background_chat(self, request_id: str, model_name: str, messages, params) -> Response:
         """Queue a chat-completions task on the shared Responses worker; return a
         chat.completion-shaped handle to poll at GET /v1/responses/{id}."""
         # Lazy import to avoid the chat_views <-> responses_views import cycle.
+        from rest_framework.exceptions import Throttled
         from swarm.core import responses_store
+        from swarm.core.concurrency import max_inflight, release, try_acquire
 
         from .responses_views import _build_response_payload, _spawn_worker, _task_spec
 
+        # Acquire slot BEFORE persisting so 429-throttled requests never stay
+        # queued on disk and execute on server restart.
+        if not try_acquire():
+            raise Throttled(
+                detail=(
+                    f"Too many in-flight requests (limit={max_inflight()}). "
+                    "Retry later or raise SWARM_MAX_INFLIGHT."
+                )
+            )
         response_id = f"resp_{request_id}"
         rpayload = _build_response_payload(request_id, model_name, "", None, None, None, status="queued")
         # Same owner stamp as /v1/responses _handle_hybrid — GET poll fail-closes
         # without it when ENABLE_API_AUTH is on. Also scopes memory per principal.
         owner = getattr(self, "_owner_principal", None)
-        await sync_to_async(responses_store.save)({
-            "id": response_id, "object": "response", "response": rpayload, "messages": None,
-            "owner": owner,
-            "_task": _task_spec(request_id, model_name, list(messages), params, None, owner=owner),
-        })
-        _spawn_worker(response_id, request_id, model_name, list(messages), params, None, user_id=owner)
+        try:
+            await sync_to_async(responses_store.save)({
+                "id": response_id, "object": "response", "response": rpayload, "messages": None,
+                "owner": owner,
+                "_task": _task_spec(request_id, model_name, list(messages), params, None, owner=owner),
+            })
+            _spawn_worker(
+                response_id, request_id, model_name, list(messages), params, None,
+                acquire=False, user_id=owner,
+            )
+        except Exception:
+            release()
+            raise
         logger.info(f"[ReqID: {request_id}] /v1/chat/completions queued async task {response_id} (model '{model_name}').")
         ack = {
             "id": response_id,

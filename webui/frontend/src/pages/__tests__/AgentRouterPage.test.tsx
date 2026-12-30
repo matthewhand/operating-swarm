@@ -5,6 +5,7 @@ import { MemoryRouter } from 'react-router-dom'
 import { ToastProvider } from '../../components/DaisyUI'
 import AgentRouterPage from '../AgentRouterPage'
 import { useAgentStore } from '../../lib/agent-store'
+import { loadAgentEdit, saveAgentEdit } from '../../lib/agentEdits'
 import { OPEN_TEAMS_EVENT } from '../../lib/chromeOverlay'
 import * as agentApi from '../../lib/agent-api'
 import { createTeam } from '../../lib/api'
@@ -437,6 +438,29 @@ describe('AgentRouterPage integration', () => {
     expect(within(screen.getByRole('main')).queryByText('Thinking & routing…')).not.toBeInTheDocument()
   })
 
+  it('#1834 routes with the one model ladder, not this page\'s own || chain', async () => {
+    // The falsifier for the collapse. The chain this replaced could only ever
+    // read `agent_llm_profiles` and `defaultLlmProfile`; a default that exists
+    // only in the agent-edits store was invisible to it, so it always lost to
+    // the installation default. Asserting the *old* behaviour instead would
+    // pass before and after the change.
+    saveAgentEdit('router', { llmOverride: 'from-edits-store' })
+    expect(loadAgentEdit('router').llmOverride).toBe('from-edits-store')
+    renderPage()
+
+    const input = getChatInput()
+    fireEvent.change(input, { target: { value: 'route me' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+
+    await waitFor(() => {
+      expect(agentApi.routeMessage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          params: expect.objectContaining({ llm_profile: 'from-edits-store' }),
+        }),
+      )
+    })
+  })
+
   it('#403 header wraps backends so the agent name stays readable', async () => {
     renderPage()
     const header = await screen.findByTestId('agents-chat-header')
@@ -688,8 +712,23 @@ describe('AgentRouterPage integration', () => {
     expect(getChatInput()).toHaveValue(
       'Create a team: walk me through a local roster of personas, optional Chief of Staff, then Save as team. Chat stays the main view.',
     )
-    expect(screen.getByRole('button', { name: /Add a remote/i })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Wire a CLI/i })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /How do I use rigs and roles/i })).toBeInTheDocument()
+    expect(
+      screen.getByRole('button', { name: /How do I connect my various harnesses/i }),
+    ).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Add a remote/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Wire a CLI/i })).not.toBeInTheDocument()
+  })
+
+  it('clicking a teaching starter pill asks the question instead of a setup action', async () => {
+    useAgentStore.setState({ selectedAgentId: 'starter-support', targetAgentId: 'starter-support' })
+    renderPage()
+
+    fireEvent.click(await screen.findByRole('button', { name: /How do I use rigs and roles/i }))
+
+    expect(getChatInput()).toHaveValue(
+      'How do I use rigs and roles? Start from the ideas, not the setup: what a rig is (a Section or a team roster), what a role is (durable purpose I address as role@rig), and how a group chat relates. Change nothing yet.',
+    )
   })
 
   it('populates input from quick prompt starter pill', async () => {
@@ -798,27 +837,29 @@ describe('AgentRouterPage integration', () => {
     expect(within(dialog).getByRole('textbox', { name: 'Persona 1 instructions' })).toBeInTheDocument()
   })
 
-  it('saves the current agents as a named team and reloads Unsaved', async () => {
+  it('saves the current agents as a named profile and reloads Unsaved', async () => {
     renderPage()
 
     // Team selection is no longer in top navbar header
     const header = screen.getByRole('banner')
-    expect(within(header).queryByRole('combobox', { name: 'Group chat' })).toBeNull()
+    expect(within(header).queryByRole('combobox', { name: 'Group' })).toBeNull()
 
-    // #984: the Teams overlay is a registry (redesigned by #763) — browsing
-    // registered teams and creating new ones. The save-current-selection
-    // flow lives in TeamComposer (#780), not here.
+    // #984: the overlay is the LLM-profile alias registry (redesigned by
+    // #763) — browsing registered aliases and creating new ones. #1904
+    // renamed its copy to "Profile", because an alias has one seat behind
+    // it and is not a grouping. The save-current-selection flow lives in
+    // TeamComposer (#780), not here.
     fireEvent(window, new Event(OPEN_TEAMS_EVENT))
     const dialog = await screen.findByRole('dialog')
 
-    expect(within(dialog).getByRole('button', { name: '+ New Group chat' })).toBeInTheDocument()
-    fireEvent.click(within(dialog).getByRole('button', { name: '+ New Group chat' }))
+    expect(within(dialog).getByRole('button', { name: '+ New Profile' })).toBeInTheDocument()
+    fireEvent.click(within(dialog).getByRole('button', { name: '+ New Profile' }))
 
-    const form = await within(dialog).findByRole('form', { name: 'Create group chat' })
-    fireEvent.change(within(form).getByRole('textbox', { name: 'Group chat name' }), {
+    const form = await within(dialog).findByRole('form', { name: 'Create Profile' })
+    fireEvent.change(within(form).getByRole('textbox', { name: 'Profile name' }), {
       target: { value: 'Night shift' },
     })
-    fireEvent.submit(within(form).getByRole('button', { name: 'Create Group chat' }))
+    fireEvent.submit(within(form).getByRole('button', { name: 'Create Profile' }))
 
     await waitFor(() => {
       expect(createTeam).toHaveBeenCalledWith(

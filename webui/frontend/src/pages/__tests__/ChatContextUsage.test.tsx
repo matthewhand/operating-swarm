@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, act, fireEvent, waitFor } from '@testing-library/react'
+import { render, screen, act, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import { ToastProvider } from '../../components/DaisyUI'
@@ -53,28 +53,6 @@ function renderChat(path: string) {
 }
 
 describe('ChatPage context-window usage (#215)', () => {
-  it.each(['stale response', 'failure'])('keeps newer socket usage after an initial fetch %s', async outcome => {
-    let resolve!: (value: Response) => void
-    let reject!: (reason: Error) => void
-    vi.stubGlobal('fetch', vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
-      if (String(input).includes('/chat/context-usage/')) {
-        return new Promise<Response>((done, fail) => { resolve = done; reject = fail })
-      }
-      return { ok: true, status: 200, json: async () => ({ data: [] }) } as Response
-    }))
-    renderChat('/chat?blueprint=support')
-    await waitFor(() => expect(resolve).toBeTypeOf('function'))
-    await act(async () => {
-      MockWebSocket.instances[0]?.open()
-      MockWebSocket.instances[0]?.onmessage?.(new MessageEvent('message', { data: JSON.stringify(USAGE_FRAME) }))
-    })
-    expect(screen.getByTestId('context-usage-badge')).toHaveTextContent('12.3k tokens')
-    await act(async () => {
-      if (outcome === 'failure') reject(new Error('delayed fetch failure'))
-      else resolve({ ok: true, status: 200, json: async () => ({ ...USAGE_FRAME, tokens: 1 }) } as Response)
-    })
-    expect(screen.getByTestId('context-usage-badge')).toHaveTextContent('12.3k tokens')
-  })
   beforeEach(() => {
     localStorage.clear()
     sessionStorage.clear()
@@ -83,11 +61,15 @@ describe('ChatPage context-window usage (#215)', () => {
     vi.stubGlobal('WebSocket', MockWebSocket)
     vi.stubGlobal(
       'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        json: async () => ({ data: [] }),
-      } as Response),
+      vi.fn().mockImplementation(async (input: RequestInfo) => {
+        const url = new URL(String(input), 'http://localhost')
+        const data = url.pathname === '/chat/thread/' ? {
+          agent_id: url.searchParams.get('agent'),
+          conversation_id: url.searchParams.get('conversation_id'),
+          messages: [],
+        } : { data: [] }
+        return { ok: true, status: 200, json: async () => data } as Response
+      }),
     )
   })
 
@@ -97,7 +79,8 @@ describe('ChatPage context-window usage (#215)', () => {
 
   it('shows the composer badge from a WS context_usage frame',
     async () => {
-      renderChat('/chat?blueprint=support')
+      renderChat('/chat?blueprint=support&session=c1')
+      await waitFor(() => expect(MockWebSocket.instances.length).toBeGreaterThan(0))
       await act(async () => {
         MockWebSocket.instances[0]?.open()
       })
@@ -110,13 +93,28 @@ describe('ChatPage context-window usage (#215)', () => {
       })
 
       const badge = screen.getByTestId('context-usage-badge')
-      expect(badge).toHaveTextContent('12.3k tokens')
+      expect(badge).toHaveTextContent('12.3k tok · limit unknown')
       expect(screen.getByTestId('chat-bottom-dock')).toContainElement(badge)
     },
   )
 
+  it('rejects a delayed frame from another conversation or agent', async () => {
+    renderChat('/chat?blueprint=support&session=c1')
+    await waitFor(() => expect(MockWebSocket.instances.length).toBeGreaterThan(0))
+    await act(async () => { MockWebSocket.instances[0]?.open() })
+    for (const other of [{conversation_id: 'previous'}, {agent_id:'codey'}]) {
+      await act(async () => {
+        MockWebSocket.instances[0]?.onmessage?.(new MessageEvent('message', {
+          data: JSON.stringify({ ...USAGE_FRAME, ...other }),
+        }))
+      })
+      expect(screen.queryByTestId('context-usage-badge')).toBeNull()
+    }
+  })
+
   it('renders used/max when the seat window is known', async () => {
-    renderChat('/chat?blueprint=support')
+    renderChat('/chat?blueprint=support&session=c1')
+    await waitFor(() => expect(MockWebSocket.instances.length).toBeGreaterThan(0))
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
@@ -127,10 +125,7 @@ describe('ChatPage context-window usage (#215)', () => {
         }),
       )
     })
-    const badge = screen.getByTestId('context-usage-badge')
-    expect(badge).toHaveTextContent('16k tokens')
-    fireEvent.click(screen.getByRole('button', { name: 'Context window usage' }))
-    expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuemax', '128000')
+    expect(screen.getByTestId('context-usage-badge')).toHaveTextContent('16k / 128k tok')
   })
 
   it('does not render the composer badge for CLI seats', async () => {

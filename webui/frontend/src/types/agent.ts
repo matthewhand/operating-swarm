@@ -26,6 +26,14 @@ export type AvatarTheme =
   | 'default'
   | 'bee'
   | 'robot3d'
+  | 'animated'
+  | 'rover'
+  | 'vela'
+  | 'prism'
+  | 'torque'
+  | 'inky'
+  | 'vampire-squid'
+  | 'bobtail-squid'
 
 export type AvatarEyes = 'lens' | 'googly' | 'mismatched' | 'crazy' | 'sleepy' | 'spiral'
 
@@ -178,6 +186,10 @@ export interface ChatMessage {
   agent_id?: string
   /** #527: persona that produced this row (openai-agents blueprint seats). */
   persona?: string
+  /** Persona avatar accessories snapshot recorded with this message. */
+  accessories?: import('../lib/personaAvatars').PersonaAccessories
+  /** as_tool delegated action subtask card. */
+  asTool?: import('../lib/delegatedAction').DelegatedActionData
   streaming?: boolean
   timestamp: Date
   delegatedFrom?: string

@@ -77,6 +77,13 @@ function nextBackoffMs(): number {
   return reconnectBackoffMs(attempt)
 }
 
+/**
+ * One decision, one clear. Called before a close decides whether to arm, so a
+ * DECLINE — an intentional teardown, the 4401 session gate, an exhausted attempt
+ * budget — cannot inherit the arm the previous close left behind. That arm's
+ * payload is `ensureSocket()`, so left pending it opens a socket against the very
+ * session the server just refused.
+ */
 function clearReconnectTimer(): void {
   if (registry.reconnectTimer !== null) {
     clearTimeout(registry.reconnectTimer)
@@ -103,6 +110,7 @@ function ensureSocket(): void {
     // fast, then retry on the backoff clock, and cap it: a status feed that
     // reconnects forever is worse than a silent one.
     setState('failed')
+    clearReconnectTimer()
     if (registry.backoffAttempt < MAX_AUTO_RECONNECT_ATTEMPTS) {
       registry.reconnectTimer = setTimeout(() => {
         registry.reconnectTimer = null
@@ -114,10 +122,14 @@ function ensureSocket(): void {
   registry.socket = socket
 
   socket.onopen = () => {
+    if (registry.socket !== socket) return
+    clearReconnectTimer()
     registry.backoffAttempt = 0
+    registry.lastCloseCode = null
     setState('open')
   }
   socket.onmessage = (event: MessageEvent) => {
+    if (registry.socket !== socket) return
     if (typeof event.data !== 'string') return
     const frame = parseHerdrStatusFrame(safeParse(event.data))
     // A frame we cannot vouch for is dropped, not guessed at.
@@ -131,9 +143,11 @@ function ensureSocket(): void {
     }
   }
   socket.onclose = (event: CloseEvent) => {
+    if (registry.socket !== socket) return
     registry.socket = null
     registry.lastCloseCode = typeof event?.code === 'number' ? event.code : null
     setState(registry.intentionalClose ? 'closed' : 'failed')
+    clearReconnectTimer()
     if (registry.intentionalClose) return
     // Auth gate: 4401 means the session is gone. The Sign-in CTA drives
     // reconnection; hammering a rejected socket is not helpful.
@@ -145,6 +159,7 @@ function ensureSocket(): void {
     }, nextBackoffMs())
   }
   socket.onerror = () => {
+    if (registry.socket !== socket) return
     /* onclose follows; backoff is handled there */
   }
 }
@@ -185,6 +200,14 @@ export function subscribeHerdrStatusFeed(
       setState('closed')
     },
   }
+}
+
+/** Manually resume the Herdr status socket (e.g. after cross-tab re-login). */
+export function reconnectHerdrStatusFeed(): void {
+  registry.lastCloseCode = null
+  registry.backoffAttempt = 0
+  clearReconnectTimer()
+  ensureSocket()
 }
 
 /** Test seam: the module registry is process-global by design. */

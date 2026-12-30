@@ -64,11 +64,35 @@ def test_catalog_list_capability_table():
     assert (
         cli_catalog.list_sessions_store("omp") == cli_catalog.OMP_SESSIONS_STORE
     )
-    for name in ("claude", "gemini", "codex", "pi"):
-        assert cli_catalog.can_list_sessions(name) is False
-        assert cli_catalog.list_capability(name) == cli_catalog.LIST_CAPABILITY_PASTE_ONLY
+    # codex moved from paste-only to store-backed listing for the same reason omp
+    # did: the host Codex CLI keeps its own threads under the configured Codex
+    # home, so ids can be discovered without a non-interactive list argv. It is
+    # store-backed, not argv-backed — the catalog declares no ``list_argv``.
+    assert cli_catalog.can_list_sessions("codex") is True
+    assert cli_catalog.list_capability("codex") == cli_catalog.LIST_CAPABILITY_WORKS
+    assert cli_catalog.list_sessions_argv("codex") is None
+    assert (
+        cli_catalog.list_sessions_store("codex") == cli_catalog.CODEX_SESSIONS_STORE
+    )
+    # #2425: claude/gemini/pi have no non-interactive list argv either, but each
+    # provider keeps a session store on the host that the lister reads by
+    # metadata alone — so they are store-backed like omp/codex, not paste-only.
+    assert cli_catalog.can_list_sessions("codex") is True
+    assert cli_catalog.list_capability("codex") == cli_catalog.LIST_CAPABILITY_WORKS
+    assert cli_catalog.list_sessions_argv("codex") is None
+    assert (
+        cli_catalog.list_sessions_store("codex") == cli_catalog.CODEX_SESSIONS_STORE
+    )
+    store_backed = {
+        "claude": cli_catalog.CLAUDE_PROJECTS_STORE,
+        "gemini": cli_catalog.GEMINI_SESSIONS_STORE,
+        "pi": cli_catalog.PI_SESSIONS_STORE,
+    }
+    for name, store in store_backed.items():
+        assert cli_catalog.can_list_sessions(name) is True
+        assert cli_catalog.list_capability(name) == cli_catalog.LIST_CAPABILITY_WORKS
         assert cli_catalog.list_sessions_argv(name) is None
-        assert cli_catalog.list_sessions_store(name) is None
+        assert cli_catalog.list_sessions_store(name) == store
     assert cli_catalog.list_capability("grok") == cli_catalog.LIST_CAPABILITY_WORKS
     assert cli_catalog.list_capability("agy") == cli_catalog.LIST_CAPABILITY_WORKS
     assert cli_catalog.list_capability("opencode") == cli_catalog.LIST_CAPABILITY_WORKS
@@ -76,7 +100,10 @@ def test_catalog_list_capability_table():
     assert set(table) == set(cli_catalog.catalog_names())
     assert table["grok"]["list_argv"][0] == "grok"
     assert table["agy"]["list_store"] == cli_catalog.AGY_CONVERSATIONS_STORE
-    assert table["claude"]["capability"] == "paste-only"
+    assert table["codex"]["list_store"] == cli_catalog.CODEX_SESSIONS_STORE
+    assert table["codex"]["capability"] == "works"
+    assert table["claude"]["list_store"] == cli_catalog.CLAUDE_PROJECTS_STORE
+    assert table["claude"]["capability"] == "works"
     assert table["grok"]["export_capability"] == cli_catalog.EXPORT_CAPABILITY_SUMMARY
     assert table["agy"]["export_argv"] is None
     assert cli_catalog.export_capability("grok") == cli_catalog.EXPORT_CAPABILITY_SUMMARY
@@ -249,12 +276,13 @@ def test_which_cli_finds_user_local_bin_when_path_is_stripped(tmp_path, monkeypa
     monkeypatch.setenv("PATH", str(empty))
     assert cli_catalog.which_cli("grok") == str(grok)
     rows = {r["id"]: r for r in cli_catalog.rail_cli_rows()}
-    assert rows["cli_agent"]["installed"] is True
+    assert rows["cli_agent"]["installed"] is False
+    assert "grok" in cli_catalog.discover_host_clis()
     adapter = CliAdapter.from_config("grok", {"cmd": ["grok", "-p", "{prompt}"]})
     assert adapter.is_available()
     assert adapter._resolved_argv(["grok", "-p", "hi"])[0] == str(grok)
     path = cli_catalog.host_cli_path(str(empty))
-    assert str(local_bin) in path.split(":")
+    assert str(local_bin) in path.split(os.pathsep)
 
 
 def test_catalog_payload_exposes_resolved_cli_paths(tmp_path, monkeypatch):
@@ -302,7 +330,7 @@ def test_pi_catalog_print_mode_is_a_stdin_prompt():
     # pi 0.74.2 has no approval flag of any kind.
     assert not any("approve" in part.lower() for part in e["cmd"])
     # Every flag in the argv is one pi documents.
-    assert set(e["cmd"][2:]) <= {"--mode", "text", "--model", "litellm-fly/orchestration"}
+    assert set(e["cmd"][2:]) <= {"--mode", "text"}
     assert "--no-session" not in e["cmd"]
     CliAdapter.from_config("pi", e)
 
@@ -323,15 +351,16 @@ def test_positional_catalog_prompts_sit_after_end_of_options():
     assert "--" not in cli_catalog.catalog_entry("kilocode")["cmd"]
 
 
-def test_build_starter_config_prefers_grok_for_single_agent_roles():
+def test_build_starter_config_keeps_grok_discoverable_but_never_auto_routes_it():
     cfg = cli_catalog.build_starter_config(["claude", "grok", "gemini"])
-    # grok preferred for every single-agent / judge role...
-    assert cfg["cli_fusion"]["default_cli"] == "grok"
-    assert cfg["cli_fusion"]["presets"]["all"]["judge"] == "grok"
-    assert cfg["cli_orchestrator"]["router"] == "grok"
-    assert cfg["cli_map"]["planner"] == "grok" and cfg["cli_map"]["reducer"] == "grok"
-    # ...but the panel includes every CLI (others tapped only for multi-agent)
-    assert set(cfg["cli_fusion"]["presets"]["all"]["panel"]) == {"claude", "grok", "gemini"}
+    assert "grok" in cfg["cli_agents"]
+    assert cfg["cli_fusion"]["default_cli"] == "claude"
+    assert cfg["cli_fusion"]["presets"]["all"]["judge"] == "claude"
+    assert cfg["cli_orchestrator"]["router"] == "claude"
+    assert cfg["cli_map"]["planner"] == "claude" and cfg["cli_map"]["reducer"] == "claude"
+    assert set(cfg["cli_fusion"]["presets"]["all"]["panel"]) == {"claude", "gemini"}
+    assert "cli_fusion" not in cli_catalog.build_starter_config(["grok"])
+
 
 
 def test_build_starter_config_empty_host_still_valid():

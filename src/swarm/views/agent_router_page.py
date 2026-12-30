@@ -1,13 +1,13 @@
 """Agents page: prefer the React SPA, fall back to the Django template."""
 
-from pathlib import Path
-
 from django.shortcuts import render
-from swarm.views.web_views import asgi_file_response
+
+from swarm.views import web_views
 
 
+@web_views.require_browser_session
 def agent_router_page(request):
-    index = Path("webui/frontend/dist/index.html")
-    if index.is_file():
-        return asgi_file_response(index, "text/html")
+    root = web_views._get_frontend_path()
+    if root:
+        return web_views.spa_index_response(root / "index.html")
     return render(request, "agent_router.html")

@@ -43,13 +43,13 @@ const stub = (testid: string) =>
 
 const fn = () => vi.fn(() => undefined)
 
-/** The exact wire shape of a live `tool_status` frame: no `turn_id`. */
+/** Direct-turn tool status identifies the conversation without a turn ID. */
 const toolFrame = (
   id: string,
   name: string,
   status: string,
   agentId: string,
-): ToolPhaseFrame => ({ kind: 'tool_status', id, name, status, agentId })
+): ToolPhaseFrame => ({ kind: 'tool_status', id, name, status, agentId, conversationId: 'c1' })
 
 const DIRECT_REPLY = {
   key: 'assistant-1',
@@ -233,7 +233,7 @@ beforeEach(() => {
 
 describe('#1764 Success 1: a direct agent reply shows NO Running pill anywhere', () => {
   it('a plain streaming direct reply shows only the animated avatar', () => {
-    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' })
+    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' }, 'c1')
     render(<ChatMessageList {...directProps()} />)
 
     // The animated avatar / in-bubble ellipsis is the whole affordance.
@@ -245,7 +245,7 @@ describe('#1764 Success 1: a direct agent reply shows NO Running pill anywhere',
   })
 
   it('the roster executor leg for the seat being talked to gets NO bottom card', () => {
-    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' })
+    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' }, 'c1')
     // A direct chat to a CLI/remote member runs through `execute_roster` and
     // emits exactly one `fan_out_leg`. Before #1764 that produced a card badged
     // "Running" at the foot of the transcript — the bottom-bar Running pill.
@@ -274,7 +274,7 @@ describe('#1764 Success 1: a direct agent reply shows NO Running pill anywhere',
 
 describe('#1764 Success 2: exactly ONE Running affordance when a tool is in flight', () => {
   it('the under-message pill names the tool; the in-bubble popup stops repeating it', () => {
-    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' })
+    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' }, 'c1')
     const withTool = {
       ...DIRECT_REPLY,
       tools: [{ id: 'c1', name: 'read_file', status: 'running', needsApproval: false }],
@@ -328,7 +328,7 @@ describe('#1764 Success 2: exactly ONE Running affordance when a tool is in flig
   })
 
   it('a real fan-out keeps one card per SIBLING, and never a card for this seat', () => {
-    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' })
+    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' }, 'c1')
     render(<ChatMessageList {...directProps({ fanOutLegs: siblingLegs })} />)
 
     expect(screen.queryByTestId('running-card-stack')).toBeTruthy()
@@ -343,7 +343,7 @@ describe('#1764 Success 2: exactly ONE Running affordance when a tool is in flig
   })
 
   it('a sibling fan-out plus a tool in flight still shows the tool pill once', () => {
-    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' })
+    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' }, 'c1')
     render(<ChatMessageList {...directProps({ fanOutLegs: siblingLegs })} />)
     act(() => {
       recordToolPhaseFrame(toolFrame('c1', 'bash', 'running', 'codey'))
@@ -356,7 +356,7 @@ describe('#1764 Success 2: exactly ONE Running affordance when a tool is in flig
 
 describe('#1764 Success 3: completed turns clear the chrome promptly', () => {
   it('the tool terminal frame leaves the row with only its eye-dots', () => {
-    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' })
+    recordTurnFrame({ kind: 'turn_started', turnId: 't1', agentId: 'codey' }, 'c1')
     render(<ChatMessageList {...directProps()} />)
     act(() => {
       recordToolPhaseFrame(toolFrame('c1', 'read_file', 'running', 'codey'))
@@ -365,7 +365,7 @@ describe('#1764 Success 3: completed turns clear the chrome promptly', () => {
 
     act(() => {
       recordToolPhaseFrame(toolFrame('c1', 'read_file', 'done', 'codey'))
-      recordTurnFrame({ kind: 'turn_finished', turnId: 't1', agentId: 'codey' })
+      recordTurnFrame({ kind: 'turn_finished', turnId: 't1', agentId: 'codey' }, 'c1')
     })
     expect(screen.queryByTestId('running-badge-pill')).toBeNull()
     expect(screen.getByTestId('composer-working-indicator')).toBeTruthy()

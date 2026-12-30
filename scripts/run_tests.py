@@ -2,7 +2,7 @@
 """
 Run pytest in a stable way across environments:
 - Disable auto plugin autoload (blocks problematic global plugins)
-- Explicitly enable required plugins: pytest-django, pytest-asyncio, pytest-mock
+- Explicitly enable required plugins, including pytest-env and pytest-timeout
 
 Usage:
   python scripts/run_tests.py [pytest args]
@@ -33,6 +33,8 @@ def main() -> int:
         "-p", "django",
         "-p", "asyncio",
         "-p", "pytest_mock",
+        "-p", "pytest_env.plugin",
+        "-p", "pytest_timeout",
     ]
 
     # If pytest-cov is installed, enable it so ini addopts like --cov work even with

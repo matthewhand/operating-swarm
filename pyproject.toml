@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
 authors = [
-    { name = "Matthew Hand", email = "matthewhandau@gmail.com" },
+    { name = "Matthew Hand" },
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -50,17 +50,12 @@ dependencies = [
     # startup requirement, so it cannot move to an extra. Conditionalising the
     # INSTALLED_APPS entry would reclaim that, at the cost of `runserver`.
     "daphne>=4.0.0",
-    # Security floors for the ASGI runtime and the JWT dependency of MCP.
-    "autobahn>=26.10.1",
-    "Twisted>=26.10.0",
-    "PyJWT>=2.15.0",
     "whitenoise>=6.6.0",  # #423: serve /static/ in production (DEBUG=false, no proxy)
     "tiktoken>=0.5.0",
     "platformdirs>=4.0.0",
     "typer>=0.9.0", # Changed from typer[all]
-    # #890: the <0.26 pin blocked daytona>=0.5.0 (needs httpx>=0.28). Modern
     # httpx is backwards-compatible for our client usage (remotes, TUI, GitHub
-    # services); unlocked so the sandbox extra installs cleanly.
+    # services).
     "httpx>=0.25.2",
     "django-environ>=0.11.0",
     "django-model-utils>=4.3.0",
@@ -68,7 +63,7 @@ dependencies = [
     "jinja2>=3.1.6",
     "drf-spectacular>=0.28.0",
     "jmespath>=1.0.1",
-    "filelock>=3.18.0",
+    "filelock>=4.3.0",
     # Was only ever satisfied by accident, via mem0ai (the `memory` extra)
     # pulling it in transitively. blueprints/suggestion and blueprints/jeeves
     # `import pytz` at module scope (and both call datetime.now(pytz.utc) at
@@ -100,6 +95,7 @@ Repository = "https://github.com/matthewhand/operating-swarm.git"
 Changelog = "https://github.com/matthewhand/operating-swarm/blob/main/CHANGELOG.md"
 
 [project.scripts]
+oswarm = "swarm.core.swarm_cli:app"
 os-cli = "swarm.core.swarm_cli:app"
 os = "swarm.core.swarm_cli:app"
 os-api = "swarm.core.swarm_api:main"
@@ -116,9 +112,6 @@ google = [
     "google-api-python-client>=2.100.0",
     "google-auth-httplib2>=0.1.0",
     "google-auth-oauthlib>=1.2.1",
-    "oauthlib>=4.0.1",
-    "opentelemetry-api>=1.45.2",
-    "pyasn1>=0.6.5",
 ]
 vector = [
     # Pulls numpy (~60MB). Only env-var names like QDRANT_URL are referenced in
@@ -151,42 +144,26 @@ oauth = [
     #   SWARM_OAUTH_ALLOWED_DOMAINS  email domains, comma-separated
     #   SWARM_OAUTH_ALLOW_ANY=true   disable the check (dev only)
     # With none set, every social login is refused (fail closed).
-    # 7.2 implements the one-time nonce storage required by social-auth-core 6.2.
     "social-auth-app-django>=7.2.0",
-    "social-auth-core>=6.2.0",
-    "oauthlib>=4.0.1",
 ]
 deploy = [
-    # What a container deployment wants: a WSGI option plus human sign-in.
-    # Mirrors the fly.toml/Dockerfile profile so `pip install '.[deploy]'` is
-    # the whole server story. Add new server-only deps here, not to the base
-    # list, so local checkouts stay light.
-    "gunicorn>=21.0.0",
+    # Optional WSGI + OAuth bundle: pip install '.[deploy]' or Docker
+    # --build-arg PYTHON_EXTRAS=deploy. The default image uses core + ASGI.
+    # Add optional server-only deps here, not to the base list.
+    "gunicorn>=21.0.0; sys_platform != 'win32'",
     "social-auth-app-django>=7.2.0",
-    "social-auth-core>=6.2.0",
-    "oauthlib>=4.0.1",
 ]
 scraping = [
     "beautifulsoup4>=4.12.0",
-    "soupsieve>=4.0.0",
 ]
 build = [
     # Only `swarm.core.swarm_cli` / `swarm.cli.launcher` (host packaging).
     "pyinstaller>=5.13.0",
-    "setuptools>=84.1.0",
 ]
 tui = [
     # REQ-111 Wave 1a: interactive Herdr-like TUI chrome. Kept optional so a
     # plain core install stays thin; `os-cli tui` explains how to add it.
     "textual>=0.80.0,<1.0",
-]
-sandbox = [
-    # REQ-863 / #253: Daytona SaaS microVMs. Lazy-imported so a core install
-    # stays thin. `pip install 'daytona>=0.5.0'` (or this extra) pulls the SDK.
-    # #890: the httpx pin is lifted, so the SDK's httpx>=0.28 requirement now
-    # resolves without conflict.
-    "daytona>=0.5.0",
-    "opentelemetry-api>=1.45.2",
 ]
 desktop = [
     # REQ-883B: pywebview window. Not required for `swarm-desktop --print-plan`.
@@ -204,11 +181,11 @@ memory = [
     # "langmem>=0.1.0",
     # "papr>=0.1.0",
 ]
-mcp = [
-    # MCP server mode (ENABLE_MCP_SERVER) exposes an MCP endpoint backed by
-    # django-mcp-server (module `mcp_server`). See docs/mcp_server_mode.md.
-    "django-mcp-server>=0.5.0",
-]
+# NOTE: MCP server mode (ENABLE_MCP_SERVER) needs the `django-mcp-server`
+# distribution (module `mcp_server`). It is NOT declared as an extra here because
+# its transitive `mcp` SDK dependency only resolves with pre-releases enabled,
+# which would break `uv lock --check`. Install it manually when you need MCP
+# server mode: `pip install django-mcp-server` (see docs/mcp_server_mode.md).
 dev = [
     "pytest>=8.0.0",
     "pytest-django>=4.7.0",
@@ -255,16 +232,18 @@ docs = [
     "myst-parser>=2.0.0",
 ]
 
-[tool.setuptools.packages.find]
-where = ["src"]
-
 [tool.hatch.build.targets.sdist]
-include = ["/src", "/tests", "/README.md", "/LICENSE", "/NOTICE"]
+include = ["/src", "/assets/brand", "/tests", "/README.md", "/LICENSE"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/swarm"]
-include = ["src/swarm/blueprints/**/*", "src/swarm/templates/**/*", "src/swarm/static/**/*"]
+# `fixtures/` carries the demonstration data the seed script loads by default.
+# Without it the script's DEFAULT_FIXTURE does not exist in an installed wheel.
+include = ["src/swarm/blueprints/**/*", "src/swarm/templates/**/*", "src/swarm/static/**/*", "src/swarm/fixtures/**/*"]
 exclude = ["src/swarm/**/__pycache__", "src/swarm/**/*.pyc"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"assets/brand" = "swarm/brand"
 
 [tool.ruff]
 line-length = 88

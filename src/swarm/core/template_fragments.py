@@ -1,4 +1,4 @@
-"""JSON Schema checks, Grok mapper notes, and legacy fragment fallback (#1398).
+"""JSON Schema checks, Grok mapper notes, and legacy fragment fallback.
 
 Routine and plugin sections are owned by ``routine_pack`` and
 ``agent_plugin_pack``. This module still documents the file-only Grok
@@ -446,7 +446,7 @@ def write_fragments(agent_id: str, *, routines: list[Any], plugins: list[Any]) -
     _write_store(store)
 
 
-def seat_occupied(agent_id: str) -> bool:
+def seat_occupied(agent_id: str, *, memory_owner: str = "") -> bool:
     agent = normalize_agent_id(agent_id)
     profile = get_profile(agent)
     if any(
@@ -457,23 +457,23 @@ def seat_occupied(agent_id: str) -> bool:
     from swarm.core.agent_memory import list_memories
     from swarm.core.agent_skills import list_skills
 
-    if list_memories(agent) or list_skills(agent):
+    if list_memories(agent) or (memory_owner and list_memories(agent, owner=memory_owner)) or list_skills(agent):
         return True
     stored = read_fragments(agent)
     return bool(stored["routines"] or stored["plugins"])
 
 
-def allocate_agent_id(display_name: str, preferred: str | None = None) -> str:
+def allocate_agent_id(display_name: str, preferred: str | None = None, *, memory_owner: str = "") -> str:
     """Pick a fresh seat id. A requested id that is already in use gets a suffix."""
     base_source = (
         (preferred or "").strip() or (display_name or "").strip() or "imported-agent"
     )
     base = normalize_agent_id(base_source)
-    if not seat_occupied(base):
+    if not seat_occupied(base, memory_owner=memory_owner):
         return base
     for suffix in range(2, 51):
         candidate = normalize_agent_id(f"{base}-{suffix}")
-        if not seat_occupied(candidate):
+        if not seat_occupied(candidate, memory_owner=memory_owner):
             return candidate
     raise FragmentError(
         "could not allocate a free agent id", code="template_agent_id_exhausted"

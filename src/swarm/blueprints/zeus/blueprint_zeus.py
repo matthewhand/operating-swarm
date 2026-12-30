@@ -5,7 +5,6 @@ A general-purpose coordinator agent using other gods as tools.
 
 import os
 import time
-from typing import Any
 
 from swarm.blueprints.common.operation_box_utils import display_operation_box
 from swarm.core.blueprint_base import BlueprintBase
@@ -45,13 +44,6 @@ class ZeusCoordinatorBlueprint(BlueprintBase):
     CLI_NAME = "zeus"
     DESCRIPTION = "Zeus: The coordinator agent for Operating Swarm, using all other gods as tools."
     VERSION = "1.0.0"
-    metadata: dict[str, Any] = {
-        "name": "zeus",
-        "title": "Zeus Coordinator",
-        "description": "Zeus: The coordinator agent for Operating Swarm, using all other gods as tools.",
-        "version": "1.0.0",
-        "category": "orchestration",
-    }
     # Add more Zeus features here as needed
 
     @classmethod
@@ -195,12 +187,7 @@ class ZeusCoordinatorBlueprint(BlueprintBase):
     def create_starting_agent(self, mcp_servers=None):
         """Creates Zeus coordinator agent with Pantheon gods as tools."""
         from agents import Agent
-        from agents.models.openai_chatcompletions import OpenAIChatCompletionsModel
-        from openai import AsyncOpenAI
-        from swarm.utils.env_utils import openai_client_kwargs
-        model_name = (self.config.get('llm_profile', 'default') if hasattr(self, 'config') and self.config else 'default')
-        openai_client = AsyncOpenAI(**openai_client_kwargs())
-        model_instance = OpenAIChatCompletionsModel(model=model_name, openai_client=openai_client)
+        model_instance = self._get_model_instance(self._resolve_llm_profile())
 
         pantheon_names = [
             ("Odin", "Delegate architecture, design, and research tasks."),

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 
+import pytest
 from typer.testing import CliRunner
 
 from swarm.core.swarm_cli import app
@@ -161,3 +162,70 @@ def test_tui_interactive_default_needs_terminal():
     assert "--once" in result.stderr
     assert "terminal" in result.stderr
 
+
+@pytest.mark.parametrize("args", [[], ["tui"], ["chat"]])
+def test_interactive_entry_uses_real_defaults(monkeypatch, args):
+    # Bare invocation calls tui_cmd directly, outside Typer's option parser.
+    calls = []
+    monkeypatch.setattr("swarm.tui.cli._interactive", lambda **kw: calls.append(kw))
+    monkeypatch.setattr("swarm.tui.cli._non_interactive", lambda **kw: calls.append(kw))
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.stderr
+    assert calls == [{"base_url": None, "agent": None}]
+
+
+@pytest.mark.parametrize("flag", ["--once", "--json"])
+def test_chat_alias_keeps_noninteractive_routing(monkeypatch, flag):
+    calls = []
+    monkeypatch.setattr("swarm.tui.cli._non_interactive", lambda **kw: calls.append(kw))
+    result = runner.invoke(app, ["chat", flag])
+    assert result.exit_code == 0, result.stderr
+    assert calls == [{"as_json": flag == "--json", "agent": None, "base_url": None}]
+
+
+@pytest.mark.parametrize("command", ["tui", "chat"])
+def test_explicit_acpx_route_bypasses_api(monkeypatch, tmp_path, command):
+    import sys
+    from types import SimpleNamespace
+
+    from swarm.tui.acpx_seat import AcpxSeat
+
+    seat = SimpleNamespace(record_id="pinned", agent="fixture")
+    attached = []
+    launched = []
+
+    def attach(*args):
+        attached.append(args)
+        return seat
+
+    monkeypatch.setattr("swarm.tui.cli._require_terminal", lambda: None)
+    monkeypatch.setattr(AcpxSeat, "attach", staticmethod(attach))
+    ui = SimpleNamespace(run_tui_app=lambda seats, **kw: launched.append((seats, kw)))
+    monkeypatch.setitem(sys.modules, "swarm.tui.app", ui)
+    monkeypatch.setattr("swarm.tui.cli._fetch_seats", lambda *_: pytest.fail("unexpected API lookup"))
+    args = [
+        command, "--acpx-session", "demo", "--acpx-cwd", str(tmp_path),
+        "--acpx-record-id", "pinned", "--acpx-agent", "fixture", "--acpx-read-only",
+    ]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.stderr
+    assert attached == [(tmp_path, "demo", "pinned", None, "fixture", None, True, None)]
+    assert launched == [([RailSeat("pinned", "fixture", "cli", "acpx")], {"acpx": seat})]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--acpx-session", "demo"],
+        ["--acpx-session", ""],
+        ["--acpx-read-only"],
+        ["--acpx-session", "demo", "--acpx-record-id", "record", "--acpx-cwd", ".", "--once"],
+        ["--acpx-session", "demo", "--acpx-record-id", "record", "--acpx-cwd", ".", "--json"],
+        ["--acpx-session", "demo", "--acpx-record-id", "record", "--acpx-cwd", ".", "--agent", "other"],
+    ],
+)
+def test_incomplete_or_mixed_acpx_mode_fails_before_lookup(monkeypatch, args):
+    monkeypatch.setattr("swarm.tui.cli._fetch_seats", lambda *_: pytest.fail("unexpected API lookup"))
+    result = runner.invoke(app, ["tui", *args])
+    assert result.exit_code == 2
+    assert "ACPX mode requires" in result.stderr

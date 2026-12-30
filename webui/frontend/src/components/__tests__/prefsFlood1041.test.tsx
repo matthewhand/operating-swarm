@@ -8,8 +8,12 @@
  * identical favourites PATCHes per second, blowing the 60/min anon throttle
  * in ~22 seconds of idling on the chat page.
  *
- * Contract: an unauthenticated mount issues ONE preferences GET and ZERO
- * spontaneous PATCHes; a PATCH only ever follows a real local edit.
+ * Contract: a standalone mount reads preferences once and verifies ownership once,
+ * with zero spontaneous PATCHes; a PATCH only ever follows a real local edit.
+ *
+ * The render gate below waits on the day-to-day seat being on screen. It used to
+ * look for `Support`; the seat is named `Primary` since its role was renamed
+ * (#2096), and the wait is about *a row rendered*, not about which label.
  */
 import { render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -18,8 +22,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import ChatPage from '../../pages/ChatPage'
 import { ToastProvider } from '../../components/DaisyUI'
 import { __resetUserPrefsCacheForTests } from '../../lib/userPrefs'
+import { __resetRailPreviewScopeForTests } from '../../lib/railPreviewScope'
 
-const calls: { method: string; url: string }[] = []
+const calls: { method: string; url: string; cache?: RequestCache }[] = []
 
 function installFetch() {
   vi.stubGlobal(
@@ -27,7 +32,7 @@ function installFetch() {
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
       const method = (init?.method as string | undefined)?.toUpperCase() || 'GET'
-      calls.push({ method, url })
+      calls.push({ method, url, cache: init?.cache })
       if (url.includes('/v1/preferences')) {
         return new Response(
           JSON.stringify({ empty: true }),
@@ -61,6 +66,7 @@ describe('#1041 preferences flood guard', () => {
   beforeEach(() => {
     calls.length = 0
     __resetUserPrefsCacheForTests()
+    __resetRailPreviewScopeForTests()
     installFetch()
   })
 
@@ -69,11 +75,11 @@ describe('#1041 preferences flood guard', () => {
     vi.useRealTimers()
   })
 
-  it('mounts with one GET and no spontaneous PATCHes', async () => {
+  it('mounts with one preferences read, one fresh owner check, and no spontaneous PATCHes', async () => {
     mount()
     await waitFor(
       () => {
-        expect(screen.getAllByText(/support/i).length).toBeGreaterThan(0)
+        expect(screen.getAllByText(/primary/i).length).toBeGreaterThan(0)
       },
       { timeout: 5_000 },
     )
@@ -81,9 +87,10 @@ describe('#1041 preferences flood guard', () => {
     await new Promise((r) => setTimeout(r, 1_200))
 
     const prefs = calls.filter((c) => c.url.includes('/v1/preferences'))
-    const gets = prefs.filter((c) => c.method === 'GET').length
+    const gets = prefs.filter((c) => c.method === 'GET')
     const patches = prefs.filter((c) => c.method === 'PATCH').length
-    expect(gets).toBe(1)
+    expect(gets.filter((c) => c.cache === 'no-store')).toHaveLength(1)
+    expect(gets.filter((c) => c.cache !== 'no-store')).toHaveLength(1)
     expect(patches).toBe(0)
   })
 
@@ -91,14 +98,14 @@ describe('#1041 preferences flood guard', () => {
     const { container } = mount()
     await waitFor(
       () => {
-        expect(screen.getAllByText(/support/i).length).toBeGreaterThan(0)
+        expect(screen.getAllByText(/primary/i).length).toBeGreaterThan(0)
       },
       { timeout: 5_000 },
     )
     // Simulate the sidebar's canonical save path with changed content.
     const { saveUserPrefs } = await import('../../lib/userPrefs')
     await saveUserPrefs({
-      favourites: [{ id: 'support', name: 'Support' }],
+      favourites: [{ id: 'support', name: 'Primary' }],
       hidden_agents: [],
     })
     const patches = calls.filter(

@@ -2,7 +2,7 @@ import { parseCreatedAtMs } from '../chatTime'
 import { statusLineLabel } from '../statusLineText'
 import { reactionEmojisForTheme } from './reactions'
 
-export type BubbleTheme = 'speech' | 'simple' | 'irc'
+export type BubbleTheme = 'speech' | 'simple' | 'irc' | 'trajectory'
 export type MessageLayout = 'bubble' | 'line'
 export type TimestampPlacement = 'below' | 'above' | 'inline'
 /** #505 / REQ-907 — where the message action/reaction row lives. */
@@ -47,6 +47,18 @@ export abstract class BubbleThemeBase {
   readonly actionRowPlacement: ActionRowPlacement = 'below'
   /** #520: `simple` drops the beside-bubble avatar; every other theme keeps it. */
   readonly showAvatar: boolean = true
+  /**
+   * Whether this theme prints the time on EVERY message. Default is NO.
+   *
+   * A per-message clock is a property of the theme, not a decision the renderer
+   * makes: `simple` exists to be the minimal one, and `speech` keeps its bubble
+   * clean. IRC is the theme where a per-line time IS the convention, so IRC
+   * declares it. The default is `false` on purpose — the failure mode this
+   * guards is a theme that never thought about timestamps quietly growing one
+   * on every row, which is exactly what a call-site conditional makes easy and
+   * impossible to notice. A theme that wants a clock opts in.
+   */
+  readonly showTimestamp: boolean = false
 
   /** #1411: emoji set this theme exposes for reactions and the agent tool. */
   reactionEmojis(): readonly string[] {
@@ -105,6 +117,7 @@ export abstract class BubbleThemeBase {
     timestampPlacement: TimestampPlacement
     actionRowPlacement: ActionRowPlacement
     showAvatar: boolean
+    showTimestamp: boolean
   } {
     return {
       id: this.id,
@@ -113,6 +126,7 @@ export abstract class BubbleThemeBase {
       timestampPlacement: this.timestampPlacement,
       actionRowPlacement: this.actionRowPlacement,
       showAvatar: this.showAvatar,
+      showTimestamp: this.showTimestamp,
     }
   }
 }

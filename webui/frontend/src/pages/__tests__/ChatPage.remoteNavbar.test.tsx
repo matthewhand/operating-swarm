@@ -99,7 +99,7 @@ describe('ChatPage remote navbar agents + sessions', () => {
     window.localStorage.clear()
   })
 
-  it('shows remote-end agents dropdown and a sessions button', async () => {
+  it('keeps the sessions button without treating workspaces as bots', async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     render(
       <QueryClientProvider client={client}>
@@ -121,18 +121,8 @@ describe('ChatPage remote navbar agents + sessions', () => {
         ),
       ).toBe(true)
     })
-    expect(screen.getByTestId('navbar-routing-picker')).toHaveAttribute('data-seat-kind', 'remote')
-    // #681: remote-end agents are stage-2 rows behind the combined pill.
-    fireEvent.click(await screen.findByTestId('routing-pill-agent'))
-    await screen.findByTestId('composer-picker')
-    fireEvent.click((await screen.findAllByTestId('composer-picker-row')).find((el) =>
-      el.textContent?.includes('AnythingLLM'),
-    )!)
-    expect(
-      (await screen.findAllByTestId('composer-picker-row', {}, { timeout: 4000 })).some((el) =>
-        /Docs/.test(el.textContent || ''),
-      ),
-    ).toBe(true)
+    expect(screen.queryByTestId('navbar-routing-picker')).toBeNull()
+    expect(screen.queryByTestId('os-navbar-agent-picker')).not.toBeInTheDocument()
     const sessionsBtn = screen.getByTestId('os-remote-session-switcher')
     expect(sessionsBtn).toHaveAttribute('aria-label', 'Select AnythingLLM session')
     fireEvent.click(sessionsBtn)

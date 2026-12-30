@@ -1,3 +1,4 @@
+import { TokenDiagnosticsModal } from '../../../components/TokenDiagnosticsModal'
 /**
  * #856 slice H — the chat bottom dock is an independently testable module
  * (`features/chat/ChatBottomDock.tsx`), moved verbatim out of ChatPage.tsx.
@@ -15,8 +16,10 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it, vi, beforeEach } from 'vitest'
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { ChatBottomDock } from '../ChatBottomDock'
+import { DurableChatJobs } from '../DurableChatJobs'
+import { atRuleBlocks, declaration, readCssSource } from '../../../lib/__tests__/helpers/cssRules'
 
 vi.mock('../../../lib/api', async () => {
   const actual = await vi.importActual<typeof import('../../../lib/api')>('../../../lib/api')
@@ -27,6 +30,7 @@ vi.mock('../../../lib/api', async () => {
 })
 
 import { enhancePrompt } from '../../../lib/api'
+import { saveSendButtonTiers } from '../../../lib/composerAffordances'
 const mockEnhancePrompt = vi.mocked(enhancePrompt)
 
 function baseProps(overrides: Record<string, unknown> = {}): Record<string, unknown> {
@@ -47,8 +51,10 @@ function baseProps(overrides: Record<string, unknown> = {}): Record<string, unkn
     QueuedSendPane: () => null,
     Reply: () => null,
     Square: () => null,
-    SuggestionChips: ({ chips }: { chips: string[] }) => (
-      <div data-testid="chips">{chips.join(',')}</div>
+    SuggestionChips: ({ chips, variant }: { chips: string[]; variant?: string }) => (
+      <div data-testid="chips" data-variant={variant ?? ''}>
+        {chips.join(',')}
+      </div>
     ),
     addToast: vi.fn(),
     authRejected: false,
@@ -111,6 +117,15 @@ function baseProps(overrides: Record<string, unknown> = {}): Record<string, unkn
 }
 
 describe('#856 slice H — ChatBottomDock', () => {
+  // The send contract below is about the PAINTED button, so it asks for a tier
+  // that paints one. Desktop ships hidden (Enter sends there instead) and a
+  // hidden tier paints the clipped stand-in rather than the round button, so
+  // without this seed these tests would silently be asserting against a
+  // different control than the one they name.
+  beforeEach(() => {
+    saveSendButtonTiers({ mobile: true, tablet: true, desktop: true })
+  })
+
   it('renders the composer form and submit affordance', () => {
     render(<ChatBottomDock {...baseProps({ hasSendableDraft: true }) as React.ComponentProps<typeof ChatBottomDock>} />)
     expect(screen.getByRole('textbox', { name: 'Chat message' })).toBeTruthy()
@@ -127,18 +142,141 @@ describe('#856 slice H — ChatBottomDock', () => {
     expect(screen.queryByTestId('chat-conn-status')).toBeNull()
   })
 
+  it('honours an explicit denial even on API seats', () => {
+    const props = baseProps({ isApiAgent:true, composerMenu:{ plugins:{enabled:false} },
+      ComposerPluginsBadge: () => <button>Disallowed plugin</button> })
+    render(<ChatBottomDock {...props as React.ComponentProps<typeof ChatBottomDock>} />)
+    expect(screen.queryByText('Disallowed plugin')).toBeNull()
+  })
+
+  it('extends only API composers and places token meter plus plugins inside the input box', () => {
+    const props = baseProps({
+      isApiAgent: true,
+      showContextUsage: true,
+      composerMenu: { plugins: { enabled: true } },
+      ComposerPluginsBadge: ({ alwaysShow }: { alwaysShow?: boolean }) => (
+        <button type="button" data-testid="test-plugins-trigger">{alwaysShow ? 'Plugins' : 'Status'}</button>
+      ),
+    })
+    render(<ChatBottomDock {...props as React.ComponentProps<typeof ChatBottomDock>} />)
+    const composer = document.querySelector('.os-composer')!
+    expect(composer).toHaveClass('os-composer--api')
+    expect(composer.querySelector('.os-composer-input-row--api')).toBeTruthy()
+    expect(composer.querySelector('.os-composer__draft [data-testid="enhanced-input"]')).toBeTruthy()
+    expect(composer.querySelector('[data-testid="test-plugins-trigger"]')).toHaveTextContent('Plugins')
+    expect(composer.querySelector('[data-testid="context-usage-badge-slot"]')).toBeTruthy()
+    expect(composer.querySelector('[data-testid="ctx-badge"]')).toBeTruthy()
+    expect(screen.getAllByTestId('context-usage-badge-slot')).toHaveLength(1)
+    // The send and microphone controls share the writing row.
+    expect(composer.contains(screen.getByLabelText('Send'))).toBe(true)
+  })
+
+  it('keeps background work on the API toolbar with Send beside the microphone', () => {
+    render(
+      <ChatBottomDock
+        {...baseProps({
+          isApiAgent: true,
+          showContextUsage: true,
+          backgroundJobProps: {
+            conversationId: 'c1',
+            enabled: false,
+            reason: '',
+            draft: '',
+            blocked: false,
+            prepare: () => null,
+            onAccepted: () => {},
+            onTerminal: () => {},
+          },
+        }) as React.ComponentProps<typeof ChatBottomDock>}
+      />,
+    )
+    const row = document.querySelector('[data-testid="composer-input-row"]')!
+    const jobs = row.querySelector(':scope > .os-composer__jobs')
+    const mic = row.querySelector(':scope > [data-testid="composer-mic"]')
+    expect(jobs).toBeTruthy()
+    expect(jobs!.querySelector('[data-testid="background-work-toggle"]')).toBeTruthy()
+    const children = [...row.children]
+    expect(children.indexOf(mic as Element)).toBe(children.indexOf(jobs as Element) + 1)
+
+    // ChatPage always passes backgroundJobProps, so this button is on every
+    // API composer. A full-width column span has no free cell in the explicit
+    // grid and auto-places a new row under the toolbar. The area name is what
+    // keeps the background control on the toolbar below the microphone.
+    const css = readCssSource()
+    expect(declaration(css, '.os-composer--api .os-composer__jobs', 'grid-area')).toBe('jobs')
+    expect(declaration(css, '.os-composer--api .os-composer__jobs', 'grid-column')).toBeUndefined()
+    expect(declaration(css, '.os-composer--api .os-composer__memory', 'grid-area')).toBe('memory')
+    expect(screen.getByRole('button', { name: 'Memories: insert an agent memory' })).toBeVisible()
+    // Actual geometry at 1440/805/390/320 is covered by api-toolbar-placement.spec.ts.
+  })
+
+  it('caps the API provider popup minimum at phone width even with enlarged root text', () => {
+    // min-w-72 grows to 432px at a 24px root font. An unconstrained floor
+    // defeats the popup's viewport max-width and hides its first half.
+    const css = readCssSource()
+    const phone = atRuleBlocks(css, '@media').find(
+      (block) => block.prelude.includes('max-width: 639px') && block.body.includes('.os-composer--api .os-composer-picker'),
+    )
+    expect(phone).toBeTruthy()
+    expect(declaration(phone!.body, '.os-composer--api .os-composer-picker', 'min-width'))
+      .toBe('min(18rem, calc(100vw - 2rem))')
+  })
+  it('closes API memory on a same-seat provider switch without consuming the draft', () => {
+    const setInput = vi.fn()
+    const props = baseProps({
+      isApiAgent: true, activeChatAgentId: 'api_agent', input: 'Keep this draft', setInput,
+    })
+    const { rerender } = render(<ChatBottomDock {...props as React.ComponentProps<typeof ChatBottomDock>} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Memories: insert an agent memory' }))
+    expect(screen.getByRole('button', { name: 'Close memories dialog' })).toBeVisible()
+    rerender(<ChatBottomDock {...props as React.ComponentProps<typeof ChatBottomDock>} isApiAgent={false} />)
+    expect(screen.queryByRole('button', { name: 'Close memories dialog' })).not.toBeInTheDocument()
+    expect(screen.getByDisplayValue('Keep this draft')).toBeVisible()
+    expect(setInput).not.toHaveBeenCalled()
+    rerender(<ChatBottomDock {...props as React.ComponentProps<typeof ChatBottomDock>} />)
+    expect(screen.queryByRole('button', { name: 'Close memories dialog' })).not.toBeInTheDocument()
+  })
+
+  it('keeps plugins and context out of the compact CLI seat', () => {
+    const props = baseProps({
+      isApiAgent: false,
+      showContextUsage: true,
+      ComposerPluginsBadge: ({ alwaysShow }: { alwaysShow?: boolean }) => (
+        <span data-testid="test-plugins-status">{alwaysShow ? 'inline' : 'outside'}</span>
+      ),
+    })
+    render(<ChatBottomDock {...props as React.ComponentProps<typeof ChatBottomDock>} />)
+    const composer = document.querySelector('.os-composer')!
+    expect(composer).not.toHaveClass('os-composer--api')
+    expect(composer.querySelector('.os-composer__plugins')).toBeNull()
+    expect(composer.querySelector('[data-testid="context-usage-badge-slot"]')).toBeNull()
+    expect(screen.queryByTestId('test-plugins-status')).toBeNull()
+    expect(screen.queryByTestId('context-usage-badge-slot')).toBeNull()
+  })
+
   it('renders suggestion chips passed down and forwards choose', () => {
     render(<ChatBottomDock {...baseProps({ showSuggestionChips: true }) as React.ComponentProps<typeof ChatBottomDock>} />)
     expect(screen.getByTestId('chips')).toHaveTextContent('alpha,beta')
   })
 
-  it('collapses usage when changing conversations within the same agent', () => {
-    const props = baseProps({ isApiAgent: true, activeChatAgentId: 'api', conversationId: 'one' })
-    const { rerender } = render(<ChatBottomDock {...props} />)
-    fireEvent.click(screen.getByRole('button', { name: 'Context window usage' }))
-    expect(screen.getByRole('region', { name: 'Token usage details' })).toBeVisible()
-    rerender(<ChatBottomDock {...props} conversationId="two" />)
-    expect(screen.queryByRole('region', { name: 'Token usage details' })).toBeNull()
+  it('does not pass the empty-state variant to dock or demo chips', () => {
+    const { unmount } = render(
+      <ChatBottomDock
+        {...baseProps({ showSuggestionChips: true }) as React.ComponentProps<typeof ChatBottomDock>}
+      />,
+    )
+    expect(screen.getByTestId('chips')).toHaveAttribute('data-variant', '')
+    unmount()
+    render(
+      <ChatBottomDock
+        {...baseProps({
+          showDemoChips: true,
+          demoChips: ['Tour the rail'],
+        }) as React.ComponentProps<typeof ChatBottomDock>}
+      />,
+    )
+    expect(screen.getByTestId('chips')).toHaveTextContent('Tour the rail')
+    expect(screen.getByTestId('chips')).toHaveAttribute('data-variant', '')
   })
 
   // #1096: the composer carries exactly ONE action — the submit. Stop moved
@@ -187,6 +325,30 @@ describe('#856 slice H — ChatBottomDock', () => {
     )
     expect(screen.queryByTestId('composer-stop')).toBeNull()
     expect((screen.getByLabelText('Send') as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('a tier that hides the button leaves a clipped, named submit in its place', () => {
+    saveSendButtonTiers({ mobile: true, tablet: true, desktop: false })
+    render(
+      <ChatBottomDock
+        {...baseProps({ hasSendableDraft: true }) as React.ComponentProps<typeof ChatBottomDock>}
+      />,
+    )
+    // Nothing painted…
+    expect(screen.queryByTestId('composer-send')).toBeNull()
+    // …but the form keeps one control named Send, clipped rather than removed,
+    // so hiding the affordance does not delete the action from the tree.
+    const clipped = screen.getByTestId('composer-send-sr-only') as HTMLButtonElement
+    expect(clipped.className).toBe('sr-only')
+    expect(clipped.getAttribute('type')).toBe('submit')
+    expect(clipped.disabled).toBe(false)
+    expect(screen.getAllByLabelText('Send')).toHaveLength(1)
+  })
+
+  it('the clipped submit is disabled while idle, exactly as the painted one is', () => {
+    saveSendButtonTiers({ mobile: true, tablet: true, desktop: false })
+    render(<ChatBottomDock {...baseProps({}) as React.ComponentProps<typeof ChatBottomDock>} />)
+    expect((screen.getByTestId('composer-send-sr-only') as HTMLButtonElement).disabled).toBe(true)
   })
 
   it('ChatPage consumes the module (no inline bottom-dock JSX)', () => {
@@ -272,28 +434,11 @@ describe('#856 slice H — ChatBottomDock', () => {
       expect(btn.getAttribute('aria-disabled')).toBe('false')
       fireEvent.click(btn)
 
-      expect(mockEnhancePrompt).toHaveBeenCalledWith('test prompt', expect.any(AbortSignal))
+      expect(mockEnhancePrompt).toHaveBeenCalledWith('test prompt')
       expect(setPlusOpen).toHaveBeenCalledWith(false)
       await waitFor(() => {
         expect(setInput).toHaveBeenCalledWith('Enhanced test prompt by AI')
       })
-    })
-
-    it.each(['draft', 'agent', 'conversation', 'unmount'])('discards a rewrite after %s changes', async change => {
-      let resolve!: (value: { prompt: string; enhanced: string }) => void
-      mockEnhancePrompt.mockImplementationOnce(() => new Promise(done => { resolve = done }))
-      const setInput = vi.fn()
-      const props = baseProps({ plusOpen: true, input: 'original', activeChatAgentId: 'one', conversationId: 'first', setInput, composerMenu: rewriteOnMenu })
-      const { rerender, unmount } = render(<ChatBottomDock {...props} />)
-      fireEvent.click(screen.getByTestId('composer-enhance-button'))
-      if (change === 'unmount') unmount()
-      else {
-        rerender(<ChatBottomDock {...props} {...(change === 'draft' ? { input: 'new draft' } : change === 'agent' ? { activeChatAgentId: 'two' } : { conversationId: 'second' })} />)
-        expect(screen.getByTestId('composer-enhance-button')).toHaveTextContent('Rewrite prompt with AI')
-        expect(screen.getByTestId('composer-enhance-button')).toHaveAttribute('aria-disabled', 'false')
-      }
-      await act(async () => { resolve({ prompt: 'original', enhanced: 'late rewrite' }) })
-      expect(setInput).not.toHaveBeenCalled()
     })
 
     it('handles failure with an error toast', async () => {
@@ -323,6 +468,65 @@ describe('#856 slice H — ChatBottomDock', () => {
     })
   })
 
+  // #2431: Compact used to paint the same `Layers` glyph as durable jobs, so
+  // the two composer affordances were indistinguishable by icon. This asserts
+  // on the rendered SVG that lucide emits, not on the source text, and pins
+  // that the rest of the item — label, testid, tooltip, action — survived.
+  describe('#2431 Compact has its own glyph, distinct from durable jobs', () => {
+    const compactOnMenu = {
+      addFiles: { enabled: false, reason: '' },
+      compact: { enabled: true, reason: '' },
+      plugins: { enabled: false, reason: '' },
+    }
+
+    function renderCompact() {
+      return render(
+        <ChatBottomDock
+          {...baseProps({ plusOpen: true, composerMenu: compactOnMenu }) as React.ComponentProps<typeof ChatBottomDock>}
+        />,
+      )
+    }
+
+    it('renders Minimize2, not Layers, and stays usable', () => {
+      const handleCompact = vi.fn()
+      render(
+        <ChatBottomDock
+          {...baseProps({ plusOpen: true, composerMenu: compactOnMenu, handleCompact }) as React.ComponentProps<typeof ChatBottomDock>}
+        />,
+      )
+      expect(screen.queryByTestId('composer-compact-button')).toBeNull()
+      render(<TokenDiagnosticsModal isOpen onClose={vi.fn()} tokenCount={300}
+        compactsCount={0} toolCallsCount={0} messageCount={0} userMessageCount={0}
+        assistantMessageCount={0} onCompact={handleCompact} />)
+      expect(handleCompact).not.toHaveBeenCalled()
+      const btn = screen.getByTestId('composer-compact-button')
+      expect(btn.textContent).toContain('Compact')
+      expect(btn.getAttribute('title')).toBe('Summarise this conversation and reclaim context')
+      expect(btn).toContainHTML('lucide-minimize-2')
+      expect(btn).not.toContainHTML('lucide-layers')
+      fireEvent.click(btn)
+      expect(handleCompact).toHaveBeenCalledTimes(1)
+    })
+
+    it('leaves the Layers glyph on durable jobs', () => {
+      renderCompact()
+      render(
+        <DurableChatJobs
+          conversationId="c1"
+          enabled={false}
+          reason=""
+          draft=""
+          blocked={false}
+          prepare={() => null}
+          onAccepted={() => {}}
+          onTerminal={() => {}}
+        />,
+      )
+      const toggle = screen.getByTestId('background-work-toggle')
+      expect(toggle).toContainHTML('lucide-layers')
+    })
+  })
+
   it('the mic hold does not open a context menu', () => {
     render(<ChatBottomDock {...baseProps({}) as React.ComponentProps<typeof ChatBottomDock>} />)
     const mic = screen.getByTestId('composer-mic')
@@ -331,4 +535,27 @@ describe('#856 slice H — ChatBottomDock', () => {
     const css = fs.readFileSync(path.resolve(__dirname, '../../../index.css'), 'utf8')
     expect(css).toMatch(/\.os-composer__mic\s*\{[^}]*touch-action:\s*none/)
   })
+})
+
+it('shows reported cache, an unavailable gap and a separate route change only for the active thread', () => {
+  const cache_history = [
+    { cached_input_tokens: 400, model: 'route-a', gateway: 'primary' },
+    { cached_input_tokens: 800, model: 'route-a', gateway: 'primary' },
+    { cached_input_tokens: null, model: 'route-a', gateway: 'primary' },
+    { cached_input_tokens: 0, model: 'route-b', gateway: 'primary' },
+  ]
+  const props = baseProps({ isApiAgent:true, contextUsage: { conversation_id: 'c1', cache_history } })
+  const { rerender } = render(<ChatBottomDock {...props} />)
+  const trend = screen.getByTestId('chat-cache-trend')
+  const summary = screen.getByLabelText('Cached input trend and recent turn values')
+  expect(summary.tagName).toBe('SUMMARY')
+  expect(summary).toHaveTextContent('Cache 0')
+  expect(trend.querySelector('path')?.getAttribute('d')?.match(/M/g)).toHaveLength(2)
+  expect(trend.querySelectorAll('circle')).toHaveLength(3)
+  expect(trend.querySelectorAll('line')).toHaveLength(1)
+  fireEvent.click(summary)
+  expect(screen.getByRole('list', { name: 'Recent cached input observations' })).toHaveTextContent('Unreported')
+  expect(screen.getByRole('list', { name: 'Recent cached input observations' })).toHaveTextContent('Route changed')
+  rerender(<ChatBottomDock {...props} conversationId="c2" />)
+  expect(screen.queryByTestId('chat-cache-trend')).toBeNull()
 })

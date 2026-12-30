@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, ReactNode, MouseEvent, SyntheticEvent, forwardRef, HTMLAttributes, DetailsHTMLAttributes } from 'react';
+import { useState, useRef, useEffect, ReactNode, MouseEvent, SyntheticEvent } from 'react';
 
 /**
  * Tab interface
@@ -13,7 +13,7 @@ export interface Tab {
 /**
  * Tabs component props
  */
-export interface TabsProps extends Omit<HTMLAttributes<HTMLDivElement>, 'onChange'> {
+export interface TabsProps {
   tabs: Tab[];
   activeTab: string;
   onChange: (tabKey: string) => void;
@@ -26,15 +26,14 @@ export interface TabsProps extends Omit<HTMLAttributes<HTMLDivElement>, 'onChang
  * Tabs component
  * Docs: https://daisyui.com/components/tabs/
  */
-export const Tabs = forwardRef<HTMLDivElement, TabsProps>(({
+export const Tabs = ({
   tabs,
   activeTab,
   onChange,
   variant = 'boxed',
   size = 'md',
   className = '',
-  ...props
-}, ref) => {
+}: TabsProps) => {
   const variantClasses = {
     // daisyUI v5 renamed: boxed→tabs-box, lifted→tabs-lift, bordered→tabs-border.
     boxed: 'tabs-box',
@@ -90,11 +89,9 @@ export const Tabs = forwardRef<HTMLDivElement, TabsProps>(({
 
   return (
     <div
-      ref={ref}
-      className={`tabs ${variantClasses[variant]} ${sizeClasses[size]} ${className}`.trim()}
+      className={`tabs ${variantClasses[variant]} ${sizeClasses[size]} ${className}`}
       role="tablist"
       aria-orientation="horizontal"
-      {...props}
     >
       {tabs.map((tab, index) => {
         const isSelected = activeTab === tab.key;
@@ -103,7 +100,6 @@ export const Tabs = forwardRef<HTMLDivElement, TabsProps>(({
             ref={(el) => (tabRefs.current[index] = el)}
             id={`tab-${tab.key}`}
             key={tab.key}
-            type="button"
             role="tab"
             aria-selected={isSelected}
             aria-controls={`panel-${tab.key}`}
@@ -120,43 +116,31 @@ export const Tabs = forwardRef<HTMLDivElement, TabsProps>(({
       })}
     </div>
   );
-});
-
-Tabs.displayName = 'Tabs';
+};
 
 /**
  * Tab Panel component
  */
-export interface TabPanelProps extends HTMLAttributes<HTMLDivElement> {
+export interface TabPanelProps {
   activeTab: string;
   tabKey: string;
   children: ReactNode;
 }
 
-export const TabPanel = forwardRef<HTMLDivElement, TabPanelProps>(({
-  activeTab,
-  tabKey,
-  children,
-  className = '',
-  ...props
-}, ref) => {
+export const TabPanel = ({ activeTab, tabKey, children }: TabPanelProps) => {
   if (activeTab !== tabKey) return null;
   return (
     <div
-      ref={ref}
       id={`panel-${tabKey}`}
       role="tabpanel"
       aria-labelledby={`tab-${tabKey}`}
       tabIndex={0}
-      className={`tab-content p-4 ${className}`.trim()}
-      {...props}
+      className="tab-content p-4"
     >
       {children}
     </div>
   );
-});
-
-TabPanel.displayName = 'TabPanel';
+};
 
 /**
  * Simple Tabs component with built-in state management
@@ -203,18 +187,17 @@ export interface AccordionItemType {
   icon?: ReactNode;
 }
 
-export interface AccordionProps extends HTMLAttributes<HTMLDivElement> {
+export interface AccordionProps {
   items: AccordionItemType[];
   allowMultiple?: boolean;
   className?: string;
 }
 
-export const Accordion = forwardRef<HTMLDivElement, AccordionProps>(({
+export const Accordion = ({
   items,
   allowMultiple = false,
   className = '',
-  ...props
-}, ref) => {
+}: AccordionProps) => {
   const [activeItems, setActiveItems] = useState<string[]>([]);
 
   const toggleItem = (key: string, disabled: boolean, event: MouseEvent<HTMLElement>) => {
@@ -231,7 +214,7 @@ export const Accordion = forwardRef<HTMLDivElement, AccordionProps>(({
   };
 
   return (
-    <div ref={ref} className={`join join-vertical w-full ${className}`.trim()} {...props}>
+    <div className={`join join-vertical w-full ${className}`}>
       {items.map((item) => {
         const isOpen = activeItems.includes(item.key);
         return (
@@ -257,14 +240,12 @@ export const Accordion = forwardRef<HTMLDivElement, AccordionProps>(({
       })}
     </div>
   );
-});
-
-Accordion.displayName = 'Accordion';
+};
 
 /**
  * Accordion Item component (for uncontrolled usage)
  */
-export interface AccordionItemProps extends Omit<DetailsHTMLAttributes<HTMLDetailsElement>, 'title'> {
+export interface AccordionItemProps {
   title: ReactNode;
   children: ReactNode;
   open?: boolean;
@@ -273,15 +254,14 @@ export interface AccordionItemProps extends Omit<DetailsHTMLAttributes<HTMLDetai
   className?: string;
 }
 
-export const AccordionItem = forwardRef<HTMLDetailsElement, AccordionItemProps>(({
+export const AccordionItem = ({
   title,
   children,
   open = false,
   disabled = false,
   icon,
   className = '',
-  ...props
-}, ref) => {
+}: AccordionItemProps) => {
   const [isOpen, setIsOpen] = useState(open);
 
   useEffect(() => {
@@ -298,11 +278,9 @@ export const AccordionItem = forwardRef<HTMLDetailsElement, AccordionItemProps>(
 
   return (
     <details
-      ref={ref}
-      className={`collapse collapse-arrow join-item border border-base-300 ${disabled ? 'opacity-50 pointer-events-none' : ''} ${className}`.trim()}
+      className={`collapse collapse-arrow join-item border border-base-300 ${disabled ? 'opacity-50 pointer-events-none' : ''} ${className}`}
       open={isOpen}
       onToggle={handleToggle}
-      {...props}
     >
       <summary className="collapse-title font-medium flex items-center gap-2 cursor-pointer">
         {icon && <span>{icon}</span>}
@@ -315,34 +293,30 @@ export const AccordionItem = forwardRef<HTMLDetailsElement, AccordionItemProps>(
       </div>
     </details>
   );
-});
-
-AccordionItem.displayName = 'AccordionItem';
+};
 
 /**
  * Stepper/Tabs combination for multi-step forms
  */
-export interface StepperProps extends HTMLAttributes<HTMLDivElement> {
+export interface StepperProps {
   steps: Tab[];
   activeStep: number;
   onStepChange: (stepIndex: number) => void;
   className?: string;
 }
 
-export const Stepper = forwardRef<HTMLDivElement, StepperProps>(({
+export const Stepper = ({
   steps,
   activeStep,
   onStepChange,
   className = '',
-  ...props
-}, ref) => {
+}: StepperProps) => {
   return (
-    <div ref={ref} className={`flex items-center justify-between mb-8 ${className}`.trim()} {...props}>
+    <div className={`flex items-center justify-between mb-8 ${className}`}>
       <div className="flex items-center gap-4">
         {steps.map((step, index) => (
           <button
             key={step.key}
-            type="button"
             className={`btn btn-sm ${activeStep === index ? 'btn-primary' : 'btn-ghost'} ${activeStep > index ? 'btn-success' : ''}`}
             onClick={() => onStepChange(index)}
             disabled={activeStep < index}
@@ -357,34 +331,17 @@ export const Stepper = forwardRef<HTMLDivElement, StepperProps>(({
       </div>
     </div>
   );
-});
-
-Stepper.displayName = 'Stepper';
-
-/**
- * Enhanced Tabs with content
- */
-export interface ContentTab extends Tab {
-  content: ReactNode;
-}
+};
 
 /**
  * Vertical Tabs component
  */
-export interface VerticalTabsProps extends Omit<HTMLAttributes<HTMLDivElement>, 'onChange'> {
-  tabs: ContentTab[];
-  activeTab: string;
-  onChange: (tabKey: string) => void;
-  className?: string;
-}
-
-export const VerticalTabs = forwardRef<HTMLDivElement, VerticalTabsProps>(({
+export const VerticalTabs = ({
   tabs,
   activeTab,
   onChange,
   className = '',
-  ...props
-}, ref) => {
+}: Omit<TabsProps, 'tabs'> & { tabs: ContentTab[] }) => {
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   const handleKeyDown = (e: React.KeyboardEvent, index: number) => {
@@ -423,7 +380,7 @@ export const VerticalTabs = forwardRef<HTMLDivElement, VerticalTabsProps>(({
   };
 
   return (
-    <div ref={ref} className={`flex gap-4 ${className}`.trim()} {...props}>
+    <div className={`flex gap-4 ${className}`}>
       <div
         className="flex flex-col gap-1 min-w-[120px]"
         role="tablist"
@@ -461,30 +418,32 @@ export const VerticalTabs = forwardRef<HTMLDivElement, VerticalTabsProps>(({
       </div>
     </div>
   );
-});
+};
 
-VerticalTabs.displayName = 'VerticalTabs';
-
-export interface ContentTabsProps extends Omit<HTMLAttributes<HTMLDivElement>, 'onChange'> {
-  tabs: ContentTab[];
-  activeTab: string;
-  onChange: (tabKey: string) => void;
-  variant?: 'boxed' | 'lifted' | 'bordered';
-  size?: 'sm' | 'md' | 'lg';
-  className?: string;
+/**
+ * Enhanced Tabs with content
+ */
+export interface ContentTab extends Tab {
+  content: ReactNode;
 }
 
-export const ContentTabs = forwardRef<HTMLDivElement, ContentTabsProps>(({
+export const ContentTabs = ({
   tabs,
   activeTab,
   onChange,
   variant = 'boxed',
   size = 'md',
   className = '',
-  ...props
-}, ref) => {
+}: {
+  tabs: ContentTab[];
+  activeTab: string;
+  onChange: (tabKey: string) => void;
+  variant?: 'boxed' | 'lifted' | 'bordered';
+  size?: 'sm' | 'md' | 'lg';
+  className?: string;
+}) => {
   return (
-    <div ref={ref} className={className} {...props}>
+    <div className={className}>
       <Tabs
         tabs={tabs}
         activeTab={activeTab}
@@ -501,9 +460,7 @@ export const ContentTabs = forwardRef<HTMLDivElement, ContentTabsProps>(({
       </div>
     </div>
   );
-});
-
-ContentTabs.displayName = 'ContentTabs';
+};
 
 const TabsComponents = {
   Tabs,

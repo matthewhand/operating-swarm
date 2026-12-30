@@ -2,6 +2,7 @@ import { fireEvent, render, screen, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../../App'
+import { revealNavbarTools } from '../../lib/__tests__/helpers/navbarTools'
 
 /**
  * REQ-72 / #364 / PR #322 / PR #320 — shipped Grok chrome already mounts
@@ -40,9 +41,11 @@ async function renderAppAt(path: string) {
       <App />
     </QueryClientProvider>,
   )
-  // #1629: the chat surface is a lazy chunk now; wait for the first painted
-  // frame (including ChatHeader) instead of racing the dynamic import.
-  await screen.findByRole('button', { name: 'Open settings' })
+  // The chat surface is a lazy chunk now; wait for the first painted frame
+  // instead of racing the dynamic import. The composer is the marker that
+  // belongs to that frame — waiting on the rail's settings gear would resolve
+  // the instant the (eagerly mounted) rail paints, which is before chat does.
+  await screen.findByRole('textbox', { name: 'Chat message' })
   return view
 }
 
@@ -54,11 +57,12 @@ describe('overlays keep chat mounted (REQ-72 / #364 / #322 / #320)', () => {
     vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket)
     vi.stubGlobal(
       'fetch',
-      vi.fn().mockResolvedValue({
+      vi.fn().mockImplementation(async (input: RequestInfo) => ({
         ok: true,
         status: 200,
-        json: async () => ({ object: 'list', data: [] }),
-      } as Response),
+        json: async () => String(input).includes('/activity/?capability=1')
+          ? { supported: true, computer_supported: true } : ({ object: 'list', data: [] }),
+      } as Response)),
     )
     window.history.pushState({}, '', '/chat')
   })
@@ -75,7 +79,7 @@ describe('overlays keep chat mounted (REQ-72 / #364 / #322 / #320)', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Open settings' }))
     const sheet = await screen.findByRole('dialog', { name: 'Settings', hidden: true })
-    expect(sheet).toHaveClass('modal-end')
+    expect(sheet.className).not.toMatch(/modal-(start|end)/)
     expect(sheet).toHaveClass('modal-open')
 
     expect(screen.getByRole('textbox', { name: 'Chat message' })).toBe(composer)
@@ -96,14 +100,17 @@ describe('overlays keep chat mounted (REQ-72 / #364 / #322 / #320)', () => {
     expect(window.location.pathname).toBe('/chat')
   })
 
-  it('keeps chat mounted when the computer-icon Routines pane opens (REQ-80 / #432)', async () => {
+  it('keeps chat mounted when the computer control pane opens (REQ-80 / #432)', async () => {
     await renderAppAt('/chat')
     const composer = screen.getByRole('textbox', { name: 'Chat message' })
 
-    fireEvent.click(screen.getByRole('button', { name: 'Computer control' }))
+    revealNavbarTools()
+    fireEvent.click(screen.getByRole('button', {name:'Expand agent panel'}))
+    fireEvent.click(screen.getByText('Advanced', { selector: 'summary' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Computer control' }))
     const pane = await screen.findByRole('dialog', { name: 'Computer control', hidden: true })
     expect(pane).toHaveClass('modal-end')
-    expect(pane).toHaveTextContent('Routines')
+    expect(await within(pane).findByTestId('desktop-pool-screen-pane')).toBeInTheDocument()
 
     expect(screen.getByRole('textbox', { name: 'Chat message' })).toBe(composer)
     expect(window.location.pathname).toBe('/chat')
@@ -113,9 +120,16 @@ describe('overlays keep chat mounted (REQ-72 / #364 / #322 / #320)', () => {
     await renderAppAt('/chat')
     const composer = screen.getByRole('textbox', { name: 'Chat message' })
 
-    fireEvent.click(screen.getByRole('button', { name: /Plugins/i }))
+    fireEvent.click(screen.getByTestId('composer-plugins-badge'))
+    const summary = await screen.findByRole('dialog', { name: 'Plugins' })
+    expect(screen.getAllByRole('dialog', { name: 'Plugins' })).toHaveLength(1)
+    expect(screen.getByRole('textbox', { name: 'Chat message' })).toBe(composer)
+    fireEvent.click(within(summary).getByRole('button', { name: 'Add tools or skills' }))
     const plugins = await screen.findByRole('dialog', { name: 'Plugins' })
+    expect(plugins).toBe(summary)
     expect(plugins).toHaveClass('os-search-palette')
+    expect(within(plugins).getByRole('tab', { name: 'Add tools' })).toHaveAttribute('aria-selected', 'true')
+    fireEvent.click(within(plugins).getByRole('tab', { name: 'This agent' }))
     expect(within(plugins).getByRole('combobox', { name: 'Filter tools' })).toBeInTheDocument()
 
     expect(screen.getByRole('textbox', { name: 'Chat message' })).toBe(composer)

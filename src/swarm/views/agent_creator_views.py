@@ -14,6 +14,7 @@ from django.http import JsonResponse
 from django.shortcuts import render
 from django.views.decorators.http import require_http_methods
 
+from swarm.auth import session_json_required
 from swarm.core import paths
 from swarm.core.kind_bases import ALLOWED_BLUEPRINT_BASE_NAMES, base_class_for_kind
 
@@ -357,27 +358,35 @@ class {class_name}({base_class}):
 
         try:
             profile = self.get_llm_profile(self.llm_profile_name)
-            base_url = profile.get("base_url") or os.getenv("LITELLM_BASE_URL") or os.getenv("OPENAI_BASE_URL")
-            api_key = (
-                profile.get("api_key")
-                or os.getenv("LITELLM_API_KEY")
-                or os.getenv("OPENAI_API_KEY")
-                or "ollama"
+            from swarm.core.llm_provider import (
+                is_privategpt_provider,
+                privategpt_client_kwargs,
+                profile_client_kwargs,
             )
-            model_name = (
-                profile.get("model")
-                or os.getenv("LITELLM_MODEL")
-                or os.getenv("DEFAULT_LLM")
-                or os.getenv("OPENAI_MODEL")
-            )
-            if not model_name:
-                raise RuntimeError(
-                    "No model configured. Set llm profile model or LITELLM_MODEL/DEFAULT_LLM."
-                )
 
-            client_kwargs: dict[str, Any] = {{"api_key": api_key}}
-            if base_url:
-                client_kwargs["base_url"] = base_url
+            model_name = profile.get("model")
+            if not isinstance(model_name, str) or not model_name.strip() or "${{" in model_name:
+                raise RuntimeError("No model configured. Set the LLM profile model.")
+            if is_privategpt_provider(profile.get("provider")):
+                from swarm.core.privategpt_client import async_create_message
+
+                text = (
+                    await async_create_message(
+                        **privategpt_client_kwargs(profile),
+                        messages=llm_messages,
+                    )
+                    or ""
+                ).strip()
+                if not text:
+                    raise RuntimeError("LLM stream returned no content")
+                yield {{
+                    "messages": [{{
+                        "role": "assistant",
+                        "content": text,
+                    }}]
+                }}
+                return
+            client_kwargs = profile_client_kwargs(profile)
             client = AsyncOpenAI(**client_kwargs)
             stream = await client.chat.completions.create(
                 model=model_name,
@@ -458,12 +467,14 @@ def agent_creator_page(request):
         return render(request, 'agent_creator.html', context)
 
 
-@login_required
+@session_json_required
 @require_http_methods(["POST"])
 def generate_agent_code(request):
     """Generate agent code from form data (authenticated operator session)."""
     try:
         data = json.loads(request.body)
+        if not isinstance(data, dict):
+            return JsonResponse({"success": False, "error": "Expected a JSON object."}, status=400)
 
         # Validate required fields
         required_fields = ['name', 'description', 'instructions']
@@ -501,7 +512,7 @@ def generate_agent_code(request):
             'validation': validation_result
         })
 
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return JsonResponse({
             'success': False,
             'error': 'Invalid JSON data'
@@ -513,12 +524,14 @@ def generate_agent_code(request):
         }, status=500)
 
 
-@login_required
+@session_json_required
 @require_http_methods(["POST"])
 def validate_agent_code(request):
     """Validate user-provided agent code via AST only — never exec."""
     try:
         data = json.loads(request.body)
+        if not isinstance(data, dict):
+            return JsonResponse({"success": False, "error": "Expected a JSON object."}, status=400)
         code = data.get('code', '')
 
         if not code:
@@ -535,7 +548,7 @@ def validate_agent_code(request):
             'validation': validation_result
         })
 
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return JsonResponse({
             'success': False,
             'error': 'Invalid JSON data'
@@ -547,7 +560,7 @@ def validate_agent_code(request):
         }, status=500)
 
 
-@login_required
+@session_json_required
 @require_http_methods(["POST"])
 def save_custom_agent(request):
     """Save a custom agent blueprint (write-only; not executed on save).
@@ -559,6 +572,8 @@ def save_custom_agent(request):
     """
     try:
         data = json.loads(request.body)
+        if not isinstance(data, dict):
+            return JsonResponse({"success": False, "error": "Expected a JSON object."}, status=400)
         code = data.get('code', '')
         agent_name = data.get('name', '')
 
@@ -625,7 +640,7 @@ swarm-cli launch {blueprint_id}
             'blueprint_id': blueprint_id,
         })
 
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return JsonResponse({
             'success': False,
             'error': 'Invalid JSON data'
@@ -736,17 +751,21 @@ def _render_swarm_blueprint_code(team: dict[str, Any]) -> str:
     class_name = f"{_pascal_case(team_name)}SwarmBlueprint"
     blueprint_id = _slugify(team_name)
 
-    from swarm.core.agent_roles import ROLE_GATE, ROLE_SKEPTIC, normalize_agent_role
+    from swarm.core.agent_roles import (
+        ROLE_FILTER_IN,
+        ROLE_FILTER_OUT,
+        ROLE_GATE,
+        ROLE_SKEPTIC,
+        normalize_agent_role,
+    )
     from swarm.core.classifier_verdict import ensure_classifier_instructions
 
     agents = []
     for agent in team["agents"]:
         role = normalize_agent_role(agent.get("role"))
         instructions = agent.get("system_prompt") or agent.get("instructions") or f"You are {agent['name']}."
-        if role == ROLE_GATE:
-            instructions = ensure_classifier_instructions(instructions, "gate")
-        if role == ROLE_SKEPTIC:
-            instructions = ensure_classifier_instructions(instructions, "skeptic")
+        if role in (ROLE_GATE, ROLE_SKEPTIC, ROLE_FILTER_IN, ROLE_FILTER_OUT):
+            instructions = ensure_classifier_instructions(instructions, role)
         agents.append({
             "name": agent["name"],
             "role": role,
@@ -836,6 +855,7 @@ def _render_swarm_blueprint_code(team: dict[str, Any]) -> str:
     lines.append("from swarm.core.agent_roles import find_role_agent, normalize_agent_role")
     lines.append(f"from swarm.core.kind_bases import {base_class}")
     lines.append("from swarm.core.classifier_verdict import attach_classifier_tools")
+    lines.append("from swarm.core.filter_turn import gate_turn_input, gate_turn_output, output_gate_engaged")
     lines.append("from swarm.core.skeptic import attach_skeptic_as_tool, run_with_skeptic")
     lines.append("from swarm.core.suggestions import attach_suggestions_as_tool")
     lines.append("from swarm.core.tool_gate import attach_gate_as_tool, wrap_tools_with_gate")
@@ -865,12 +885,15 @@ def _render_swarm_blueprint_code(team: dict[str, Any]) -> str:
     lines.append("        \"gate_agent\": next((spec[\"name\"] for spec in AGENT_SPECS if spec.get(\"role\") in (\"gate\", \"tool_gate\")), None),")
     lines.append("        \"skeptic_agent\": next((spec[\"name\"] for spec in AGENT_SPECS if spec.get(\"role\") == \"skeptic\"), None),")
     lines.append("        \"suggestions_agent\": next((spec[\"name\"] for spec in AGENT_SPECS if spec.get(\"role\") == \"suggestions\"), None),")
+    lines.append("        \"filter_in_agent\": next((spec[\"name\"] for spec in AGENT_SPECS if spec.get(\"role\") == \"filter_in\"), None),")
+    lines.append("        \"filter_out_agent\": next((spec[\"name\"] for spec in AGENT_SPECS if spec.get(\"role\") == \"filter_out\"), None),")
     lines.append(f"        \"coordinator\": {repr(coordinator_name)},")
     lines.append("    }")
     lines.append("")
     lines.append("    def __init__(self, blueprint_id: str = None, config_path: str = None, **kwargs: Any):")
     lines.append(f"        super().__init__(blueprint_id or {repr(blueprint_id)}, config_path=config_path, **kwargs)")
     lines.append("        self._agents = {}")
+    lines.append("        self.agents = {}")
     lines.append("")
     lines.append("    def _build_agents(self) -> dict[str, Agent]:")
     lines.append("        agents = {}")
@@ -890,7 +913,7 @@ def _render_swarm_blueprint_code(team: dict[str, Any]) -> str:
     lines.append("                mcp_servers=[],")
     lines.append("            )")
     lines.append("            agents[name].role = role")
-    lines.append("            if role in (\"gate\", \"skeptic\"):")
+    lines.append("            if role in (\"gate\", \"skeptic\", \"filter_in\", \"filter_out\"):")
     lines.append("                attach_classifier_tools(agents[name], role)")
     lines.append("        return agents")
     lines.append("")
@@ -900,6 +923,7 @@ def _render_swarm_blueprint_code(team: dict[str, Any]) -> str:
     lines.append("    def create_starting_agent(self, mcp_servers):")
     lines.append("        if not self._agents:")
     lines.append("            self._agents = self._build_agents()")
+    lines.append("            self.agents = self._agents")
     lines.append(f"        coordinator_name = {repr(coordinator_name)}")
     lines.append("        coordinator = self._agents.get(coordinator_name) or next(iter(self._agents.values()))")
     lines.append("        gate = find_role_agent(self._agents, \"gate\")")
@@ -908,7 +932,7 @@ def _render_swarm_blueprint_code(team: dict[str, Any]) -> str:
     lines.append("        for name, agent in self._agents.items():")
     lines.append("            if name == coordinator.name:")
     lines.append("                continue")
-    lines.append("            if getattr(agent, \"role\", \"default\") in (\"gate\", \"skeptic\", \"suggestions\"):")
+    lines.append("            if getattr(agent, \"role\", \"default\") in (\"gate\", \"skeptic\", \"suggestions\", \"filter_in\", \"filter_out\"):")
     lines.append("                continue")
     lines.append("            team_tools.append(agent.as_tool(tool_name=name, tool_description=f\"Delegate to {name}.\"))")
     lines.append("        if team_tools:")
@@ -928,6 +952,18 @@ def _render_swarm_blueprint_code(team: dict[str, Any]) -> str:
     lines.append("    async def run(self, messages: list[dict[str, Any]], **kwargs: Any) -> AsyncGenerator[dict[str, Any], None]:")
     lines.append("        user_message = messages[-1].get(\"content\", \"\") if messages else \"\"")
     lines.append("        agent = self.create_starting_agent([])")
+    lines.append("        params = kwargs.get(\"blueprint_params\") or kwargs.get(\"params\")")
+    lines.append("        seat_id = getattr(self, \"blueprint_id\", None) or getattr(self, \"name\", \"standalone\")")
+    lines.append("        refusal = await gate_turn_input(")
+    lines.append("            seat_id=seat_id,")
+    lines.append("            messages=messages,")
+    lines.append("            params=params,")
+    lines.append("            seats=self._agents,")
+    lines.append("        )")
+    lines.append("        if refusal is not None:")
+    lines.append("            yield {\"messages\": [{\"role\": \"assistant\", \"content\": refusal}], \"final\": True}")
+    lines.append("            return")
+    lines.append("")
     lines.append("        skeptic = find_role_agent(self._agents, \"skeptic\")")
     lines.append("        try:")
     lines.append("            async def _run(current, prompt):")
@@ -940,14 +976,21 @@ def _render_swarm_blueprint_code(team: dict[str, Any]) -> str:
     lines.append("                run_fn=_run,")
     lines.append("            )")
     lines.append("            content = outcome.output")
-    lines.append("            yield {\"messages\": [{\"role\": \"assistant\", \"content\": content}]}")
+    lines.append("            if output_gate_engaged(seat_id, seats=self._agents):")
+    lines.append("                content, _withheld = await gate_turn_output(")
+    lines.append("                    seat_id=seat_id,")
+    lines.append("                    text=content,")
+    lines.append("                    params=params,")
+    lines.append("                    seats=self._agents,")
+    lines.append("                )")
+    lines.append("            yield {\"messages\": [{\"role\": \"assistant\", \"content\": content}], \"final\": True}")
     lines.append("        except Exception as e:")
-    lines.append("            yield {\"messages\": [{\"role\": \"assistant\", \"content\": f\"[Swarm Error] {e}\"}]}")
+    lines.append("            yield {\"messages\": [{\"role\": \"assistant\", \"content\": f\"[Swarm Error] {e}\"}], \"final\": True}")
     lines.append("")
     return "\n".join(lines)
 
 
-@login_required
+@session_json_required
 @require_http_methods(["POST"])
 def save_team_swarm(request):
     """Persist a multi-bot swarm blueprint from the Team Creator UI.
@@ -957,8 +1000,10 @@ def save_team_swarm(request):
     """
     try:
         data = json.loads(request.body.decode("utf-8"))
-    except Exception:
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return JsonResponse({"success": False, "error": "Invalid JSON payload."}, status=400)
+    if not isinstance(data, dict):
+        return JsonResponse({"success": False, "error": "Expected a JSON object."}, status=400)
 
     name = (data.get("name") or "").strip()
     description = (data.get("description") or "").strip()
@@ -993,7 +1038,7 @@ def save_team_swarm(request):
         from swarm.core.roles.registry import SUPPORT_ROLE_KIND_ERROR, validate_role_for_kind
 
         resolved_role = normalize_agent_role(agent.get("role"))
-        # #853: support seats must be API-kind — other kinds lack the
+        # support seats must be API-kind — other kinds lack the
         # function-calling hooks the role's behavior relies on.
         kind_error = validate_role_for_kind(resolved_role, agent.get("kind") or "api")
         if kind_error:

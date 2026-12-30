@@ -5,8 +5,38 @@ This module provides secure alternatives to subprocess.run with shell=True,
 which is vulnerable to command injection attacks.
 """
 
+import ntpath
 import shlex
 import subprocess
+
+
+# Preserve the conservative policy for free-form command strings and the
+# explicit SecureCommandExecutor. Internal structured argv transports carry
+# literal text without shell interpretation, but must share the same baseline
+# argument and executable checks.
+_DENIED_EXECUTABLES = frozenset(("rm", "mv", "chmod", "chown", "dd", "mkfs"))
+
+
+def _validated_argv(command: list[str] | str) -> list[str]:
+    if isinstance(command, str):
+        try:
+            argv = shlex.split(command)
+        except ValueError as exc:
+            raise ValueError("Invalid command syntax") from exc
+    elif isinstance(command, list):
+        argv = list(command)
+    else:
+        raise ValueError("Invalid command type")
+    if not argv or not all(isinstance(arg, str) and "\x00" not in arg for arg in argv):
+        raise ValueError("Command list cannot be empty or invalid")
+    if not argv[0].strip():
+        raise ValueError("Command executable cannot be empty")
+    name = ntpath.basename(argv[0]).casefold()
+    if name.endswith(".exe"):
+        name = name[:-4]
+    if name in _DENIED_EXECUTABLES:
+        raise ValueError("Unsafe command executable")
+    return argv
 
 
 def execute_command_safe(
@@ -14,7 +44,8 @@ def execute_command_safe(
     timeout: int | None = None,
     capture_output: bool = True,
     text: bool = True,
-    check: bool = False
+    check: bool = False,
+    env: dict | None = None
 ) -> subprocess.CompletedProcess:
     """
     Execute a command safely without shell=True vulnerability.
@@ -25,6 +56,9 @@ def execute_command_safe(
         capture_output: Capture stdout and stderr
         text: Return output as string (True) or bytes (False)
         check: Raise CalledProcessError if command fails
+        env: Optional environment for the child (inherited when None). Used to
+            widen a child's PATH to the same dirs the product resolves
+            CLIs from, without mutating ``os.environ``.
 
     Returns:
         CompletedProcess with result
@@ -34,22 +68,9 @@ def execute_command_safe(
         subprocess.TimeoutExpired: If command times out
         subprocess.CalledProcessError: If check=True and command fails
     """
-    # Validate command
-    if not command:
-        raise ValueError("Command cannot be empty")
-
-    # Convert string command to list using shlex for safe parsing
-    if isinstance(command, str):
-        try:
-            command_list = shlex.split(command)
-        except ValueError as e:
-            raise ValueError(f"Invalid command syntax: {e}") from e
-    else:
-        command_list = command
-
-    # Validate command list
-    if not command_list:
-        raise ValueError("Command list cannot be empty after parsing")
+    command_list = _validated_argv(command)
+    if isinstance(command, str) and not validate_command_safety(command_list):
+        raise ValueError("Unsafe command syntax")
 
     # Execute with shell=False for security
     result = subprocess.run(
@@ -58,7 +79,8 @@ def execute_command_safe(
         capture_output=capture_output,
         text=text,
         timeout=timeout,
-        check=check
+        check=check,
+        env=env
     )
 
     return result
@@ -77,6 +99,10 @@ def execute_command_with_fallback(
     command injection. Failures now propagate; the second tuple element is
     always ``False`` (no shell fallback).
     """
+    if not validate_command_safety(command):
+        # Preserve the parse error contract; no alternate execution path.
+        _validated_argv(command)
+        raise ValueError("Unsafe command syntax")
     result = execute_command_safe(
         command,
         timeout=timeout,
@@ -100,14 +126,10 @@ def validate_command_safety(command: list[str] | str) -> bool:
     if not command:
         return False
 
-    # Convert to list for analysis
-    if isinstance(command, str):
-        try:
-            command_list = shlex.split(command)
-        except ValueError:
-            return False
-    else:
-        command_list = command
+    try:
+        command_list = _validated_argv(command)
+    except ValueError:
+        return False
 
     # Check for suspicious patterns
     suspicious_patterns = [';', '&&', '||', '|', '>', '<', '`', '$(', '${']
@@ -117,11 +139,6 @@ def validate_command_safety(command: list[str] | str) -> bool:
         for pattern in suspicious_patterns:
             if pattern in arg:
                 return False
-
-    # Check for dangerous commands
-    dangerous_commands = ['rm', 'mv', 'chmod', 'chown', 'dd', 'mkfs']
-    if command_list[0] in dangerous_commands:
-        return False
 
     return True
 
@@ -170,7 +187,7 @@ class SecureCommandExecutor:
     def execute(self, command: list[str] | str, **kwargs) -> subprocess.CompletedProcess:
         """Execute command with security checks (shell=False only)."""
         if not validate_command_safety(command):
-            raise ValueError(f"Unsafe command detected: {command}")
+            raise ValueError("Unsafe command detected")
 
         result, used_fallback = execute_command_with_fallback(
             command,

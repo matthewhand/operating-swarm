@@ -10,7 +10,6 @@ TEST = (
     / "frontend"
     / "src"
     / "components"
-    / "__tests__"
     / "NavbarRoutingPicker.test.tsx"
 )
 

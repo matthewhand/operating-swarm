@@ -14,6 +14,8 @@ from swarm.core.cli_session_hop import (
     apply_cross_kind_hop_messages,
     apply_injection_to_prompt,
     build_injection_payload,
+    claim_pending_hop,
+    claim_preference_route,
     hop_backend,
     hop_capability_matrix,
     hop_defaults,
@@ -21,8 +23,10 @@ from swarm.core.cli_session_hop import (
     is_context_carried_notice,
     is_tool_noise,
     parse_exported_messages,
+    pending_hop,
     prepare_cli_turn,
     redact_injection_text,
+    settle_claimed_hop,
     turns_for_injection,
 )
 from swarm.core.cli_sessions import get_cli_session, put_cli_session
@@ -353,41 +357,6 @@ def test_hop_empty_json_uses_db_mirror_without_export(tmp_path):
     assert result["export_warning"] is None  # no export attempted at all
     assert "Mirrored question" in result["injection"]["text"]
     assert "Mirrored answer" in result["injection"]["text"]
-    # #901: hop also mirrored the resulting thread and context-carried status to Django DB
-    from swarm.core.agent_sessions import get_or_create_session
-    chat = get_or_create_session(user, "thread-mirror", agent_id="cli_agent")
-    msg_contents = [m.content or "" for m in chat.chat_messages.all()]
-    assert "Mirrored question" in msg_contents
-    assert "Mirrored answer" in msg_contents
-    events = chat.ui_events or []
-    assert any("Started a new agy session" in (e.get("content") or "") for e in events)
-
-
-@pytest.mark.django_db
-def test_hop_mirrors_turns_to_django_db_for_cross_kind(tmp_path):
-    """#901: cross-kind hop flushes context and boundary status events to Django DB."""
-    from django.contrib.auth import get_user_model as _gum
-    from swarm.core.agent_sessions import get_or_create_session
-
-    user = _gum().objects.create_user(username="hop-cross-kind-user", password="pw")
-    uk = chat_store.user_key_for(user)
-    chat_store.save(uk, "cli_agent", FIXTURE, conversation_id="thread-ck-1", base_dir=tmp_path)
-    result = hop_backend(
-        uk,
-        "cli_agent",
-        from_cli="grok",
-        to_cli="auxiliary",
-        to_kind="api",
-        conversation_id="thread-ck-1",
-        base_dir=tmp_path,
-        user=user,
-    )
-    assert result["kind"] == "api"
-    chat = get_or_create_session(user, "thread-ck-1", agent_id="cli_agent")
-    msg_contents = [m.content or "" for m in chat.chat_messages.all()]
-    assert any("token bucket" in t.lower() for t in msg_contents)
-    events = chat.ui_events or []
-    assert any("Started a new auxiliary session" in (e.get("content") or "") for e in events)
 
 
 # ---------------------------------------------------------------------------
@@ -537,3 +506,130 @@ def test_apply_cross_kind_hop_noop_without_pending_hop(tmp_path):
 def test_hop_defaults_declare_cross_kinds():
     defaults = hop_defaults()
     assert set(defaults["kinds"]) == {"cli", "api", "remote"}
+
+
+def test_even_one_long_turn_fits_the_entire_hop_budget():
+    payload = build_injection_payload(
+        [{"role": "user", "content": "Project target: " + "sk-" + "x" * 300 + " " + "z" * 80_000}],
+        from_cli="agy",
+        to_cli="grok",
+        token_budget=64,
+    )
+    assert not payload["empty"]
+    assert "Project target" in payload["text"]
+    assert "sk-" not in payload["text"]
+    assert payload["tokens"] <= payload["token_budget"] == 64
+    assert len(payload["text"].encode()) <= 64 * 4
+
+
+def test_hop_cannot_relabel_the_default_thread_with_a_missing_id(tmp_path):
+    chat_store.save(
+        "u1", "project", FIXTURE, conversation_id="existing", active_cli="agy",
+        cli_sessions={"grok": "existing-grok"}, base_dir=tmp_path,
+    )
+    with pytest.raises(ValueError, match="unavailable"):
+        hop_backend(
+            "u1", "project", from_cli="agy", to_cli="grok",
+            conversation_id="missing", base_dir=tmp_path,
+        )
+    original = chat_store.load("u1", "project", conversation_id="existing", base_dir=tmp_path)
+    assert original["active_cli"] == "agy"
+    assert original["cli_sessions"] == {"grok": "existing-grok"}
+    assert chat_store.load("u1", "project", conversation_id="missing", base_dir=tmp_path) is None
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_hops_each_persist_a_distinct_history_event(
+    django_user_model, tmp_path, monkeypatch,
+):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from django.db import connections
+
+    from swarm.core import cli_session_hop
+    from swarm.core.agent_sessions import mirror_thread_to_db
+    from swarm.models import ChatConversation
+
+    user = django_user_model.objects.create_user(username="concurrent-hop-owner")
+    user_key = chat_store.user_key_for(user)
+    cid = "concurrent-hop-thread"
+    seat = "project-seat"
+    mirror_thread_to_db(user, cid, FIXTURE, agent_id=seat)
+    ready = Barrier(2, timeout=5)
+    build_payload = cli_session_hop.build_injection_payload
+
+    def synchronized_payload(*args, **kwargs):
+        # Collect both source snapshots before either request commits its hop.
+        ready.wait()
+        return build_payload(*args, **kwargs)
+
+    monkeypatch.setattr(cli_session_hop, "build_injection_payload", synchronized_payload)
+
+    def hop_to(target):
+        try:
+            return hop_backend(
+                user_key, seat, from_cli="agy", to_cli=target, conversation_id=cid,
+                user=user, base_dir=tmp_path,
+            )
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(hop_to, ["grok", "qwen"]))
+
+    row = ChatConversation.objects.get(pk=cid, student=user, agent_id=seat)
+    events = [event for event in row.ui_events if event["kind"] == "context_carried"]
+    assert {event["carried_summary"]["to_cli"] for event in events} == {"grok", "qwen"}
+    assert len({event["seq"] for event in events}) == len(results)
+    record = chat_store.load(user_key, seat, conversation_id=cid, base_dir=tmp_path)
+    assert [event["seq"] for event in record["ui_events"] if event["kind"] == "context_carried"] == [
+        event["seq"] for event in events
+    ]
+
+
+def test_stale_hop_settlement_preserves_newer_hop(tmp_path):
+    user, seat, cid = "u1", "project-agy", "thread-1"
+    scope = {"conversation_id": cid, "base_dir": tmp_path}
+    chat_store.save(user, seat, FIXTURE, active_cli="agy", session_id=cid, **scope)
+    hop_backend(user, seat, from_cli="agy", to_cli="grok", **scope)
+    old = claim_pending_hop(user, seat, "grok", **scope)
+    assert old is not None
+    receipt = chat_store.load(user, seat, **scope)["cli_hop"]
+    assert receipt["consumed"] is True
+    assert receipt["text"] == ""
+
+    hop_backend(user, seat, from_cli="grok", to_cli="codex", **scope)
+    hop_backend(user, seat, from_cli="codex", to_cli="grok", **scope)
+    newer = pending_hop(user, seat, "grok", **scope)
+    assert newer is not None and newer["hop_id"] != old["hop_id"]
+    settle_claimed_hop(user, seat, "grok", old, retry=True, **scope)
+    assert pending_hop(user, seat, "grok", **scope) == newer
+
+    claimed = claim_pending_hop(user, seat, "grok", **scope)
+    assert claimed is not None
+    settle_claimed_hop(user, seat, "grok", old, retry=False, **scope)
+    assert chat_store.load(user, seat, **scope)["cli_hop"]["nonce"] == claimed["nonce"]
+    settle_claimed_hop(user, seat, "grok", claimed, retry=False, **scope)
+    assert chat_store.load(user, seat, **scope)["cli_hop"] is None
+
+
+def test_preference_claim_releases_when_finalized_in_another_context(tmp_path, monkeypatch):
+    from contextvars import Context, copy_context
+
+    monkeypatch.setattr(chat_store, "store_dir", lambda: tmp_path)
+    claim = claim_preference_route("owner", "conversation")
+    assert claim.__enter__()
+    inherited = copy_context()
+
+    other_context = Context()
+    other_context.run(claim.__exit__, None, None, None)
+
+    with claim_preference_route("owner", "conversation") as acquired:
+        assert acquired
+
+        def try_inherited_claim():
+            with claim_preference_route("owner", "conversation") as still_held:
+                return still_held
+
+        assert inherited.run(try_inherited_claim) is False

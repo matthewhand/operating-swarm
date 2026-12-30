@@ -1,16 +1,17 @@
 #!/usr/bin/env node
 /**
- * #1695 + #1701 — real-renderer regression guard for the top chrome band.
+ * real-renderer regression guard for the top chrome band.
  *
- * jsdom has no layout engine and no compositor, so the two defects these
- * tickets are about cannot be pinned in a unit test:
+ * jsdom has no layout engine and no compositor, so the two defects this
+ * guard is about cannot be pinned in a unit test:
  *
- *   #1695 the server/socket popup trigger's glyph rendered 14x16 in a 16px box
+ *   the server/socket popup trigger's glyph rendered 14x16 in a 16px box
  *         (daisyUI's transparent 1px `.btn` border) while the three sibling
  *         footer icons render 16x16 — and its optical centre sat 0.25rem left
  *         of theirs.
- *   #1701 the navbar band paints a solid colour, so `backdrop-filter` has
- *         nothing translucent to blur.
+ *   the navbar's own glass — a TRANSLUCENT tint under the top-right icon
+ *         cluster and the `backdrop-filter` that needs it, over a band that
+ *         paints nothing so message history reads through it.
  *
  * MEASURE THE BUILT BUNDLE. `src/index.css` still carries `@tailwind`
  * directives, so pointing a harness at the raw source renders the chrome with
@@ -78,10 +79,24 @@ try {
     })
     const header = document.querySelector('.os-chat-header')
     const headerStyle = header ? getComputedStyle(header) : null
+    // The band paints no background, so the glass tint and the blur that keep the
+    // top-right glyphs legible belong to the box around them. Reading the band for
+    // either would report a navbar working exactly as designed as a failure.
+    const tools = header?.querySelector('.os-chat-header__tools') ?? null
+    const toolsStyle = tools ? getComputedStyle(tools) : null
     return {
       items,
       header: header
         ? { background: headerStyle.backgroundColor, backdrop: headerStyle.backdropFilter }
+        : null,
+      // The band's own paint. It used to be nothing at all, so there was nothing to
+      // read; it is now a fade, and the staleness check below needs it to tell a
+      // current bundle from a stale one.
+      band: header
+        ? { backgroundImage: headerStyle.backgroundImage, backgroundColor: headerStyle.backgroundColor }
+        : null,
+      tools: toolsStyle
+        ? { background: toolsStyle.backgroundColor, backdrop: toolsStyle.backdropFilter }
         : null,
     }
   })
@@ -123,29 +138,56 @@ try {
     }
   }
 
-  // --- #1701: the band is glass, not a solid strip ---------------------------
+  // --- the band is transparent, and the icon box is glass -------------------
   if (!measured.header) {
     fail('.os-chat-header not found — is the chat navbar mounted?')
+  } else if (backgroundAlpha(measured.header.background) !== 0) {
+    fail(
+      `the navbar band paints ${measured.header.background} — message history has to read ` +
+        'through it, so the band carries no background',
+    )
+  }
+  if (measured.header?.backdrop && measured.header.backdrop !== 'none') {
+    fail(
+      `the navbar band composites (${measured.header.backdrop}) although it paints nothing — ` +
+        'a blur with no colour behind it is a compositing layer bought for nothing',
+    )
+  }
+  if (!measured.tools) {
+  if (!measured.tools) {
+    fail('.os-chat-header__tools not found — nothing is carrying the navbar fill')
   } else {
-    const { background, backdrop } = measured.header
-    const alpha = backgroundAlpha(background)
+    // The icon cluster is now an OPAQUE box on the theme's own background. It
+    // used to be a translucent tint plus a `backdrop-filter`, and this file used to
+    // FAIL the box for being opaque. That is superseded: the band above now fades, so
+    // a translucent box would sample two different backdrops at once. What must
+    // never hold is an EMPTY box (alpha 0 puts the glyphs on raw transcript) or a
+    // blur left over on a fill that has nothing to blur.
+    const alpha = backgroundAlpha(measured.tools.background)
     if (alpha === null) {
-      fail(`#1701 could not read the navbar background colour (${background})`)
+      fail(`could not read the icon cluster's background colour (${measured.tools.background})`)
     } else if (alpha === 0) {
-      fail('#1701 the navbar band has no background at all — the glass tint is not being served')
-    } else if (alpha >= 1) {
-      fail(`#1701 the navbar background is opaque (${background}) — backdrop-filter cannot blur it`)
+      fail('the icon cluster has no fill — the glyphs sit on raw transcript')
+    } else if (alpha < 1) {
+      fail(
+        `the icon cluster is translucent (alpha ${alpha}, ${measured.tools.background}) — it sits over a band ` +
+          'that fades, so a translucent fill samples two backdrops at once',
+      )
     }
-    if (!backdrop || backdrop === 'none') {
-      fail('#1701 the navbar has no backdrop-filter — content cannot read through it')
     }
   }
 
   // --- staleness: the served bundle must contain what src/index.css declares --
-  if (source.includes('--os-navbar-glass-bg') && (!measured.header || measured.header.backdrop === 'none')) {
+  //
+  // The signal used to be the glass tokens: if `src/index.css` declared them and the
+  // icon cluster had no `backdrop-filter`, the served sheet was stale. Those tokens
+  // are gone with the translucent fill, so the signal is the one that replaced them:
+  // the BAND's gradient. If the source declares the fade and the served band has no
+  // `background-image`, the stylesheet being served is not this source.
+  if (source.includes('linear-gradient') && !(measured.band?.backgroundImage ?? '').includes('linear-gradient')) {
     fail(
-      'the served stylesheet looks STALE: src/index.css declares the glass tokens but the ' +
-        'band has no backdrop-filter. Rebuild (npm run build) before trusting this run.',
+      'the served stylesheet looks STALE: src/index.css declares the band fade but the served band has no ' +
+        'background-image. Rebuild before trusting this run.',
     )
   }
 } finally {

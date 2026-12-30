@@ -87,11 +87,14 @@ class Command(BaseCommand):
             return
         self.stdout.write(format_report(payload, show_all=bool(options.get("show_all"))))
         totals = payload.get("totals") or {}
-        if not totals.get("broken"):
+        broken = int(totals.get("broken") or 0)
+        not_configured = int(totals.get("not_configured") or 0)
+        if not broken:
             self.stdout.write(self.style.SUCCESS("No broken seat found."))
         else:
+            gap = f", {not_configured} not configured" if not_configured else ""
             self.stdout.write(
                 self.style.WARNING(
-                    f"{totals.get('broken')} broken seat(s) — every row names the fix."
+                    f"{broken} broken seat(s){gap} — every row names the fix."
                 )
             )

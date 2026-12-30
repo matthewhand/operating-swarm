@@ -39,7 +39,7 @@ describe('reaction-only hydrate (#1411)', () => {
         role: 'assistant',
         content: '',
         reaction_only: true,
-        reactions: [{ emoji: '🔥', count: 1, agentReacted: true }],
+        reactions: [{ emoji: '🦄', count: 1, agentReacted: true }],
       },
       2,
     )

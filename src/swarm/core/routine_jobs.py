@@ -1,4 +1,4 @@
-"""#862 — live background instruction runner for GitHub-event routines.
+"""live background instruction runner for GitHub-event routines.
 
 Replaces the passive record-only default with a real dispatch path:
 
@@ -23,6 +23,7 @@ its reply is saved, so the refusal is reported in the job log instead.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import Any
@@ -92,7 +93,7 @@ async def run_routine_agent_job(
     status = "ok"
     detail = ""
     reply = ""
-    # #1404: the memories document is injected into the prompt the same way the
+    # the memories document is injected into the prompt the same way the
     # Open-PR brief is, so the two tool affordances behave identically. Passing
     # `routine.get("memories")` (which may be None) is what makes removing the
     # tool clear the attachment.
@@ -104,18 +105,56 @@ async def run_routine_agent_job(
         apply_routine_plugin_runtime(blueprint, tools)
         apply_routine_memories_runtime(blueprint, tools, memories)
         messages = _conversation_messages(agent_id, conversation_id)
-        messages.append({"role": "user", "content": prompt})
+        from swarm.core.time_awareness import get_now
+        messages.append({"role": "user", "content": prompt, "ts": get_now().isoformat()})
         # max_turns caps automated follow-on turns per conversation; this
         # entry point executes exactly one turn and returns.
         del max_turns
+        # A routine firing is still a turn on a named seat, so it runs the rig's
+        # ``filter_in``/``filter_out`` seats through the same seam the websocket
+        # turn, the REST transports and durable jobs execute
+        # (:mod:`swarm.core.filter_turn`). Input is asked before the blueprint
+        # runs, so a withheld briefing costs no model and no routine tool call;
+        # the refusal then propagates like any other turn failure, and the
+        # existing ``except`` above records it as this run's error rather than a
+        # reply. A rig with no filter seat is untouched (A-125).
+        from swarm.core.filter_dispatch import turn_filter_seats
+        from swarm.core.filter_turn import (
+            FilterBlocked,
+            gate_turn_input,
+            gate_turn_output,
+        )
+
+        filter_seats = turn_filter_seats(blueprint)
+        refusal = await gate_turn_input(
+            seat_id=agent_id, messages=messages, seats=filter_seats
+        )
+        if refusal is not None:
+            raise FilterBlocked(refusal, "filter_in")
         reply = await _collect_turn(blueprint, messages)
+        # Output is gated **before** the Open-PR hook: that hook posts the reply
+        # to a real forge, and a withheld reply must not become a pull request
+        # body. The check also runs before ``_persist_turn``, so the withheld
+        # text reaches neither the conversation nor the runner's own record.
+        reply, _withheld = await gate_turn_output(
+            seat_id=agent_id, text=reply, seats=filter_seats
+        )
+        if _withheld:
+            raise FilterBlocked(reply, "filter_out")
         pr_note = ""
         pr_result = run_open_pr_if_enabled(tools, reply=reply, **(open_pr_context or {}))
         if pr_result:
             pr_note = format_open_pr_note(pr_result)
             if pr_note:
                 reply = f"{reply}\n\n{pr_note}".strip() if reply else pr_note
-        _persist_turn(agent_id, conversation_id, messages, reply)
+        # ``_persist_turn`` is synchronous and writes through to Django, and the
+        # ORM refuses to run on an event-loop thread. Calling it inline was
+        # the root of the loop freeze: the write had to be moved off the loop
+        # to be legal, and the move was then joined from the loop. The call
+        # itself was never awaited off the loop. Offload the whole save instead
+        # — one hop, no blocked loop, and the canonical row is committed before
+        # the turn is reported as done.
+        await asyncio.to_thread(_persist_turn, agent_id, conversation_id, messages, reply)
         usage = _report_turn_usage(
             agent_id,
             conversation_id,

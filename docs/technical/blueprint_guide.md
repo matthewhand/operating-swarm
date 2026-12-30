@@ -43,7 +43,7 @@ ship a `__main__` block for direct execution.
 ### 2. Configuration (`swarm_config.json`)
 
 - **`.env` / process env:** Secrets (`OPENAI_API_KEY`, MCP keys, …).
-- **`swarm_config.json`:** Located via `SWARM_CONFIG_PATH` → XDG → CWD (see `CONFIGURATION.md` / `SWARM_CONFIG.md`). Typical sections: `"llm"`, `"blueprints"`, `"mcpServers"`, `"settings"`.
+- **`swarm_config.json`:** Located via `SWARM_CONFIG_PATH` → XDG → CWD (see `docs/reference/configuration.md` / `docs/SWARM_CONFIG.md`). Typical sections: `"llm"`, `"blueprints"`, `"mcpServers"`, `"settings"`.
 - **CLI:** Prefer `swarm-cli launch <name> [--message "..."]` (and related `swarm-cli list` / `install`). Legacy `--instruction` / `swarm-cli run` examples in older docs are superseded; some blueprint `__main__` blocks still accept `--instruction`.
 
 ### 3. Agents & tools
@@ -127,8 +127,7 @@ updated separately).
 
 ## Tests
 
-Pytest is the supported suite (`uv run pytest`, see `CONTRIBUTING.md` /
-`DEVELOPMENT.md`). Core coverage includes
+Pytest is the supported suite. The whole-tree gate is `uv run --no-sync pytest` in this worktree's own environment ([Contributing guide](../../CONTRIBUTING.md), [developer guide](../developer/README.md)). Core coverage includes
 `tests/core/test_blueprint_base.py`,
 `tests/core/test_blueprint_discovery_*.py`, sandbox/API tests under
 `tests/api/` and `tests/unit/`. Do **not** ignore pytest based on older
@@ -136,7 +135,7 @@ environment-mismatch notes in this guide.
 
 ## Related docs
 
-- `docs/DEVELOPER_GUIDE.md` — CLI surface and metadata conventions
+- `docs/developer/README.md` — current developer guide (CLI surface and metadata)
 - `docs/BLUEPRINT_LIBRARY.md` — library menu / permutation matrix
-- `CONFIGURATION.md` — `SWARM_ALLOW_USER_BLUEPRINT_DISCOVERY`, `SWARM_USER_BLUEPRINT_SANDBOX`, `SWARM_BLUEPRINT_PATHS`
+- `docs/reference/configuration.md` — `SWARM_ALLOW_USER_BLUEPRINT_DISCOVERY`, `SWARM_USER_BLUEPRINT_SANDBOX`, `SWARM_BLUEPRINT_PATHS`
 - `src/swarm/blueprints/README.md` — in-tree blueprint overview (may lag discovery)

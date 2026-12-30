@@ -1,4 +1,4 @@
-"""POSIX process-group helpers with a Windows-safe fallback (#1438).
+"""POSIX process-group helpers with a Windows-safe fallback.
 
 Spawn and tree-kill live in :mod:`swarm.core.proc` (POSIX ``killpg``, Windows
 ``taskkill /T /F``). This module keeps those names and the Windows liveness

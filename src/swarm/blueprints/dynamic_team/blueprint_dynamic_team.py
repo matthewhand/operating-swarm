@@ -40,10 +40,7 @@ class DynamicTeamBlueprint(TeamKindBase):
         profile = self.get_llm_profile(profile_name)
 
         base_url = profile.get("base_url")
-        api_key = profile.get("api_key") or "ollama"  # Ollama usually doesn't require a key
-        # No hardcoded model fallback: the profile's model is authoritative, with
-        # env overrides as the only escape hatch (consistent with BlueprintBase).
-        model_name = profile.get("model") or os.getenv("LITELLM_MODEL") or os.getenv("DEFAULT_LLM")
+        model_name = profile.get("model")
 
         if not base_url or not model_name:
             missing = "base_url" if not base_url else "model"
@@ -63,7 +60,40 @@ class DynamicTeamBlueprint(TeamKindBase):
             )
             return
 
-        client = AsyncOpenAI(base_url=base_url, api_key=api_key)
+        from swarm.core.llm_provider import (
+            is_privategpt_provider,
+            privategpt_client_kwargs,
+            profile_client_kwargs,
+        )
+
+        if is_privategpt_provider(profile.get("provider")):
+            from swarm.core.privategpt_client import async_create_message
+
+            try:
+                text = (
+                    await async_create_message(**privategpt_client_kwargs(profile), messages=messages) or ""
+                ).strip()
+            except Exception as e:
+                logger.exception("Dynamic team PrivateGPT call failed: %s", e)
+                yield unavailable.cannot_answer_chunk(
+                    self.blueprint_id or "dynamic-team",
+                    why=f"the model turn raised {type(e).__name__}: {str(e)[:200]}",
+                    remedy=f"check LLM profile '{profile_name}' (Settings → LLM profiles)",
+                    backends=[self.blueprint_id or "dynamic-team"],
+                )
+                return
+            yield {
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": text
+                        or f"[DynamicTeam] empty completion from model={model_name!r} profile={profile_name!r}.",
+                    }
+                ]
+            }
+            return
+
+        client = AsyncOpenAI(**profile_client_kwargs(profile))
         stream = bool(kwargs.get("stream"))
         try:
             if stream:

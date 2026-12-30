@@ -9,10 +9,12 @@ import ChatPage from '../ChatPage'
 //
 // The header has always rendered the *resolved name* (`selectedAgentName`), and
 // the name chain never substitutes a role. For role seats the default name is
-// often the role word itself (the support seat is literally "Support"), which
-// made the top bar read as if it had been replaced by the role. The fix is to
-// keep the name as the label and render the assigned role as its own badge
-// beside it, so the two are distinguishable.
+// often the role word itself — it used to, when the day-to-day seat was named
+// `Support` for its `support` role, and the same is true of the renamed
+// `Primary` seat and its `primary` role — which made the top bar read as if it
+// had been replaced by the role. The fix is to keep the name as the label and
+// render the assigned role as its own badge beside it, so the two are
+// distinguishable.
 
 class MockWebSocket {
   static instances: MockWebSocket[] = []
@@ -72,13 +74,15 @@ describe('ChatPage header name + role badge (#69)', () => {
     })
 
     // Name still identifies the seat…
-    expect(screen.getByTestId('selected-agent-header')).toHaveTextContent('Support')
+    expect(screen.getByTestId('selected-agent-header')).toHaveTextContent('Primary')
 
     // …and the role is a distinct badge, carrying the role for styling/tests.
+    // The day-to-day seat's role is `primary` since #2096; the *name* and the
+    // *role* are separate fields and this is the assertion that keeps them so.
     const badge = screen.getByTestId('os-header-role-badge')
     expect(badge).toBeInTheDocument()
-    expect(badge).toHaveAttribute('data-role', 'support')
-    expect(badge.className).toContain('os-agent-role-support')
+    expect(badge).toHaveAttribute('data-role', 'primary')
+    expect(badge.className).toContain('os-agent-role-primary')
   })
 
   it('omits the badge for an unroled seat, and the header is unchanged', async () => {

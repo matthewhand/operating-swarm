@@ -12,7 +12,7 @@ composable layers:
 Determinism in tests has TWO independent switches:
   * REST half -> stubbed when ``os.environ["SWARM_TEST_MODE"]`` is set.
   * CLI half  -> driven by a configured ``cli_agents`` block of fake echo CLIs
-                 (see tests/blueprints/test_hybrid_swarm.py), so no model/network.
+                 (see tests/unit/blueprints/test_hybrid_swarm.py), so no model/network.
 
 Request model: ``model: "hybrid_swarm"``. Config block ``hybrid_swarm``:
   ``{ "grok": "<cli-name>", "panel": ["<cli>", ...], "judge": "<cli>" }``
@@ -70,24 +70,31 @@ class HybridSwarmBlueprint(ApiKindBase):
         hc = (self._config or {}).get("hybrid_swarm") or {}
         fusion = (self._config or {}).get("cli_fusion") or {}
 
-        grok = params.get("grok") or hc.get("grok") or fusion.get("default_cli")
-        panel = params.get("panel") or hc.get("panel")
-        judge = params.get("judge") or hc.get("judge")
-        if not panel:
+        grok = params.get("grok") if "grok" in params else (hc.get("grok") or fusion.get("default_cli"))
+        panel = params.get("panel") if "panel" in params else hc.get("panel")
+        judge = params.get("judge") if "judge" in params else hc.get("judge")
+        if not panel and "panel" not in params:
             preset = (fusion.get("presets") or {}).get(fusion.get("default_preset")) or {}
             panel = preset.get("panel")
-            judge = judge or preset.get("judge")
+            if "judge" not in params:
+                judge = judge or preset.get("judge")
 
+        designated = bool(judge)
         known = set(registry.names())
-        # grok defaults to the first available CLI if still unset.
-        if not grok:
-            avail = registry.available() or registry.names()
-            grok = avail[0] if avail else None
+        # No implicit provider: a REST step must not wake another paid CLI.
+        if "grok" not in params:
+            grok = support.inherited_cli_choice(grok, registry, self._config)
         if grok and grok not in known:
             grok = None
-        panel = [n for n in (panel or []) if n in known]
-        if judge and judge not in known:
+        panel = [n for n in panel if n in known] if isinstance(panel, list) else []
+        if "panel" not in params:
+            panel = support.inherited_cli_panel(panel, registry, self._config)
+        if "judge" not in params:
+            judge = support.inherited_cli_choice(judge, registry, self._config)
+        if not isinstance(judge, str) or not judge.strip() or judge not in known:
             judge = None
+        if designated and not judge:
+            panel = []
         return grok, panel, judge
 
     # --- the REST step (deterministic under SWARM_TEST_MODE) -------------- #

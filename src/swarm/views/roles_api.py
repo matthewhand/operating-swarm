@@ -1,5 +1,5 @@
 """
-Role descriptors API view for Settings -> Roles pane (REQ-25 / REQ-28 / #206).
+Role descriptors API view for Settings -> Roles pane (REQ-25 / REQ-28).
 
 GET /v1/roles/ -> {"object": "list", "data": [RoleDescriptor, ...]}
 POST /v1/roles/ -> {"name": ..., ...} -> RoleDescriptor
@@ -18,6 +18,7 @@ from rest_framework import status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from swarm.auth import api_permission_classes
 
 from swarm.core.agent_roles import (
     CANONICAL_ROLES,
@@ -37,7 +38,8 @@ ROLES_API_PERMISSIONS = [HasValidTokenOrSession] if ENABLE_API_AUTH else [AllowA
 class RolesAPIView(APIView):
     """GET / POST / DELETE /v1/roles/ — Agent roles and custom role management."""
 
-    permission_classes = ROLES_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_roles_list",

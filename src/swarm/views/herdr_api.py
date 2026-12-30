@@ -12,7 +12,7 @@ Endpoints:
                                            ``herdr workspace list`` as addable
                                            members (mocked in CI)
     GET    /v1/herdr-agents/status/     -> normalized per-pane status for every
-                                           live Herdr agent (#1728). One
+                                           live Herdr agent. One
                                            ``herdr agent list`` call.
     GET    /v1/herdr-agents/<id>/       -> row (id or unique name)
     DELETE /v1/herdr-agents/<id>/       -> 204
@@ -29,6 +29,7 @@ from rest_framework import serializers, status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from swarm.auth import api_permission_classes
 
 from swarm.core.remotes import RemoteError
 from swarm.herdr.client import HerdrCLIError, HerdrClient
@@ -71,7 +72,8 @@ def _lookup_agent(lookup: str) -> HerdrAgent | None:
 class HerdrAgentsAPIView(APIView):
     """GET /v1/herdr-agents/  POST /v1/herdr-agents/"""
 
-    permission_classes = HERDR_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_herdr_agents_list",
@@ -150,7 +152,8 @@ class HerdrAgentsAPIView(APIView):
 class HerdrDiscoverAPIView(APIView):
     """GET /v1/herdr-agents/discover/ — live agent/workspace list as addable members."""
 
-    permission_classes = HERDR_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_herdr_agents_discover",
@@ -201,7 +204,7 @@ class HerdrDiscoverAPIView(APIView):
 
 
 class HerdrStatusAPIView(APIView):
-    """GET /v1/herdr-agents/status/ — interrogate Herdr's live state (#1728).
+    """GET /v1/herdr-agents/status/ — interrogate Herdr's live state.
 
     One ``herdr agent list`` answers for every pane, so this is a single
     subprocess rather than a query per seat. Each row carries the OS status
@@ -217,7 +220,8 @@ class HerdrStatusAPIView(APIView):
     Herdr query surfaces degrade the same way.
     """
 
-    permission_classes = HERDR_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_herdr_agents_status",
@@ -275,7 +279,8 @@ class HerdrStatusAPIView(APIView):
 class HerdrAgentDetailAPIView(APIView):
     """GET/DELETE /v1/herdr-agents/<id>/ (numeric pk or unique name)."""
 
-    permission_classes = HERDR_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_herdr_agents_retrieve",

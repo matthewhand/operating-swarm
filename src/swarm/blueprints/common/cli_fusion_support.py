@@ -8,10 +8,16 @@ blueprints stay consistent.
 from __future__ import annotations
 
 import logging
+import os
 import re
+import shlex
+from collections.abc import AsyncIterator, Iterator
+from pathlib import PurePath
+from contextlib import asynccontextmanager, contextmanager
 from typing import Any
 
-from swarm.core.cli_adapter import CliAdapter, CliAdapterRegistry
+from swarm.core.cli_adapter import CliAdapter, CliAdapterError, CliAdapterRegistry
+from swarm.core.grok_route_policy import known_grok_route
 from swarm.utils.redact import SENSITIVE_PATTERNS, redact_uri_credentials
 
 logger = logging.getLogger(__name__)
@@ -24,7 +30,7 @@ PARAM_JUDGE = "judge"        # fusion: judge adapter/profile
 PARAM_TIMEOUT = "timeout"    # override adapter timeout (seconds)
 PARAM_MODEL = "model"        # pin CLI model flag (Chat send / apply_model)
 PARAM_CLI_MODEL = "cli_model"  # Agent Router alias of model
-# Issue #180: box id or host:port for serve attach
+# box id or host:port for serve attach
 PARAM_CLI_REMOTE = "cli_remote"
 PARAM_WORKDIR = "workdir"    # working directory for the CLI(s)
 PARAM_CWD = "cwd"            # alias for workdir (MoA / hybrid twins)
@@ -45,7 +51,7 @@ UNCONFIGURED_CLI_AGENTS_MESSAGE = f"No CLI agents are configured. {MANAGE_CLI_HI
 
 
 def unconfigured_cli_message(lead: str | None = None) -> str:
-    """Chat error when a CLI blueprint has no adapter to run (REQ-868 / #258)."""
+    """Chat error when a CLI blueprint has no adapter to run (REQ-868)."""
     text = (lead or "").strip()
     if not text:
         return UNCONFIGURED_CLI_AGENTS_MESSAGE
@@ -82,34 +88,174 @@ def resolve_workdir(
     return str(resolve_confined_workdir(raw, create=create))
 
 
+@contextmanager
+def cli_turn_workdir(
+    agent_id: str | None,
+    params: dict[str, Any] | None = None,
+) -> Iterator[str]:
+    """Use the seat's Folder or a confined workspace for one CLI turn.
+
+    Only an automatically minted workspace is cleaned up. Explicit folders
+    and request workspaces keep their files, including when dispatch fails or
+    the task is cancelled. An unset folder never means the server's cwd.
+    """
+    from swarm.core.agent_folder import resolve_session_cwd
+    from swarm.core.workdir import cleanup_run_workdir, is_auto_workdir_request
+
+    params = params or {}
+    folder = resolve_session_cwd(
+        agent_id=agent_id,
+        params=params,
+    )
+    automatic = False
+    if folder:
+        workdir = folder
+    else:
+        automatic = is_auto_workdir_request(
+            params.get(PARAM_WORKDIR) or params.get(PARAM_CWD)
+        )
+        workdir = resolve_workdir(params, required=True)
+    try:
+        yield workdir
+    finally:
+        if automatic:
+            cleanup_run_workdir(workdir)
+
+
+@asynccontextmanager
+async def async_cli_turn_workdir(
+    agent_id: str | None, params: dict[str, Any] | None = None
+) -> AsyncIterator[str]:
+    """Await the DB-backed cwd before ever creating a temporary workspace.
+
+    If the await times out or is cancelled, no workspace exists and no adapter
+    can start. Subsequent filesystem-only work mirrors cli_turn_workdir, with
+    its cleanup guarded by the async context's finally block.
+    """
+    from swarm.core.agent_folder import resolve_session_cwd_async
+    from swarm.core.workdir import cleanup_run_workdir, is_auto_workdir_request
+
+    params = params or {}
+    folder = await resolve_session_cwd_async(agent_id=agent_id, params=params)
+    automatic = False
+    if folder:
+        workdir = folder
+    else:
+        automatic = is_auto_workdir_request(
+            params.get(PARAM_WORKDIR) or params.get(PARAM_CWD)
+        )
+        workdir = resolve_workdir(params, required=True)
+    try:
+        yield workdir
+    finally:
+        if automatic:
+            cleanup_run_workdir(workdir)
+
+
 def latest_user_prompt(messages: list[dict[str, Any]]) -> str:
-    """The newest user turn — used when a CLI session is being resumed."""
+    """The newest user turn — used when a CLI session is being resumed.
+
+    With a thread ref, the resumed prompt is this text. ``_turn_prompt`` is
+    the path with no thread ref. The timestamp tag is chrome from time
+    awareness, so it is not part of that turn. The stamper writes one
+    separator space. Spaces after that separator stay, and so do spaces the
+    message already had at either end. A blank row is not a turn. An older
+    user turn is not a substitute when the newest one is only a tag.
+    """
+    from swarm.core.time_awareness import strip_message_timestamp
+
     for message in reversed(messages or []):
         if not isinstance(message, dict):
             continue
         if (message.get("role") or "user") != "user":
             continue
-        text = str(message.get("content") or "").strip()
-        if text:
-            return text
+        content = message.get("content")
+        text = content if isinstance(content, str) else str(content or "")
+        if not text.strip():
+            continue
+        return strip_message_timestamp(text)
     return ""
+
+
+def _is_injected_timezone_header(message: dict[str, Any]) -> bool:
+    """True for the one-line header time awareness inserts.
+
+    A longer system body that mentions the same words is a real instruction
+    and stays in the transcript. The injected header is always a single line
+    of the form ``User timezone: <zone> (UTC…)``.
+    """
+    role = str(message.get("role") or "").strip().lower()
+    if role not in {"system", "developer"}:
+        return False
+    text = message.get("content")
+    if not isinstance(text, str):
+        return False
+    body = text.strip()
+    if not body or "\n" in body or " (UTC" not in body:
+        return False
+    from swarm.core.time_awareness import TIMEZONE_CONTEXT_PREFIX
+
+    return body.startswith(f"{TIMEZONE_CONTEXT_PREFIX} ")
+
+
+def _verbatim_lone_user_text(messages: list[dict[str, Any]]) -> str | None:
+    """The raw user text when timezone chrome is the only extra row.
+
+    The chat path stamps the user turn and prepends a timezone header before
+    the blueprint runs. That pair is still one prompt. Any other role, a
+    second user turn, or a non-text body keeps the transcript. The timestamp
+    tag is not part of the text. Spaces the message already had stay.
+    """
+    from swarm.core.speaker_identity import speaker_name
+
+    user_texts: list[str] = []
+    for message in messages:
+        if _is_injected_timezone_header(message):
+            continue
+        role = str(message.get("role") or "user").strip().lower()
+        content = message.get("content")
+        # A named lone turn still uses the delimiter wrap. Timezone chrome
+        # is the only row this path is allowed to drop.
+        if (
+            role != "user"
+            or not isinstance(content, str)
+            or not content.strip()
+            or speaker_name(message)
+        ):
+            return None
+        user_texts.append(content)
+    if len(user_texts) != 1:
+        return None
+    from swarm.core.time_awareness import strip_message_timestamp
+
+    return strip_message_timestamp(user_texts[0])
 
 
 def render_prompt(messages: list[dict[str, Any]]) -> str:
     """Flatten an OpenAI-style message list into a single prompt string.
 
-    A lone user message is passed through verbatim. A multi-turn conversation
-    is rendered as a simple ``ROLE: content`` transcript so a one-shot CLI sees
-    the full context. UI-only status/info rows and the REQ-104 ``prior_history``
-    archive pill are dropped (REQ-70). Real ``system`` instructions stay.
-    CLI adapters strip a structured ``name`` field, so speaker identity uses the
-    tested delimiter wrap.
+    A lone user message is passed through verbatim. An injected one-line
+    timezone header, and the timestamp tag on that same turn, do not make it
+    a transcript. A multi-turn conversation is rendered as a simple
+    ``ROLE: content`` transcript so a one-shot CLI sees the full context,
+    and that header stays. UI-only status/info rows and the REQ-104
+    ``prior_history`` archive pill are dropped (REQ-70). Real ``system``
+    instructions stay. CLI adapters strip a structured ``name`` field, so
+    speaker identity uses the tested delimiter wrap.
     """
     from swarm.core.speaker_identity import apply_speaker_identity
     from swarm.core.transcript_roles import messages_for_model
 
+    model_msgs = [
+        m
+        for m in messages_for_model(messages)
+        if isinstance(m, dict) and m.get("content")
+    ]
+    lone = _verbatim_lone_user_text(model_msgs)
+    if lone is not None:
+        return lone
     labeled = apply_speaker_identity(
-        messages_for_model(messages),
+        model_msgs,
         adapter_id="cli",
     )
     msgs = [m for m in labeled if isinstance(m, dict) and m.get("content")]
@@ -135,7 +281,7 @@ def apply_skills_to_prompt(
     Returns ``(prompt, applied_names, missing_names)``. Unknown names leave the
     prompt unchanged for those entries (the caller can warn) — we never fail
     the run over a bad skill name. Skills load from ``<project>/skills/**/SKILL.md``.
-    Per-agent prose skills (#1392) overlay the library when ``agent_id`` is set.
+    Per-agent prose skills overlay the library when ``agent_id`` is set.
 
     When ``workdir`` is given and a skill bundles assets (scripts/templates),
     they are copied into ``workdir`` so a write-mode CLI can read or execute them.
@@ -187,6 +333,393 @@ def _fusion_config(config: dict[str, Any] | None) -> dict[str, Any]:
     return ((config or {}).get("cli_fusion") or {})
 
 
+_KNOWN_EXECUTABLES = frozenset({
+    "agy", "antigravity", "claude", "gemini", "codex", "opencode",
+    "omp", "pi", "qwen", "kilo", "kilocode", "ocr",
+})
+
+
+def _marker(value: Any) -> bool:
+    return known_grok_route(value)
+
+
+def _executable_leaf(value: str) -> str:
+    return PurePath(value.replace("\\", "/")).name.lower().removesuffix(".exe").removesuffix(".cmd")
+
+
+def _effective_executable(argv: list[str]) -> str | None:
+    """Resolve only transparent env wrappers, never arbitrary shell scripts."""
+    if not argv:
+        return None
+    first = _executable_leaf(argv[0])
+    if first != "env":
+        return first
+    iterator = iter(argv[1:])
+    for arg in iterator:
+        if arg in ("-i", "--ignore-environment", "--"):
+            continue
+        if arg in ("-u", "--unset"):
+            next(iterator, None)
+            continue
+        if arg.startswith("--unset="):
+            continue
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", arg):
+            continue
+        if arg.startswith("-"):
+            return None  # e.g. env -S is another command parser.
+        return _executable_leaf(arg)
+    return None
+
+
+def _raw_cli_entry(name: str, config=None) -> dict[str, Any]:
+    raw = ((config or {}).get("cli_agents") or {}).get(name) or {}
+    return raw if isinstance(raw, dict) else {}
+
+
+_MULTI_PROVIDER_CLIS = frozenset({"opencode", "omp", "pi", "kilo", "kilocode", "codex", "claude"})
+
+
+def _native_option_bounds(argv: list[str]) -> tuple[int, int] | None:
+    """Return native argv slice, not env arguments or positional prompt data."""
+    if not argv:
+        return None
+    start = 1
+    if _executable_leaf(argv[0]) == "env":
+        executable = _effective_executable(argv)
+        if executable is None:
+            return None
+        i = 1
+        while i < len(argv):
+            arg = argv[i]
+            if arg in ("-u", "--unset"):
+                i += 2
+                continue
+            if arg in ("-i", "--ignore-environment", "--") or arg.startswith("--unset=") or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", arg):
+                i += 1
+                continue
+            if arg.startswith("-"):
+                return None
+            start = i + 1
+            break
+        else:
+            return None
+    end = start
+    while end < len(argv) and argv[end] != "--" and "{prompt}" not in argv[end]:
+        end += 1
+    return start, end
+
+
+def _native_options(argv: list[str]) -> list[str]:
+    bounds = _native_option_bounds(argv)
+    return argv[bounds[0]:bounds[1]] if bounds else []
+
+
+def _routing_overrides(argv: list[str]) -> tuple[list[str], bool]:
+    """Parse declared provider/config flags. Unknown routing overrides fail closed."""
+    opts = _native_options(argv)
+    values: list[str] = []
+    ambiguous = False
+    route_flags = {
+        "--provider", "--model-provider", "--model", "-m",
+        "--base-url", "--api-base", "--openai-base-url", "--endpoint",
+        "--api-url", "--provider-url",
+    }
+    for i, arg in enumerate(opts):
+        value = None
+        if arg.split("=", 1)[0] in ("--profile", "--settings", "--settings-file", "--config-file") and _effective_executable(argv) in _MULTI_PROVIDER_CLIS:
+            ambiguous = True
+            continue
+        if arg in route_flags:
+            if i + 1 >= len(opts) or opts[i+1].startswith("-"):
+                ambiguous = True
+            else:
+                values.append(opts[i+1].strip("\"'"))
+            continue
+        if "=" in arg and arg.split("=", 1)[0] in route_flags:
+            values.append(arg.split("=", 1)[1].strip("\"'"))
+            continue
+        if arg in ("-c", "--config") and i + 1 < len(opts):
+            value = opts[i+1]
+        elif arg.startswith(("--config=", "-c=")):
+            value = arg.split("=", 1)[1]
+        if value is None:
+            continue
+        key, sep, data = value.partition("=")
+        key = key.strip().lower()
+        if not sep:
+            # -c script/file may mean different things per harness. It cannot
+            # authorize automatic routing to an unknown loaded configuration.
+            if _effective_executable(argv) in _MULTI_PROVIDER_CLIS:
+                ambiguous = True
+            continue
+        if key in ("model_provider", "provider", "model"):
+            values.append(data.strip().strip("\"'"))
+        elif any(marker in key for marker in ("provider", "base_url", "api_base", "model", "config", "profile")):
+            ambiguous = True
+            values.append(data.strip().strip("\"'"))
+    return values, ambiguous
+
+
+def _declared_model(argv: list[str], raw: dict[str, Any]) -> str | None:
+    opts = _native_options(argv)
+    values = []
+    for i, arg in enumerate(opts):
+        if arg in ("--model", "-m") and i + 1 < len(opts):
+            values.append(opts[i + 1])
+        elif arg.startswith(("--model=", "-m=")):
+            values.append(arg.split("=", 1)[1])
+        elif arg in ("-c", "--config") and i + 1 < len(opts) and opts[i + 1].startswith("model="):
+            values.append(opts[i + 1].split("=", 1)[1].strip("'\""))
+    if values:
+        if len(set(values)) != 1 or any(v.startswith("-") for v in values):
+            return None
+        return values[0]
+    model = raw.get("model") or raw.get("default_model")
+    return model if isinstance(model, str) and model.strip() else None
+
+
+def _model_identity(model: str | None, raw: dict[str, Any]) -> tuple[str | None, list[Any]]:
+    """Resolve explicit model aliases without treating their labels as identity."""
+    models = raw.get("models") or {}
+    if not isinstance(models, dict):
+        return None, [model]
+    seen: set[str] = set()
+    evidence: list[Any] = []
+    while model:
+        if model in seen:
+            return None, evidence
+        seen.add(model)
+        evidence.append(model)
+        entry = models.get(model)
+        if entry is None:
+            return model, evidence
+        if not isinstance(entry, dict):
+            return None, evidence
+        for k in ("model", "model_id", "provider", "model_provider",
+                  "base_url", "api_base"):
+            evidence.append(entry.get(k))
+        evidence.extend(_store_identity(entry.get("list_store_dir")))
+        target = entry.get("model") or entry.get("model_id")
+        if target is None or target == model:
+            return model, evidence
+        if not isinstance(target, str) or not target.strip():
+            return None, evidence
+        model = target.strip()
+    return None, evidence
+
+
+def routing_env_values(env: dict[str, Any]) -> list[Any]:
+    """Only routing fields; never inspect API keys, tokens or credential values."""
+    def routing_key(key: str) -> bool:
+        upper = key.upper()
+        return not any(secret in upper for secret in ("KEY", "TOKEN", "SECRET", "PASSWORD", "AUTH")) and (
+            any(part in upper for part in ("BASE_URL", "API_BASE", "ENDPOINT", "MODEL_PROVIDER"))
+            or upper.endswith(("_MODEL", "_PROVIDER"))
+        )
+
+    return [env[key] for key in env if routing_key(str(key))]
+
+
+def _routing_env_metadata(cfg, raw: dict[str, Any]) -> list[Any]:
+    explicit = getattr(cfg, "env", None) or raw.get("env") or {}
+    allowlist = getattr(cfg, "env_allowlist", None)
+    inherited = {key: os.environ[key] for key in routing_env_values({key: key for key in os.environ}) if allowlist is None or key in allowlist}
+    if isinstance(explicit, dict):
+        inherited.update(explicit)
+    return routing_env_values(inherited)
+
+
+def _store_identity(path: Any) -> list[str]:
+    # These are native provider store identifiers, not arbitrary folder names
+    # such as a QA checkout named grok-v6-review or a user project.
+    if not isinstance(path, str):
+        return []
+    return [piece for piece in path.replace("\\", "/").split("/")
+            if piece.lower() in {"grok", ".grok", "xai", ".xai", "x-ai", ".x-ai", "x.ai", ".x.ai"}]
+
+
+def _shell_route_identities(argv: list[str]) -> list[str]:
+    """Recognize direct Grok commands in opaque shell wrappers.
+
+    This is deliberately not a trusted automatic route parser. Do not inspect
+    arbitrary program/script source, echo arguments or prompt text as identity.
+    """
+    if _effective_executable(argv) not in {"sh", "bash", "zsh", "dash", "ksh"}:
+        return []
+    bounds = _native_option_bounds(argv)
+    if not bounds:
+        return []
+    options = argv[bounds[0]:]
+    for i, arg in enumerate(options[:-1]):
+        if arg not in {"-c", "-lc", "-cl"}:
+            continue
+        command = options[i + 1]
+        # A shell command may contain the prompt placeholder; parse only its
+        # configured command words, not the rendered user input.
+        try:
+            lex = shlex.shlex(command, posix=True, punctuation_chars=";&|")
+            lex.whitespace_split = True
+            tokens = list(lex)
+        except ValueError:
+            return []
+        identities = []
+        at_start = True
+        for token in tokens:
+            if token and all(c in ";&|" for c in token):
+                at_start = True
+                continue
+            if at_start:
+                if token in {"exec", "command", "env"} or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", token):
+                    continue
+                identities.append(_executable_leaf(token))
+                at_start = False
+        return identities
+    return []
+
+
+def _route_metadata(name: str, registry: CliAdapterRegistry, config=None):
+    try:
+        cfg = getattr(registry.get(name), "config", None)
+    except (CliAdapterError, KeyError):
+        cfg = None
+    raw = _raw_cli_entry(name, config)
+    argv = list(getattr(cfg, "cmd", None) or raw.get("cmd") or [])
+    overrides, _ambiguous = _routing_overrides(argv)
+    bounds = _native_option_bounds(argv)
+    # Inspect only executable identity, explicit provider/model/url flags,
+    # and routing env assignments. Never classify a prompt, script body or
+    # ancestor folder as a provider route. Opaque commands remain ineligible
+    # for automatic selection; known Grok executable/metadata still refuse.
+    executable = _effective_executable(argv)
+    executable_identities = [executable]
+    if bounds:
+        actual = argv[bounds[0] - 1]
+        if os.path.isabs(actual):
+            executable_identities.append(_executable_leaf(os.path.realpath(actual)))
+    prefix = argv[:bounds[0] - 1] if bounds else []
+    explicit_env = dict(arg.split("=", 1) for arg in prefix
+                        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", arg))
+    metadata = [name, *executable_identities, *_shell_route_identities(argv), *overrides, *routing_env_values(explicit_env),
+                *_routing_env_metadata(cfg, raw)]
+    for key in ("provider", "model", "default_model", "model_provider", "base_url", "api_base"):
+        metadata.extend([raw.get(key), getattr(cfg, key, None)])
+    metadata.extend(_store_identity(raw.get("list_store_dir")))
+    metadata.extend(_store_identity(getattr(cfg, "list_store_dir", None)))
+    remote = getattr(cfg, "remote", None) or raw.get("remote")
+    if isinstance(remote, dict):
+        metadata.extend(remote.get(key) for key in ("host", "url", "base_url", "provider", "model"))
+    _model, alias_metadata = _model_identity(_declared_model(argv, raw), raw)
+    return argv, metadata + alias_metadata
+
+
+def is_grok_target(name: str, registry: CliAdapterRegistry, config=None) -> bool:
+    """Recognize vendor, store and model markers independently of aliases."""
+    _argv, metadata = _route_metadata(name, registry, config)
+    return any(_marker(value) for value in metadata)
+
+
+def implicit_cli_safe(name: str, registry: CliAdapterRegistry, config=None) -> bool:
+    """Automatic routing needs a native provider identity, not only a model flag."""
+    argv, metadata = _route_metadata(name, registry, config)
+    executable = _effective_executable(argv)
+    _overrides, ambiguous = _routing_overrides(argv)
+    cfg = getattr(registry.get(name), "config", None)
+    raw = _raw_cli_entry(name, config)
+    if (ambiguous or any(_marker(value) for value in metadata)
+            or executable not in _KNOWN_EXECUTABLES
+            or getattr(cfg, "remote", None) or raw.get("remote")):
+        return False
+    declared = _declared_model(argv, {})
+    resolved, _evidence = _model_identity(declared, raw)
+    if declared and not resolved:
+        return False
+    # These harnesses can load provider endpoints/account configuration outside
+    # argv. A provider/model spelling or a model flag is not a verified actual
+    # endpoint, even when a native model catalogue lists that id. Until a
+    # provider-specific runtime preflight proves it, never auto-select it.
+    if executable in _MULTI_PROVIDER_CLIS:
+        # Only explicitly configured raw Pi native-default candidates have
+        # a dispatch-time gateway proof. Never quietly change ACP transport.
+        if (executable == "pi" and name == "pi"
+                and getattr(cfg, "provider_default_model", False)
+                and not declared and not _overrides
+                and (raw.get("acp_mode") or raw.get("cli_mode")) == "raw"):
+            from swarm.core.local_native_gateway import candidate_configured
+            return candidate_configured()
+        return False
+    return True
+
+
+def _catalog_executable(argv: list[str]) -> str | None:
+    executable = _effective_executable(argv)
+    return {"antigravity": "agy", "kilo": "kilocode"}.get(executable, executable)
+
+
+def profile_model_pin(name: str, model: str, registry: CliAdapterRegistry, config=None) -> dict[str, Any] | None:
+    """Build and verify the exact native model flag before scoring/dispatch."""
+    from swarm.core import cli_catalog
+
+    raw = _raw_cli_entry(name, config)
+    argv, metadata = _route_metadata(name, registry, config)
+    canonical = _catalog_executable(argv)
+    resolved, aliases = _model_identity(model, raw)
+    _overrides, ambiguous = _routing_overrides(argv)
+    if ambiguous or not resolved or any(_marker(value) for value in [*metadata, *aliases]):
+        return None
+    if canonical not in cli_catalog.MODEL_FLAG or not argv or not raw:
+        return None
+    # Reject model overrides in -c/config flags (not safe to overwrite with
+    # a second setting). Normalize simple model flags to exactly one.
+    if any(arg in ("-c", "--config") and i + 1 < len(argv) and argv[i+1].partition("=")[0].strip() in {"model", "model_provider", "provider"}
+           for i,arg in enumerate(argv)) or any(arg.startswith(("--config=model", "-c=model", "--provider=", "--model-provider=")) or arg in ("--provider", "--model-provider") for arg in _native_options(argv)):
+        return None
+    bounds = _native_option_bounds(argv)
+    if bounds is None:
+        return None
+    start, end = bounds
+    # Preserve the effective executable and all transparent env prefix bytes.
+    # The native catalog helper only sees native options, never positional
+    # --model-looking data beyond the end-of-options delimiter.
+    cleaned = [argv[start - 1]]
+    native = argv[start:end]
+    i = 0
+    while i < len(native):
+        arg = native[i]
+        if arg in ("--model", "-m"):
+            if i+1 >= len(native) or native[i+1].startswith("-"):
+                return None
+            i += 2
+            continue
+        if arg.startswith(("--model=", "-m=")):
+            i += 1
+            continue
+        cleaned.append(arg)
+        i += 1
+    pinned = cli_catalog.apply_model({**raw, "cmd": cleaned}, canonical, resolved)
+    pinned["cmd"] = [*argv[:start-1], *pinned["cmd"], *argv[end:]]
+    actual = _declared_model(list(pinned.get("cmd") or []), {})
+    return pinned if actual == resolved else None
+
+
+def implicit_cli_candidates(registry: CliAdapterRegistry, *, available_only: bool = False, config=None) -> list[str]:
+    """An installation alone is not permission to spend on Grok."""
+    names = registry.available()
+    if not names and not available_only:
+        names = registry.names()
+    return [name for name in names if implicit_cli_safe(name, registry, config)]
+
+
+def inherited_cli_choice(name: str | None, registry: CliAdapterRegistry, config=None) -> str | None:
+    """Saved or generated routes are not current explicit operator choices."""
+    if not name or name not in registry.names():
+        return None
+    return name if implicit_cli_safe(name, registry, config) else None
+
+
+def inherited_cli_panel(names, registry: CliAdapterRegistry, config=None) -> list[str]:
+    return [name for name in (names or []) if inherited_cli_choice(name, registry, config)]
+
+
 def select_single_cli(
     config: dict[str, Any] | None,
     params: dict[str, Any] | None,
@@ -195,8 +728,7 @@ def select_single_cli(
     """Pick the adapter name for the single-CLI blueprint.
 
     Priority: per-request ``cli`` param > config ``cli_fusion.default_cli`` >
-    first available-on-host adapter > first configured adapter. Returns None
-    when no adapters are configured at all.
+    explicit inference-profile match. Returns None without a routing policy.
     """
     params = params or {}
     requested = params.get(PARAM_CLI)
@@ -206,20 +738,17 @@ def select_single_cli(
     # blueprint's soft profile suggestion.
     default = _fusion_config(config).get("default_cli")
     if default:
-        return default
+        return inherited_cli_choice(default, registry, config)
     # Inference-profile match: a blueprint (or request) can declare *desired*
     # traits instead of naming a CLI; resolve to the closest available backend.
     # Opt-in — only engages when a profile is present and no default_cli is set.
     desired = params.get(PARAM_PROFILE) or _fusion_config(config).get("profile")
     if desired:
-        picked = resolve_by_profile(desired, config, registry)
-        if picked:
+        picked, model = resolve_profile_candidate(desired, config, registry)
+        if picked and not model:
             return picked
-    available = registry.available()
-    if available:
-        return available[0]
-    names = registry.names()
-    return names[0] if names else None
+    # Missing routing policy is not authorization to choose another provider.
+    return None
 
 
 def candidate_traits(
@@ -241,12 +770,23 @@ def candidate_traits(
     cli_agents = (config or {}).get("cli_agents") or {}
     out: dict[str, dict[str, Any]] = {}
     for name in registry.available():
-        entry = cli_agents.get(name) or {}
+        entry = _raw_cli_entry(name, config)
         provider = entry.get("traits") or cli_catalog.cli_traits(name) or {}
-        out[name] = provider
-        for model_id, mcfg in (entry.get("models") or {}).items():
-            mtraits = (mcfg or {}).get("traits") or cli_catalog.model_traits(model_id) or provider
-            out[f"{name}@{model_id}"] = mtraits
+        if implicit_cli_safe(name, registry, config):
+            out[name] = provider
+        # Model aliases and even actual native --model flags cannot establish
+        # the effective provider/endpoint. No candidate without route evidence.
+        if not implicit_cli_safe(name, registry, config):
+            continue
+        models = entry.get("models") or {}
+        if not isinstance(models, dict):
+            continue
+        for model_id, mcfg in models.items():
+            resolved, _evidence = _model_identity(model_id, entry)
+            if not resolved or profile_model_pin(name, model_id, registry, config) is None:
+                continue
+            mtraits = (mcfg or {}).get("traits") or cli_catalog.model_traits(resolved) or provider
+            out[f"{name}@{resolved}"] = mtraits
     return out
 
 
@@ -288,7 +828,7 @@ def resolve_panel(
     """Resolve (panel_names, judge_name) for the fusion blueprint.
 
     Priority for the panel: per-request ``panel`` list > per-request ``preset``
-    > config ``cli_fusion.default_preset`` > all available adapters.
+    > config ``cli_fusion.default_preset``. Otherwise returns an empty panel.
     """
     params = params or {}
     fusion = _fusion_config(config)
@@ -298,18 +838,26 @@ def resolve_panel(
     judge: str | None = params.get(PARAM_JUDGE)
 
     preset_name = params.get(PARAM_PRESET) or (None if panel else fusion.get("default_preset"))
-    if not panel and preset_name and preset_name in presets:
+    if PARAM_PANEL not in params and not panel and preset_name and preset_name in presets:
         preset = presets[preset_name] or {}
         panel = preset.get("panel")
-        judge = judge or preset.get("judge")
+        if PARAM_JUDGE not in params:
+            judge = preset.get("judge")
 
     if not panel:
-        panel = registry.available() or registry.names()
+        panel = []
 
     # Drop names with no configured adapter, keeping order.
     known = set(registry.names())
-    panel = [n for n in panel if n in known]
-    if judge and judge not in known:
+    panel = [n for n in panel if n in known] if isinstance(panel, list) else []
+    if PARAM_PANEL not in params:
+        panel = inherited_cli_panel(panel, registry, config)
+    designated = bool(judge)
+    if PARAM_JUDGE not in params:
+        judge = inherited_cli_choice(judge, registry, config)
+    if designated and (not isinstance(judge, str) or not judge.strip() or judge not in known):
+        return [], None
+    if not isinstance(judge, str) or not judge.strip() or judge not in known:
         judge = None
     return panel, judge
 
@@ -329,9 +877,8 @@ def resolve_failover_chain(
 
     An explicit ``params['cli']`` (dropdown / request) is **strict**: other
     installed CLIs are not appended unless the caller passed ``failover: true``
-    or a ``fallback`` list. With no ``cli`` param, auto-failover remains the
-    default so a missing/broken ``default_cli`` still degrades to whatever the
-    host actually has.
+    or a ``fallback`` list. Auto-failover is opt-in, and cannot append Grok
+    based on installation alone.
 
     Names are deduped (order preserved) and filtered to configured adapters.
     Returns ``[]`` when nothing is configured.
@@ -345,9 +892,8 @@ def resolve_failover_chain(
     if isinstance(fallback, list):
         chain.extend(str(n) for n in fallback)
     else:
-        explicit_cli = bool(params.get(PARAM_CLI))
-        if params.get(PARAM_FAILOVER, not explicit_cli):
-            chain.extend(n for n in registry.available() if n not in chain)
+        if params.get(PARAM_FAILOVER, False):
+            chain.extend(n for n in implicit_cli_candidates(registry, available_only=True, config=config) if n not in chain)
 
     known = set(registry.names())
     seen: set[str] = set()
@@ -360,16 +906,16 @@ def resolve_failover_chain(
 
 
 def resolve_consensus_spec(
-    spec: Any, name: str | None, registry: CliAdapterRegistry
+    spec: Any, name: str | None, registry: CliAdapterRegistry, *, config=None,
+    explicit: bool = True,
 ) -> tuple[list[str], str | None] | None:
     """Resolve a consensus ``spec`` into (panel_names, judge_name), or None.
 
     ``spec`` may be:
     * ``True`` — panel of every available CLI (real CLIs, not other designations);
     * an ``int`` N≥2 — **self-consensus**: the same persona (``name``) run N times;
-    * a list — a preferred **whitelist** that falls back to the default if it
-      matches nothing;
-    * a dict ``{"panel": [...], "judge": "<cli>"}`` — explicit (same fallback).
+    * a list — an explicit **whitelist**; an empty match stays empty;
+    * a dict ``{"panel": [...], "judge": "<cli>"}`` — explicit (same empty-match behavior).
 
     Anything falsy (``None``/``False``/``0``/``[]``) returns None (single call).
     The judge defaults to the persona when it's in the panel, else the first.
@@ -385,9 +931,7 @@ def resolve_consensus_spec(
         # The default panel is real CLIs, not other consensus *designations*.
         return [n for n in names if not getattr(registry.get(n).config, "consensus", None)]
 
-    default_panel = (
-        _non_consensus(available) or _non_consensus(registry.names()) or list(available or registry.names())
-    )
+    default_panel = _non_consensus(implicit_cli_candidates(registry, config=config))
     judge: str | None = None
 
     if spec is True:
@@ -398,25 +942,33 @@ def resolve_consensus_spec(
         panel = [name] * min(int(spec), 16)  # self-consensus: same persona, N times
     elif isinstance(spec, list):
         preferred = [n for n in spec if n in available_set]
-        panel = preferred or list(default_panel)  # whitelist matched nothing -> default
+        panel = preferred  # An explicit whitelist must not silently expand.
     elif isinstance(spec, dict):
         wl = [n for n in (spec.get("panel") or []) if n in known]
         preferred = [n for n in wl if n in available_set] or wl
-        panel = preferred or list(default_panel)
+        panel = preferred
+        designated = bool(spec.get("judge"))
         judge = spec.get("judge") if spec.get("judge") in known else None
+        if designated and not judge:
+            return [], None
     else:
         return None
 
+    if not explicit:
+        panel = inherited_cli_panel(panel, registry, config)
+        designated = isinstance(spec, dict) and bool(spec.get("judge"))
+        if designated and (not judge or not inherited_cli_choice(judge, registry, config)):
+            return [], None
     if judge is None:
         judge = name if name in panel else (panel[0] if panel else None)
     return panel, judge
 
 
 def resolve_agent_consensus(
-    cfg, registry: CliAdapterRegistry
+    cfg, registry: CliAdapterRegistry, *, config=None
 ) -> tuple[list[str], str | None] | None:
     """Resolve the consensus panel for a configured agent (its ``cfg.consensus``)."""
-    return resolve_consensus_spec(getattr(cfg, "consensus", None), getattr(cfg, "name", None), registry)
+    return resolve_consensus_spec(getattr(cfg, "consensus", None), getattr(cfg, "name", None), registry, config=config, explicit=False)
 
 
 def requested_cli_model(params: dict[str, Any] | None) -> str | None:
@@ -432,7 +984,7 @@ def requested_cli_model(params: dict[str, Any] | None) -> str | None:
 
 
 # CLI-proven ``opencode/*`` free ids that work with ``opencode run --auto``
-# on OpenRig/Docker dogfood (GAMINGPC #1747). Other ``opencode/*`` ids stay
+# on OpenRig/Docker dogfood (GAMINGPC). Other ``opencode/*`` ids stay
 # app-gated.
 _OPENCODE_CLI_RUNNABLE_FREE_MODELS = frozenset(
     {
@@ -449,7 +1001,7 @@ def is_app_gated_cli_model(name: str, model: str) -> bool:
     as ``opencode run``. The subscription CLI-runnable provider is
     ``opencode-go/*``. Exception: allowlisted free ids (notably
     ``opencode/space-bunny-free``) are proven with ``opencode run --auto`` on
-    OpenRig dogfood (#1747) and must remain selectable.
+    OpenRig dogfood and must remain selectable.
     """
     if (name or "").strip().lower() != "opencode":
         return False
@@ -544,9 +1096,15 @@ def _configured_cli_model(name: str, cmd: list[str] | None) -> str | None:
 
     if not cmd:
         return None
+    if name == "pi" and "--" in cmd:
+        cmd = cmd[:cmd.index("--")]
     flag = cli_catalog.MODEL_FLAG.get(name)
     if flag:
         value = _flag_model_value(cmd, flag)
+        if value:
+            return value
+    if name == "codex" and flag != "-m":
+        value = _flag_model_value(cmd, "-m")
         if value:
             return value
     return _embedded_model_value(cmd)
@@ -731,11 +1289,25 @@ def backend_meta(backends: list[str], judge: str | None = None) -> dict[str, Any
 
 
 def fatal_config_meta(meta: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Mark a chunk as a terminal CLI/config failure (#274)."""
+    """Mark a chunk as a terminal CLI/config failure."""
     from swarm.core.cli_session_error import FATAL_CONFIG_ERROR_KEY
 
     out = dict(meta or {})
     out[FATAL_CONFIG_ERROR_KEY] = True
+    return out
+
+
+def dispatch_failed_meta(meta: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Mark a chunk as a CLI turn that produced no answer.
+
+    The failure text is a sentence written for a person; this is the same fact in
+    a form a durable caller can act on, so a job whose CLI never answered is
+    recorded as failed rather than completed with an apology in its output.
+    """
+    from swarm.core.cli_session_error import DISPATCH_FAILED_KEY
+
+    out = dict(meta or {})
+    out[DISPATCH_FAILED_KEY] = True
     return out
 
 
@@ -806,6 +1378,7 @@ def session_notice_chunk(
     host: str | None = None,
     text: str | None = None,
     recovered: bool = False,
+    forked: bool = False,
 ) -> dict:
     """Bubble-less session line. ``resumed`` only when the stored id was used.
 
@@ -813,6 +1386,11 @@ def session_notice_chunk(
     than "new" or "resumed" — a turn that recovered from a session the CLI no
     longer recognises names that instead. ``recovered`` marks the chunk so a
     hydrated transcript can tell it from a deliberate first turn.
+
+    ``forked`` marks a turn that started a **new** native thread because the
+    conversation's own session was already live. It is neither a resume nor a
+    recovery, and a hydrated transcript that rendered it as either would tell
+    the operator the wrong thing about the thread they are looking at.
     """
     from swarm.core.cli_sessions import session_notice_text
 
@@ -828,6 +1406,8 @@ def session_notice_chunk(
     }
     if recovered:
         chunk["session_recovered"] = True
+    if forked:
+        chunk["session_forked"] = True
     if label:
         chunk["host"] = label
     return chunk
@@ -844,7 +1424,7 @@ def terminated_notice_chunk() -> dict:
 
 
 def context_carried_chunk(text: str) -> dict:
-    """Bubble-less #531 line — distinct from the #362 dropdown-change status."""
+    """Bubble-less line — distinct from the dropdown-change status."""
     return {
         "type": SESSION_NOTICE_TYPE,
         "content": text,
@@ -854,12 +1434,28 @@ def context_carried_chunk(text: str) -> dict:
     }
 
 
+def agy_account_verification_notice(cli: str, error: str) -> str | None:
+    if cli != "agy":
+        return None
+    lowered = error.casefold()
+    if "eligibility check failed" in lowered or (
+        "eligibility" in lowered and ("verify your account" in lowered or "account verification" in lowered)
+    ):
+        return (
+            "Antigravity requires account verification. Open Antigravity on the host "
+            "and choose Sign in. Verify your account there before sending again."
+        )
+    return None
+
+
 def format_cli_error(adapter: CliAdapter, error: str) -> str:
+    if notice := agy_account_verification_notice(adapter.name, error):
+        return notice
     return f"[{adapter.name}] failed: {error}"
 
 
 def annotate_cli_failure(error: str) -> str:
-    """#1125 / #1718: append a remedy to known CLI failure classes.
+    """append a remedy to known CLI failure classes.
 
     The raw Bun/Node dump names the syscall but not the fix; the classifier
     turns it into "path - remedy" so the operator sees the mount/XDG move
@@ -881,4 +1477,3 @@ def annotate_cli_failure(error: str) -> str:
     if not hit:
         return error
     return f"{error} - {hit['remedy']} (path: {hit['path']})"
-

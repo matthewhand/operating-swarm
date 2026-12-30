@@ -46,7 +46,7 @@ describe('#764 add agent button in avatar-only rail', () => {
   it('the add button renders in the search row in the component', () => {
     // #1674: the row now mounts the shared `AddBotMenu`, which owns the
     // `.os-search-add-btn` trigger. Pin both halves of that chain.
-    const row = sidebarSource.match(/os-rail-search-row[\s\S]{0,1400}<AddBotMenu/)
+    const row = sidebarSource.match(/os-rail-search-row[\s\S]{0,1800}<AddBotMenu/)
     expect(row).toBeTruthy()
     expect(addMenuSource).toMatch(/className="os-search-add-btn"/)
   })

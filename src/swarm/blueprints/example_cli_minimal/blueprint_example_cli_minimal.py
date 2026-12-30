@@ -1,7 +1,7 @@
 """example_cli_minimal — the smallest CLI-kind recipe, with the provider binding.
 
 Read this file top-to-bottom; it is a worked tour of the CLI extension
-point (REQ-920 / #539; SDK docs: REQ-921 / #540).
+point (REQ-920; SDK docs: REQ-921).
 
 Base: CliKindBase (``swarm.core.kind_bases``). Why: the transcript lives
 in a **host CLI process** (claude, codex, gemini, omp, …), not in Open
@@ -21,7 +21,7 @@ What this example deliberately does NOT do:
     - no custom run(): the CliKindBase default handles session resume and
       the native print-mode invocation.
     - no cli_slash_commands or cli_compact declarations: those are
-      provider-verified contracts (REQ-910 / #641) — a recipe only
+      provider-verified contracts (REQ-910) — a recipe only
       declares what the CLI actually supports, never aspirational
       commands. See omp's status-line work for the worked version.
 
@@ -70,7 +70,7 @@ class ExampleCliMinimalBlueprint(CliKindBase):
     DEFAULT_CLI_ID: ClassVar[str] = "omp"
     DEFAULT_MODEL: ClassVar[str] = "default"
 
-    # Capability axes are inherited from CliKindBase (#551): attach/plugins/
+    # Capability axes are inherited from CliKindBase: attach/plugins/
     # routines are off with honest reasons, compact needs a default API
     # profile or a provider cli_compact hook. A recipe overrides a SINGLE
     # axis only when it genuinely changes the answer, e.g.:

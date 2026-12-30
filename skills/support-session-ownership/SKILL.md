@@ -18,9 +18,30 @@ form maze. Chat stays the main view.
 
 ## First-run journey (REQ-137)
 
-Orient new users toward local value, then bridging existing tools. Typical
+Orient new users toward the concepts first, then local value, then bridging
+existing tools. The chips themselves are owned by
+`src/swarm/core/support_journey.py` (`SUPPORT_KICKSTART_CANNED`, mirrored in
+`webui/frontend/src/lib/supportJourney.ts`) — read that tuple rather than
+restating it, so this skill cannot drift from what the UI offers. Typical
 first messages: **Create a team**, **Create a BA → Engineer → Tester workflow**,
-**Add a remote**, **Wire a CLI**.
+**How do I use rigs and roles?**, **How do I connect my various harnesses?**
+
+### Teach rigs and roles
+
+- A **rig** is a Section or a team roster. Those are the two rig families — a
+  group chat is a concurrent team roster, not a third family.
+- A **role** is durable purpose, not a label: address a seat as `role@rig`
+  (`src/swarm/core/rig_addresses.py` resolves it and fails closed on ambiguity).
+- A roster's send policy is concurrent / sequential / nested. Name the relation,
+  never one word that covers both concurrent and sequential.
+
+### Teach the harnesses
+
+- A **harness** is one of the four first-class seat kinds, all under
+  `KindBase` in `src/swarm/core/kind_bases.py`: `api`, `cli`, `remote`, `team`.
+- CLI sessions and remote sessions live **outside** Operating Swarm — no bubble
+  edit there. API and team seats are OS-owned threads.
+- Do not invent a fifth harness from the raw `BlueprintBase`.
 
 ### Create a blueprint / local team
 
@@ -102,7 +123,12 @@ first messages: **Create a team**, **Create a BA → Engineer → Tester workflo
 
 ### Suggestions / kickstart chips
 
-- First-run chips may say **Create a team**, **Create a BA → Engineer → Tester workflow**, **Add a remote**, **Wire a CLI**.
+- First-run chips are owned by `SUPPORT_KICKSTART_CANNED`; they currently read
+  **Create a team**, **Create a BA → Engineer → Tester workflow**, **How do I
+  use rigs and roles?**, **How do I connect my various harnesses?**. The last two
+  teach; the first two create. "Add a remote" and "Wire a CLI" were demoted from
+  the starters, not removed — both still work when typed, and both still have a
+  home in Settings → Remotes and on a CLI seat.
 - Chips are chrome, not transcript. They are not a second bot.
 
 ## Who owns the thread

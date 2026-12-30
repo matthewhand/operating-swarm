@@ -61,9 +61,9 @@ describe('#601 parseTeamRosters last_message_at', () => {
   })
 })
 
-describe('#601 getRowLastMessage accepts camelCase updatedAt', () => {
-  it('reads updatedAt when snake_case keys are missing', () => {
+describe('#601 getRowLastMessage does not treat updatedAt as a response', () => {
+  it('keeps time unknown when only generic updatedAt is supplied', () => {
     const result = getRowLastMessage('x', [], { updatedAt: 1758189600000 })
-    expect(result.timestamp).toBe(1758189600000)
+    expect(result.timestamp).toBeNull()
   })
 })

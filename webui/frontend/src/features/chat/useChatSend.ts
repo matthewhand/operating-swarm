@@ -8,16 +8,19 @@
  * moved verbatim from ChatPage; ``wsRef`` and ``lastUserTextRef`` stay owned
  * by the page and are passed in.
  */
-import { useCallback, type MutableRefObject } from 'react'
+import { buildIdentityBlocksDispatch, buildIdentityRemediation } from '../../lib/buildIdentityGate'
+import { useCallback, useRef, type MutableRefObject } from 'react'
 import {
   buildChatWsFrame,
   cliAgentChatParams,
   mergeChatSendParams,
 } from '../../lib/chatWs'
+import { browserComputerTurnLease } from '../computer/browserComputer'
 import { DEFAULT_BUBBLE_THEME } from '../../lib/bubbleTheme'
 import { readyAttachmentIds } from '../../lib/chatAttachments'
-import { composeOutboundDisplayText } from '../../lib/voiceNotes'
+import { composeOutboundDisplayText, trimOutboundChatText } from '../../lib/voiceNotes'
 import type { PendingAttachment } from '../../lib/chatAttachments'
+import type { QueuedSendAttachment, QueuedSendRow } from '../../lib/chatQueue'
 import { chatTurnToolParams } from '../../lib/mcpTurnParams'
 import { railSectionsParam } from '../../lib/railSections'
 import { isOpenMousBotKind } from '../../lib/remoteKinds'
@@ -29,16 +32,15 @@ import {
 import type { OmbBotOption } from '../../lib/ombBots'
 import { remoteChatTurnParams, remoteListsSessions } from '../../lib/remoteSessions'
 import { remoteEndpointLabel } from '../../lib/cliRemote'
-import { ALL_MEMBERS_TARGET } from '../../lib/teamRosters'
 import { SUPPORT_AGENT_ID, isSupportAgent, supportTurnExtras } from '../../lib/supportAgent'
 import { loadAgentEdit, loadInferenceList } from '../../lib/agentEdits'
 import { nextInferenceIndex, serializeInferenceList } from '../../lib/inferenceList'
 import { chatFolderParams } from '../../lib/agentFolder'
 import { buildSkillParams, parseComposerSkillNames } from '../../lib/skills'
 import { loadElicitQuestions } from '../../lib/elicitQuestions'
-import { recordBackendUse } from '../../lib/backendAudit'
 import { modelForCompanyRoute } from '../../lib/companyRoute'
-import type { AgentKind } from '../../lib/agentKind'
+
+import type { ReplyRequest } from '../../lib/replyLinks'
 
 export interface UseChatSendOptions {
   wsRef: MutableRefObject<WebSocket | null>
@@ -49,28 +51,33 @@ export interface UseChatSendOptions {
   selectedBlueprint: string | null
   selectedCli: { cli: string } | null | undefined
   isCliAgent: boolean
+  unavailableApiChoice?: boolean
   isApiAgent: boolean
   currentCli: string
-  currentCliSource: string | null
   currentCliModel: string
+  verifiedCliSwitchId?: string
   persistedDropdown: Partial<Record<string, string>>
   /** #1317: Company route used only when this API seat has no explicit model. */
   companyRoute?: { applied?: boolean; model?: string } | null
-  agentKind: AgentKind
-  selectedAgentName: string
   searchParams: URLSearchParams
   teamFromUrl: string
   memberTarget: string | null
+  teamTargetReady?: boolean
   newChatPerTask: boolean
   messages: unknown[]
   remoteFromUrl: string
+  remoteKind: string
+  remoteModel?: string | null
   sessionFromUrl: string
   ombBots: readonly OmbBotOption[]
   addToast: (toast: { type: 'warning'; title: string; message: string }) => void
   activeChatAgentId: string | null
+  isRoutingPending?: () => boolean
   /** #1411: active bubble theme, so the agent tool schema matches the picker. */
   bubbleTheme?: string
 }
+
+import { apiManualChoice } from '../../lib/chatModelChoices'
 
 export function useChatSend({
   wsRef,
@@ -81,54 +88,116 @@ export function useChatSend({
   selectedBlueprint,
   selectedCli,
   isCliAgent,
+  unavailableApiChoice,
   isApiAgent,
   currentCli,
-  currentCliSource,
   currentCliModel,
+  verifiedCliSwitchId,
   persistedDropdown,
   companyRoute,
-  agentKind,
-  selectedAgentName,
   searchParams,
   teamFromUrl,
   memberTarget,
+  teamTargetReady,
   newChatPerTask,
   messages,
   remoteFromUrl,
+  remoteKind,
+  remoteModel,
   sessionFromUrl,
   ombBots,
   addToast,
   activeChatAgentId,
   bubbleTheme,
+  isRoutingPending,
 }: UseChatSendOptions) {
+  // A refused send (routing, session, or recipient) is not a dropped socket.
+  // The page reads this after a false return and keeps the drop sentence for
+  // a socket that was not open.
+  const sendRefusalRef = useRef(false)
   const sendText = useCallback(
-    (text: string): boolean => {
-      const ws = wsRef.current
-      const attachIds = readyAttachmentIds(pendingAttachments)
-      const trimmed = composeOutboundDisplayText(text, pendingAttachments)
+    (
+      text: string,
+      capture?: (frame: string) => void,
+      queuedAttachments?: QueuedSendAttachment[],
+      modelChoice = remoteModel,
+      submission?: string,
+      replyTo?: ReplyRequest,
+      draft?: { owner?: string; conversation: string; authored?: boolean; onWire?: () => void; decision?: { message: string; version: string } },
+    ): boolean => {
+      sendRefusalRef.current = false
+      // Question cards and replay can enter here without the composer.
+      if (buildIdentityBlocksDispatch()) {
+        sendRefusalRef.current = true
+        addToast({ type: 'warning', title: 'Draft kept', message: buildIdentityRemediation() })
+        return false
+      }
+      if (isRoutingPending?.()) {
+        sendRefusalRef.current = true
+        return false
+      }
+      // Preparing an HTTP job reuses the socket's exact routing contract without
+      // sending a frame, acknowledging attachments, or recording a socket turn.
+      const socket = capture ? { readyState: WebSocket.OPEN, send: capture } : wsRef.current
+      // All routes share the same acknowledgement listener, including team
+      // sends and queued replies. Keep the application submission ID on top.
+      const ws = socket && submission && (replyTo || draft) ? {
+        readyState: socket.readyState,
+        send: (frame: string) => {
+          const payload = JSON.stringify({ ...JSON.parse(frame), client_send_id: submission,
+            ...(draft?.owner ? { draft_owner: draft.owner, draft_conversation: draft.conversation, ...(draft.authored ? { draft_source: "authored" } : {}) } : {}),
+          })
+          draft?.onWire?.()
+          socket.send(payload)
+        },
+      } : socket
+      // The queue owns its accepted text and uploads independently of the
+      // next draft that may now be in the composer.
+      const attachIds = queuedAttachments?.map(({ id }) => id) ?? readyAttachmentIds(pendingAttachments)
+      const trimmed = queuedAttachments ? trimOutboundChatText(text) : composeOutboundDisplayText(text, pendingAttachments)
       if (!trimmed || !ws || ws.readyState !== WebSocket.OPEN) return false
-      lastUserTextRef.current = trimmed
+      if (isApiAgent && unavailableApiChoice) {
+        sendRefusalRef.current = true
+        addToast({type:'warning', title:'Draft kept', message:'Selected API model is unavailable. Review agent settings.'})
+        return false
+      }
+      if (teamFromUrl && (teamTargetReady === false || !memberTarget)) {
+        sendRefusalRef.current = true
+        addToast({ type: 'warning', title: 'Draft kept', message: 'Select a current team recipient before sending.' })
+        return false
+      }
+      if (!capture) lastUserTextRef.current = trimmed
       // Team compose adds params { team, target: "all" | memberId }.
       // #516: the allowlist is the **agent's**, keyed by the same seat id the
       // toggles and the badge read — never the conversation id.
       // #1313: a saved mcp_tools map omits enabled_tools so the turn uses the grant.
-      const pluginParams = chatTurnToolParams(activeChatAgentId || '')
+      const toolParams = chatTurnToolParams(activeChatAgentId || '')
+      const pluginParams = {
+        ...toolParams,
+        ...(replyTo ? { reply_to: replyTo } : {}),
+        ...(draft?.decision ? { decision_answer: draft.decision } : {}),
+      }
       const sectionParams = railSectionsParam()
       const attachArg = attachIds.length > 0 ? attachIds : undefined
       if (teamFromUrl) {
         ws.send(
           buildChatWsFrame(trimmed, undefined, {
             team: teamFromUrl,
-            target: memberTarget || ALL_MEMBERS_TARGET,
+            target: memberTarget,
             ...pluginParams,
             ...sectionParams,
           }, attachArg),
         )
-        clearPendingAttachments()
+        if (!capture && !queuedAttachments && !draft) clearPendingAttachments()
         return true
       }
       if (remoteFromUrl) {
-        if (isOpenMousBotKind(remoteFromUrl)) {
+        if (modelChoice === null || (modelChoice && !sessionFromUrl)) {
+          addToast({ type: 'warning', title: 'Draft kept', message: 'Select a session and an available model.' })
+          sendRefusalRef.current = true
+          return false
+        }
+        if (isOpenMousBotKind(remoteKind)) {
           const target = ombSendTarget(sessionFromUrl, remoteFromUrl, ombBots)
           if (!target) {
             addToast({
@@ -136,41 +205,47 @@ export function useChatSend({
               title: 'Select an OpenMousBot agent',
               message: `${OMB_SELECT_AGENT_WARNING} gap=${OMB_BOT_REQUIRED_GAP}`,
             })
+            sendRefusalRef.current = true
             return false
           }
           ws.send(
             buildChatWsFrame(trimmed, 'remote_harness', {
               remote: remoteFromUrl,
               name: remoteFromUrl,
+              remoteKind,
               op: 'send',
               target,
               ...pluginParams,
               ...sectionParams,
-            }),
+            }, attachArg),
           )
+          if (!capture && !queuedAttachments && !draft) clearPendingAttachments()
           return true
         }
-        if (remoteListsSessions({ id: remoteFromUrl, kind: remoteFromUrl }) && !sessionFromUrl) {
+        if (remoteListsSessions({ id: remoteFromUrl, kind: remoteKind || remoteFromUrl }) && !sessionFromUrl) {
           // #852: a session-capable remote with no chosen session sends
           // fresh instead of blocking the turn behind a picker toast. Users
           // resume explicitly from the navbar session button.
           ws.send(
             buildChatWsFrame(trimmed, 'remote_harness', {
               ...remoteChatTurnParams(remoteFromUrl, sessionFromUrl),
+              remoteKind,
               ...pluginParams,
               ...sectionParams,
             }, attachArg),
           )
+          if (!capture && !queuedAttachments && !draft) clearPendingAttachments()
           return true
         }
         ws.send(
           buildChatWsFrame(trimmed, 'remote_harness', {
             ...remoteChatTurnParams(remoteFromUrl, sessionFromUrl),
+            ...(modelChoice ? { remote_model: modelChoice } : {}),
             ...pluginParams,
             ...sectionParams,
-          }, attachArg),
+          }, attachArg, undefined, submission),
         )
-        clearPendingAttachments()
+        if (!capture && !queuedAttachments && !draft) clearPendingAttachments()
         return true
       }
       const supportParams = isSupportAgent({
@@ -178,9 +253,10 @@ export function useChatSend({
       })
         ? supportTurnExtras()
         : undefined
+      const namedAgy = isCliAgent && (selectedBlueprint === 'agy_agent' || selectedBlueprint === 'agy')
       const persistedModel = (persistedDropdown.model || persistedDropdown.api || '').trim()
-      const explicitModelParam = (
-        (searchParams.get('model') ?? '').trim() ||
+      const explicitModelParam = isApiAgent ? apiManualChoice(searchParams, persistedDropdown.api) : (
+        namedAgy ? currentCliModel : (searchParams.get('model') ?? '').trim() ||
         (isCliAgent ? currentCliModel : persistedModel)
       ).trim()
       // #1317: API turns with no manual model pick send the Company route.
@@ -188,14 +264,21 @@ export function useChatSend({
       const selectedModelParam = isApiAgent
         ? modelForCompanyRoute(explicitModelParam, companyRoute)
         : explicitModelParam
+      const customModel = searchParams.get('custom_model')
+      if (customModel && (!isApiAgent || isCliAgent || teamFromUrl || remoteFromUrl ||
+          !selectedModelParam || selectedModelParam === 'default' || searchParams.get('model') !== selectedModelParam)) {
+        sendRefusalRef.current = true
+        addToast({ type: 'warning', title: 'Draft kept', message: 'Select an exact API connection before sending this custom model.' })
+        return false
+      }
       const agentIdForInference =
         runtimeBlueprint || selectedBlueprint || SUPPORT_AGENT_ID
-      const inferenceSeats = loadInferenceList(agentIdForInference)
+      const inferenceSeats = loadInferenceList(agentIdForInference).filter(seat => (!replyTo && !draft?.decision) || seat.kind === 'llm')
       const inferenceKeys = serializeInferenceList(inferenceSeats)
       let inferenceIndex: number | undefined
       let scaleSeat = inferenceSeats[0]
-      if (newChatPerTask && inferenceSeats.length > 0) {
-        inferenceIndex = nextInferenceIndex(agentIdForInference, inferenceSeats.length)
+      if (!replyTo && !draft?.decision && newChatPerTask && inferenceSeats.length > 0) {
+        inferenceIndex = nextInferenceIndex(agentIdForInference, inferenceSeats.length, !capture)
         scaleSeat = inferenceSeats[inferenceIndex]
       }
       const folderParams = chatFolderParams(agentIdForInference)
@@ -212,16 +295,18 @@ export function useChatSend({
         isApiAgent && loadElicitQuestions(agentIdForInference)
           ? { elicit_questions: true }
           : undefined
+      const switchId = namedAgy ? verifiedCliSwitchId : searchParams.get('cli_switch')
       const cliParams = isCliAgent && currentCli
         ? {
             ...cliAgentChatParams(currentCli, selectedModelParam),
+            ...(switchId ? { cli_switch: switchId } : {}),
             ...(sessionRemote ? { cli_remote: sessionRemote } : {}),
           }
         : isApiAgent && selectedModelParam && selectedModelParam !== 'default'
-          ? { model: selectedModelParam }
+          ? { model: selectedModelParam, ...(customModel ? { custom_model_id: customModel } : {}) }
           : selectedCli
             ? { cli: selectedCli.cli, failover: false }
-            : newChatPerTask
+            : newChatPerTask && !replyTo && !draft?.decision
               ? { new_session: messages.length === 0 }
               : undefined
       // #849: an explicit dropdown pick (persisted cli/model or ?cli=/?model=)
@@ -231,8 +316,8 @@ export function useChatSend({
       const explicitCliPick = Boolean(
         (searchParams.get('cli') ?? '').trim() || (persistedDropdown.cli || '').trim(),
       )
-      const explicitModelPick = Boolean(
-        (searchParams.get('model') ?? '').trim() || (persistedDropdown.model || '').trim(),
+      const explicitModelPick = isApiAgent ? Boolean(explicitModelParam) : Boolean(
+        (searchParams.get('model') ?? '').trim() || (persistedDropdown.model || persistedDropdown.api || '').trim(),
       )
       const seatsDeferred = explicitCliPick || explicitModelPick
       const inferenceParams =
@@ -267,18 +352,10 @@ export function useChatSend({
               : undefined,
           ),
           attachArg,
+          !capture && !replyTo && isApiAgent ? browserComputerTurnLease(selectedBlueprint, runtimeBlueprint) : undefined,
         ),
       )
-      // #566: audit from the value the frame actually carries — the log is a
-      // record of this send, not a parallel derivation of it.
-      recordBackendUse({
-        agentId: agentIdForInference,
-        agentName: selectedAgentName,
-        kind: isCliAgent ? 'cli' : isApiAgent ? 'api' : agentKind,
-        backend: isCliAgent ? (currentCli || '(none)') : (selectedModelParam || 'default'),
-        cliSource: isCliAgent ? currentCliSource : null,
-      })
-      clearPendingAttachments()
+      if (!capture && !queuedAttachments && !draft) clearPendingAttachments()
       return true
     },
     [
@@ -287,21 +364,24 @@ export function useChatSend({
       selectedCli,
       isCliAgent,
       currentCli,
-      currentCliSource,
       currentCliModel,
+      verifiedCliSwitchId,
       persistedDropdown.model,
       persistedDropdown.cli,
       persistedDropdown.api,
       companyRoute,
       isApiAgent,
-      agentKind,
-      selectedAgentName,
+      unavailableApiChoice,
+      isRoutingPending,
       searchParams,
       teamFromUrl,
       memberTarget,
+      teamTargetReady,
       newChatPerTask,
       messages.length,
       remoteFromUrl,
+      remoteKind,
+      remoteModel,
       sessionFromUrl,
       ombBots,
       addToast,
@@ -311,5 +391,28 @@ export function useChatSend({
       bubbleTheme,
     ],
   )
-  return sendText
+  const sendQueued = useCallback(
+    (row: QueuedSendRow, submission?: string) => sendText(row.text, undefined, row.attachments ?? [], row.remoteModel?.id ?? '', submission,
+      row.replyTo ? { ...row.replyTo, submission: 'user-pending-drain-' + row.id } : undefined),
+    [sendText],
+  )
+  function takeSendRefusal(): boolean {
+    const refused = sendRefusalRef.current
+    sendRefusalRef.current = false
+    return refused
+  }
+  return Object.assign(sendText, {
+    sendQueued,
+    takeSendRefusal,
+    prepare(text: string, replyTo?: ReplyRequest): { message: string; blueprint?: string; params?: Record<string, unknown> } | null {
+      let frame: string | null = null
+      sendText(text, (value) => { frame = value }, undefined, undefined, undefined, replyTo)
+      return frame ? JSON.parse(frame) : null
+    },
+    acknowledgePrepared() {
+      const agent = runtimeBlueprint || selectedBlueprint || SUPPORT_AGENT_ID
+      const seats = loadInferenceList(agent)
+      if (newChatPerTask && seats.length) nextInferenceIndex(agent, seats.length)
+    },
+  })
 }

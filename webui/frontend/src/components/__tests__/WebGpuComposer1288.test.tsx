@@ -6,7 +6,7 @@
  * callbacks — i.e. the active agent seat and blueprint_id are untouched.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import NavbarRoutingPicker from '../NavbarRoutingPicker'
 import type { ComposerProviderOption } from '../../lib/composerPicker'
 import {
@@ -71,9 +71,12 @@ describe('#1288 composer WebGPU provider', () => {
       onProviderReconfigure: onReconfigure,
     })
 
+    // The chip opens on this CLI's own models; the WebGPU provider is the
+    // deliberate provider change behind the breadcrumb.
     fireEvent.click(screen.getByTestId('routing-pill-agent'))
-    // The provider is genuinely present in the composer's provider stage.
-    const row = await screen.findByText('WebGPU (in-browser)')
+    await screen.findByTestId('composer-picker')
+    fireEvent.keyDown(screen.getByTestId('composer-picker'), { key: 'Escape' })
+    const row = screen.getByText('WebGPU (in-browser)')
     fireEvent.click(row)
 
     await waitFor(() => expect(onSelectClient).toHaveBeenCalledWith('bonsai2-27b'))
@@ -89,12 +92,16 @@ describe('#1288 composer WebGPU provider', () => {
     renderPicker({ onSelectClientProvider: onSelectClient, onChange })
 
     fireEvent.click(screen.getByTestId('routing-pill-agent'))
-    fireEvent.click(await screen.findByText('WebGPU (in-browser)'))
+    await screen.findByTestId('composer-picker')
+    fireEvent.keyDown(screen.getByTestId('composer-picker'), { key: 'Escape' })
+    fireEvent.click(screen.getByText('WebGPU (in-browser)'))
     await waitFor(() => expect(onSelectClient).toHaveBeenCalledWith('bonsai2-27b'))
 
-    // Now make a normal CLI model pick — emit() clears the client seat.
+    // Now make a normal CLI model pick — emit() clears the client seat. The chip
+    // reopens on this CLI's own models, which is where the pick belongs.
     fireEvent.click(screen.getByTestId('routing-pill-agent'))
-    fireEvent.click(await screen.findByText('codex'))
+    const dialog = await screen.findByTestId('composer-picker')
+    fireEvent.click(within(dialog).getByText('gpt-4'))
     await waitFor(() => expect(onSelectClient).toHaveBeenLastCalledWith(null))
     expect(onChange).toHaveBeenCalledTimes(1)
   })

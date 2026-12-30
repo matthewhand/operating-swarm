@@ -52,6 +52,10 @@ describe('ChatPage paste image (REQ-811)', () => {
       'fetch',
       vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
         const url = String(input)
+        if (url.includes('/v1/llm-profiles')) return {
+          ok:true, json:async () => ({default_llm_profile:'auxiliary',profiles:[{id:'auxiliary',connection_id:'auxiliary',
+            model:'gpt-4o',enabled:true,model_type:'chat',source:'test'}]})
+        }
         if (url.includes('/v1/chat/attachments/')) {
           return {
             ok: true,

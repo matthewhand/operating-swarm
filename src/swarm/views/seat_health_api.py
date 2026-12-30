@@ -1,4 +1,4 @@
-"""Seat health API — one honest verdict for API, CLI and remote seats (#1658).
+"""Seat health API — one honest verdict for API, CLI and remote seats.
 
 Batch-shaped on purpose: the frontend polls every seat it shows, so one request
 per tick beats one per seat. The probe itself is cached in
@@ -17,6 +17,35 @@ from rest_framework.views import APIView
 from swarm.auth import api_permission_classes
 from swarm.core.seat_doctor import MAX_SEATS
 from swarm.core.seat_health import VALID_KINDS
+from swarm.throttling import (
+    HealthProbeAnonRateThrottle,
+    HealthProbeUserRateThrottle,
+)
+
+
+from swarm.core.cli_probe_policy import allowed_http_clis as _allowed_http_clis
+from swarm.core.cli_probe_policy import safe_http_cli_name as _safe_http_cli_name
+
+
+def _sanitize_http_batch(raw_seats: list[Any], allowed_clis: set[str]) -> list[dict[str, Any]]:
+    sanitized: list[dict[str, Any]] = []
+    for item in raw_seats:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or "").strip().lower()
+        seat_id = str(item.get("seat_id") or item.get("id") or "").strip()
+        row: dict[str, Any] = {"kind": kind, "seat_id": seat_id}
+        if kind == "cli":
+            raw_cli = item.get("cli")
+            target = raw_cli if raw_cli not in (None, "") else seat_id
+            safe_cli = _safe_http_cli_name(target, allowed_clis)
+            if safe_cli is None:
+                # Reject untrusted/path-bearing CLI names before probing; keep seat_id intact.
+                row["cli"] = "__untrusted_http_cli__"
+            elif raw_cli not in (None, ""):
+                row["cli"] = safe_cli
+        sanitized.append(row)
+    return sanitized
 
 
 class SeatHealthBatchView(APIView):
@@ -33,6 +62,18 @@ class SeatHealthBatchView(APIView):
     def get_permissions(self):
         return [perm() for perm in api_permission_classes()]
 
+    # This poll is a POST -- it names the seats to probe in a body, because the
+    # rail batches a whole tick into one request -- so the method-keyed read
+    # split cannot reach it and it was charged to the `anon` write budget, the
+    # same bucket as /v1/responses and the operator's own actions. A poll's rate
+    # is a function of fleet size rather than user activity, so a large fleet
+    # throttled the user for traffic they did not generate. Its own scope is
+    # finite, so a pathological poll loop is still capped rather than exempt.
+    throttle_classes = [
+        HealthProbeAnonRateThrottle,
+        HealthProbeUserRateThrottle,
+    ]
+
     @extend_schema(
         operation_id="v1_seats_health",
         summary="Probe API/CLI/remote seats for reachability (never raises).",
@@ -43,10 +84,42 @@ class SeatHealthBatchView(APIView):
         from swarm.core import seat_health
 
         body: Any = request.data if isinstance(request.data, dict) else {}
-        seats = body.get("seats")
-        if not isinstance(seats, list):
-            seats = []
-        results = seat_health.probe_seats(seats, force=bool(body.get("force")))
+        raw_seats = body.get("seats")
+        if not isinstance(raw_seats, list):
+            raw_seats = []
+        allowed_clis = _allowed_http_clis()
+        clean_seats = _sanitize_http_batch(raw_seats, allowed_clis)
+        untrusted = {
+            idx
+            for idx, item in enumerate(clean_seats)
+            if item.get("kind") == "cli" and item.get("cli") == "__untrusted_http_cli__"
+        }
+        probe_input = [
+            {"kind": item["kind"], "seat_id": item["seat_id"]}
+            if idx in untrusted
+            else item
+            for idx, item in enumerate(clean_seats)
+        ]
+        results: list[dict[str, Any]] = []
+        raw_results = seat_health.probe_seats(
+            [item for idx, item in enumerate(clean_seats) if idx not in untrusted],
+            force=bool(body.get("force")),
+        )
+        res_iter = iter(raw_results)
+        for idx, item in enumerate(probe_input):
+            if idx in untrusted:
+                results.append(
+                    seat_health.SeatVerdict(
+                        seat_id=item["seat_id"],
+                        kind="cli",
+                        state=seat_health.STATE_UNKNOWN,
+                        reason="CLI probe over HTTP is limited to known catalog or configured CLIs",
+                    ).as_dict()
+                )
+            else:
+                row = next(res_iter, None)
+                if row is not None:
+                    results.append(row)
         return Response(
             {
                 "object": "seat_health_batch",
@@ -145,6 +218,13 @@ class SeatHealthView(APIView):
     POST /v1/seats/<kind>/<seat_id>/health -> the same row shape as a batch item.
     """
 
+    # Same reasoning as the batch view: a POST, so the read split cannot reach
+    # it, and its rate tracks fleet size rather than anything the user did.
+    throttle_classes = [
+        HealthProbeAnonRateThrottle,
+        HealthProbeUserRateThrottle,
+    ]
+
     def get_permissions(self):
         return [perm() for perm in api_permission_classes()]
 
@@ -158,10 +238,27 @@ class SeatHealthView(APIView):
         from swarm.core import seat_health
 
         body: Any = request.data if isinstance(request.data, dict) else {}
+        norm_kind = (kind or "").strip().lower()
+        kwargs: dict[str, Any] = {}
+        if norm_kind == "cli":
+            allowed_clis = _allowed_http_clis()
+            raw_cli = body.get("cli")
+            target = raw_cli if raw_cli not in (None, "") else seat_id
+            safe_cli = _safe_http_cli_name(target, allowed_clis)
+            if safe_cli is None:
+                verdict = seat_health.SeatVerdict(
+                    seat_id=(seat_id or "").strip(),
+                    kind="cli",
+                    state=seat_health.STATE_UNKNOWN,
+                    reason="CLI probe over HTTP is limited to known catalog or configured CLIs",
+                )
+                return Response({"object": "seat_health", **verdict.as_dict()})
+            if raw_cli not in (None, ""):
+                kwargs["cli"] = safe_cli
         verdict = seat_health.probe_seat(
-            kind,
+            norm_kind or kind,
             seat_id,
             force=bool(body.get("force")),
-            **{k: v for k, v in body.items() if k in {"cli", "base_url", "api_key_env", "api_key_ref", "model"}},
+            **kwargs,
         )
         return Response({"object": "seat_health", **verdict.as_dict()})

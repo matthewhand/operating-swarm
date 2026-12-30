@@ -1,7 +1,7 @@
-"""First-class Company row with a model policy (#1315).
+"""First-class Company row with a model policy.
 
 A Company is the org-level owner of a model policy. New-bot attachment
-(#1317) stores ``company_id`` on the created agent seat, not on this row.
+stores ``company_id`` on the created agent seat, not on this row.
 
 SQLite/Postgres only. No Neon. Policy JSON never holds secrets.
 """

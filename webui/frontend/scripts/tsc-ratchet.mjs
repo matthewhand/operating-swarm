@@ -17,13 +17,18 @@ const frontendDir = join(here, '..')
 const baselinePath = join(frontendDir, 'tsc-ratchet-baseline.txt')
 
 function readBaseline() {
+  let raw
   try {
-    const raw = readFileSync(baselinePath, 'utf8').trim()
-    const parsed = Number.parseInt(raw, 10)
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0
-  } catch {
-    return 0
+    raw = readFileSync(baselinePath, 'utf8').trim()
+  } catch (err) {
+    console.error(`tsc-ratchet: FAIL — could not read baseline ${baselinePath}: ${err?.message ?? err}`)
+    process.exit(1)
   }
+  if (!/^\d+$/.test(raw)) {
+    console.error(`tsc-ratchet: FAIL — invalid baseline value in ${baselinePath}: ${JSON.stringify(raw)}`)
+    process.exit(1)
+  }
+  return Number.parseInt(raw, 10)
 }
 
 const result = spawnSync('npx', ['tsc', '--noEmit', '-p', 'tsconfig.json'], {
@@ -32,11 +37,22 @@ const result = spawnSync('npx', ['tsc', '--noEmit', '-p', 'tsconfig.json'], {
   shell: process.platform === 'win32',
 })
 
+if (result.error) {
+  console.error(`tsc-ratchet: FAIL — failed to run tsc: ${result.error.message}`)
+  process.exit(1)
+}
+
 const output = `${result.stdout ?? ''}${result.stderr ?? ''}`
 const diagnostics = output
   .split('\n')
   .map((line) => line.trim())
   .filter((line) => /error TS\d+/.test(line))
+
+if (result.status !== 0 && diagnostics.length === 0) {
+  console.error(`tsc-ratchet: FAIL — tsc exited ${result.status} without parseable diagnostics.`)
+  if (output.trim()) console.error(output.trim())
+  process.exit(1)
+}
 
 const count = diagnostics.length
 const baseline = readBaseline()

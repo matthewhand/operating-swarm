@@ -1,4 +1,4 @@
-"""GitHub marketplace scan for Teams/Plugins popups (#179).
+"""GitHub marketplace scan for Teams/Plugins popups.
 
 Scans the GitHub repository-search API for community shareables tagged with
 open-swarm topics:

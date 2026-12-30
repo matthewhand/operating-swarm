@@ -31,7 +31,7 @@ class SwarmConfig(AppConfig):
                 exc_info=True
             )
 
-        # #800 follow-up: install the 429-report dedup filter on the throttle
+        # follow-up: install the 429-report dedup filter on the throttle
         # logger. Must run AFTER dictConfig (which rewrites handlers), and
         # early, so the very first 429 of a process is already counted.
         try:
@@ -79,7 +79,7 @@ class SwarmConfig(AppConfig):
                 "DJANGO_SETTINGS_MODULE not set, setting default 'swarm.settings'"
             )
 
-        # #1434: copy a legacy tree (or refuse on conflict). Dotenv load already
+        # copy a legacy tree (or refuse on conflict). Dotenv load already
         # migrated when it ran, so this pass is idempotent and still covers
         # SWARM_SKIP_DOTENV. Pytest must not touch the operator's real tree.
         try:
@@ -130,7 +130,7 @@ class SwarmConfig(AppConfig):
                 raise
             logger.warning("Test-mode guard check failed: %s", e)
 
-        # #1342: refuse SWARM_ALLOW_ANONYMOUS / SWARM_DEMO_MODE in non-debug
+        # refuse SWARM_ALLOW_ANONYMOUS / SWARM_DEMO_MODE in non-debug
         # production — they hand any stranger a full logged-in session.
         self._check_public_anonymous()
 
@@ -145,7 +145,7 @@ class SwarmConfig(AppConfig):
 
     @staticmethod
     def _check_public_anonymous() -> None:
-        """#1342: refuse anonymous preview (a full unauthenticated session) on a
+        """refuse anonymous preview (a full unauthenticated session) on a
         public host, unless the operator sets ``SWARM_ALLOW_PUBLIC_ANONYMOUS=1``.
 
         Same shape as the ``SWARM_TEST_MODE`` guard in ``ready()``:
@@ -305,7 +305,7 @@ class SwarmConfig(AppConfig):
                 logger.info("No XDG/SWARM_CONFIG_PATH swarm_config.json; deferring to cwd fallback.")
                 return {}
             raw = json.loads(Path(path).read_text())
-            cfg = config_loader._substitute_env_vars(raw)
+            cfg = config_loader.resolve_config_env_vars(raw)
             logger.info("Swarm config loaded from %s", path)
             return cfg if isinstance(cfg, dict) else {}
         except Exception as e:

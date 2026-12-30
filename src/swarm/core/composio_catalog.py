@@ -1,11 +1,11 @@
-"""Optional Composio connector catalog source (#1327).
+"""Optional Composio connector catalog source.
 
 Composio's catalog is a large, OAuth-managed connector set that widens the
 Plugins marketplace beyond the Official MCP Registry. This module mirrors
 :mod:`swarm.core.mcp_registry`: TTL cache, paged fetch, last-good on failure,
 ``plugin_spec_from_*`` -> OS plugin spec, and honest warnings.
 
-Two robustness rules from #1327 are load-bearing here:
+Two robustness rules from are load-bearing here:
 
 * **Partial, not fail-closed** — a mid-page failure keeps the pages already
   fetched and reports ``stalled_reason``; the caller merges what is available.

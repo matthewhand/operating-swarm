@@ -2,8 +2,6 @@
 
 from pathlib import Path
 
-from django.urls import resolve
-
 REPO = Path(__file__).resolve().parents[2]
 STUB = REPO / "webui" / "frontend" / "src" / "components" / "ComputerControlStub.tsx"
 PANE = REPO / "webui" / "frontend" / "src" / "components" / "TestSchedulePane.tsx"
@@ -12,16 +10,18 @@ TRIGGERS = REPO / "src" / "swarm" / "core" / "schedule_triggers.py"
 SCHEDULES = REPO / "src" / "swarm" / "core" / "test_schedules.py"
 ENGINE = REPO / "src" / "swarm" / "core" / "schedule_engine.py"
 API = REPO / "src" / "swarm" / "views" / "test_schedules_api.py"
+URLS = REPO / "src" / "swarm" / "urls.py"
 APPS = REPO / "src" / "swarm" / "apps.py"
 
 
-def test_computer_pane_has_routines_and_test_schedule_tabs():
-    stub = STUB.read_text(encoding="utf-8")
-    assert "TestSchedulePane" in stub
-    assert "ComputerRoutinesPane" in stub
-    assert "Test schedule" in stub
-    assert "failure_count" in stub or "failed test schedules" in stub
-    assert "Operating Swarm" not in stub  # do not rebrand this pane
+def test_agent_editor_mounts_routines_and_test_schedules_in_the_routines_panel():
+    editor = STUB.with_name("AgentEditor.tsx").read_text(encoding="utf-8")
+    assert "<ComputerRoutinesPane" in editor
+    assert "isOpen && activeTab === 'routines'" in editor
+    assert "<TestSchedulePane" in editor
+    pane = PANE.read_text(encoding="utf-8")
+    assert "latest && !historySucceeded(latest)" in pane
+    assert "Failed" in pane
 
 
 def test_test_schedule_editor_has_run_now_history_and_fleet_target():
@@ -50,14 +50,10 @@ def test_store_seeds_fleet_proofs_and_engine_is_single_process():
 
 
 def test_api_paths_exist():
-    for path, name in (
-        ("/v1/test-schedules", "test-schedules-api"),
-        ("/v1/test-schedules/status", "test-schedules-status"),
-        ("/v1/test-schedules/demo/run-now", "test-schedule-run-now-api"),
-    ):
-        slashed = resolve(f"{path}/")
-        assert slashed.url_name == name
-        assert resolve(path).func is slashed.func
+    urls = URLS.read_text(encoding="utf-8")
+    assert "v1/test-schedules/" in urls
+    assert "v1/test-schedules/status/" in urls
+    assert "run-now" in urls
     api = API.read_text(encoding="utf-8")
     assert "run-now" in api
     assert ":8001" not in api

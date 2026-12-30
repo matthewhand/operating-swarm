@@ -20,6 +20,7 @@ from swarm.core.cos_topology import (
     ARCHIVE_SECTION_TOOL,
     CREATE_SECTION_TOOL,
     ERROR_ALREADY_ARCHIVED,
+    ERROR_BAD_FOLDER,
     ERROR_CALLER_KIND,
     ERROR_PROTECTED,
     ERROR_ROLE,
@@ -29,6 +30,7 @@ from swarm.core.cos_topology import (
     LIST_SECTIONS_TOOL,
     MOVE_AGENT_TOOL,
     RENAME_SECTION_TOOL,
+    SET_SECTION_FOLDER_TOOL,
     SET_TALK_ACL_TOOL,
     TopologyContext,
     TopologyStores,
@@ -91,6 +93,7 @@ def test_cos_gets_topology_tools_support_and_engineer_do_not():
         ARCHIVE_SECTION_TOOL,
         MOVE_AGENT_TOOL,
         SET_TALK_ACL_TOOL,
+        SET_SECTION_FOLDER_TOOL,
         LIST_SECTIONS_TOOL,
     }
     assert _ctx("support", caller_id="support").tool_objects() == []
@@ -266,57 +269,182 @@ def test_section_change_emits_one_activity_event(tmp_path, monkeypatch):
     assert "Review" in rows[0]["detail"]["message"] or rows[0]["detail"]["message"]
 
 
-def _inject_section_snapshot_change_after_validation(ctx, section_id, mode):
-    """Simulate a changed persisted snapshot between validation and mutation."""
-    original_require = ctx.require_section
-    original_payload = ctx.payload
+@pytest.mark.django_db
+def test_set_and_clear_section_folder_round_trips_through_the_inheritance_lookup(tmp_path):
+    from swarm.core.agent_folder import lookup_agent_folder
 
-    def require_then_change(*args, **kwargs):
-        valid = original_require(*args, **kwargs)
+    # Persisted store: the lookup reads the same file a real CoS session writes.
+    ctx = _ctx(
+        stores=TopologyStores(
+            sections=SectionStore(persist=True),
+            rosters=OFFICE,
+            known_ids=frozenset({"cos", "pat"}),
+        )
+    )
+    section_id = ctx.create_section("Work", agent_ids="pat")["section"]["id"]
+    assert "folder" not in ctx.list_sections()["sections"][0]
 
-        def changed_payload():
-            payload = original_payload()
-            sections = []
-            for row in payload.get("sections") or []:
-                if row.get("id") != section_id:
-                    sections.append(row)
-                elif mode == "archived":
-                    sections.append({**row, "archived": True})
-                elif mode != "missing":
-                    raise AssertionError("invalid synthetic mode")
-            return {**payload, "sections": sections}
+    done = ctx.set_section_folder(section_id, "  /work/tree  ")
+    assert done["ok"] is True
+    assert done["section"]["folder"] == "/work/tree"
+    assert lookup_agent_folder("pat") == "/work/tree"
 
-        ctx.payload = changed_payload
-        return valid
-
-    ctx.require_section = require_then_change
+    cleared = ctx.set_section_folder(section_id, "")
+    assert cleared["ok"] is True
+    assert "folder" not in cleared["section"]
+    assert lookup_agent_folder("pat") == ""
 
 
-def test_section_rename_rejects_archived_write_snapshot():
+def test_set_section_folder_missing_on_the_write_is_not_a_success():
+    """require_section and the write are two reads. A vanished row is an error."""
     ctx = _ctx()
-    sid = ctx.create_section("Work")["section"]["id"]
-    _inject_section_snapshot_change_after_validation(ctx, sid, "archived")
-    result = ctx.rename_section(sid, "Renamed")
-    assert result["ok"] is False
-    assert result["error"] == ERROR_ALREADY_ARCHIVED
-    assert ctx.stores.sections.payload["sections"][0]["name"] == "Work"
+    section_id = ctx.create_section("Work")["section"]["id"]
+    real = ctx.payload
+    calls = {"n": 0}
 
+    def vanish_after_the_existence_check():
+        calls["n"] += 1
+        data = real()
+        if calls["n"] == 1:
+            return data
+        return {**data, "sections": []}
 
-def test_move_agent_rejects_disappeared_write_snapshot():
-    ctx = _ctx()
-    sid = ctx.create_section("Work")["section"]["id"]
-    _inject_section_snapshot_change_after_validation(ctx, sid, "missing")
-    result = ctx.move_agent_to_section("pat", sid)
-    assert result["ok"] is False
+    ctx.payload = vanish_after_the_existence_check
+    result = ctx.set_section_folder(section_id, "/work/tree")
     assert result["error"] == ERROR_UNKNOWN_SECTION
-    assert sid not in (ctx.stores.sections.payload.get("membership") or {}).values()
+    assert result.get("ok") is not True
+    # The second read is not a snapshot to persist. Saving it would drop Work.
+    assert [row.get("name") for row in ctx.stores.sections.payload.get("sections") or []] == ["Work"]
 
 
-def test_move_agent_rejects_archived_write_snapshot():
+def _vanish_after_existence_check(ctx):
+    real = ctx.payload
+    calls = {"n": 0}
+
+    def vanish():
+        calls["n"] += 1
+        data = real()
+        if calls["n"] == 1:
+            return data
+        return {**data, "sections": []}
+
+    ctx.payload = vanish
+
+
+def test_rename_section_missing_on_the_write_is_not_a_success():
+    """The same two-read gap as set_section_folder. A vanished row is an error."""
     ctx = _ctx()
-    sid = ctx.create_section("Work")["section"]["id"]
-    _inject_section_snapshot_change_after_validation(ctx, sid, "archived")
-    result = ctx.move_agent_to_section("pat", sid)
-    assert result["ok"] is False
+    section_id = ctx.create_section("Work")["section"]["id"]
+    _vanish_after_existence_check(ctx)
+    result = ctx.rename_section(section_id, "Later")
+    assert result["error"] == ERROR_UNKNOWN_SECTION
+    assert result.get("ok") is not True
+    assert [row.get("name") for row in ctx.stores.sections.payload.get("sections") or []] == ["Work"]
+
+
+def test_archive_section_missing_on_the_write_is_not_a_success():
+    ctx = _ctx()
+    section_id = ctx.create_section("Work")["section"]["id"]
+    _vanish_after_existence_check(ctx)
+    result = ctx.archive_section(section_id)
+    assert result["error"] == ERROR_UNKNOWN_SECTION
+    assert result.get("ok") is not True
+    stored = ctx.stores.sections.payload.get("sections") or []
+    assert [row.get("name") for row in stored] == ["Work"]
+    assert stored[0].get("archived") is not True
+
+
+def _archive_on_the_write(ctx, section_id: str, *, write_call: int):
+    real = ctx.payload
+    calls = {"n": 0}
+
+    def archive():
+        calls["n"] += 1
+        data = real()
+        if calls["n"] < write_call:
+            return data
+        sections = []
+        for row in data.get("sections") or []:
+            if row.get("id") == section_id:
+                sections.append({**row, "archived": True})
+            else:
+                sections.append(row)
+        return {**data, "sections": sections}
+
+    ctx.payload = archive
+    return calls
+
+
+def test_rename_section_archived_on_the_write_is_not_a_success():
+    """The existence check is one read. An archived write-read must not be saved."""
+    ctx = _ctx()
+    section_id = ctx.create_section("Work")["section"]["id"]
+    calls = _archive_on_the_write(ctx, section_id, write_call=2)
+    result = ctx.rename_section(section_id, "Later")
     assert result["error"] == ERROR_ALREADY_ARCHIVED
-    assert sid not in (ctx.stores.sections.payload.get("membership") or {}).values()
+    assert result.get("ok") is not True
+    stored = ctx.stores.sections.payload.get("sections") or []
+    assert [(row.get("name"), row.get("archived")) for row in stored] == [
+        ("Work", False)
+    ]
+    assert calls["n"] == 2
+
+
+def test_set_section_folder_archived_on_the_write_is_not_a_success():
+    ctx = _ctx()
+    section_id = ctx.create_section("Work")["section"]["id"]
+    calls = _archive_on_the_write(ctx, section_id, write_call=2)
+    result = ctx.set_section_folder(section_id, "/work/tree")
+    assert result["error"] == ERROR_ALREADY_ARCHIVED
+    assert result.get("ok") is not True
+    stored = ctx.stores.sections.payload.get("sections") or []
+    assert [
+        (row.get("name"), row.get("archived"), row.get("folder")) for row in stored
+    ] == [("Work", False, None)]
+    assert calls["n"] == 2
+
+
+def test_move_agent_missing_on_the_write_is_not_a_success():
+    """require_agent and require_section each read once. The write is the third."""
+    ctx = _ctx()
+    section_id = ctx.create_section("Work", agent_ids="pat")["section"]["id"]
+    real = ctx.payload
+    calls = {"n": 0}
+
+    def vanish_on_the_write():
+        calls["n"] += 1
+        data = real()
+        if calls["n"] < 3:
+            return data
+        return {**data, "sections": []}
+
+    ctx.payload = vanish_on_the_write
+    result = ctx.move_agent_to_section("pat", section_id)
+    assert result["error"] == ERROR_UNKNOWN_SECTION
+    assert result.get("ok") is not True
+    stored = ctx.stores.sections.payload
+    assert [row.get("name") for row in stored.get("sections") or []] == ["Work"]
+    assert (stored.get("membership") or {}).get("pat") == section_id
+    assert calls["n"] == 3
+
+
+def test_move_agent_archived_on_the_write_is_not_a_success():
+    ctx = _ctx()
+    section_id = ctx.create_section("Work", agent_ids="pat")["section"]["id"]
+    calls = _archive_on_the_write(ctx, section_id, write_call=3)
+    result = ctx.move_agent_to_section("pat", section_id)
+    assert result["error"] == ERROR_ALREADY_ARCHIVED
+    assert result.get("ok") is not True
+    stored = ctx.stores.sections.payload
+    assert [row.get("archived") for row in stored.get("sections") or []] == [False]
+    assert (stored.get("membership") or {}).get("pat") == section_id
+    assert calls["n"] == 3
+
+
+def test_section_folder_refusals_are_honest():
+    ctx = _ctx()
+    section_id = ctx.create_section("Work")["section"]["id"]
+    assert ctx.set_section_folder(section_id, "/bad/*/path")["error"] == ERROR_BAD_FOLDER
+    assert ctx.set_section_folder("sec_missing", "/x")["error"] == ERROR_UNKNOWN_SECTION
+    assert ctx.set_section_folder("unassigned", "/x")["error"] == ERROR_PROTECTED
+    assert _ctx("engineer", caller_id="eng").set_section_folder(section_id, "/x")["error"] == ERROR_ROLE

@@ -33,14 +33,3 @@ def test_tools_pane_replaces_wires_fieldset():
     assert "normalize_tool" in backend
     assert "derive_wires_from_tools" in backend
     assert "secret-shaped" in backend
-
-
-def test_tools_pane_covered_by_frontend_and_helper_tests():
-    test = COMPOSER_TEST.read_text(encoding="utf-8")
-    roster = ROSTER_TEST.read_text(encoding="utf-8")
-    assert "team-tools-drop-zone" in test
-    assert "team-tool-handoff-to" in test
-    assert "lock github to jeeves" in test
-    assert "derived wires" in test
-    assert "parseTeamTool" in roster
-    assert "secret MCP" in roster

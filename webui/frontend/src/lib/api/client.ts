@@ -8,11 +8,19 @@
 export const API_TOKEN_STORAGE_KEY = 'swarm_api_token'
 export class ApiError extends Error {
   status: number
+  /**
+   * #1830 — the parsed error body, when the server sent one. A structured
+   * refusal (a 409 that lists what still blocks a delete) is otherwise
+   * flattened to one line of prose, and the caller is left unable to show the
+   * operator *why* nothing happened.
+   */
+  body?: unknown
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, body?: unknown) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.body = body
   }
 }
 /**
@@ -22,8 +30,8 @@ export class ApiError extends Error {
  * localStorage bearer when present.
  */
 export class ApiAuthError extends ApiError {
-  constructor(status: number, message: string) {
-    super(status, message)
+  constructor(status: number, message: string, body?: unknown) {
+    super(status, message, body)
     this.name = 'ApiAuthError'
   }
 }
@@ -35,8 +43,13 @@ export class ApiThrottleError extends ApiError {
   /** Seconds until the throttle window frees up (0 when unknown). */
   retryAfterSeconds: number
 
-  constructor(status: number, message: string, retryAfterSeconds: number) {
-    super(status, message)
+  constructor(
+    status: number,
+    message: string,
+    retryAfterSeconds: number,
+    body?: unknown,
+  ) {
+    super(status, message, body)
     this.name = 'ApiThrottleError'
     this.retryAfterSeconds = retryAfterSeconds
   }
@@ -46,7 +59,7 @@ export function isThrottleError(error: unknown): error is ApiThrottleError {
 }
 /** Seconds from a Retry-After header, or 0. */
 function retryAfterFromHeader(response: Response): number {
-  const raw = Number(response.headers.get('Retry-After'))
+  const raw = Number(response.headers?.get('Retry-After'))
   return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : 0
 }
 /** Seconds from DRF's "Expected available in N seconds." prose, or 0. */
@@ -55,6 +68,14 @@ function retryAfterFromDetail(detail: string): number {
   const raw = match ? Number(match[1]) : 0
   return Number.isFinite(raw) && raw > 0 ? raw : 0
 }
+function isPlainBasic401(response: Response): boolean {
+  if (response.status !== 401 || response.type !== 'basic' || response.redirected) return false
+  const contentType = response.headers.get('Content-Type')?.split(';', 1)[0]?.trim().toLowerCase()
+  const challenge = response.headers.get('WWW-Authenticate')?.trim() ?? ''
+  return contentType === 'text/plain'
+    && /^Basic(?:\s+realm\s*=\s*(?:"(?:[^"\\]|\\.)*"|[\w.-]+))?$/i.test(challenge)
+}
+
 /**
  * #581: build the thrown error for a failed API response. A 429 becomes a
  * typed ApiThrottleError whose message is friendly UI prose — the raw DRF
@@ -66,14 +87,28 @@ export async function classifyApiError(
   response: Response,
 ): Promise<ApiError> {
   let detail = ''
+  let body: unknown
   try {
-    const body = await response.json()
-    detail = body?.error ?? body?.detail ?? ''
+    if (isPlainBasic401(response)) {
+      const text = await response.text()
+      // The edge's plain-text refusal is distinct from Swarm's JSON auth errors.
+      if (text.trim() === '401 Unauthorized') {
+        return new ApiError(401, 'The browser received a password challenge. Use its authentication prompt if one appears.')
+      }
+      body = JSON.parse(text)
+    } else {
+      body = await response.json()
+    }
+    const parsed = (body ?? {}) as { error?: unknown; detail?: unknown }
+    const detailText = [parsed.error, parsed.detail].find(
+      (value): value is string => typeof value === 'string' && !!value.trim() && !/^\s*</.test(value),
+    )
+    detail = detailText ?? ''
   } catch {
     // Non-JSON error body; fall through to generic message.
   }
   const message =
-    detail || `Request to ${path} failed with status ${response.status}`
+    detail || (response.status === 401 ? 'Please sign in and try again.' : `Request to ${path} failed with status ${response.status}`)
 
   if (response.status === 429) {
     const retryAfterSeconds = retryAfterFromHeader(response) || retryAfterFromDetail(detail)
@@ -82,25 +117,27 @@ export async function classifyApiError(
       response.status,
       `Too many requests — the server is busy. Please try again in ${wait}.`,
       retryAfterSeconds,
+      body,
     )
   }
 
   if (response.status === 401 || response.status === 403) {
-    const eventDetail: AuthErrorDetail = { status: response.status, message }
-    try {
-      window.dispatchEvent(
-        new CustomEvent<AuthErrorDetail>(AUTH_ERROR_EVENT, {
-          detail: eventDetail,
-        }),
-      )
-    } catch {
-      // Non-browser environment (tests); the typed error below still surfaces.
-    }
-    return new ApiAuthError(response.status, message)
+    return apiAuthError(response.status, message, body)
   }
 
-  return new ApiError(response.status, message)
+  return new ApiError(response.status, message, body)
 }
+function apiAuthError(status: number, message: string, body?: unknown): ApiAuthError {
+  try {
+    window.dispatchEvent(
+      new CustomEvent<AuthErrorDetail>(AUTH_ERROR_EVENT, { detail: { status, message } }),
+    )
+  } catch {
+    // The typed error is also usable outside the browser.
+  }
+  return new ApiAuthError(status, message, body)
+}
+
 export interface AuthErrorDetail {
   status: number
   message: string
@@ -149,19 +186,75 @@ function inferClientSource(): string {
   }
   return ''
 }
-export function buildHeaders(hasBody: boolean): Record<string, string> {
+/**
+ * Which identity a request presents.
+ *
+ * - `token` (the default, and today's behaviour everywhere) sends the saved
+ *   bearer when there is one. `StaticTokenAuthentication` answers with
+ *   `AnonymousUser`, so every such request is the *token* principal — which is
+ *   correct for the catalog and rail surfaces, and wrong for anything whose row
+ *   belongs to a signed-in user.
+ * - `session` means "act as the signed-in browser user": the `Authorization`
+ *   header is omitted even when a bearer is saved, so
+ *   `CustomSessionAuthentication` is the principal and the request is owned by
+ *   that account. Required for `/v1/chat/jobs/`, whose receipts belong to a
+ *   `ChatConversation` a user owns.
+ *
+ * The header is dropped rather than the two credentials being reordered on the
+ * server: `CustomSessionAuthentication.enforce_csrf` deliberately skips CSRF when
+ * a valid static token is present, so putting session auth first would let a
+ * cookie-owned write skip CSRF entirely and change the existing auth contract.
+ * One request, one credential — here, in the shared transport, rather than as a
+ * per-leaf duplicate at each call site.
+ *
+ * A bearer that is *invalid* still fails loudly rather than silently becoming
+ * anonymous: with `session` chosen the request is simply unauthenticated, which
+ * the endpoints answer as 401/403. Token-principal semantics are unchanged.
+ */
+export type ApiCredential = 'token' | 'session'
+/**
+ * Per-request options for the verb helpers below.
+ *
+ * `credential` is the one owner of the token/session choice for these verbs, so
+ * an owner-scoped resource does not grow its own second fetch path: it names the
+ * identity it must act as and the shared transport drops the bearer. Omitting it
+ * is `'token'`, which is byte-identical to the behaviour before it existed.
+ */
+export interface ApiRequestOptions {
+  cache?: RequestCache
+  headers?: Record<string, string>
+  keepalive?: boolean
+  credential?: ApiCredential
+  /**
+   * `AbortSignal`. On `apiPatch`/`apiPost` it is handed to `fetch`, so the
+   * write itself is cancelled.
+   *
+   * On `apiGet` it is observed per caller instead, because #726 shares one
+   * in-flight GET per key: binding the shared `fetch` to one caller's signal
+   * would let an unmounting pane cancel a request four other surfaces are
+   * waiting on. An aborted `apiGet` therefore stops *waiting* and rejects with
+   * the abort reason, while the shared request runs on to serve whoever asks
+   * next.
+   */
+  signal?: AbortSignal
+}
+
+export function buildHeaders(hasBody: boolean, credential: ApiCredential = 'token'): Record<string, string> {
   const headers: Record<string, string> = { Accept: 'application/json' }
   const source = inferClientSource()
   if (source) headers[SOURCE_HEADER] = source
-  const token = getAuthToken()
-  if (token) {
-    headers.Authorization = `Bearer ${token}`
+  if (credential !== 'session') {
+    const token = getAuthToken()
+    if (token) {
+      headers.Authorization = `Bearer ${token}`
+    }
   }
   if (hasBody) {
     headers['Content-Type'] = 'application/json'
   }
   // Django session auth enforces CSRF on unsafe methods; include the token
-  // when the cookie is present (harmless for token/anonymous access).
+  // when the cookie is present (harmless for token/anonymous access, and
+  // required for the `session` credential above).
   const csrfToken = getCookie('csrftoken')
   if (csrfToken) {
     headers['X-CSRFToken'] = csrfToken
@@ -171,17 +264,66 @@ export function buildHeaders(hasBody: boolean): Record<string, string> {
 export async function throwApiError(path: string, response: Response): Promise<never> {
   throw await classifyApiError(path, response)
 }
+function isLoginRedirect(response: Response): boolean {
+  if (!response.redirected || !response.url) return false
+  const { origin, pathname } = new URL(response.url)
+  return typeof window !== 'undefined'
+    && origin === window.location.origin
+    && ['/login', '/login/', '/accounts/login', '/accounts/login/'].includes(pathname)
+}
+
+export async function checkApiResponse(path: string, response: Response): Promise<void> {
+  if (isLoginRedirect(response)) {
+    throw apiAuthError(401, 'Your session has ended. Please sign in and try again.')
+  }
+  if (!response.ok) await throwApiError(path, response)
+  if (response.status === 204) return
+  const contentType = response.headers?.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase()
+  if (contentType === 'text/html' || contentType === 'application/xhtml+xml') {
+    throw new ApiError(response.status, 'The server returned a web page instead of API data. Refresh and try again.')
+  }
+}
+
+/** Decode the JSON contract without exposing HTML or parser internals to the UI. */
+export async function readApiJson<T>(path: string, response: Response): Promise<T> {
+  await checkApiResponse(path, response)
+  try {
+    return await response.json() as T
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error
+    throw new ApiError(response.status, 'The server returned invalid API data. Refresh and try again.')
+  }
+}
+
 /** Session/bearer fetch used by Agent Router (`agent-api.ts`). */
 export async function fetchWithAuth(
   path: string,
   init: RequestInit = {},
+  credential: ApiCredential = 'token',
 ): Promise<Response> {
   const headers = {
-    ...buildHeaders(Boolean(init.body)),
+    ...buildHeaders(Boolean(init.body), credential),
     ...(init.headers as Record<string, string> | undefined),
   }
   return fetch(path, { ...init, headers, credentials: 'include' })
 }
+
+/**
+ * The owner-scoped form: act as the signed-in browser user, never as a saved
+ * bearer. Use it for every endpoint whose records belong to an account, so the
+ * choice is made once in this transport instead of at each call site.
+ */
+export async function fetchAsOwner(
+  path: string,
+  init: RequestInit = {},
+): Promise<Response> {
+  return fetchWithAuth(path, init, 'session')
+}
+export async function postAsOwner<T>(path: string, body: unknown): Promise<T> {
+  const response = await fetchAsOwner(path, { method: 'POST', body: JSON.stringify(body) })
+  return readApiJson<T>(path, response)
+}
+
 /**
  * Cold-mount GET pacing (transport kernel).
  *
@@ -259,41 +401,82 @@ export function pacedApiGet<T>(key: string, run: () => Promise<T>): Promise<T> {
 
 export function apiGet<T>(
   path: string,
-  options?: { cache?: RequestCache; headers?: Record<string, string> },
+  options?: ApiRequestOptions,
 ): Promise<T> {
+  const credential = options?.credential ?? 'token'
+  // The credential is part of the request's identity, so it is part of the
+  // dedupe key: #726 shares one in-flight GET per (path, cache, headers).
+  // Folding it in keeps a token-principal read from being served to a request
+  // that must act as the signed-in user — those are two different rows, not one.
   const key = options
-    ? `${path}::${options.cache ?? ''}::${JSON.stringify(options.headers ?? {})}`
-    : path
-  return pacedApiGet(key, async () => {
+    ? `${path}::${options.cache ?? ''}::${JSON.stringify(options.headers ?? {})}::${credential}`
+    : `${path}::::token`
+  // Checked *before* `pacedApiGet`: an already-aborted caller must not start a
+  // request, and must not charge one to the shared slot other surfaces are
+  // waiting on. `abortable` still handles an abort that lands mid-flight.
+  if (options?.signal?.aborted) return Promise.reject(abortError(options.signal))
+  const shared = pacedApiGet(key, async () => {
     const response = await fetch(path, {
-      headers: { ...buildHeaders(false), ...(options?.headers ?? {}) },
+      headers: {
+        ...buildHeaders(false, credential),
+        ...(options?.headers ?? {}),
+      },
       ...(options?.cache ? { cache: options.cache } : {}),
     })
 
-    if (!response.ok) {
-      await throwApiError(path, response)
-    }
-
-    return (await response.json()) as T
+    return readApiJson<T>(path, response)
   })
+  return abortable(shared, options?.signal)
+}
+
+/**
+ * Stop *waiting* on `promise` when `signal` aborts, without touching it.
+ *
+ * The rejection is an `AbortError`, so a `catch` that already treats an
+ * aborted navigation as "nothing happened" keeps doing so, and a caller that
+ * forgot to handle it sees a real error rather than a hang. The underlying
+ * promise is left alone on purpose — see `ApiRequestOptions.signal`.
+ */
+function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(abortError(signal))
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortError(signal))
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
+  })
+}
+
+function abortError(signal: AbortSignal): Error {
+  const reason = signal.reason
+  if (reason instanceof Error) return reason
+  const error = new Error('The operation was aborted.')
+  error.name = 'AbortError'
+  return error
 }
 export async function apiPatch<T>(
   path: string,
   body: unknown,
-  options?: { keepalive?: boolean },
+  options?: ApiRequestOptions,
 ): Promise<T> {
   const response = await fetch(path, {
     method: 'PATCH',
-    headers: buildHeaders(true),
+    headers: buildHeaders(true, options?.credential ?? 'token'),
     body: JSON.stringify(body),
     ...(options?.keepalive ? { keepalive: true } : {}),
+    ...(options?.signal ? { signal: options.signal } : {}),
   })
 
-  if (!response.ok) {
-    await throwApiError(path, response)
-  }
-
-  return (await response.json()) as T
+  return readApiJson<T>(path, response)
 }
 export async function apiPut<T>(path: string, body: unknown): Promise<T> {
   const response = await fetch(path, {
@@ -302,25 +485,21 @@ export async function apiPut<T>(path: string, body: unknown): Promise<T> {
     body: JSON.stringify(body),
   })
 
-  if (!response.ok) {
-    await throwApiError(path, response)
-  }
-
-  return (await response.json()) as T
+  return readApiJson<T>(path, response)
 }
-export async function apiPost<T>(path: string, body: unknown, options?: { signal?: AbortSignal }): Promise<T> {
+export async function apiPost<T>(
+  path: string,
+  body: unknown,
+  options?: ApiRequestOptions,
+): Promise<T> {
   const response = await fetch(path, {
     method: 'POST',
-    headers: buildHeaders(true),
+    headers: buildHeaders(true, options?.credential ?? 'token'),
     body: JSON.stringify(body),
     ...(options?.signal ? { signal: options.signal } : {}),
   })
 
-  if (!response.ok) {
-    await throwApiError(path, response)
-  }
-
-  return (await response.json()) as T
+  return readApiJson<T>(path, response)
 }
 /** Multipart POST. Do not set Content-Type — the browser supplies the boundary. */
 export async function apiPostForm<T>(
@@ -339,11 +518,7 @@ export async function apiPostForm<T>(
     body,
   })
 
-  if (!response.ok) {
-    await throwApiError(path, response)
-  }
-
-  return (await response.json()) as T
+  return readApiJson<T>(path, response)
 }
 export async function apiDelete(path: string): Promise<void> {
   const response = await fetch(path, {
@@ -351,9 +526,12 @@ export async function apiDelete(path: string): Promise<void> {
     headers: buildHeaders(false),
   })
 
-  if (!response.ok) {
-    await throwApiError(path, response)
-  }
+  await checkApiResponse(path, response)
+}
+/** DELETE a resource and return its authoritative updated representation. */
+export async function apiDeleteJson<T>(path: string): Promise<T> {
+  const response = await fetch(path, { method: 'DELETE', headers: buildHeaders(false) })
+  return readApiJson<T>(path, response)
 }
 /**
  * Make sure Django's csrftoken cookie is set before calling CSRF-protected

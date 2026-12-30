@@ -1,7 +1,12 @@
 # ADR-004: Virtualized infinite chat history
 
-- **Status:** Proposed (look-only; no runtime change in this PR)
-- **Date:** 2026-09-04
+- **Status:** **Partly superseded — see "What actually shipped" below.** The
+  mechanism pick (`@tanstack/react-virtual` ≥ 3.14) was never implemented; the
+  transcript is windowed by hand instead. The *reasoning* below is sound and the
+  two hard problems it predicted are the two that had to be solved. The library is
+  still not installed.
+- **Date:** 2026-09-04 · amended 2026-09-30
+- **Amended by:** #1846(a), shipped in `5801ab3d1`
 - **Issue:** [#575](https://github.com/matthewhand/open-swarm/issues/575) (REQ-163)
 - **Related:** [ADR-001](../ADR-001-primary-ui.md) (SPA Chat only), [websocket chat](../websocket_chat.md), REQ-37 compact / summaries, REQ-143 centred status lines, REQ-117 collapsed code fences, REQ-149 capped overflow lists
 - **Supersedes:** none
@@ -275,3 +280,56 @@ Jump-to-bottom: `virtualizer.scrollToEnd({ behavior: 'smooth' })` when `!virtual
 | Query-only (no virtualizer) | Cache ≠ DOM window. |
 | Paginate API before virtualizing | First paint still mounts every returned bubble; window first. |
 | Home-grown window | Reimplements prepend/follow poorly. |
+
+---
+
+## 9. What actually shipped (added 2026-09-30)
+
+REQ-163's Phase 1 shipped as a **hand-rolled window**, not the virtualizer this
+record chose. The decision was never implemented — this ADR is Phase 0, explicitly
+look-only, and the package was never added — and the work arrived under a
+different issue number, whose premise was that no window existed yet.
+
+**The reasoning in this record was right about the hard parts.** The rejected-
+alternatives table says a home-grown window "reimplements prepend/follow poorly",
+and that is exactly what had to be solved:
+
+- The existing scroll-anchor effect keyed on the message count, which fires for a
+  fetched page but **never** for revealing rows already held — the store does not
+  grow, only the mounted block does. A prepend would have thrown the reader to the
+  top of history, which is worse than having no button at all.
+- Row keys were derived *positionally* within the page they arrived in, so a
+  separately-fetched page restated the keys of rows already held. Reply targets,
+  cached selections and reactions all address rows by key, so one turn's quote
+  could be attributed to another with no error raised anywhere.
+
+Both were found and fixed during implementation, which is the outcome this record
+predicted. Two of the rejected alternatives no longer apply:
+
+| Alt | Status now |
+|---|---|
+| **Home-grown window** | **Shipped.** Prepend and follow were solved, at the cost this record warned about. |
+| Paginate API before virtualizing | **Obsolete.** Server-side paging landed 2026-09-30 — `limit` and `before` reach the `ChatMessage` query — so a limited read no longer mounts the whole thread. |
+
+### Consequences that are now real
+
+- **Find-in-page does not search unmounted rows.** §7 above flagged this as
+  something to document in Phase 1 UX copy. Phase 1 has shipped and the copy does
+  not exist yet. **This is the outstanding user-visible gap.**
+- **No dynamic measurement.** A virtualizer sizes from observed row heights; a
+  hand-rolled window counts rows. A transcript of unusually tall messages mounts
+  more DOM than the row cap suggests.
+- **The library is not installed.** Revisiting means adding a dependency to an SPA
+  with 260,886 bytes of entry-chunk headroom and **13,491 bytes** of CSS headroom
+  under the 70,000-byte gzip ceiling (`npm run build`, 2026-10-01). That trade was
+  measured in this record and decided on those numbers; re-deciding it needs a
+  fresh measurement, not this one. (An earlier draft of this line said the main
+  chunk was "already over the bundle ceiling". It is not: `bundle-budget: PASS`
+  at 339,114 / 600,000 minified. The library was declined on the CSS headroom and
+  on the measured cost, not on a ceiling that had not been reached.)
+
+### When to revisit
+
+If transcripts grow past the current cap, if find-in-page is needed, or if dynamic
+row measurement becomes necessary. Not before — the shipped window is correct and
+bounded, and swapping mechanisms is not free.

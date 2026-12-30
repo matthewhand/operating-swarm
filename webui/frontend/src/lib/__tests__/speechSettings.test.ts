@@ -26,7 +26,7 @@ describe('speechSettings (REQ-77)', () => {
         base_url: 'http://127.0.0.1:9',
         model: 'whisper-1',
         api_key_env: 'STT_API_KEY',
-        api_key: 'sk-should-not-be-required',
+        api_key: 'sk-shoulfixture_fixquired',
       },
       tts: {
         source: 'custom',

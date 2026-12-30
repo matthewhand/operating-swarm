@@ -4,9 +4,9 @@
  *
  * The source of truth is the backend, and it lives in exactly two places:
  *   - `src/swarm/core/remote_impls/_wiring.py` — the per-harness
- *     `capabilities=` literal (TrueForge :359, Octop :372, OpenMuse :391).
- *   - `src/swarm/core/remote_harness.py:285` — the `capabilities_for()`
- *     fallback set, used for an impl that is not registered yet.
+ *     `capabilities=` literal, one `register_harness` block per impl.
+ *   - `src/swarm/core/remote_harness.py` — the `capabilities_for()` fallback
+ *     set, used for an impl that is not registered yet.
  *
  * `SESSION_KINDS` in `remoteSessions.ts` is a *mirror* of that truth. It
  * drifted: `openmuse` was missing, so an OpenMuse seat rendered no session
@@ -17,41 +17,44 @@ import { describe, expect, it } from 'vitest'
 import { remoteListsSessions } from '../remoteSessions'
 
 /**
- * Every remote impl id the backend registers, with the line that declares its
- * `sessions` value. Verified by enumerating `capabilities_for(rid)` over
+ * Every remote impl id the backend registers, with the `sessions` value its
+ * harness declares. Verified by enumerating `capabilities_for(rid)` over
  * `swarm.core.remote_harness._REGISTRY` — a registered harness's own
- * `capabilities` wins over the `:285` fallback, and the two agree.
+ * `capabilities` wins over the `capabilities_for()` fallback, and the two
+ * agree. Each row names the symbol that declares the value, never a line
+ * number: the registrations move whenever a harness gains a capability, and a
+ * stale `:317` is worse than no pointer at all.
  */
 const BACKEND_SESSIONS_DECLARATION: ReadonlyArray<readonly [kind: string, sessions: boolean]> = [
-  // anythingllm — _wiring.py:317 `capabilities_for("anythingllm")` → remote_harness.py:285
+  // anythingllm — `capabilities_for("anythingllm")` → sessions=True
   ['anythingllm', true],
-  // flowise — _wiring.py:337 `capabilities_for("flowise")` → remote_harness.py:285
+  // flowise — `capabilities_for("flowise")` → sessions=True
   ['flowise', true],
-  // herdr — _wiring.py:296 `capabilities_for("herdr")` → sessions=False
-  //   (present in the `:285` fallback for interrogate/server_managed only).
-  //   Herdr lists panes/members; it does not own resumable session history.
+  // herdr — `capabilities_for("herdr")` → sessions=False
+  //   (in the fallback set for interrogate/server_managed only). Herdr lists
+  //   panes/members; it does not own resumable session history.
   ['herdr', false],
-  // hermes — _wiring.py:266 `capabilities_for("hermes")` → remote_harness.py:285
+  // hermes — `capabilities_for("hermes")` → sessions=True
   ['hermes', true],
-  // n8n — _wiring.py:347 `capabilities_for("n8n")` → remote_harness.py:285
+  // n8n — `capabilities_for("n8n")` → sessions=True
   ['n8n', true],
-  // octop — _wiring.py:372 `RemoteCapabilities(sessions=True, server_managed_context=True, ...)`
+  // octop — `RemoteCapabilities(sessions=True, server_managed_context=True, ...)`
   ['octop', true],
-  // omb — _wiring.py:276 `capabilities_for("omb")` → sessions=False.
+  // omb — `capabilities_for("omb")` → sessions=False.
   //   `operate=True` (bots), but listing bots is not resuming sessions.
   ['omb', false],
-  // openmuse — _wiring.py:391 `RemoteCapabilities(sessions=True,
+  // openmuse — `RemoteCapabilities(sessions=True, agents=False,
   //   elicit_questions=True, server_managed_context=True, ...)`; a task is the
-  //   resumable unit and its id is the session id. Also in the `:285` fallback.
+  //   resumable unit and its id is the session id. Also in the fallback set.
   //   THE REGRESSION: this id was missing from SESSION_KINDS.
   ['openmuse', true],
-  // openwebui — _wiring.py:327 `capabilities_for("openwebui")` → remote_harness.py:285
+  // openwebui — `capabilities_for("openwebui")` → sessions=True
   ['openwebui', true],
-  // rakazo — _wiring.py:286 `capabilities_for("rakazo")` → sessions=False
+  // rakazo — `capabilities_for("rakazo")` → sessions=False
   ['rakazo', false],
-  // swarm — _wiring.py:307 `capabilities_for("swarm")` → sessions=False
+  // swarm — `capabilities_for("swarm")` → sessions=False
   ['swarm', false],
-  // trueforge — _wiring.py:359 `RemoteCapabilities(routines=True, sessions=True, elicit_questions=True)`
+  // trueforge — `RemoteCapabilities(routines=True, sessions=True, elicit_questions=True)`
   ['trueforge', true],
 ]
 
@@ -70,8 +73,8 @@ describe('session gate agrees with the backend declaration', () => {
   })
 
   it('covers the OpenMuse alias spellings, since the URL param is unnormalised', () => {
-    // Chat passes `?remote=` straight through as `kind` (ChatPage.tsx:1996),
-    // so `open-muse` / `open_muse` must resolve like `openmuse`.
+    // Chat passes `?remote=` straight through as `kind` (`ChatPage.tsx`), so
+    // `open-muse` / `open_muse` must resolve like `openmuse`.
     expect(remoteListsSessions({ id: 'open-muse', kind: 'open-muse' })).toBe(true)
     expect(remoteListsSessions({ id: 'open_muse', kind: 'open_muse' })).toBe(true)
   })
@@ -86,7 +89,7 @@ describe('session gate agrees with the backend declaration', () => {
 describe('the session gate fails safe', () => {
   it('claims nothing for an unknown or future kind', () => {
     // A kind nobody has declared must not get session history the adapter
-    // may not be able to resume (#425: agent rows presented as sessions).
+    // may not be able to resume — agent rows presented as sessions.
     expect(remoteListsSessions({ id: 'brandnewharness', kind: 'brandnewharness' })).toBe(false)
     expect(remoteListsSessions({ id: 'openmuseish', kind: 'openmuseish' })).toBe(false)
     expect(remoteListsSessions({ id: 'openmuse-lab', kind: 'openmuse-lab' })).toBe(false)

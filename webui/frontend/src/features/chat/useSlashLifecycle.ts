@@ -13,7 +13,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, ty
 import { fetchConfigOptions, fetchSkills, EMPTY_SPEECH } from '../../lib/api/settings'
 import { fetchAgentSkills, isAgentSkillsList } from '../../lib/api/agentSkills'
 import { gettingStartedFlowFromList } from '../../lib/agentSkillsUi'
-import { buildSlashCatalog, filterSlashItems, type CliSlashCommandSpec } from '../../lib/slashMenu'
+import { buildSlashCatalog, filterSlashItems, nextSelectableSlashIndex, type CliSlashCommandSpec } from '../../lib/slashMenu'
 import { fetchAgentSuggestions } from '../../lib/suggestions'
 import { applyVoiceBindToSpeechSettings } from '../../lib/agentVoiceBind'
 import { parseSpeechSettings } from '../../lib/speechSettings'
@@ -39,6 +39,7 @@ import {
 } from '../../lib/webgpuClientSeat'
 import type { PanelToolCall } from '../../components/GenerationsPanel'
 import { assistantCompletionSnippet, type ChatMessage } from './chatMessages'
+import { removeSubmittedDraft } from './usePerAgentDraft'
 
 function clientSeatErrorMessage(err: unknown): string {
   if (err instanceof Error && err.message) return err.message
@@ -62,6 +63,7 @@ export interface UseSlashLifecycleOptions {
   input: string
   slashDismissed: boolean
   hasSendableDraft: boolean
+  isRoutingPending?: () => boolean
   voiceBind: unknown
   speechQueryData: unknown
   conversationId: string
@@ -73,7 +75,8 @@ export interface UseSlashLifecycleOptions {
   suggestionChips: string[]
   setSuggestionChips: (rows: string[]) => void
   cliQueryData: { slash_commands?: Record<string, CliSlashCommandSpec[]> } | undefined
-  submitUserText: (text: string) => void
+  submitComposer?: (text: string, suggestion?: boolean) => void
+  submitUserText: (text: string, resendKey?: string) => boolean | void
   replyTarget: { key: string; text: string } | null
   setReplyTarget: (value: null) => void
   composerWrapRef: { current: HTMLDivElement | null }
@@ -83,7 +86,6 @@ export interface UseSlashLifecycleOptions {
   plusOpen: boolean
   plusRef: { current: HTMLDivElement | null }
   setPlusOpen: (value: boolean) => void
-  setPluginsPanelOpen: (value: boolean) => void
   messages: ChatMessage[]
   awaitingAssistant: boolean
   selectedAgentName: string
@@ -94,9 +96,19 @@ export interface UseSlashLifecycleOptions {
   isRemoteBackedTeam: boolean
   queued: { rows: QueuedSendRow[]; remove: (id: string) => void; restore: (row: QueuedSendRow) => void }
   queuedHoldIds: string[]
+  queueRouteReady?: boolean
+  queueTurnInFlight?: boolean
+  pauseAutomaticQueue?: boolean
+  preferredQueuedRow?: QueuedSendRow
   drainLockRef: { current: boolean }
   streamSeenRef: { current: boolean }
-  sendText: (text: string) => boolean
+  sendQueued: (row: QueuedSendRow) => boolean
+  /** When true, leave queued rows where they are. A mismatch must not drain. */
+  dispatchBlocked?: () => boolean
+  /** Changes with the identity decision so a lifted block drains on that render. */
+  dispatchGeneration?: string
+  /** Toast or other remediation when a local seat would otherwise send anyway. */
+  notifyDispatchBlocked?: () => void
   setAwaitingAssistant: (value: boolean) => void
   setThreads: (updater: (prev: Record<string, ChatMessage[]>) => Record<string, ChatMessage[]>) => void
   conversationIdRef: { current: string }
@@ -119,6 +131,7 @@ export function useSlashLifecycle(opts: UseSlashLifecycleOptions) {
     setSlashSelectedIndex,
     setSlashDismissed,
     hasSendableDraft,
+    isRoutingPending,
     cliQueryData,
     replyTarget,
     voiceBind,
@@ -132,11 +145,11 @@ export function useSlashLifecycle(opts: UseSlashLifecycleOptions) {
     suggestionChips,
     setSuggestionChips,
     setReplyTarget,
+    submitComposer,
     submitUserText,
     plusOpen,
     plusRef,
     setPlusOpen,
-    setPluginsPanelOpen,
     messages,
     awaitingAssistant,
     selectedAgentName,
@@ -147,9 +160,16 @@ export function useSlashLifecycle(opts: UseSlashLifecycleOptions) {
     isRemoteBackedTeam,
     queued,
     queuedHoldIds,
+    queueRouteReady = true,
+    queueTurnInFlight,
+    pauseAutomaticQueue = false,
+    preferredQueuedRow,
     drainLockRef,
     streamSeenRef,
-    sendText,
+    sendQueued,
+    dispatchBlocked,
+    dispatchGeneration = '',
+    notifyDispatchBlocked,
     setAwaitingAssistant,
     setThreads,
     conversationIdRef,
@@ -221,16 +241,37 @@ export function useSlashLifecycle(opts: UseSlashLifecycleOptions) {
     // #1288: a tab-local WebGPU seat runs the completion in the Web Worker and
     // streams it into the real transcript instead of the chat socket. It never
     // touches submitUserText (no server frame, no seat/blueprint change).
+    // A bundle mismatch still keeps the draft: this path must not clear it.
     const clientSeat = getActiveWebGpuSeat()
     if (clientSeat && textToSend.trim()) {
+      if (dispatchBlocked?.()) {
+        notifyDispatchBlocked?.()
+        return
+      }
       runClientSeatCompletion(clientSeat, textToSend)
-      setInput('')
-      setReplyTarget(null)
+      if (submitComposer) return
+      const removed = removeSubmittedDraft(activeChatAgentId, input, conversationId)
+      if (removed) {
+        setInput('')
+        setReplyTarget(null)
+      }
       return
     }
-    submitUserText(textToSend)
-    setInput('')
-    setReplyTarget(null)
+    if (submitComposer) { submitComposer(textToSend); return }
+    const submittedText = input
+    let accepted = false
+    try {
+      accepted = submitUserText(textToSend) !== false
+    } catch {
+      accepted = false
+    }
+    if (accepted) {
+      const removed = removeSubmittedDraft(activeChatAgentId, submittedText, conversationId)
+      if (removed) {
+        setInput('')
+        setReplyTarget(null)
+      }
+    }
   }
 
   // Dynamic skills loading for slash catalog (REQ-169)
@@ -286,8 +327,10 @@ export function useSlashLifecycle(opts: UseSlashLifecycleOptions) {
   )
 
   useEffect(() => {
-    setSlashSelectedIndex(0)
-  }, [slashQuery])
+    // A disabled action may sort first; keyboard selection starts on the first
+    // command the operator can actually invoke (or -1 if there are none).
+    setSlashSelectedIndex(nextSelectableSlashIndex(filteredSlashItems, -1, 1))
+  }, [slashQuery, filteredSlashItems, setSlashSelectedIndex])
 
   useEffect(() => {
     if (!isSlashOpen) return
@@ -314,12 +357,9 @@ export function useSlashLifecycle(opts: UseSlashLifecycleOptions) {
   }
 
   useEffect(() => {
-    if (!plusOpen) {
-      // #516: closing the menu returns it to the actions face.
-      setPluginsPanelOpen(false)
-      return
-    }
+    if (!plusOpen) return
     const onPointer = (event: Event) => {
+      if (event.target instanceof Element && event.target.closest('[data-plugin-trigger]')) return
       if (plusRef.current && !plusRef.current.contains(event.target as Node)) {
         setPlusOpen(false)
       }
@@ -327,6 +367,7 @@ export function useSlashLifecycle(opts: UseSlashLifecycleOptions) {
     const onKey = (event: globalThis.KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault()
+        plusRef.current?.closest('form')?.querySelector<HTMLElement>('[data-plugin-trigger][aria-expanded="true"]')?.focus()
         setPlusOpen(false)
       }
     }
@@ -336,7 +377,7 @@ export function useSlashLifecycle(opts: UseSlashLifecycleOptions) {
       window.removeEventListener('mousedown', onPointer)
       window.removeEventListener('keydown', onKey)
     }
-  }, [plusOpen])
+  }, [plusOpen, plusRef, setPlusOpen])
 
 
   const speechSettings = applyVoiceBindToSpeechSettings(
@@ -358,7 +399,7 @@ export function useSlashLifecycle(opts: UseSlashLifecycleOptions) {
         : [],
     [conversationId, selectedAgentName],
   )
-  const chipsDisabled = status !== 'open'
+  const chipsDisabled = status !== 'open' || Boolean(isRoutingPending?.())
   const demoMode = isDemoMode()
   const demoChips: string[] = demoMode ? demoSuggestionChips() : []
   const [gettingStartedFlow, setGettingStartedFlow] = useState<{
@@ -415,6 +456,7 @@ export function useSlashLifecycle(opts: UseSlashLifecycleOptions) {
     !demoMode &&
     !showSupportJourneyChips &&
     !showGettingStartedFlow &&
+    messages.length === 0 &&
     shouldShowSuggestionChips({
       enabled: useSuggestions,
       chips: suggestionChips,
@@ -425,13 +467,13 @@ export function useSlashLifecycle(opts: UseSlashLifecycleOptions) {
       setSuggestionChips([])
       return
     }
-    if (!threadReady || isWorking || teamFromUrl) return
+    if (!threadReady || messages.length > 0 || teamFromUrl || demoMode ||
+      showSupportJourneyChips || showGettingStartedFlow) return
     const agent = agentIdFromBlueprint(selectedBlueprint)
     if (!agent) return
     let cancelled = false
-    const mode = messages.length === 0 ? 'kickstart' : 'continue'
-    void fetchAgentSuggestions(agent, mode, conversationId).then((chips) => {
-      if (!cancelled && chips.length > 0) setSuggestionChips(chips)
+    void fetchAgentSuggestions(agent, 'kickstart', conversationId).then((chips) => {
+      if (!cancelled) setSuggestionChips(chips)
     })
     return () => {
       cancelled = true
@@ -439,20 +481,24 @@ export function useSlashLifecycle(opts: UseSlashLifecycleOptions) {
   }, [
     useSuggestions,
     threadReady,
-    isWorking,
     teamFromUrl,
+    demoMode,
+    showSupportJourneyChips,
+    showGettingStartedFlow,
     selectedBlueprint,
     messages.length,
     threadKey,
     conversationId,
+    setSuggestionChips,
   ])
 
   const chooseSuggestion = useCallback(
     (text: string) => {
+      if (submitComposer) { submitComposer(text, true); return }
       if (status !== 'open') return
       submitUserText(text)
     },
-    [status, submitUserText],
+    [status, submitComposer, submitUserText],
   )
 
   const wasStreamingRef = useRef(false)
@@ -482,24 +528,36 @@ export function useSlashLifecycle(opts: UseSlashLifecycleOptions) {
     }
   }, [streamingMessage, awaitingAssistant, isWorking, activeChatAgentId, messages, selectedAgentName, isCliAgent])
 
-  useEffect(() => {
-    if (generationIsInFlight(messages, awaitingAssistant) || status !== 'open') return
+  const drainQueued = useCallback((manual?: QueuedSendRow) => {
+    if (dispatchBlocked?.() || (!manual && pauseAutomaticQueue)) return
+    if (
+      !queueRouteReady || queueTurnInFlight || isRoutingPending?.() ||
+      generationIsInFlight(messages, awaitingAssistant) || status !== 'open'
+    ) return
     // #885: a remote seat whose harness has not streamed yet cannot be
     // trusted to be "not in flight" — the #229 seat reset clears
     // awaitingAssistant before the harness's first frames arrive, and
     // draining in that gap removes the row before its pane ever renders.
+    // Match the sender's team-first routing. An old remote query parameter
+    // cannot require a local team to wait for a remote stream.
+    const remoteQueue = teamFromUrl ? isRemoteBackedTeam : isRemoteAgent
     if (
-      drainHoldUntilStreamStarts(isRemoteAgent || isRemoteBackedTeam ? 'remote' : 'api') &&
+      !manual && !preferredQueuedRow && drainHoldUntilStreamStarts(remoteQueue ? 'remote' : 'api') &&
       !streamSeenRef.current
     ) {
       return
     }
-    const next = nextDrainableQueuedSend(queued.rows, queuedHoldIds)
+    // An explicit retry grants one attempt for this exact held row. It cannot
+    // clear another row's hold or start an automatic drain after navigation.
+    const requested = manual ?? preferredQueuedRow
+    const next = requested
+      ? queued.rows.find(row => row === requested && !queuedHoldIds.includes(row.id) && (!manual || row.manualOnly))
+      : nextDrainableQueuedSend(queued.rows, queuedHoldIds)
     if (!next || drainLockRef.current) return
     drainLockRef.current = true
     setAwaitingAssistant(true)
     queued.remove(next.id)
-    if (!sendText(next.text)) {
+    if (!sendQueued(next)) {
       drainLockRef.current = false
       setAwaitingAssistant(false)
       queued.restore(next)
@@ -517,13 +575,16 @@ export function useSlashLifecycle(opts: UseSlashLifecycleOptions) {
           key: `user-pending-drain-${next.id}`,
           role: 'user' as const,
           text: next.text,
+          ...(next.replyTo ? { pendingEnvelope: next } : {}),
           streaming: false,
           pending: true,
           ts: new Date().toISOString(),
         },
       ],
     }))
-  }, [awaitingAssistant, messages, queued, queuedHoldIds, sendText, status, isRemoteAgent, isRemoteBackedTeam, setThreads, threadKey])
+  }, [awaitingAssistant, dispatchBlocked, dispatchGeneration, messages, queued, queuedHoldIds, queueRouteReady, queueTurnInFlight, pauseAutomaticQueue, preferredQueuedRow, sendQueued, status, teamFromUrl, isRemoteAgent, isRemoteBackedTeam, isRoutingPending, setThreads, threadKey])
+
+  useEffect(() => { drainQueued() }, [drainQueued])
 
   useEffect(() => {
     const onTerminated = (event: Event) => {
@@ -560,5 +621,6 @@ export function useSlashLifecycle(opts: UseSlashLifecycleOptions) {
     showSupportJourneyChips, showDemoChips, showSuggestionChips, chooseSuggestion,
     gettingStartedFlow, gettingStartedChips, showGettingStartedFlow,
     handleSend,
+    retryRefused: drainQueued,
   }
 }

@@ -1,4 +1,4 @@
-"""#812 — Flowise adapter (slice 2). Prediction-list + send with the legacy
+"""Flowise adapter (slice 2). Prediction-list + send with the legacy
 short-timeout floor (``_FLOWISE_SEND_TIMEOUT_S``).
 """
 

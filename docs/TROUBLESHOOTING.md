@@ -38,7 +38,7 @@ Fix — set the required production vars (or enable dev mode):
 - …or for local development only, set `DJANGO_DEBUG=true` to use insecure dev defaults.
 
 The error names exactly which var is missing; it surfaces them one at a time, so
-set both. See [CONFIGURATION.md](../CONFIGURATION.md) → Environment Variables.
+set both. See [configuration reference](reference/configuration.md) → Environment Variables.
 
 ### Startup warning: “API authentication is OFF”
 In debug (or with `SWARM_ALLOW_NO_AUTH`) and no `API_AUTH_TOKEN` /
@@ -51,21 +51,21 @@ token before binding to a network-facing interface.
 - Run CLI commands with increased verbosity if supported (e.g., `--verbose`).
 
 ## 5. Getting Help
-- Use `swarm-cli --help` or `<blueprint> --help` for usage info.
-- Review the [QUICKSTART](./QUICKSTART.md) and [DEVELOPER_GUIDE](./DEVELOPER_GUIDE.md).
+- Use `os-cli --help` or `<blueprint> --help` for usage info.
+- Review the [user guide](guides/user-guide.md), the [quickstart excerpts](./QUICKSTART.md), and the [developer guide](developer/README.md).
 - If all else fails, open an issue on the project’s GitHub or reach out to the community.
 
 ### Common CLI mismatches
 - If docs mention `swarm-cli blueprints list` or `swarm-cli run`, use the current commands instead:
-  - List blueprints: `swarm-cli list`
-  - Install executable: `swarm-cli install <name>`
-  - Launch installed executable: `swarm-cli launch <name> --message "..."`
+  - List blueprints: `os-cli list`
+  - Compile executable (`install` is an alias): `os-cli compile <name>`
+  - Launch: `os-cli launch <name> --message "..."`
 
 ---
 
 ## 6. Running Generated Blueprints in Restricted Environments
 
-If you run a generated blueprint (from `swarm-cli wizard`) in a highly restricted sandbox (e.g., some CI or container sandboxes), you may see errors like:
+If you run a generated blueprint (from `os-cli wizard`) in a highly restricted sandbox (e.g., some CI or container sandboxes), you may see errors like:
 
 ```
 PermissionError: [Errno 1] Operation not permitted (socketpair) … during asyncio event loop creation

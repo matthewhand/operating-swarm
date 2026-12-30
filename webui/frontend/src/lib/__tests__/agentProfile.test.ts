@@ -3,6 +3,7 @@ import fixture from './fixtures/agent_template_pack.json'
 import {
   AGENT_PROFILES_STORAGE_KEY,
   DEFAULT_PROFILE,
+  normalizeAvatarBodyShape,
   normalizeAvatarColor,
   normalizeAvatarShape,
   normalizeProfile,
@@ -26,7 +27,17 @@ describe('agentProfile (#1389)', () => {
     expect(parseProfileFromUnknown(null)).toEqual(DEFAULT_PROFILE)
     expect(DEFAULT_PROFILE.avatar_shape).toBe('circle')
     expect(DEFAULT_PROFILE.avatar_color).toBe('')
+    expect(DEFAULT_PROFILE.avatar_body_shape).toBe('')
     expect(DEFAULT_PROFILE.avatar_path).toBeNull()
+  })
+
+  it('normalizes avatar_body_shape next to colour', () => {
+    expect(normalizeAvatarBodyShape(null)).toBe('')
+    expect(normalizeAvatarBodyShape('')).toBe('')
+    expect(normalizeAvatarBodyShape('STAR')).toBe('star')
+    expect(normalizeProfile({ avatar_body_shape: 'blob' }).avatar_body_shape).toBe('blob')
+    expect(() => normalizeAvatarBodyShape('circle')).toThrow(/avatar_body_shape/)
+    expect(() => normalizeAvatarBodyShape('triangle')).toThrow(/avatar_body_shape/)
   })
 
   it('normalizes hex color and known shapes', () => {
@@ -53,11 +64,13 @@ describe('agentProfile (#1389)', () => {
         title: 'Host',
         avatar_shape: 'square',
         avatar_color: '#112233',
+        avatar_body_shape: 'star',
       },
     })
     expect(nested.display_name).toBe('Desk')
     expect(nested.avatar_shape).toBe('square')
     expect(nested.avatar_color).toBe('#112233')
+    expect(nested.avatar_body_shape).toBe('star')
 
     const flat = parseProfileFromUnknown({
       display_name: 'Bee',

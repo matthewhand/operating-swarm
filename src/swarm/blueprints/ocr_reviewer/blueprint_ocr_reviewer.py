@@ -1,4 +1,4 @@
-"""ocr_reviewer — CLI seat that runs Alibaba Open Code Review (#1363).
+"""ocr_reviewer — CLI seat that runs Alibaba Open Code Review.
 
 Kind ``cli``. Default role ``skeptic`` (pass / request changes). The same
 seat can be retagged ``gate``; every review already prints both a skeptic
@@ -261,5 +261,5 @@ def _missing_ocr_binary(error: str, workdir: str | None = None) -> bool:
     return base in {"ocr", "ocr.exe"}
 
 
-# Back-compat alias: #1363 originally used code_reviewer as the OCR seat id.
+# Back-compat alias: originally used code_reviewer as the OCR seat id.
 CodeReviewerBlueprint = OcrReviewerBlueprint

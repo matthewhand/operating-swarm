@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from queue import Queue
 
 import pytest
@@ -195,6 +195,7 @@ def test_sse_subscribe_delivers_followups(tmp_path, monkeypatch):
     ]
     release = threading.Event()
     hold = threading.Event()
+    consumed = threading.Event()
 
     class _Handler(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
@@ -208,12 +209,13 @@ def test_sse_subscribe_delivers_followups(tmp_path, monkeypatch):
                 self.wfile.write(f"data: {hello}\n\n".encode())
                 self.wfile.flush()
                 hold.set()
-                release.wait(2)
+                if not release.wait(5):
+                    return
                 for i, payload in enumerate(extra, start=1):
                     frame = f"id: s:{i}\ndata: {json.dumps(payload)}\n\n"
                     self.wfile.write(frame.encode())
                     self.wfile.flush()
-                time.sleep(0.4)
+                consumed.wait(5)
                 return
             if path == "/api/threads/th-1/messages":
                 body = {
@@ -242,7 +244,7 @@ def test_sse_subscribe_delivers_followups(tmp_path, monkeypatch):
 # files -- 28% of the suite's wall clock. A test-fixture cost, not a
 # behaviour change: the thread still runs the same serve loop.
 
-    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     thread = threading.Thread(target=partial(server.serve_forever, poll_interval=0.02), daemon=True)
     thread.start()
     host, port = "127.0.0.1", server.server_address[1]
@@ -278,10 +280,13 @@ def test_sse_subscribe_delivers_followups(tmp_path, monkeypatch):
         assert texts == ["hello", "alpha", "bravo", "charlie"]
     finally:
         release.set()
+        consumed.set()
         monitor.close()
         server.shutdown()
         server.server_close()
+        thread.join(timeout=2)
         omb_session_watch.reset_monitor_for_tests()
+        assert not thread.is_alive()
 
 
 def test_unwatch_and_quiet_window_drop_track():
@@ -433,3 +438,98 @@ def http_router_factory():
     for server in servers:
         server.shutdown()
         server.server_close()
+
+
+def test_late_poll_does_not_write_after_unwatch(monkeypatch):
+    monitor = OmbSessionMonitor()
+    spec = remotes_core.RemoteSpec(id="omb", title="test", host_label="test", base_url="https://example.invalid")
+    track = monitor.watch_thread(
+        user_key="owner", agent_id="omb", conversation_id="chat", spec=spec,
+        bot_id="bot", thread_id="thread", start_worker=False,
+    )
+    monkeypatch.setattr(monitor, "_persist", lambda *_: pytest.fail("late poll wrote after unwatch"))
+    monitor.unwatch_conversation("owner", "chat")
+    monitor.ingest_messages(track, [_bot_text("late", "late answer")])
+
+
+def test_close_waits_for_the_reader_and_blocks_new_subscriptions(monkeypatch):
+    monitor = OmbSessionMonitor()
+    ready, finish, exited = threading.Event(), threading.Event(), threading.Event()
+    started = []
+
+    def reader(base, headers, stop):
+        started.append(threading.current_thread())
+        ready.set()
+        stop.wait(3)
+        finish.wait(3)
+        exited.set()
+
+    monkeypatch.setattr(monitor, "_sse_loop", reader)
+    monitor._ensure_sse("https://example.invalid", {})
+    assert ready.wait(2)
+    closer = threading.Thread(target=monitor.close)
+    closer.start()
+    try:
+        assert monitor._sse_stops["https://example.invalid"].wait(2)
+        monitor._ensure_sse("https://example.invalid", {})
+        assert len(started) == 1
+        assert closer.is_alive()
+    finally:
+        finish.set()
+        closer.join(3)
+        monitor.close()
+        for thread in started:
+            thread.join(3)
+    assert exited.is_set() and not closer.is_alive()
+    assert not any(thread.is_alive() for thread in started)
+
+
+def test_event_is_scoped_to_the_listener_and_claimed_once(monkeypatch):
+    monitor = OmbSessionMonitor()
+    published = []
+    monkeypatch.setattr(monitor, "_persist", lambda *_: None)
+    monkeypatch.setattr(monitor, "_publish", lambda track, text: published.append((track.conversation_id, text)))
+    try:
+        for name in ("one", "two"):
+            spec = remotes_core.RemoteSpec(id=name, title=name, host_label=name, base_url=f"https://{name}.example.invalid")
+            monitor.watch_thread(
+                user_key="owner", agent_id=name, conversation_id=name, spec=spec,
+                bot_id="bot", thread_id="same", start_worker=False,
+            )
+        message = _bot_text("event", "answer")
+        monitor.ingest_sse(_sse_message("same", message), base_url="https://two.example.invalid")
+        monitor.ingest_messages(monitor.tracks()[1], [message])
+        assert published == [("two", "answer")]
+    finally:
+        monitor.close()
+
+
+def test_close_during_poll_retires_the_remaining_snapshot(monkeypatch):
+    monitor = OmbSessionMonitor()
+    spec = remotes_core.RemoteSpec(id="omb", title="test", host_label="test", base_url="https://example.invalid")
+    calls = []
+    for thread in ("one", "two"):
+        monitor.watch_thread(user_key="owner", agent_id="omb", conversation_id="chat",
+                             spec=spec, bot_id="bot", thread_id=thread, start_worker=False)
+
+    def poll(track):
+        calls.append(track.thread_id)
+        monitor.close()
+
+    monkeypatch.setattr(monitor, "_ensure_sse", lambda *_: None)
+    monkeypatch.setattr(monitor, "_poll_thread", poll)
+    monitor._tick()
+    assert calls == ["one"]
+
+
+def test_unwatch_during_persistence_cannot_enqueue_a_late_notification(monkeypatch):
+    monitor = OmbSessionMonitor()
+    spec = remotes_core.RemoteSpec(id="omb", title="test", host_label="test", base_url="https://example.invalid")
+    track = monitor.watch_thread(user_key="owner", agent_id="omb", conversation_id="chat",
+                                 spec=spec, bot_id="bot", thread_id="one", start_worker=False)
+    monkeypatch.setattr(monitor, "_persist", lambda *_: monitor.unwatch_conversation("owner", "chat"))
+    try:
+        monitor.ingest_messages(track, [_bot_text("id", "late answer")])
+        assert not monitor._pending
+    finally:
+        monitor.close()

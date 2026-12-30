@@ -1,4 +1,4 @@
-"""MCP tool modes for API managed agents (#142).
+"""MCP tool modes for API managed agents.
 
 Modes:
 
@@ -177,7 +177,7 @@ def mcp_fields_from_raw(raw: Mapping[str, Any] | None, *, kind: str = "") -> dic
         return {}
     if kind in ("cli", "remote") and (has_mode or has_servers or has_tools):
         # An off mode and an empty map are not a grant. Only a live mode or a
-        # non-empty tool list is rejected, matching the pre-#1571 check.
+        # non-empty tool list is rejected, matching the pre- check.
         default = MODE_ALL if has_servers and not has_mode else MODE_OFF
         mode = (
             normalize_mcp_mode(incoming.get("mcp_mode"), default=default)
@@ -348,19 +348,28 @@ def update_mcp(agent_id: str, patch: Mapping[str, Any] | None) -> dict[str, Any]
 
 def _mirror_to_design(agent_id: str, mcp: Mapping[str, Any]) -> None:
     try:
-        from swarm.core.router_designs import load_designs, save_designs
+        from swarm.core.router_designs import (
+            designs_write_lock,
+            load_designs,
+            save_designs,
+        )
 
-        agents = load_designs()
-        changed = False
-        for row in agents:
-            if row.get("agent_id") == agent_id:
-                row["mcp_mode"] = mcp[KEY_MODE]
-                row["mcp_servers"] = list(mcp[KEY_SERVERS])
-                row["mcp_tools"] = dict(mcp.get(KEY_TOOLS) or {})
-                changed = True
-                break
-        if changed:
-            save_designs(agents)
+        # This is the third writer of the same one-JSON-list store, so it takes
+        # the same critical section. Without it this mirror's read-modify-write
+        # can land between a design upsert's write and its compensating write
+        # and take an unrelated seat's row with it.
+        with designs_write_lock():
+            agents = load_designs()
+            changed = False
+            for row in agents:
+                if row.get("agent_id") == agent_id:
+                    row["mcp_mode"] = mcp[KEY_MODE]
+                    row["mcp_servers"] = list(mcp[KEY_SERVERS])
+                    row["mcp_tools"] = dict(mcp.get(KEY_TOOLS) or {})
+                    changed = True
+                    break
+            if changed:
+                save_designs(agents)
     except Exception:
         logger.debug("Could not mirror MCP settings onto agent design", exc_info=True)
 
@@ -421,7 +430,13 @@ def catalog_tools(
     cfg = config if isinstance(config, dict) else plugins.swarm_config()
     enabled = plugins.enabled_mcp_servers(cfg)
     saved = plugins.load_mcp_servers(cfg)
+    from swarm.core.desktop_pool import servers_shadowed_by_desktop_pool
+
+    # The detach catalog must include tools attached before pool activation.
+    shadowed = servers_shadowed_by_desktop_pool(agent_id) if scope != "all" else frozenset()
     for name, spec_row in enabled.items():
+        if shadowed and str(name).strip().lower() in shadowed:
+            continue
         if allow is not None and name not in allow:
             continue
         granted: list[str] | None = None
@@ -701,7 +716,7 @@ def _progressive_tools(agent_id: str) -> list[Any]:
     if function_tool is not None:
         wrapped = []
         for fn in _progressive_callables(agent_id):
-            # #890: newer openai-agents + pydantic enforce strict JSON schemas
+            # newer openai-agents + pydantic enforce strict JSON schemas
             # that reject dict[str, Any] returns (additionalProperties). These
             # meta tools are free-form by design, so opt out of strict mode.
             try:
@@ -750,13 +765,29 @@ def apply_mcp_to_agent(
     tool_map = _tool_map(mcp)
     allow = None if tool_map else _allowed_servers(mcp)
     server_names = list(tool_map) if tool_map else list(allow or [])
-    if server_names:
+    from swarm.core.mcp_plugins import as_sdk_function_tool, sdk_safe_mcp_servers
+
+    sdk_agent = callable(getattr(agent, "get_mcp_tools", None)) and hasattr(agent, "tools")
+    from swarm.core.desktop_pool import servers_shadowed_by_desktop_pool
+
+    shadowed = servers_shadowed_by_desktop_pool(agent_id)
+    if not sdk_agent and (server_names or shadowed):
+        server_names = [
+            name for name in server_names
+            if name.strip().lower() not in shadowed and tool_map.get(name) != []
+        ]
         try:
             agent.mcp_servers = server_names
         except Exception:
             pass
+    if sdk_agent:
+        # openai-agents reads server.name on every entry of mcp_servers.
+        sdk_safe_mcp_servers(agent)
     if mcp[KEY_MODE] == MODE_PROGRESSIVE:
-        return _append_tools(agent, _progressive_tools(agent_id))
+        progressive = _progressive_tools(agent_id)
+        if sdk_agent:
+            progressive = [as_sdk_function_tool(t) for t in progressive]
+        return _append_tools(agent, progressive)
     tools = _all_mode_tools(agent_id, config=config, spec=spec, scope="effective")
     if tool_map:
         allowed = [
@@ -764,6 +795,8 @@ def apply_mcp_to_agent(
             for row in catalog_tools(agent_id, config=config, spec=spec, scope="effective")
         ]
         tools = filter_plugin_tools_for_chat(tools, allowed, catalog_ids=detach_names)
+    if sdk_agent:
+        tools = [as_sdk_function_tool(t) for t in tools]
     return _append_tools(agent, tools)
 
 
@@ -844,11 +877,16 @@ def apply_turn_plugin_tools(
     policy, configured = load_grant_state(str(agent_id or ""))
     enforced = configured or bool(policy)
     if persistent:
-        expanded = allowlist_from_persistent_tools(persistent, server_tool_index(cfg)) or []
+        from swarm.core.desktop_pool import servers_shadowed_by_desktop_pool
+
+        # Filter before flattening. Both desktop servers expose "screenshot".
+        shadowed = servers_shadowed_by_desktop_pool(agent_id)
+        effective = {k: v for k, v in persistent.items() if k.strip().lower() not in shadowed}
+        expanded = allowlist_from_persistent_tools(effective, server_tool_index(cfg)) or []
         if enforced:
             expanded = intersect_with_grants(expanded, policy)
-        apply_plugin_mcp_runtime(blueprint, cfg, expanded)
+        apply_plugin_mcp_runtime(blueprint, cfg, expanded, agent_id=str(agent_id or ""))
         return
     resolved = resolve_enabled_tools(str(agent_id or ""), incoming)
     if resolved is not None:
-        apply_plugin_mcp_runtime(blueprint, cfg, resolved)
+        apply_plugin_mcp_runtime(blueprint, cfg, resolved, agent_id=str(agent_id or ""))

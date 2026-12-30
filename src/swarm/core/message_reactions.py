@@ -1,8 +1,11 @@
-"""Chat message emoji reactions + the agent ``add_reaction`` tool (#1411).
+"""Chat message emoji reactions + the agent ``add_reaction`` tool.
 
-Operators toggle a small palette from the message action row. Agents call
-``add_reaction`` to write the same store. Reactions live on the JSON
-transcript (like ``edited``) and never enter model context.
+The agent calls ``add_reaction`` or ``respond_with_reaction`` to acknowledge the
+operator. Its add-only primitive cannot author an operator reaction. Operators
+use the separate toggle on assistant messages, with a configured emoji palette.
+Agent acknowledgements remain outside model context; operator feedback enters
+context only with its referenced assistant message. Both writers' stored rows
+round-trip without rewriting the other writer's history.
 """
 
 from __future__ import annotations
@@ -22,20 +25,49 @@ EVENT_TYPE = "reaction"
 ACTOR_USER = "user"
 ACTOR_AGENT_PREFIX = "agent:"
 
-# Theme-defined reaction sets (#1411). Speech owns the full palette; Simple
-# and IRC define smaller sets. Keep in sync with
-# webui/frontend/src/lib/bubbleThemes/reactions.ts.
+# Theme-defined reaction sets. Speech is the default palette. Simple
+# and IRC are smaller subsets. Speech carries the punk four (🤘 ⚡ 🔥 💀) as
+# well as the Slack-style eight; Trajectory is the only other theme with ⚡.
+# Keep in sync with webui/frontend/src/lib/bubbleThemes/reactions.ts.
 THEME_REACTION_EMOJIS: dict[str, tuple[str, ...]] = {
-    "speech": ("👍", "👎", "❤️", "😂", "🎉", "👀", "🚀", "✅"),
+    "speech": (
+        "👍",
+        "👎",
+        "❤️",
+        "😂",
+        "🎉",
+        "👀",
+        "🚀",
+        "✅",
+        "🤘",
+        "⚡",
+        "🔥",
+        "💀",
+    ),
     "simple": ("👍", "👎", "❤️", "😂", "✅"),
     "irc": ("👍", "👎", "👀", "🎉"),
+    "trajectory": ("👍", "👎", "👀", "🚀", "✅", "⚡"),
 }
 DEFAULT_BUBBLE_THEME = "speech"
 REACTION_EMOJIS: tuple[str, ...] = THEME_REACTION_EMOJIS[DEFAULT_BUBBLE_THEME]
 REACTION_EMOJI_SET = frozenset(
     emoji for emojis in THEME_REACTION_EMOJIS.values() for emoji in emojis
 )
+DEFAULT_USER_REACTION_EMOJIS: tuple[str, ...] = ("👍", "👎")
 RESPOND_TOOL_NAME = "respond_with_reaction"
+
+
+def reactions_enabled() -> bool:
+    """Check if user reactions are enabled via environment configuration."""
+    try:
+        from swarm.utils.env_utils import env_flag
+
+        if env_flag("SWARM_DISABLE_REACTIONS", default=False):
+            return False
+        return env_flag("SWARM_USER_REACTIONS_ENABLED", default=True)
+    except Exception:
+        return True
+
 
 ERROR_NO_SESSION = "add_reaction is not available on this seat"
 ERROR_CHANNEL = "add_reaction is only available on API chat"
@@ -115,6 +147,21 @@ def _as_actor(raw: Any) -> str | None:
     return None
 
 
+def _as_writing_actor(raw: Any) -> str | None:
+    """Actor for a *write*. Only an agent may author a new reaction.
+
+    A ``user`` author is rejected here rather than filtered downstream, so an
+    operator-authored reaction cannot be represented in the store at all. The
+    operator has no control that writes one, which is the same "the affordance
+    does not exist where it does not work" rule the channel restriction in
+    ``ReactionSession.react`` already follows.
+    """
+    text = _as_actor(raw)
+    if text is None or text == ACTOR_USER:
+        return None
+    return text
+
+
 def normalize_reactions(raw: Any) -> list[dict[str, Any]]:
     """Keep only palette emojis with unique actors. Empty list when none."""
     if not isinstance(raw, list):
@@ -156,40 +203,14 @@ def public_reactions(raw: Any, *, viewer: str = ACTOR_USER) -> list[dict[str, An
     return out
 
 
-def toggle_reaction(message: dict[str, Any], emoji: str, actor: str) -> list[dict[str, Any]] | None:
-    """Toggle ``actor`` on ``emoji``. Returns the new list, or None if invalid."""
-    cleaned = normalize_emoji(emoji)
-    who = _as_actor(actor)
-    if cleaned is None or who is None or not isinstance(message, dict):
-        return None
-    current = normalize_reactions(message.get("reactions"))
-    found = False
-    next_rows: list[dict[str, Any]] = []
-    for row in current:
-        actors = list(row["actors"])
-        if row["emoji"] != cleaned:
-            next_rows.append({"emoji": row["emoji"], "actors": actors})
-            continue
-        found = True
-        if who in actors:
-            actors = [item for item in actors if item != who]
-        else:
-            actors.append(who)
-        if actors:
-            next_rows.append({"emoji": cleaned, "actors": actors})
-    if not found:
-        next_rows.append({"emoji": cleaned, "actors": [who]})
-    if next_rows:
-        message["reactions"] = next_rows
-    else:
-        message.pop("reactions", None)
-    return normalize_reactions(message.get("reactions"))
-
-
 def ensure_reaction(message: dict[str, Any], emoji: str, actor: str) -> list[dict[str, Any]] | None:
-    """Add ``actor`` on ``emoji`` if missing. Does not remove. None if invalid."""
+    """Add ``actor`` on ``emoji`` if missing. Does not remove. None if invalid.
+
+    ``actor`` must be an agent: a ``user`` author is rejected, so no operator
+    can author a reaction even if a caller reaches this function directly.
+    """
     cleaned = normalize_emoji(emoji)
-    who = _as_actor(actor)
+    who = _as_writing_actor(actor)
     if cleaned is None or who is None or not isinstance(message, dict):
         return None
     current = normalize_reactions(message.get("reactions"))
@@ -212,6 +233,80 @@ def ensure_reaction(message: dict[str, Any], emoji: str, actor: str) -> list[dic
     else:
         message.pop("reactions", None)
     return stored
+
+
+def toggle_reaction(
+    message: dict[str, Any],
+    emoji: str,
+    actor: str = ACTOR_USER,
+    *,
+    allowed_emojis: tuple[str, ...] | list[str] | set[str] | None = None,
+) -> list[dict[str, Any]] | None:
+    """Toggle a reaction for an actor (user or agent).
+
+    If the actor already reacted with ``emoji``, the reaction is removed (cleared).
+    Otherwise, the actor's reaction on any other emoji on this message is removed
+    (single user reaction per message) and added to ``emoji``.
+
+    Returns the updated reactions list, or None if invalid or disabled.
+    """
+    if not reactions_enabled():
+        return None
+    cleaned = normalize_emoji(emoji)
+    who = _as_actor(actor)
+    if cleaned is None or who is None or not isinstance(message, dict):
+        return None
+    if allowed_emojis is None and who == ACTOR_USER:
+        allowed_emojis = DEFAULT_USER_REACTION_EMOJIS
+    if allowed_emojis is not None and cleaned not in allowed_emojis:
+        return None
+
+    current = normalize_reactions(message.get("reactions"))
+    already_reacted = any(
+        row["emoji"] == cleaned and who in row.get("actors", [])
+        for row in current
+    )
+
+    next_rows: list[dict[str, Any]] = []
+    if already_reacted:
+        for row in current:
+            actors = [a for a in row.get("actors", []) if a != who]
+            if actors:
+                next_rows.append({"emoji": row["emoji"], "actors": actors})
+    else:
+        found_target = False
+        for row in current:
+            actors = [a for a in row.get("actors", []) if a != who]
+            if row["emoji"] == cleaned:
+                actors.append(who)
+                found_target = True
+            if actors:
+                next_rows.append({"emoji": row["emoji"], "actors": actors})
+        if not found_target:
+            next_rows.append({"emoji": cleaned, "actors": [who]})
+
+    stored = normalize_reactions(next_rows)
+    if stored:
+        message["reactions"] = stored
+    else:
+        message.pop("reactions", None)
+    return stored
+
+
+def user_reaction_for_message(message: dict[str, Any]) -> str | None:
+    """Return the emoji the user reacted with on this message, or None."""
+    if not isinstance(message, dict):
+        return None
+    for row in normalize_reactions(message.get("reactions")):
+        if ACTOR_USER in row.get("actors", []):
+            return row["emoji"]
+    return None
+
+
+def format_user_reaction_context(emoji: str, message_ref: str | int) -> str:
+    """Format structured context string naming the reacted-to message and emoji."""
+    return f"[User reaction: {emoji} on message {message_ref}]"
+
 
 
 def resolve_target_index(messages: list[Any], message_index: Any) -> int | None:
@@ -335,17 +430,27 @@ def reset_reaction_session(token) -> None:
 
 
 async def add_reaction(emoji: str, message_index: int = -1) -> str:
-    """Add an emoji reaction to a chat message.
+    """Acknowledge the operator with an emoji. Never use it to state an opinion.
 
-    Use this to acknowledge the operator without writing a full reply
-    (thumbs-up when a task is done, eyes when you are looking). Calling
-    again with the same emoji keeps the reaction; it does not remove it.
-    Omit ``message_index`` (or pass -1) to react to the latest user message.
-    An explicit index is a position in the stored transcript, not in the
-    compacted context window.
+    A reaction is your acknowledgement of what the operator just said, and
+    nothing else. It is not a place for your own opinions, agreement,
+    disagreement, or commentary — if you have something to say, say it in
+    words. Fewest tokens is the whole point: one emoji, no prose, no text
+    reply alongside it. This costs the operator nothing and the next turn
+    nothing, because reactions never enter model context.
+
+    Pick the emoji that means what you mean: 👍 when a task is done, 👀 when
+    you are looking at something, 🎉 when something landed, 🤘 to agree, 🔥
+    for something worth keeping, ⚡ for a fast result, 💀 for a dead end.
+    Calling again with the same emoji keeps the reaction; it does not remove
+    it. Omit ``message_index`` (or pass -1) to react to the latest operator
+    message. An explicit index is a position in the stored transcript, not in
+    the compacted context window.
 
     Args:
-        emoji: One of 👍 👎 ❤️ 😂 🎉 👀 🚀 ✅. Unqualified ❤ is accepted.
+        emoji: One reaction emoji defined by the active bubble theme; the
+            default Speech theme offers 👍 👎 ❤️ 😂 🎉 👀 🚀 ✅ 🤘 ⚡ 🔥 💀.
+            Unqualified ❤ is accepted.
         message_index: Stored-transcript index. -1 = last user message.
     """
     session = current_reaction_session()
@@ -355,10 +460,11 @@ async def add_reaction(emoji: str, message_index: int = -1) -> str:
 
 
 async def respond_with_reaction(emoji: str) -> str:
-    """End this turn with only an emoji reaction and no text reply.
+    """End this turn with one emoji and no text reply.
 
-    Use when a reaction from the active bubble theme (for example a
-    thumbs-up) is the whole response. Do not also write a text reply.
+    Use when a single acknowledgement is the whole response. Fewest tokens is
+    the point: one emoji, no prose, and do not also write a text reply. It
+    acknowledges the operator — it is not a place for your own opinion.
 
     Args:
         emoji: One reaction emoji defined by the active bubble theme.
@@ -400,8 +506,9 @@ def reaction_tool_schema(theme: Any = None) -> dict[str, Any]:
     return {
         "name": RESPOND_TOOL_NAME,
         "description": (
-            "End this turn with only an emoji reaction and no text reply. "
-            "Pick one emoji from the active bubble theme."
+            "End this turn with one emoji and no text reply. It acknowledges the "
+            "operator and is not a place for your own opinion. Fewest tokens is "
+            "the point: one emoji, no prose, and do not also write a text reply."
         ),
         "parameters": {
             "type": "object",
@@ -579,6 +686,7 @@ __all__ = [
     "ERROR_NO_TARGET",
     "EVENT_TYPE",
     "DEFAULT_BUBBLE_THEME",
+    "DEFAULT_USER_REACTION_EMOJIS",
     "REACTION_EMOJIS",
     "RESPOND_TOOL_NAME",
     "THEME_REACTION_EMOJIS",
@@ -588,9 +696,11 @@ __all__ = [
     "add_reaction",
     "emoji_allowed_for_theme",
     "emoji_error",
+    "format_user_reaction_context",
     "reaction_only_record",
     "reaction_tool_schema",
     "reaction_turn_event",
+    "reactions_enabled",
     "reactions_for_theme",
     "resolve_bubble_theme",
     "respond_with_reaction",
@@ -608,4 +718,5 @@ __all__ = [
     "reset_reaction_session",
     "resolve_target_index",
     "toggle_reaction",
+    "user_reaction_for_message",
 ]

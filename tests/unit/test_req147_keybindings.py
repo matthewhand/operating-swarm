@@ -1,5 +1,6 @@
 """REQ-147: Discoverable keybinding tips & Grok-Bot search parity."""
 
+import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -13,6 +14,13 @@ CHAT_PAGE_TSX = REPO_ROOT / "webui" / "frontend" / "src" / "pages" / "ChatPage.t
 _DOCK = CHAT_PAGE_TSX.parent.parent / "features" / "chat" / "ChatBottomDock.tsx"
 KEYBINDING_TIPS_TS = REPO_ROOT / "webui" / "frontend" / "src" / "lib" / "keybindingTips.ts"
 INDEX_CSS = REPO_ROOT / "webui" / "frontend" / "src" / "index.css"
+
+# Parsed stylesheet reads, so the composer-hint assertions below are property
+# reads rather than character windows over a 6,400-line sheet. A needle for
+# `opacity` or a selector fragment cannot tell the composer's rule from any of
+# the hundreds of others that declare the same property.
+sys.path.insert(0, str(REPO_ROOT / "tests" / "helpers"))
+from helpers.css_rules import declaration, selectors  # noqa: E402
 
 
 def test_app_binds_global_cmd_k_search():
@@ -75,10 +83,13 @@ def test_in_field_unfocused_hints_replace_overlay():
     palette = SEARCH_PALETTE_TSX.read_text(encoding="utf-8")
     css = INDEX_CSS.read_text(encoding="utf-8")
 
-    # #1093 (4): the ↵ send hint is retired (the queued pill carries the
-    # enter-interrupt hint); the Esc-to-clear hint stays for typed drafts.
+    # The ↵ send hint and the Esc-to-clear hint are both retired. Neither is
+    # rendered, so "in the source" is the wrong question: the assertion that
+    # matters is that the dock does not paint either one. The two CSS reads
+    # below are parsed, because `index.css` declares `opacity` in hundreds of
+    # rules and a bare needle cannot tell the composer's from any other's.
     assert "composer-send-hint" not in chat
-    assert "composer-clear-hint" in chat
+    assert "composer-clear-hint" not in chat
     assert "KeybindingTips" not in chat
     assert "first-load-tips" not in chat
     assert "searchShortcutLabel" in labels
@@ -86,6 +97,11 @@ def test_in_field_unfocused_hints_replace_overlay():
     assert "os-search-palette__kbd" in palette
     assert ".os-rail-search:hover .os-rail-search__kbd" in css
     assert ".os-rail-search:focus-within .os-rail-search__kbd" not in css
-    assert ".os-composer:hover .os-composer__hint" in css
-    assert ".os-composer:focus-within .os-composer__hint" in css
+    # The composer paints no keyboard-shortcut chip, in markup or in CSS. This
+    # used to assert the reveal rules were PRESENT; they are gone with the chip
+    # and its permanently-reserved 2.1rem slot, so the contract is now an
+    # absence, and `declaration`/`selectors` read absence without a needle.
+    assert declaration(css, ".os-composer__hint", "opacity") is None
+    assert declaration(css, ".os-composer__hint-slot", "min-width") is None
+    assert [s for s in selectors(css) if "os-composer__hint" in s] == []
     assert ".os-search-palette__field:hover .os-search-palette__kbd" in css

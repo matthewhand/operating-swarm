@@ -1,4 +1,4 @@
-"""#1324 — warn when an engine switch loses declared capabilities.
+"""warn when an engine switch loses declared capabilities.
 
 Compares the source engine to the destination. Seat axes come from the
 kind-base declarations (ADR-016). CLI hop axes (export / list / resume)
@@ -21,6 +21,10 @@ CAPABILITY_LABELS: dict[str, str] = {
     "routines": "routines",
     "coordination": "team coordination",
     "parallel_fan_out": "parallel fan-out",
+    # #2169 — published so the capability directory can name the axis. It is
+    # deliberately NOT in `_SEAT_AXES`: every kind declares a stop, so scoring
+    # it would only ever produce a loss for a seat kind that never had one.
+    "interrupt": "turn stop",
     "export": "native transcript export",
     "list": "session list",
     "resume": "session resume",
@@ -149,7 +153,7 @@ def format_engine_switch_warning(
 
 
 def seats_capability_directory(config: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Declared seat capabilities for ``GET /v1/capabilities/seats/`` (#1324).
+    """Declared seat capabilities for ``GET /v1/capabilities/seats/``.
 
     Kind-base rows come from ``seat_capabilities`` (ADR-016), with the
     operator label on each axis. CLI hop rows (list / resume / export) are

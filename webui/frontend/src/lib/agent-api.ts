@@ -1,4 +1,5 @@
-import { fetchWithAuth } from './api'
+import { fetchAsOwner, fetchWithAuth } from './api'
+import { checkApiResponse, readApiJson } from './api/client'
 import type { 
   AgentInfoResponse, 
   RoutingOptionsResponse, 
@@ -8,35 +9,27 @@ import type {
 } from '../types/agent'
 
 export async function fetchAgents(): Promise<AgentInfoResponse> {
-  const response = await fetchWithAuth('/v1/agents/')
-  if (!response.ok) {
-    throw new Error(`Failed to fetch agents: ${response.statusText}`)
-  }
-  return response.json()
+  const path = '/v1/agents/'
+  const response = await fetchWithAuth(path)
+  return readApiJson(path, response)
 }
 
 export async function fetchRoutingOptions(): Promise<{ status: string; data: RoutingOptionsResponse }> {
-  const response = await fetchWithAuth('/v1/agents/routing-options/')
-  if (!response.ok) {
-    throw new Error(`Failed to fetch routing options: ${response.statusText}`)
-  }
-  return response.json()
+  const path = '/v1/agents/routing-options/'
+  const response = await fetchWithAuth(path)
+  return readApiJson(path, response)
 }
 
 export async function fetchAgentStatus(agentId: string): Promise<any> {
-  const response = await fetchWithAuth(`/v1/agents/${agentId}/status/`)
-  if (!response.ok) {
-    throw new Error(`Failed to fetch status for agent ${agentId}`)
-  }
-  return response.json()
+  const path = `/v1/agents/${agentId}/status/`
+  const response = await fetchWithAuth(path)
+  return readApiJson(path, response)
 }
 
 export async function fetchDelegations(): Promise<{ status: string; delegations: DelegationEvent[] }> {
-  const response = await fetchWithAuth('/v1/agents/delegations/')
-  if (!response.ok) {
-    throw new Error(`Failed to fetch delegations: ${response.statusText}`)
-  }
-  return response.json()
+  const path = '/v1/agents/delegations/'
+  const response = await fetchWithAuth(path)
+  return readApiJson(path, response)
 }
 
 export async function routeMessage(params: {
@@ -66,7 +59,8 @@ export async function delegateTask(
   message: string,
   context?: Record<string, any>
 ): Promise<{ status: string; data: DelegationEvent }> {
-  const response = await fetchWithAuth(`/v1/agents/${targetAgentId}/delegate/`, {
+  const path = `/v1/agents/${targetAgentId}/delegate/`
+  const response = await fetchWithAuth(path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -75,19 +69,19 @@ export async function delegateTask(
       context: context || {}
     })
   })
-  if (!response.ok) {
-    const err = await response.json().catch(() => ({}))
-    throw new Error(err.error || `Delegation failed: ${response.statusText}`)
-  }
-  return response.json()
+  return readApiJson(path, response)
 }
 
+/**
+ * The conversation directory and a new conversation both belong to the signed-in
+ * user, so they ask for the session credential explicitly: with a saved bearer
+ * `StaticTokenAuthentication` answers as `AnonymousUser` and the browser sees the
+ * token principal's conversations rather than its own.
+ */
 export async function fetchConversations(): Promise<{ status: string; conversations: AgentConversation[] }> {
-  const response = await fetchWithAuth('/v1/agents/conversations/')
-  if (!response.ok) {
-    throw new Error(`Failed to fetch conversations: ${response.statusText}`)
-  }
-  return response.json()
+  const path = '/v1/agents/conversations/'
+  const response = await fetchAsOwner(path)
+  return readApiJson(path, response)
 }
 
 export interface CliCatalogEntry {
@@ -110,11 +104,9 @@ export interface RemoteFrameworkEntry {
 }
 
 export async function fetchRemoteCatalog(): Promise<{ status: string; frameworks: RemoteFrameworkEntry[] }> {
-  const response = await fetchWithAuth('/v1/agents/remote-catalog/')
-  if (!response.ok) {
-    throw new Error(`Failed to fetch remote catalog: ${response.statusText}`)
-  }
-  return response.json()
+  const path = '/v1/agents/remote-catalog/'
+  const response = await fetchWithAuth(path)
+  return readApiJson(path, response)
 }
 
 export async function generateAgentQuickstarts(payload: {
@@ -176,11 +168,9 @@ export async function fetchLlmProfiles(): Promise<{
 }
 
 export async function fetchCliCatalog(): Promise<{ status: string; clis: CliCatalogEntry[] }> {
-  const response = await fetchWithAuth('/v1/agents/cli-catalog/')
-  if (!response.ok) {
-    throw new Error(`Failed to fetch CLI catalog: ${response.statusText}`)
-  }
-  return response.json()
+  const path = '/v1/agents/cli-catalog/'
+  const response = await fetchWithAuth(path)
+  return readApiJson(path, response)
 }
 
 export async function createDesignedAgent(payload: Record<string, unknown>): Promise<{
@@ -200,26 +190,22 @@ export async function createDesignedAgent(payload: Record<string, unknown>): Pro
 }
 
 export async function deleteDesignedAgent(agentId: string): Promise<void> {
-  const response = await fetchWithAuth(`/v1/agents/design/${encodeURIComponent(agentId)}/`, {
+  const path = `/v1/agents/design/${encodeURIComponent(agentId)}/`
+  const response = await fetchWithAuth(path, {
     method: 'DELETE',
   })
-  if (!response.ok) {
-    const data = await response.json().catch(() => ({}))
-    throw new Error(data.error || `Delete agent failed: ${response.statusText}`)
-  }
+  await checkApiResponse(path, response)
 }
 
 export async function startConversation(
   agentId: string,
   message: string
 ): Promise<{ status: string; conversation: AgentConversation }> {
-  const response = await fetchWithAuth('/v1/agents/conversations/', {
+  const path = '/v1/agents/conversations/'
+  const response = await fetchAsOwner(path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ agent_id: agentId, message })
   })
-  if (!response.ok) {
-    throw new Error(`Failed to start conversation: ${response.statusText}`)
-  }
-  return response.json()
+  return readApiJson(path, response)
 }

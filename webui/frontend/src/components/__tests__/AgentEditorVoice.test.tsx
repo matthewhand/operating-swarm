@@ -68,7 +68,7 @@ describe('AgentEditor voice bind (#116)', () => {
     const voice = await screen.findByTestId('agent-editor-voice')
     expect(voice).toBeInTheDocument()
     fireEvent.click(
-      within(screen.getByTestId('agent-editor-tabs')).getByRole('tab', { name: /Identity/i }),
+      within(screen.getByTestId('agent-editor-tabs')).getByRole('tab', { name: /Media/i }),
     )
     expect(screen.getByTestId('agent-editor-avatar')).toBeInTheDocument()
     fireEvent.click(

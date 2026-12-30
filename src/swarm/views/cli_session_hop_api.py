@@ -1,4 +1,4 @@
-"""REQ-138 / #531 — hop a swarm thread onto a new CLI/API backend.
+"""REQ-138 — hop a swarm thread onto a new CLI/API backend.
 
 GET  /v1/cli-sessions/hop/   capability matrix + defaults
 POST /v1/cli-sessions/hop/   {agent, from_cli, to_cli, conversation_id?, mode?, ...}
@@ -13,6 +13,8 @@ from drf_spectacular.utils import extend_schema
 from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
+
+from swarm.views.cli_sessions_api import _is_operator, _lists_host_store
 
 from swarm.auth import api_permission_classes
 from swarm.core.chat_store import normalize_agent_id, user_key_for
@@ -72,7 +74,7 @@ class CliSessionHopAPIView(APIView):
     @extend_schema(
         operation_id="v1_cli_sessions_hop",
         summary="Start a new backend session and seed it with prior swarm context",
-        responses={200: OpenApiTypes.OBJECT, 400: OpenApiTypes.OBJECT},
+        responses={200: OpenApiTypes.OBJECT, 400: OpenApiTypes.OBJECT, 403: OpenApiTypes.OBJECT},
     )
     def post(self, request, *_args, **_kwargs):
         from swarm.core.cli_session_hop import hop_backend
@@ -95,14 +97,24 @@ class CliSessionHopAPIView(APIView):
         raw_cid = body.get("conversation_id") or body.get("from_conversation_id")
         if isinstance(raw_cid, str):
             conversation_id = raw_cid.strip()
-        import_sid = body.get("import_session_id") or body.get("session_id")
-        if not isinstance(import_sid, str):
-            import_sid = None
+        import_ids = [body[key] for key in ("import_session_id", "session_id") if key in body]
+        if any(not isinstance(value, str) or not value.strip() for value in import_ids):
+            return Response({"error": "Provide a valid selected session ID."}, status=400)
+        normalized_ids = {value.strip() for value in import_ids}
+        if len(normalized_ids) > 1:
+            return Response({"error": "Selected session IDs differ."}, status=400)
+        import_sid = next(iter(normalized_ids), None)
+        config = _swarm_config()
+        if import_sid and _lists_host_store(from_cli, config) and not _is_operator(request):
+            return Response(
+                {"error": "Not permitted to import a provider session."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
         imported = body.get("imported_messages")
-        if not isinstance(imported, list):
-            imported = None
+        if "imported_messages" in body and not isinstance(imported, list):
+            return Response({"error": "Provide a list of transcript turns."}, status=400)
         kind = str(body.get("kind") or "cli").strip().lower()
-        # #900: cross-kind destination (cli | api | remote). Falls back to the
+        # cross-kind destination (cli | api | remote). Falls back to the
         # legacy ``kind`` field so existing CLI/API callers are unchanged.
         to_kind = body.get("to_kind") or body.get("from_kind") and kind
         if not isinstance(to_kind, str) or not to_kind.strip():
@@ -113,29 +125,64 @@ class CliSessionHopAPIView(APIView):
         from_label = from_label.strip() if isinstance(from_label, str) else None
         from_agent = body.get("from_agent") or body.get("from_blueprint")
         from_agent = from_agent.strip() if isinstance(from_agent, str) else None
-        to_agent = body.get("to_agent")
-        to_agent = to_agent.strip() if isinstance(to_agent, str) else None
-        req_user = getattr(request, "user", None)
-        authenticated_user = req_user if (req_user is not None and getattr(req_user, "is_authenticated", False)) else None
+        user = getattr(request, "user", None)
+        phase = body.get("preference_phase") or ""
+        if phase not in ("", "preview", "confirm", "restore"):
+            return Response({"error": "Invalid provider switch phase."}, status=400)
+        if phase:
+            from swarm.middleware import is_shared_preview_user
+
+            if not getattr(user, "is_authenticated", False) or is_shared_preview_user(user):
+                return Response({"error": "The provider switch requires a private signed-in conversation."}, status=403)
+        proof = body.get("proof") or ""
+        model = body.get("destination_model") or ""
+        if phase and (not isinstance(proof, str) or not isinstance(model, str) or len(model) > 255):
+            return Response({"error": "Invalid provider switch details."}, status=400)
+        strategy = body.get("preference_strategy") or "direct"
+        if phase and strategy not in ("direct", "configured", "previous"):
+            return Response({"error": "Unknown handoff strategy."}, status=400)
+        from contextlib import nullcontext
+        from swarm.core.chat_compact import CompactError
+        from swarm.core.cli_session_hop import claim_preference_route, restore_preference_source
+
+        user_key = _user_key(request)
+        claim = (
+            claim_preference_route(user_key, conversation_id)
+            if phase in ("confirm", "restore") else nullcontext(True)
+        )
         try:
-            payload = hop_backend(
-                _user_key(request),
-                agent,
-                from_cli=from_cli,
-                to_cli=to_cli,
-                conversation_id=conversation_id,
-                mode=body.get("mode") or body.get("hop_mode") or "",
-                token_budget=body.get("token_budget") or body.get("hop_token_budget"),
-                import_session_id=import_sid,
-                imported_messages=imported,
-                kind=kind,
-                to_kind=to_kind,
-                to_label=to_label,
-                from_label=from_label,
-                from_agent=from_agent or to_agent,
-                config=_swarm_config(),
-                user=authenticated_user,
-            )
+            with claim as admitted:
+                if not admitted:
+                    return Response({"error": "Wait for the current CLI turn to finish."}, status=409)
+                if phase == "restore":
+                    return Response(restore_preference_source(
+                        user, user_key, agent, conversation_id, proof, config,
+                    ))
+                payload = hop_backend(
+                    user_key,
+                    agent,
+                    from_cli=from_cli,
+                    to_cli=to_cli,
+                    conversation_id=conversation_id,
+                    mode=body.get("mode") or body.get("hop_mode") or "",
+                    token_budget=body.get("token_budget") or body.get("hop_token_budget"),
+                    import_session_id=import_sid,
+                    imported_messages=imported,
+                    strict_transcript_import=True,
+                    kind=kind,
+                    to_kind=to_kind,
+                    to_label=to_label,
+                    from_label=from_label,
+                    from_agent=from_agent,
+                    config=config,
+                    user=user,
+                    preference_phase=phase,
+                    proof=proof,
+                    destination_model=model,
+                    preference_strategy=strategy,
+                )
+        except CompactError as exc:
+            return Response({"error": str(exc)}, status=exc.status)
         except ValueError as exc:
             return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
         except OSError:

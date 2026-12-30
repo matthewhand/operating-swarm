@@ -1,4 +1,4 @@
-"""#812 — the RemoteAdapter base contract.
+"""the RemoteAdapter base contract.
 
 Slice 1 ships the *dispatch seam*: the base declares the async protocol
 surface the issue specifies (``check_health``, ``list_agents``, ``chat``,
@@ -48,6 +48,11 @@ class RemoteAdapter:
     ) -> OperateResult:
         raise NotImplementedError(f"{type(self).__name__}.send")
 
+    def operate_thread(
+        self, op: str, timeout: float, *, target: str, thread_id: str, prompt: str, send_id: str
+    ) -> OperateResult:
+        return OperateResult(self.spec.id, op, False, "Native thread controls are unavailable for this remote.")
+
     def routines(self, timeout: float) -> OperateResult:
         raise NotImplementedError(f"{type(self).__name__}.routines")
 
@@ -82,7 +87,7 @@ class RemoteAdapter:
         raise NotImplementedError(f"{type(self).__name__}.interrogate")
 
     # ------------------------------------------------------------------
-    # Async protocol surface (#812 target shape — filled in per harness).
+    # Async protocol surface (target shape — filled in per harness).
     # ------------------------------------------------------------------
     async def check_health(self, timeout: float = 3.0):
         raise NotImplementedError(f"{type(self).__name__}.check_health")
@@ -113,7 +118,7 @@ class RemoteAdapter:
         raise NotImplementedError(f"{type(self).__name__}.list_routines")
 
     # ------------------------------------------------------------------
-    # Streaming chat surface (#812 slice 3) — consumed polymorphically by
+    # Streaming chat surface (slice 3) — consumed polymorphically by
     # blueprint_remote_harness. Yields ``(delta, done, error)`` tuples,
     # matching the legacy ``iter_*_chat`` generators exactly.
     # ------------------------------------------------------------------
@@ -131,7 +136,7 @@ class RemoteAdapter:
         raise NotImplementedError(f"{type(self).__name__}.empty_reply_hint")
 
     # ------------------------------------------------------------------
-    # Health surface (#812 slice 4) — check_health dispatches through the
+    # Health surface (slice 4) — check_health dispatches through the
     # registry. The base forwards to the shared generic prober (HTTP kinds
     # unchanged); adapters with non-HTTP transports (Herdr) or alternate
     # probe paths override the hooks instead of the prober growing

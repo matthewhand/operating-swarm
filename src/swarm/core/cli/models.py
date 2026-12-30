@@ -1,4 +1,4 @@
-"""#855 slice D — cli_catalog model-cluster queries, moved verbatim.
+"""slice D — cli_catalog model-cluster queries, moved verbatim.
 
 Native-consensus flags, list-models argv, model pinning and capability
 traits. Bodies are verbatim; catalog constants and sibling functions
@@ -75,7 +75,7 @@ def with_native_consensus(name: str, n: int = 2) -> dict[str, Any] | None:
 # qwen: deliberately absent — its current build rejects ``--list-models``
 # ("Unknown arguments") and has no models subcommand, so there is nothing
 # honest to probe; dropdown falls back to ``R.CLI_MODELS`` presets via ``cli_models``.
-# gemini: deliberately absent (#1142) — same case as qwen. The installed CLI
+# gemini: deliberately absent — same case as qwen. The installed CLI
 # rejects both spellings ("Unknown arguments: list-models, listModels") and
 # its --help documents no listing flag or models subcommand; probing it could
 # only ever warn. Dropdown falls back to ``R.CLI_MODELS`` presets.
@@ -89,7 +89,7 @@ LIST_MODELS: dict[str, list[str]] = {
     "pi": ["pi", "--list-models"],
 }
 
-# List-models probes must stay cheap and never hang a Settings / #358 caller.
+# List-models probes must stay cheap and never hang a Settings caller.
 # REQ-877: hard cap is 1.5s so /v1/llm-profiles/ cannot block page hydration.
 LIST_MODELS_TIMEOUT = 1.5
 
@@ -155,7 +155,7 @@ CLI_MODELS: dict[str, list[str]] = {
         "litellm/orchestration",
     ],
     "omp": ["litellm/orchestration", "gemini-2.5-flash", "claude-3-5-sonnet"],
-    # qwen has no list-models probe (#1142-style), so these presets are the
+    # qwen has no list-models probe (style), so these presets are the
     # dropdown fallback. They must name ids the operator gateway actually
     # serves: the old Ollama/Docker tags (qwen2.5-coder:32b, …) are rejected
     # by the live gateway as "400 Invalid model name". These mirror the
@@ -215,7 +215,8 @@ def apply_model(entry: dict[str, Any], name: str, model: str) -> dict[str, Any]:
     cmd = list(entry.get("cmd") or [])
     if not cmd:
         return entry  # no command to pin a model on; don't fabricate a flag-only cmd
-    if flag in cmd:
+    option_end = cmd.index("--") if name == "pi" and "--" in cmd else len(cmd)
+    if flag in cmd[:option_end]:
         i = cmd.index(flag)
         nxt = cmd[i + 1] if i + 1 < len(cmd) else None
         if nxt is not None and nxt != "--":
@@ -225,9 +226,11 @@ def apply_model(entry: dict[str, Any], name: str, model: str) -> dict[str, Any]:
         else:
             cmd.append(model)
     else:
-        insert_at = R._model_flag_insert_at(cmd)
+        insert_at = option_end if name == "pi" and entry.get("prompt_mode", "stdin") == "stdin" and "{prompt}" not in cmd else R._model_flag_insert_at(cmd)
         cmd[insert_at:insert_at] = [flag, model]
     entry["cmd"] = cmd
+    if name == "pi":
+        entry["model_source"] = "explicit"
     return entry
 
 

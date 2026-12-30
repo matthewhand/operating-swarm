@@ -5,15 +5,18 @@ import {
   BUMP_SCOPE_KEY,
   HOSTNAME_OVERRIDE_KEY,
   RETENTION_MODE_KEY,
+  SETTINGS_LAYOUT_KEY,
   isRetentionMode,
   loadBumpCompleted,
   loadBumpScope,
   loadHostnameOverride,
   loadRetentionMode,
+  loadSettingsLayout,
   saveBumpCompleted,
   saveBumpScope,
   saveHostnameOverride,
   saveRetentionMode,
+  saveSettingsLayout,
 } from '../settingsPrefs'
 
 describe('settingsPrefs', () => {
@@ -22,6 +25,7 @@ describe('settingsPrefs', () => {
     localStorage.removeItem(RETENTION_MODE_KEY)
     localStorage.removeItem(BUMP_COMPLETED_KEY)
     localStorage.removeItem(BUMP_SCOPE_KEY)
+    localStorage.removeItem(SETTINGS_LAYOUT_KEY)
   })
 
   it('treats only Count/Disk/Archive/Trash ids as retention modes', () => {
@@ -84,5 +88,43 @@ describe('settingsPrefs', () => {
     saveBumpScope('all')
     window.removeEventListener(BUMP_SCOPE_EVENT, onChange)
     expect(seen).toEqual(['all'])
+  })
+
+  it('defaults settings layout to grid and persists list/grid locally', () => {
+    expect(loadSettingsLayout()).toBe('grid')
+    localStorage.setItem(SETTINGS_LAYOUT_KEY, 'unknown')
+    expect(loadSettingsLayout()).toBe('grid')
+
+    expect(saveSettingsLayout('list')).toBe(true)
+    expect(localStorage.getItem(SETTINGS_LAYOUT_KEY)).toBe('list')
+    expect(loadSettingsLayout()).toBe('list')
+
+    expect(saveSettingsLayout('grid')).toBe(true)
+    expect(localStorage.getItem(SETTINGS_LAYOUT_KEY)).toBe('grid')
+    expect(loadSettingsLayout()).toBe('grid')
+  })
+
+  it('returns false when settings layout persistence throws', () => {
+    const original = Object.getOwnPropertyDescriptor(window, 'localStorage')
+    const throwingStorage = {
+      getItem: () => null,
+      setItem: () => {
+        throw new Error('quota exceeded')
+      },
+      removeItem: () => undefined,
+      clear: () => undefined,
+      key: () => null,
+      length: 0,
+    }
+    Object.defineProperty(window, 'localStorage', {
+      configurable: true,
+      writable: true,
+      value: throwingStorage,
+    })
+    try {
+      expect(saveSettingsLayout('list')).toBe(false)
+    } finally {
+      if (original) Object.defineProperty(window, 'localStorage', original)
+    }
   })
 })

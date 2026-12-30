@@ -3,6 +3,7 @@ import { render, screen, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import AgentSidebar from '../AgentSidebar'
+import { setExperimentalFeatureLocal } from '../../lib/experimentalFeatures'
 import { PINNED_AGENTS_STORAGE_KEY } from '../../lib/pinnedAgents'
 import { HIDDEN_AGENTS_STORAGE_KEY } from '../../lib/hiddenAgents'
 import { AVATAR_ONLY_THRESHOLD } from '../../lib/railResize'
@@ -145,6 +146,7 @@ describe('AgentSidebar Role Badges Overlay Avatar (REQ-175)', () => {
   })
 
   it('#525: a team row carries no role badge — neither on the avatar nor the name row', async () => {
+    setExperimentalFeatureLocal('group_chats_in_rail', true)
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     })
@@ -166,17 +168,17 @@ describe('AgentSidebar Role Badges Overlay Avatar (REQ-175)', () => {
 
     // The row still declares its kind for CSS/tests and screen readers.
     expect(teamRow).toHaveAttribute('data-kind', 'team')
-    expect(teamRow).toHaveAttribute('aria-label', 'Dev Squad (team)')
+    expect(teamRow).toHaveAttribute('aria-label', 'Dev Squad (team) — Concurrent group, 1 member')
 
     // Second row still contains the team snippet.
     const textColumn = teamRow.querySelector('.min-w-0.flex-1')
     expect(textColumn?.querySelector('.block.truncate')).not.toBeNull()
   })
 
-  it('#579: a pinned role badge renders in the tile corner, not as an avatar overlay', async () => {
+  it('#579: a pinned role badge renders inside the tile, not as an avatar overlay', async () => {
     localStorage.setItem(
       PINNED_AGENTS_STORAGE_KEY,
-      JSON.stringify([{ id: 'support', name: 'Support' }]),
+      JSON.stringify([{ id: 'support', name: 'Primary' }]),
     )
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
@@ -192,12 +194,18 @@ describe('AgentSidebar Role Badges Overlay Avatar (REQ-175)', () => {
 
     // Pinned section tile badge is present with .os-fav-tile__badge
     const grid = screen.getByTestId('agent-fav-grid')
-    const pinnedSupport = await within(grid).findByRole('link', { name: /Support/i })
+    const pinnedSupport = await within(grid).findByRole('link', { name: /OS Bot/i })
     const pinnedBadge = pinnedSupport.querySelector('.os-fav-tile__badge')
     expect(pinnedBadge).not.toBeNull()
     expect(pinnedBadge).toHaveClass('os-agent-role-badge')
-    expect(pinnedBadge).toHaveAttribute('data-role', 'support')
-    // #579: corner placement is a CSS contract (top/right, no centre translate).
+    expect(pinnedBadge).toHaveAttribute('data-role', 'primary')
+    // #579: the badge is never an avatar overlay. It USED to be asserted as a
+    // corner box (`top`/`right`, no centre translate) in the sheet; the role now
+    // reads under the tile's name in normal flow, so the placement half of that
+    // contract moved to `PinnedRoleBelowName.test.tsx` (sheet) and
+    // `scripts/measure-pinned-role-row.mjs` (real geometry). What stays here is
+    // the part this file was always about: the badge is the tile's own element
+    // and never an overlay on the avatar.
     expect(pinnedBadge).not.toHaveAttribute('data-avatar-overlay')
   })
 })

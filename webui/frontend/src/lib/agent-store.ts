@@ -1,4 +1,6 @@
+import { markAgentAvatarChoice } from './roleAvatarDefaults'
 import { create } from 'zustand'
+import { primarySeatDisplayName } from './agentProfile'
 import type { 
   Agent, 
   AgentStatus, 
@@ -290,7 +292,7 @@ function decorateRoster(
   const team = state.teams.find((t) => t.id === state.activeTeamId)
   let updated = agentsForTeam(catalog, team).map((a) => ({
     ...a,
-    customName: state.renames[a.agent_id] || a.name,
+    customName: primarySeatDisplayName(state.renames[a.agent_id] || a.name, a.role),
     customPurpose: state.purposes[a.agent_id] || undefined,
     group: state.customSections[a.agent_id] || a.group || 'specialists',
     chiefOfStaff: state.chiefOfStaffId === a.agent_id,
@@ -507,6 +509,7 @@ export const useAgentStore = create<AgentStoreState>((set) => ({
 
   setAgentAvatarTheme: (agentId, theme) =>
     set((state) => {
+      markAgentAvatarChoice(agentId, Boolean(theme))
       const next = { ...state.avatarThemeByAgent }
       if (!theme) delete next[agentId]
       else next[agentId] = theme
@@ -969,4 +972,3 @@ if (typeof window !== 'undefined') {
     if (event.key === HIDDEN_AGENTS_STORAGE_KEY) onHiddenAgentsChanged()
   })
 }
-

@@ -266,7 +266,15 @@ async def test_blueprint_run_payload_has_zero_status_strings(monkeypatch):
             with patch.object(consumer, "send", new_callable=AsyncMock):
                 await consumer.respond_with_blueprint("jeeves", "message-response-req70")
 
+    from swarm.core.time_awareness import is_already_stamped, strip_message_timestamp
+
     payload = seen["messages"]
     _assert_no_chrome(payload)
-    assert any(m["content"] == "hello there" for m in payload)
-    assert any(m["content"] == "hi back" for m in payload)
+    user_rows = [
+        m for m in payload
+        if m.get("role") == "user" and isinstance(m.get("content"), str)
+    ]
+    assert len(user_rows) == 1
+    assert is_already_stamped(user_rows[0]["content"])
+    assert strip_message_timestamp(user_rows[0]["content"]) == "hello there"
+    assert any(m.get("content") == "hi back" for m in payload)

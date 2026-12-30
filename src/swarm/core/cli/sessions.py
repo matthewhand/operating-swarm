@@ -1,4 +1,4 @@
-"""#855 slice D — cli_catalog session-cluster queries, moved verbatim.
+"""slice D — cli_catalog session-cluster queries, moved verbatim.
 
 List/resume/export capability resolution for catalog CLIs. Bodies are
 verbatim; every catalog constant and sibling function they read resolves
@@ -85,7 +85,19 @@ def list_sessions_store_dir(name: str, config: dict[str, Any] | None = None) -> 
     env_map = {
         R.AGY_CONVERSATIONS_STORE: "SWARM_AGY_CONVERSATIONS_DIR",
         R.OMP_SESSIONS_STORE: "SWARM_OMP_SESSIONS_DIR",
+        R.CODEX_SESSIONS_STORE: "SWARM_CODEX_HOME",
+        R.CLAUDE_PROJECTS_STORE: "SWARM_CLAUDE_PROJECTS_DIR",
+        R.GEMINI_SESSIONS_STORE: "SWARM_GEMINI_SESSIONS_DIR",
+        R.PI_SESSIONS_STORE: "SWARM_PI_SESSIONS_DIR",
     }
+    for store_attr, env_var in [
+        ("CLAUDE_PROJECTS_STORE", "SWARM_CLAUDE_PROJECTS_DIR"),
+        ("GEMINI_SESSIONS_STORE", "SWARM_GEMINI_SESSIONS_DIR"),
+        ("PI_SESSIONS_STORE", "SWARM_PI_SESSIONS_DIR"),
+    ]:
+        val = getattr(R, store_attr, None)
+        if val:
+            env_map[val] = env_var
     env = os.environ.get(env_map.get(kind, ""), "").strip()
     if env:
         return os.path.expanduser(env)
@@ -96,7 +108,20 @@ def list_sessions_store_dir(name: str, config: dict[str, Any] | None = None) -> 
     kind_defaults = {
         R.AGY_CONVERSATIONS_STORE: R.DEFAULT_AGY_CONVERSATIONS_DIR,
         R.OMP_SESSIONS_STORE: R.DEFAULT_OMP_SESSIONS_DIR,
+        R.CODEX_SESSIONS_STORE: R.DEFAULT_CODEX_HOME,
+        R.CLAUDE_PROJECTS_STORE: R.DEFAULT_CLAUDE_PROJECTS_DIR,
+        R.GEMINI_SESSIONS_STORE: R.DEFAULT_GEMINI_SESSIONS_DIR,
+        R.PI_SESSIONS_STORE: R.DEFAULT_PI_SESSIONS_DIR,
     }
+    for store_attr, default_attr in [
+        ("CLAUDE_PROJECTS_STORE", "DEFAULT_CLAUDE_PROJECTS_DIR"),
+        ("GEMINI_SESSIONS_STORE", "DEFAULT_GEMINI_SESSIONS_DIR"),
+        ("PI_SESSIONS_STORE", "DEFAULT_PI_SESSIONS_DIR"),
+    ]:
+        val = getattr(R, store_attr, None)
+        default_val = getattr(R, default_attr, None)
+        if val and default_val:
+            kind_defaults[val] = default_val
     default_dir = kind_defaults.get(kind)
     return os.path.expanduser(default_dir) if default_dir else None
 

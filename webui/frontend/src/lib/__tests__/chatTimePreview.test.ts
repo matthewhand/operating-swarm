@@ -1,3 +1,4 @@
+import { __resetRailPreviewScopeForTests } from '../railPreviewScope'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   classifyErrorPreview,
@@ -8,7 +9,6 @@ import {
 } from '../chatTime'
 import {
   AGENT_CHAT_SESSIONS_EVENT,
-
   putAgentChatSession,
 } from '../agentChatSessions'
 
@@ -79,9 +79,9 @@ describe('REQ-177: Rail preview snippet and live updates', () => {
     })
 
 
-    it('uses the CLI activity fallback when no other timestamp exists (#67)', () => {
+    it('does not claim CLI activity is a message timestamp', () => {
       const res = getRowLastMessage('qwen', [], { description: 'Qwen agent' }, 1725500020000)
-      expect(res.timestamp).toBe(1725500020000)
+      expect(res.timestamp).toBeNull()
       const none = getRowLastMessage('qwen', [], { description: 'Qwen agent' })
       expect(none.timestamp).toBeNull()
     })
@@ -91,29 +91,30 @@ describe('REQ-177: Rail preview snippet and live updates', () => {
         conversationId: 'conv-123',
         messages: [
           { key: 'msg-user-1725500000000', role: 'user', text: 'Hello support' },
-          { key: 'msg-asst-1725500005000', role: 'assistant', text: 'Hello! I am here to help you.' },
+          { key: 'opaque-message-id', role: 'assistant', text: 'Hello! I am here to help you.', ts: '2024-09-05T05:33:25Z' },
         ],
       })
 
       const res = getRowLastMessage('support', [], { description: 'Support agent description' })
       expect(res.snippet).toBe('Hello! I am here to help you.')
-      expect(res.timestamp).toBe(1725500005000)
+      expect(res.timestamp).toBe(Date.parse('2024-09-05T05:33:25Z'))
     })
 
     it('falls back to latest user message if agent has not replied yet', () => {
       putAgentChatSession('codey', {
         conversationId: 'conv-456',
         messages: [
-          { key: 'user-1-1725500010000', role: 'user', text: 'Please write a script for me' },
+          { key: 'user-1-1725500010000', role: 'user', text: 'Please write a script for me', receivedAt: '2024-09-05T05:33:30Z' },
         ],
       })
 
       const res = getRowLastMessage('codey', [], { description: 'Code generator' })
       expect(res.snippet).toBe('Please write a script for me')
-      expect(res.timestamp).toBe(1725500010000)
+      expect(res.timestamp).toBe(Date.parse('2024-09-05T05:33:30Z'))
     })
 
-    it('updates live and dispatches AGENT_CHAT_SESSIONS_EVENT when new message is stored', () => {
+    it('publishes the public rail event after storing a message for the verified account', () => {
+      expect(AGENT_CHAT_SESSIONS_EVENT).toBe('swarm:agent-chat-sessions')
       let eventFired = false
       let detailAgent: string | undefined
 
@@ -249,4 +250,62 @@ describe('#844 server snippet hydration', () => {
     expect(res.snippet).not.toContain('endpoint not configured')
     expect(res.previewClass).toBe('error')
   })
+})
+
+describe('event-paired rail recency', () => {
+  beforeEach(() => localStorage.clear())
+  const older = '2026-12-28T21:00:00Z'
+  const later = '2026-12-28T21:01:00Z'
+  it('retains provider time ahead of a later local receive observation', () => {
+    putAgentChatSession('a', { conversationId: 'c', messages: [
+      { key: 'opaque', role: 'assistant', text: 'Provider reply', ts: older, receivedAt: later },
+    ] })
+    expect(getRowLastMessage('a')).toMatchObject({ snippet: 'Provider reply', timestamp: Date.parse(older) })
+  })
+  it('uses local completed-response receive time when provider instant is absent', () => {
+    putAgentChatSession('a', { conversationId: 'c', messages: [
+      { key: 'opaque', role: 'assistant', text: 'Observed reply', receivedAt: later },
+    ] })
+    expect(getRowLastMessage('a')).toMatchObject({ snippet: 'Observed reply', timestamp: Date.parse(later) })
+  })
+  it('never guesses an ID or combines a server timestamp and a different local snippet', () => {
+    putAgentChatSession('a', { conversationId: 'c', messages: [
+      { key: 'msg-asst-1725500005000', role: 'assistant', text: 'Undated reply' },
+    ] })
+    expect(getRowLastMessage('a', [], { last_message_at: later }, Date.parse(later)))
+      .toMatchObject({ snippet: 'Undated reply', timestamp: null })
+  })
+  it('selects a complete newer local event rather than borrowing the older server pair', () => {
+    putAgentChatSession('a', { conversationId: 'c', messages: [
+      { key: 'opaque', role: 'assistant', text: 'New answer', receivedAt: later },
+    ] })
+    expect(getRowLastMessage('a', [], { last_message: 'Old error', last_message_at: older, last_message_class: 'error' }))
+      .toMatchObject({ snippet: 'New answer', timestamp: Date.parse(later), previewClass: 'reply' })
+  })
+  it('shows no age for a native session updatedAt or opaque date on the message', () => {
+    expect(getRowLastMessage('a', [{ updatedAt: Date.parse(later), snippet: 'Native session snippet' }]))
+      .toMatchObject({ snippet: 'Native session snippet', timestamp: null })
+    putAgentChatSession('a', { conversationId: 'c', messages: [
+      { key: 'opaque', role: 'assistant', text: 'Unknown', ts: '2026-12-28' },
+    ] })
+    expect(getRowLastMessage('a').timestamp).toBeNull()
+  })
+})
+
+beforeEach(() => __resetRailPreviewScopeForTests('a'.repeat(64)))
+
+
+it('does not upgrade a historical import or insertion clock into an event', async () => {
+  const { parseThreadMessage } = await import('../agentChat')
+  const parsed = parseThreadMessage({
+    role: 'assistant', content: 'old', ts: '2026-12-28T21:00:00Z', rail_time_unknown: true,
+  })
+  expect(parsed?.rail_time_unknown).toBe(true)
+  const { chatMessageFromThreadRow } = await import('../../features/chat/chatMessages')
+  expect(chatMessageFromThreadRow(parsed!, 0).railEventAt).toBeUndefined()
+  const received = parseThreadMessage({role: 'assistant', content: 'old', ts: '2026-12-28T21:00:00Z',
+    rail_time_unknown: true, received_at: '2026-12-28T21:02:00Z'})
+  const row = chatMessageFromThreadRow(received!, 0)
+  expect(row.railEventAt).toBeUndefined()
+  expect(row.railReceivedAt).toBe('2026-12-28T21:02:00Z')
 })

@@ -134,7 +134,7 @@ afterEach(() => {
 
 async function openIdentity() {
   const dialog = await screen.findByRole('dialog', { name: /Edit /i, hidden: true })
-  return within(dialog).getByRole('tabpanel', { name: /Identity/i })
+  return within(dialog).getByRole('tabpanel', { name: /Basics/i })
 }
 
 describe('#1677 click-to-edit agent name in the Details pane', () => {
@@ -254,12 +254,14 @@ describe('#1677 title and description are click-to-edit too', () => {
   it('Title commits on Enter and is announced as editable', async () => {
     const { state } = stubApis()
     renderEditor()
-    const identity = await openIdentity()
+    const dialog = await screen.findByRole('dialog', { name: /Edit /i, hidden: true })
+    fireEvent.click(within(dialog).getByRole('tab', { name: /Advanced/i }))
+    const advanced = within(dialog).getByRole('tabpanel', { name: /Advanced/i })
 
-    const trigger = within(identity).getByTestId('agent-field-title-trigger')
+    const trigger = within(advanced).getByTestId('agent-field-title-trigger')
     expect(trigger.getAttribute('aria-label')).toMatch(/edit/i)
     fireEvent.click(trigger)
-    const editor = within(identity).getByLabelText('Title')
+    const editor = within(advanced).getByLabelText('Title')
     fireEvent.change(editor, { target: { value: 'Guide' } })
     fireEvent.keyDown(editor, { key: 'Enter' })
 

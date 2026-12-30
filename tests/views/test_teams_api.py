@@ -19,8 +19,6 @@ from django.test import override_settings
 from rest_framework import status
 from rest_framework.test import APIClient
 
-from swarm.permissions import HasValidTokenOrSession
-from swarm.views.teams_api import TeamDetailAPIView, TeamsAPIView
 
 # =============================================================================
 # Fixtures
@@ -302,9 +300,7 @@ class TestTeamDetailView:
 class TestTeamsAPIAuth:
     """Auth behaviour for the teams endpoints.
 
-    The views resolve their permission classes from ENABLE_API_AUTH at import
-    time (mirroring REST_FRAMEWORK DEFAULT_PERMISSION_CLASSES). These tests
-    pin the hardened permission class explicitly to exercise both outcomes.
+    Exercise the same request-time ENABLE_API_AUTH policy as the actual endpoints.
     """
 
     def _authed_user(self):
@@ -319,7 +315,7 @@ class TestTeamsAPIAuth:
         This matches /v1/blueprints/ behaviour in unauthenticated deployments.
         """
         mock_load.return_value = {}
-        with patch.object(TeamsAPIView, "permission_classes", []):
+        with override_settings(ENABLE_API_AUTH=False):
             response = api_client.get("/v1/teams/")
         assert response.status_code == status.HTTP_200_OK
 
@@ -327,9 +323,7 @@ class TestTeamsAPIAuth:
     def test_auth_enabled_rejects_anonymous(self, mock_load, api_client):
         """With HasValidTokenOrSession enforced, anonymous requests are denied."""
         mock_load.return_value = {}
-        with patch.object(
-            TeamsAPIView, "permission_classes", [HasValidTokenOrSession]
-        ):
+        with override_settings(ENABLE_API_AUTH=True):
             response = api_client.get("/v1/teams/")
         assert response.status_code in (
             status.HTTP_401_UNAUTHORIZED,
@@ -340,9 +334,7 @@ class TestTeamsAPIAuth:
     def test_auth_enabled_rejects_anonymous_delete(self, mock_load, api_client):
         """Mutating endpoints are denied for anonymous callers too."""
         mock_load.return_value = {}
-        with patch.object(
-            TeamDetailAPIView, "permission_classes", [HasValidTokenOrSession]
-        ):
+        with override_settings(ENABLE_API_AUTH=True):
             response = api_client.delete("/v1/teams/anything/")
         assert response.status_code in (
             status.HTTP_401_UNAUTHORIZED,
@@ -355,9 +347,7 @@ class TestTeamsAPIAuth:
         """A valid static Bearer token grants access."""
         mock_load.return_value = {}
         api_client.credentials(HTTP_AUTHORIZATION="Bearer test-token-123")
-        with patch.object(
-            TeamsAPIView, "permission_classes", [HasValidTokenOrSession]
-        ):
+        with override_settings(ENABLE_API_AUTH=True):
             response = api_client.get("/v1/teams/")
         assert response.status_code == status.HTTP_200_OK
 
@@ -367,9 +357,7 @@ class TestTeamsAPIAuth:
         """An invalid static Bearer token is rejected."""
         mock_load.return_value = {}
         api_client.credentials(HTTP_AUTHORIZATION="Bearer wrong-token")
-        with patch.object(
-            TeamsAPIView, "permission_classes", [HasValidTokenOrSession]
-        ):
+        with override_settings(ENABLE_API_AUTH=True):
             response = api_client.get("/v1/teams/")
         assert response.status_code in (
             status.HTTP_401_UNAUTHORIZED,
@@ -381,8 +369,6 @@ class TestTeamsAPIAuth:
         """An authenticated session user grants access."""
         mock_load.return_value = {}
         api_client.force_authenticate(user=self._authed_user())
-        with patch.object(
-            TeamsAPIView, "permission_classes", [HasValidTokenOrSession]
-        ):
+        with override_settings(ENABLE_API_AUTH=True):
             response = api_client.get("/v1/teams/")
         assert response.status_code == status.HTTP_200_OK

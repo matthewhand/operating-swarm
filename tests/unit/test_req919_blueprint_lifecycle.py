@@ -98,8 +98,23 @@ class TestDelete:
         # …but the checkout file still exists on disk (pristine repo).
         from swarm.core.blueprint_source import _bundled_base, _confined_dir
 
-        checkout = _confined_dir(_bundled_base(), "cli_fusion")
-        assert checkout is not None and checkout.is_dir()
+        # cli_fusion is a model-id alias of moa. Tombstoning the alias must
+        # not delete that tree, and must not hide the canonical id.
+        checkout = _confined_dir(_bundled_base(), "moa")
+        assert checkout is not None and (checkout / "blueprint_moa.py").is_file()
+        assert resolve_blueprint_origin("moa") == ORIGIN_BUNDLED
+
+    @pytest.mark.usefixtures("user_dir")
+    def test_tombstone_of_canonical_hides_the_alias(self):
+        payload, code = bs.delete_blueprint("moa")
+        assert code == 200
+        assert payload.get("tombstoned") is True
+        assert resolve_blueprint_origin("cli_fusion") is None
+        assert load_blueprint_source("cli_fusion")[1] == 404
+        from swarm.core.blueprint_source import _bundled_base, _confined_dir
+
+        checkout = _confined_dir(_bundled_base(), "moa")
+        assert checkout is not None and (checkout / "blueprint_moa.py").is_file()
 
     @pytest.mark.usefixtures("user_dir")
     def test_tombstone_is_idempotent(self):
@@ -225,3 +240,14 @@ class TestUpload:
             "binbp", b"\x00\x01\x02", filename="blob.bin"
         )
         assert code == 400
+
+
+def test_pycache_only_legacy_alias_dir_resolves_to_canonical_tree(tmp_path, monkeypatch):
+    """A leftover __pycache__-only directory for cli_fusion must still alias to moa."""
+    bundled = tmp_path / "bundled"
+    (bundled / "cli_fusion" / "__pycache__").mkdir(parents=True)
+    (bundled / "moa").mkdir(parents=True)
+    (bundled / "moa" / "blueprint_moa.py").write_text("class MoABlueprint:\n    pass\n", encoding="utf-8")
+    (bundled / "moa" / "README.md").write_text("# MoA\n", encoding="utf-8")
+    monkeypatch.setattr(bs, "_bundled_base", lambda: bundled)
+    assert bs.bundled_directory_id("cli_fusion") == "moa"

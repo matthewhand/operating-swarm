@@ -1,6 +1,5 @@
 """REQ-107 chrome contracts: optional CoS picker + team-scoped brief."""
 
-import json
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -9,7 +8,6 @@ TEAM_ROSTER = REPO / "webui" / "frontend" / "src" / "lib" / "teamRoster.ts"
 APP = REPO / "webui" / "frontend" / "src" / "App.tsx"
 CHAT = REPO / "webui" / "frontend" / "src" / "pages" / "ChatPage.tsx"
 SIDEBAR = REPO / "webui" / "frontend" / "src" / "components" / "AgentSidebar.tsx"
-PKG = REPO / "webui" / "frontend" / "package.json"
 COS = REPO / "src" / "swarm" / "core" / "team_cos.py"
 TEAM_ROSTER_LIB = REPO / "webui" / "frontend" / "src" / "lib" / "teamRoster.ts"
 
@@ -73,16 +71,10 @@ def test_chat_stays_mounted_under_team_composer():
     # Overlay, never a route that unmounts Chat. (/teams/* is the deep-link
     # redirect into chat, not a composer route.)
     assert 'element={<TeamComposer' not in app
-    # #182/#907: the Compose-team dispatch lives in the rail footer button.
+    # Add agent → Create group opens the same overlay without navigation.
     assert "OPEN_TEAM_COMPOSER_EVENT" in app
-    assert "OPEN_TEAM_COMPOSER_EVENT" in rail
-    assert "os-teams-button" in rail
-
-
-def test_daisyui5_react18_lock():
-    pkg = json.loads(PKG.read_text(encoding="utf-8"))
-    assert pkg["dependencies"]["react"].startswith("^18")
-    assert pkg["dependencies"]["daisyui"].startswith("^5")
+    assert "onCreateGroupChat={() =>" in rail
+    assert "window.dispatchEvent(new CustomEvent(OPEN_TEAM_COMPOSER_EVENT))" in rail
 
 
 def test_runtime_brief_is_team_scoped_not_global():

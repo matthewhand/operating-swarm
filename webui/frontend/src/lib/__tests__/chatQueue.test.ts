@@ -5,6 +5,8 @@ import {
   QUEUED_PREVIEW_MAX_CHARS,
   QUEUED_SENDS_KEY,
   clearQueuedSends,
+  queueStorageId,
+  canInterruptQueueTurn,
   drainHoldUntilStreamStarts,
   enqueueQueuedSend,
   generationIsInFlight,
@@ -15,17 +17,18 @@ import {
   queuedPreviewIsTruncated,
   queuedPreviewText,
   removeQueuedSend,
-  resolveRemoteQueueId,
+  remoteQueueId,
   saveQueuedSends,
   suggestionChipText,
   updateQueuedSend,
+  savedRemoteQueueEntries,
 } from '../chatQueue'
 
 function makeRow(id: string) {
   return { id, text: `queued ${id}`, createdAt: Date.now() }
 }
 
-describe('#885 remote seat queue keying — base↔session transitions never orphan rows', () => {
+describe('remote queue identities preserve remote and native session ownership', () => {
   beforeEach(() => {
     localStorage.removeItem(QUEUED_SENDS_KEY)
   })
@@ -33,22 +36,97 @@ describe('#885 remote seat queue keying — base↔session transitions never orp
     localStorage.removeItem(QUEUED_SENDS_KEY)
   })
 
-  it('reads rows enqueued under the bare remote key after the session id arrives', () => {
-    saveQueuedSends('remote-openwebui', [makeRow('r1')])
-    expect(loadQueuedSends(resolveRemoteQueueId('remote-openwebui', ''))).toHaveLength(1)
-    expect(loadQueuedSends(resolveRemoteQueueId('remote-openwebui', 'agent-xyz'))).toHaveLength(1)
+  it('keeps sessions on the same remote isolated across a switch away and back', () => {
+    const sessionA = remoteQueueId('openwebui', 'agent-a')
+    const sessionB = remoteQueueId('openwebui', 'agent-b')
+    saveQueuedSends(sessionA, [makeRow('session-a')])
+    saveQueuedSends(sessionB, [makeRow('session-b')])
+
+    expect(loadQueuedSends(sessionB).map((row) => row.id)).toEqual(['session-b'])
+    expect(loadQueuedSends(sessionA).map((row) => row.id)).toEqual(['session-a'])
   })
 
-  it('reads rows enqueued under the session key after a switch to the bare id', () => {
-    saveQueuedSends('remote-openwebui-agent-xyz', [makeRow('r2')])
-    expect(loadQueuedSends(resolveRemoteQueueId('remote-openwebui', ''))).toHaveLength(1)
-    expect(loadQueuedSends(resolveRemoteQueueId('remote-openwebui', 'agent-xyz'))).toHaveLength(1)
+  it('uses structured remote identity without splitting hyphenated ids', () => {
+    const first = remoteQueueId('remote-a-b', 'session-c-d')
+    const second = remoteQueueId('remote-a-b-c', 'session-d')
+    saveQueuedSends(first, [makeRow('first')])
+    saveQueuedSends(second, [makeRow('second')])
+
+    expect(loadQueuedSends(first).map((row) => row.id)).toEqual(['first'])
+    expect(loadQueuedSends(second).map((row) => row.id)).toEqual(['second'])
   })
 
-  it('keeps distinct remotes isolated', () => {
-    saveQueuedSends('remote-openwebui', [makeRow('r3')])
-    expect(loadQueuedSends(resolveRemoteQueueId('remote-herdr', ''))).toHaveLength(0)
+  it('does not merge ambiguous legacy session keys into another session', () => {
+    const legacyRows = [makeRow('legacy')]
+    localStorage.setItem(QUEUED_SENDS_KEY, JSON.stringify({
+      'remote-openwebui-agent-a': legacyRows,
+    }))
+
+    expect(loadQueuedSends(remoteQueueId('openwebui', 'agent-a'))).toEqual([])
+    expect(loadQueuedSends('remote-openwebui-agent-a')).toEqual(legacyRows)
   })
+
+  it('preserves draft text and attachments for ambiguous legacy rows', () => {
+    const legacyRows = [
+      { id: 'legacy-1', text: 'draft pending', createdAt: Date.now(),
+        attachments: [{ id: 'att-1', name: 'file.txt' }] },
+    ]
+    localStorage.setItem(QUEUED_SENDS_KEY, JSON.stringify({
+      'remote-herdr-sess-abc': legacyRows,
+    }))
+
+    expect(loadQueuedSends(remoteQueueId('herdr', 'sess-abc'))).toEqual([])
+    expect(loadQueuedSends('remote-herdr-sess-abc')).toEqual(legacyRows)
+  })
+
+  it('keeps blueprint/native Pi queue scoped to conversationId without remote prefix', () => {
+    saveQueuedSends('cli-agent-session-xyz', [makeRow('pi-row')])
+    saveQueuedSends('api-blueprint-123', [makeRow('api-row')])
+
+    expect(loadQueuedSends('cli-agent-session-xyz').map((r) => r.id)).toEqual(['pi-row'])
+    expect(loadQueuedSends('api-blueprint-123').map((r) => r.id)).toEqual(['api-row'])
+  })
+
+  it('savedRemoteQueueEntries returns legacy and unbound entries without current session rows', () => {
+    const legacyRows = [makeRow('legacy-1')]
+    const unboundRows = [makeRow('unbound-1')]
+    const sessionRows = [makeRow('session-1')]
+    localStorage.setItem(QUEUED_SENDS_KEY, JSON.stringify({
+      'remote-openwebui-agent-xyz': legacyRows,
+      'remote-queue:["openwebui",""]': unboundRows,
+      'remote-queue:["openwebui","agent-xyz"]': sessionRows,
+    }))
+
+    const entries = savedRemoteQueueEntries('openwebui', 'agent-xyz')
+    expect(entries).toHaveLength(2)
+    expect(entries.map(e => e.sourceKey).sort()).toEqual([
+      'remote-openwebui-agent-xyz',
+      'remote-queue:["openwebui",""]',
+    ])
+    expect(entries[0].rows).toEqual(legacyRows)
+    expect(entries[1].rows).toEqual(unboundRows)
+    expect(entries.every(e => e.destinationConfirmed === false)).toBe(true)
+  })
+
+  it('savedRemoteQueueEntries returns empty when no legacy/unbound entries exist', () => {
+    const sessionRows = [makeRow('session-1')]
+    localStorage.setItem(QUEUED_SENDS_KEY, JSON.stringify({
+      'remote-queue:["openwebui","agent-xyz"]': sessionRows,
+    }))
+
+    expect(savedRemoteQueueEntries('openwebui', 'agent-xyz')).toEqual([])
+  })
+})
+
+it('holds a refused history read through a reload until explicit retry', () => {
+  const key = remoteQueueId('lab', 'saved')
+  const row = { ...makeRow('refused'), manualOnly: true, remoteModel: { id: 'chosen', scope: 'owner' },
+    attachments: [{ id: 'file', name: 'example.txt' }] }
+  saveQueuedSends(key, [row])
+  const saved = loadQueuedSends(key)
+  expect(saved).toEqual([row])
+  expect(nextDrainableQueuedSend(saved, [])).toBeNull()
+  clearQueuedSends(key)
 })
 
 describe('#885 drain hold — mid-flight remote queueing', () => {
@@ -170,5 +248,24 @@ describe('chatQueue (REQ-90)', () => {
     expect(queuedPreviewIsTruncated('a'.repeat(80))).toBe(false)
     expect(queuedPreviewIsTruncated('a'.repeat(81))).toBe(true)
     expect(queuedPreviewIsTruncated('short')).toBe(false)
+  })
+})
+
+describe('queue recipient isolation', () => {
+  it('keeps a stale remote parameter from joining two team queues', () => {
+    const key = queueStorageId('team-red', 'red', 'prior', 'alpha')
+    expect(key).toBe('team-red')
+    expect(queueStorageId('team-blue', 'blue', 'prior', 'alpha')).not.toBe(key)
+    expect(queueStorageId('team-red', '', '', 'team-red')).not.toBe(key)
+    const remote = remoteQueueId('prior', 'alpha')
+    expect(queueStorageId(remote, '', '', remote)).not.toBe(remote)
+  })
+
+  it('only permits interruption when the member lock identifies the exact recipient', () => {
+    expect(canInterruptQueueTurn('crew', 'alpha', 'team#alpha')).toBe(true)
+    expect(canInterruptQueueTurn('crew', 'alpha', 'team#beta')).toBe(false)
+    expect(canInterruptQueueTurn('crew', 'alpha', 'team')).toBe(false)
+    expect(canInterruptQueueTurn('crew', 'all', 'team')).toBe(false)
+    expect(canInterruptQueueTurn('crew', 'alpha,beta', 'team')).toBe(false)
   })
 })

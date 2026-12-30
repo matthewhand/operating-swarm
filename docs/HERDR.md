@@ -9,6 +9,20 @@ Operating Swarm can drive **Herdr** as a member `kind=herdr` without owning the 
 This is **NOT Hermes**, **NOT OMB**, and **NOT Rakazo**. Those are different
 products. Herdr is the pane session server + CLI at [herdr.dev](https://herdr.dev/).
 
+## Native terminal workspace
+
+In the WebUI, an authorized operator selects a configured Herdr connection,
+machine, workspace, tab and exact terminal. The managed-terminal surface
+reads output from that terminal after rechecking the selected identity.
+It is a read-only browser surface: a terminal's mutable pane ID does not
+by itself establish an exact prompt-dispatch contract. The view does not
+provide a chat composer or model selection for terminal output.
+
+The existing CLI commands below describe the separate, explicit integration
+operations. They do not establish managed-terminal prompt dispatch from the
+WebUI. Native catalog/read behavior has [adapter tests](../tests/core/test_herdr_native_tree.py);
+see the [provider evidence table](reference/provider-capabilities.md#native-provider-browsing-and-assigned-chats).
+
 ## Same-host default
 
 The default remote is **localhost**. Invoke the official CLI with **no**
@@ -23,8 +37,8 @@ herdr agent wait w3:p1 --until idle
 ```
 
 That talks to the Herdr already on this host (local server + unix sockets,
-typically `~/.config/herdr/`). Live `.30` (dev-worker-max) runs `herdr server` plus
-the remote-client-bridge. This cloud agent does **not** SSH there.
+typically `~/.config/herdr/`). The host needs its own running Herdr server
+and remote-client bridge where required.
 
 ## Settings Remotes kind (REQ-64 + REQ-100)
 
@@ -137,11 +151,11 @@ Do not commit tokens or private keys. Identity is an env-var *name*
 ## Optional `--remote`
 
 A persisted Herdr row may set `remote` to a string such as
-`matthewh@198.51.100.36`, `workbox`, or `ssh://you@server:2222`. Empty/omitted
+`example-user@198.51.100.36`, `workbox`, or `ssh://you@server:2222`. Empty/omitted
 means localhost. When set, **every** CLI call is prefixed:
 
 ```bash
-herdr --remote matthewh@198.51.100.36 agent prompt w3:p1 HERDR_PING_OK
+herdr --remote example-user@198.51.100.36 agent prompt w3:p1 HERDR_PING_OK
 ```
 
 See [How to work with Herdr](https://herdr.dev/docs/how-to-work/) and the
@@ -271,8 +285,8 @@ client = HerdrClient()  # localhost, no --remote
 payload = client.agent_prompt("w3:p1", "HERDR_PING_OK")
 assert extract_prompt_type(payload) == "agent_prompted"
 
-client = HerdrClient(remote="matthewh@198.51.100.36")
-client.agent_list()  # herdr --remote matthewh@198.51.100.36 agent list
+client = HerdrClient(remote="example-user@198.51.100.36")
+client.agent_list()  # herdr --remote example-user@198.51.100.36 agent list
 
 # Settings operate + sidebar chat share this factory (REQ-171C-5 / #614)
 client = HerdrClient.from_remote_config()  # remotes.herdr; raises if not added

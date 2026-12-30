@@ -26,6 +26,9 @@ EDITOR = REPO / "webui" / "frontend" / "src" / "components" / "AgentEditor.tsx"
 PILLS = REPO / "webui" / "frontend" / "src" / "components" / "ConsumerPills.tsx"
 ROLE_LIB = REPO / "webui" / "frontend" / "src" / "lib" / "roleConsumers.ts"
 SUGGESTIONS = REPO / "src" / "swarm" / "core" / "suggestions.py"
+RECIPE_SOURCE = REPO / "src" / "swarm" / "core" / "definition_explain.py"
+RECIPE_FRONTEND = REPO / "webui" / "frontend" / "src" / "lib" / "agentRoles.ts"
+ROLE_DOC = REPO / "docs" / "AGENT_ROLES.md"
 
 
 def _read(path: Path) -> str:
@@ -64,6 +67,20 @@ def test_suggestions_demand_exactly_three():
     # The canned specialist instructions and both mode prompts all name the count.
     assert src.count("exactly") >= 3
     assert "2-5" not in src, "old 2-5 range must not survive in prompts"
+
+
+def test_suggestions_range_copy_matches_the_contract_everywhere_it_is_shown():
+    """The 3–4 contract is also the copy the operator reads.
+
+    Only the suggestions recipe and its role row are checked; the parser's
+    behavioural bounds are pinned by the contract tests, and this guard exists
+    because that copy used to say 2–5 while the guard above only read the
+    Python source — the stale range survived in the copy the frontend shows.
+    """
+    for path in (RECIPE_SOURCE, RECIPE_FRONTEND, ROLE_DOC):
+        text = _read(path)
+        for stale in ("2-5", "2–5"):
+            assert stale not in text, f"{path.name} still advertises {stale}"
 
 
 def test_consumer_pills_wired_into_chat():

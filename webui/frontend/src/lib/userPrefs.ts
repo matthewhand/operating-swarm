@@ -11,6 +11,7 @@
  * blueprint list mock as "empty server").
  */
 
+import { normalizeIdleSettings as normalizeIdleCompactionPrefs, type IdleCompactionSettings } from './idleCompaction'
 import { apiGet, apiPatch, ensureCsrfCookie, isThrottleError , withClientSource } from './api'
 import {
   hasHiddenAgentsStorage,
@@ -77,12 +78,29 @@ import {
   saveCustomFontFamily,
   saveFontFamily,
 } from './fontFamily'
+import {
+  normalizeBadgeHiddenTiers,
+  type BadgeHiddenTiers,
+} from './badgeFields'
+import { cacheChatWidth, parseChatWidth, type ChatWidthPrefs } from './chatWidth'
+import {
+  applyComposerTargetTintFromUserPrefs,
+  COMPOSER_TARGET_TINT_PREF_KEY,
+  parseComposerTargetTint,
+} from './composerTargetTintPrefs'
 
 export type { ContextStrategy } from './contextCull'
 
 export type { AgentDropdownChoice, AgentDropdowns }
 
 export const USER_PREFS_PATH = '/v1/preferences/'
+
+/**
+ * Derived-only field in the GET payload: why the stored wiring map is damaged.
+ * Never stored. A damaged map normalizes to a partial one, so this is the only
+ * thing that keeps "the read failed" distinguishable from "nothing is wired".
+ */
+export const ROLE_ASSIGNMENTS_PROBLEMS_KEY = 'role_assignments_problems'
 
 export const USER_PREFS_CHANGED_EVENT = 'swarm:user-prefs-changed'
 
@@ -100,6 +118,7 @@ export const DEFAULT_AUTO_COMPRESS_PCT = 80
 export const MIN_AUTO_COMPRESS_PCT = 1
 export const MAX_AUTO_COMPRESS_PCT = 99
 
+
 export interface UserPrefs {
   object: 'user_preferences'
   principal: string
@@ -109,6 +128,7 @@ export interface UserPrefs {
   hidden_agents: string[]
   hostname_override: string
   context_auto_compress_pct: number
+  context_idle_compaction?: IdleCompactionSettings
   context_strategy: ContextStrategy
   context_cull_trigger_pct: number
   context_cull_fraction_pct: number
@@ -126,6 +146,29 @@ export interface UserPrefs {
   about_me?: string
   /** #1314: who can read GET /v1/activity/. */
   activity_log_visibility?: 'off' | 'operator' | 'all'
+  /**
+   * Role wiring, provider id -> role -> consumer ids. Canonical server copy —
+   * `roleConsumers.ts` writes here and reads back, so a wire-up configured in
+   * one browser is present in the next.
+   */
+  role_assignments?: unknown
+  /**
+   * Non-empty when the stored wiring map is damaged. A damaged map normalizes
+   * down to a partial one, so without this a failed read would be
+   * indistinguishable from "the operator wired nothing". Empty when the stored
+   * value is clean.
+   */
+  role_assignments_problems?: string[]
+  /**
+   * #1901: per viewport tier, the floating badge's OPTIONAL fields that are
+   * switched off. Present only when the payload carried one, for the same
+   * reason as `role_assignments`: "the server has no opinion on this" and "the
+   * server says nothing is hidden" are different answers and the client must
+   * be able to tell them apart before it adopts either.
+   */
+  floating_badge_fields?: BadgeHiddenTiers
+  user_reaction_emojis?: string[]
+  composer_target_tint?: boolean
   values?: Record<string, unknown>
   agent_dropdowns: AgentDropdowns
 }
@@ -302,6 +345,36 @@ export function parseUserPrefs(raw: unknown): UserPrefs | null {
   const activityVisibility = parseActivityLogVisibility(
     rec.activity_log_visibility ?? values.activity_log_visibility,
   )
+  // #1904: role wiring. The map itself is left unparsed here — roleConsumers.ts
+  // owns its shape and its self-healing rules. Only the problems list is
+  // normalized, because it is the difference between "wired to nothing" and
+  // "the read failed", and that distinction must survive the transport.
+  const roleAssignmentsRaw =
+    rec.role_assignments !== undefined ? rec.role_assignments : values.role_assignments
+  const roleProblems = Array.isArray(rec.role_assignments_problems)
+    ? rec.role_assignments_problems.filter((p): p is string => typeof p === 'string')
+    : Array.isArray(values.role_assignments_problems)
+      ? values.role_assignments_problems.filter((p): p is string => typeof p === 'string')
+      : []
+  // #1901: the floating badge's per-tier hidden-field map. Top-level canonical
+  // key with a `values`-bag fallback, the same two-source shape as
+  // `role_assignments`, and normalised on the way in so a stored value the
+  // server no longer knows a field for cannot reach the badge's attribute.
+  const badgeFieldsRaw =
+    rec.floating_badge_fields !== undefined
+      ? rec.floating_badge_fields
+      : values.floating_badge_fields
+  const userReactionEmojisRaw =
+    rec.user_reaction_emojis !== undefined
+      ? rec.user_reaction_emojis
+      : values.user_reaction_emojis
+  const userReactionEmojis = Array.isArray(userReactionEmojisRaw)
+    ? userReactionEmojisRaw.filter((e): e is string => typeof e === 'string' && e.trim().length > 0)
+    : undefined
+  const composerTargetTintRaw =
+    rec[COMPOSER_TARGET_TINT_PREF_KEY] !== undefined
+      ? rec[COMPOSER_TARGET_TINT_PREF_KEY]
+      : values[COMPOSER_TARGET_TINT_PREF_KEY]
   return {
     object: 'user_preferences',
     principal: typeof rec.principal === 'string' ? rec.principal : '',
@@ -311,6 +384,7 @@ export function parseUserPrefs(raw: unknown): UserPrefs | null {
     hidden_agents: Array.from(new Set(hidden)),
     hostname_override: hostname,
     context_auto_compress_pct: parseAutoCompressPct(pctRaw),
+    context_idle_compaction: normalizeIdleCompactionPrefs(rec.context_idle_compaction ?? values.context_idle_compaction),
     context_strategy: parseContextStrategy(strategyRaw ?? DEFAULT_CONTEXT_STRATEGY),
     context_cull_trigger_pct: parseCullTriggerPct(cullTriggerRaw),
     context_cull_fraction_pct: parseCullFractionPct(cullFractionRaw),
@@ -325,6 +399,20 @@ export function parseUserPrefs(raw: unknown): UserPrefs | null {
     ),
     about_me: parseAboutMe(rec.about_me !== undefined ? rec.about_me : values.about_me),
     ...(activityVisibility ? { activity_log_visibility: activityVisibility } : {}),
+    // Present only when the payload carried them, so "the server has no opinion
+    // on role wiring" stays distinguishable from "the server says nothing is
+    // wired" (`{}`). Same reason `activity_log_visibility` is spread in.
+    ...(roleAssignmentsRaw !== undefined
+      ? { role_assignments: roleAssignmentsRaw }
+      : {}),
+    ...(roleProblems.length > 0 ? { role_assignments_problems: roleProblems } : {}),
+    ...(badgeFieldsRaw !== undefined
+      ? { floating_badge_fields: normalizeBadgeHiddenTiers(badgeFieldsRaw) }
+      : {}),
+    ...(userReactionEmojis !== undefined ? { user_reaction_emojis: userReactionEmojis } : {}),
+    ...(composerTargetTintRaw !== undefined
+      ? { composer_target_tint: parseComposerTargetTint(composerTargetTintRaw) }
+      : {}),
     values,
     agent_dropdowns:
       Object.keys(fromTop).length > 0 ? fromTop : fromValues,
@@ -365,8 +453,21 @@ export function applyPrefsToLocal(prefs: {
   theme_navbar_mode?: NavbarThemeToggleMode
   bubble_theme?: string
   rail_sections?: RailSectionsState
+  user_reaction_emojis?: string[]
   values?: Record<string, unknown>
+  composer_target_tint?: boolean
 }): void {
+  // A pending local edit wins until its serial PATCH queue finishes. Older
+  // responses, including unrelated preference writes, must not undo the slider.
+  if (prefs.values?.chat_width !== undefined && !chatWidthSavePromise) {
+    cacheChatWidth(prefs.values.chat_width)
+  }
+  if (
+    prefs.values !== undefined ||
+    (prefs as Record<string, unknown>)[COMPOSER_TARGET_TINT_PREF_KEY] !== undefined
+  ) {
+    applyComposerTargetTintFromUserPrefs(prefs)
+  }
   savePinnedAgents(prefs.favourites)
   saveHiddenAgentIds(prefs.hidden_agents)
   // #786: adopt only a layout that actually defines something — the backend
@@ -390,6 +491,21 @@ export function applyPrefsToLocal(prefs: {
   }
   if (typeof prefs.bubble_theme === 'string' && prefs.bubble_theme.length > 0) {
     saveBubbleTheme(prefs.bubble_theme as BubbleTheme)
+  }
+  const reactionEmojis =
+    prefs.user_reaction_emojis ??
+    (Array.isArray(prefs.values?.user_reaction_emojis)
+      ? (prefs.values.user_reaction_emojis as string[])
+      : undefined)
+  if (Array.isArray(reactionEmojis)) {
+    try {
+      localStorage.setItem('swarm_user_reaction_emojis', JSON.stringify(reactionEmojis))
+      window.dispatchEvent(
+        new CustomEvent('os:user-reaction-emojis-changed', { detail: reactionEmojis }),
+      )
+    } catch {
+      /* ignore */
+    }
   }
   // #1227: font family rides the values bag — id plus an optional custom stack.
   const fontFamily = prefs.values?.font_family
@@ -431,7 +547,14 @@ export function fetchUserPrefs(): Promise<UserPrefs | null> {
   }
   const request = (async () => {
     try {
-      const data = await apiGet<unknown>(USER_PREFS_PATH)
+      // `session` on purpose: `/v1/preferences/` resolves its row from
+      // `request.user` when there is one, but `StaticTokenAuthentication` is
+      // first and answers `AnonymousUser`, so a saved bearer made a signed-in
+      // browser read and write the *token* principal's bag — its own rail
+      // layout simply missing. Dropping the header lets `preference_identity`
+      // reach the account that is actually signed in; a token-only browser is
+      // unaffected because it is not this code path (see A-092).
+      const data = await apiGet<unknown>(USER_PREFS_PATH, { credential: 'session' })
       return parseUserPrefs(data)
     } catch {
       return null
@@ -458,6 +581,7 @@ export async function saveUserPrefs(
     hidden_agents?: string[]
     hostname_override?: string
     context_auto_compress_pct?: number
+    context_idle_compaction?: IdleCompactionSettings
     context_strategy?: ContextStrategy
     context_cull_trigger_pct?: number
     context_cull_fraction_pct?: number
@@ -470,6 +594,9 @@ export async function saveUserPrefs(
     values?: Record<string, unknown>
     agent_dropdowns?: AgentDropdowns
     activity_log_visibility?: 'off' | 'operator' | 'all'
+    /** #1904: the whole wiring map. The server validates roles; a bad role is a 400. */
+    role_assignments?: Record<string, Record<string, string[]>>
+    user_reaction_emojis?: string[]
   },
   options?: { keepalive?: boolean },
 ): Promise<UserPrefs | null> {
@@ -478,6 +605,7 @@ export async function saveUserPrefs(
     patch.hidden_agents === undefined &&
     patch.hostname_override === undefined &&
     patch.context_auto_compress_pct === undefined &&
+    patch.context_idle_compaction === undefined &&
     patch.context_strategy === undefined &&
     patch.context_cull_trigger_pct === undefined &&
     patch.context_cull_fraction_pct === undefined &&
@@ -489,7 +617,9 @@ export async function saveUserPrefs(
     patch.about_me === undefined &&
     patch.values === undefined &&
     patch.agent_dropdowns === undefined &&
-    patch.activity_log_visibility === undefined
+    patch.activity_log_visibility === undefined &&
+    patch.role_assignments === undefined &&
+    patch.user_reaction_emojis === undefined
   ) {
     return null
   }
@@ -497,6 +627,7 @@ export async function saveUserPrefs(
   if (patch.favourites !== undefined) body.favourites = patch.favourites
   if (patch.hidden_agents !== undefined) body.hidden_agents = patch.hidden_agents
   if (patch.hostname_override !== undefined) body.hostname_override = patch.hostname_override
+  if (patch.context_idle_compaction !== undefined) body.context_idle_compaction = normalizeIdleCompactionPrefs(patch.context_idle_compaction)
   if (patch.context_auto_compress_pct !== undefined) {
     body.context_auto_compress_pct = parseAutoCompressPct(patch.context_auto_compress_pct)
   }
@@ -522,6 +653,12 @@ export async function saveUserPrefs(
   if (patch.activity_log_visibility !== undefined) {
     body.activity_log_visibility = parseActivityLogVisibility(patch.activity_log_visibility)
   }
+  if (patch.role_assignments !== undefined) {
+    body.role_assignments = patch.role_assignments
+  }
+  if (patch.user_reaction_emojis !== undefined) {
+    body.user_reaction_emojis = patch.user_reaction_emojis
+  }
   const values = { ...(patch.values || {}) }
   if (patch.agent_dropdowns !== undefined) values.agent_dropdowns = patch.agent_dropdowns
   if (Object.keys(values).length > 0) body.values = values
@@ -532,8 +669,14 @@ export async function saveUserPrefs(
   try {
     await ensureCsrfCookie()
     // #800: provenance — this PATCH was the #738 flood; name it in 429 forensics.
+    // Same identity as the read above: the CSRF cycle `ensureCsrfCookie` just
+    // completed is what makes this a legitimate cookie-owned write, and it is
+    // what a bearer would have skipped.
     const data = await withClientSource('saveUserPrefs', () =>
-      apiPatch<unknown>(USER_PREFS_PATH, body, { keepalive: options?.keepalive ?? true }),
+      apiPatch<unknown>(USER_PREFS_PATH, body, {
+        keepalive: options?.keepalive ?? true,
+        credential: 'session',
+      }),
     )
     invalidateUserPrefsCache()
     const parsed = parseUserPrefs(data)
@@ -553,6 +696,36 @@ export async function saveUserPrefs(
 }
 
 const DROPDOWN_SAVE_MS = 300
+
+let pendingChatWidth: ChatWidthPrefs | null = null
+let chatWidthSavePromise: Promise<UserPrefs | null> | null = null
+
+/** Coalesce slider events and serialize writes to the existing preferences API.
+ * The queue survives the settings pane closing: a chosen preference is still
+ * saved, while the unmounted control stops observing its completion.
+ */
+export function saveChatWidthPrefs(raw: unknown): Promise<UserPrefs | null> {
+  pendingChatWidth = cacheChatWidth(parseChatWidth(raw))
+  if (!chatWidthSavePromise) {
+    chatWidthSavePromise = (async () => {
+      await new Promise(resolve => setTimeout(resolve, 250))
+      let result: UserPrefs | null = null
+      try {
+        while (pendingChatWidth) {
+          const next = pendingChatWidth
+          pendingChatWidth = null
+          result = await saveUserPrefs({ values: { chat_width: next } })
+        }
+        return result
+      } finally {
+        chatWidthSavePromise = null
+        if (result?.values?.chat_width !== undefined) cacheChatWidth(result.values.chat_width)
+      }
+    })()
+  }
+  return chatWidthSavePromise
+}
+
 let dropdownSaveTimer: ReturnType<typeof setTimeout> | undefined
 
 export function persistAgentDropdownChoice(

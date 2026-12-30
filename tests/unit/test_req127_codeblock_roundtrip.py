@@ -22,7 +22,7 @@ receiving its props as an object. The behaviour is now asserted by querying the
 rendered composer by its accessible name, which is what a screen reader does:
 fifteen render suites already do exactly that
 (``getByRole('textbox', { name: 'Chat message' })``), and
-``components/__tests__/ChatMessageInput.test.tsx`` asserts it is a
+``components/ChatMessageInput.test.tsx`` asserts it is a
 ``<textarea>`` that forwards its props.
 
 The keyboard contract

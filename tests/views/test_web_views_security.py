@@ -44,20 +44,20 @@ class TestCustomLoginSecurity:
     @pytest.mark.parametrize(
         "malicious_url",
         [
-            "http://evil.com",
-            "https://evil.com",
-            "//evil.com",
-            "//evil.com/path",
-            "///evil.com",
-            "////evil.com",
-            "/\\evil.com",
-            "\\\\evil.com",
-            "\\evil.com",
-            "/\\/evil.com",
-            "http:\\\\evil.com",
-            "//testserver@evil.com",
-            "http://testserver@evil.com",
-            "http://evil.com?testserver",
+            "http://fixture-domain-1.test",
+            "https://fixture-domain-1.test",
+            "//fixture-domain-1.test",
+            "//fixture-domain-1.test/path",
+            "///fixture-domain-1.test",
+            "////fixture-domain-1.test",
+            "/\\fixture-domain-1.test",
+            "\\\\fixture-domain-1.test",
+            "\\fixture-domain-1.test",
+            "/\\/fixture-domain-1.test",
+            "http:\\\\fixture-domain-1.test",
+            "//testserver@fixture-domain-1.test",
+            "http://testserver@fixture-domain-1.test",
+            "http://fixture-domain-1.test?testserver",
             "javascript:alert(1)",
             "data:text/html,hi",
             "ftp://testserver/",
@@ -65,7 +65,7 @@ class TestCustomLoginSecurity:
             "chatbot/",  # bare relative — not a rooted path
             "http://testserver/ok",  # absolute even to same host
             "//testserver/ok",  # scheme-relative same host
-            "\n//evil.com",
+            "\n//fixture-domain-1.test",
             "/\tevil",
         ],
     )

@@ -1,8 +1,8 @@
-"""#855 slice D — swarm.core.cli package.
+"""slice D — swarm.core.cli package.
 
 Query-surface modules split out of ``swarm.core.cli_catalog`` (the data SoT
 and the stable import surface, which rebinds every name below). Explicit
-exports per the #855 acceptance criteria.
+exports per the acceptance criteria.
 """
 
 from swarm.core.cli.models import (  # noqa: F401

@@ -52,10 +52,22 @@ async def test_moa_blueprint_yields_messages_and_meta():
     assert final["meta"]["backends"]
 
 
-@pytest.mark.django_db
 @pytest.mark.asyncio
 async def test_chat_completions_moa_fingerprint(monkeypatch):
-    """Non-streaming path sets system_fingerprint from MoA meta."""
+    """Non-streaming path sets system_fingerprint from MoA meta.
+
+    Unmarked on purpose. The call is made straight at the view's non-streaming
+    helper with a fake blueprint, so the whole path is: consume the generator,
+    sanitize the text, count tokens, build a dict. No ORM, no session, no rate
+    limiter -- the rate-limit bookkeeping lives in ``post``, which this does not
+    reach. The marker used to be here because the test is async and ``django_db``
+    was applied by that association rather than by anything it did.
+
+    Unmarked, the test is *refused* database access by pytest-django, so the
+    classification is checked rather than assumed: if that helper ever grows a
+    query, this test fails with "Database access not allowed" instead of
+    quietly minting a row on a plain async marker.
+    """
     factory = APIRequestFactory()
     view = ChatCompletionsView.as_view()
 

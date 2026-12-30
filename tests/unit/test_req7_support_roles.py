@@ -14,7 +14,12 @@ SKEPTIC_BP = REPO / "src" / "swarm" / "blueprints" / "skeptic" / "blueprint_skep
 
 def test_support_is_a_blueprint_with_role():
     text = SUPPORT_BP.read_text(encoding="utf-8")
-    assert '"role": "support"' in text
+    # The seat's role is `primary` since #2096; the blueprint's *id* stays
+    # `support` because `discover_blueprints` keys on it. Asserting the id here
+    # too is the point: the two are different namespaces and a rename of one is
+    # not a rename of the other.
+    assert '"role": "primary"' in text
+    assert '"name": "support"' in text
     assert "as_tool" in text
     assert "grok" not in text.lower() or "Do not shell out to grok" in text
 

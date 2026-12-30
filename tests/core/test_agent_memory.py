@@ -401,8 +401,8 @@ def test_read_does_not_pin_bytes_under_a_newer_stamp(tmp_path, monkeypatch):
     path = store.memories_path()
     real_load = store._load_store
 
-    def load_then_replace() -> dict:
-        loaded = real_load()
+    def load_then_replace(store_path) -> dict:
+        loaded = real_load(store_path)
         path.write_text(
             path.read_text(encoding="utf-8").replace("first", "second"),
             encoding="utf-8",

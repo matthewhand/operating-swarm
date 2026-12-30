@@ -1,0 +1,190 @@
+/* Keep the original flex parent for the stand-alone transcript. The
+   two-column layout exists only while the inspector is visible. */
+.os-view-body, .os-view-thread { display: contents; }
+.os-view-body[data-open=true] {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+}
+.os-view-body[data-open=true] .os-view-thread {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.os-view-body .os-view-panel[hidden], .os-view-body .os-view-thread[hidden] { display: none; }
+.os-view-nav, .os-view-line, .os-team-link {
+  display: flex;
+  align-items: center;
+  gap: .3rem;
+}
+.os-view-nav {
+  flex-shrink: 0;
+  padding-inline: clamp(.25rem, 2vw, 1rem);
+  padding-top: .35rem;
+  border-bottom: 1px solid var(--color-base-300);
+  font-size: .825rem;
+}
+.os-view-nav button, .os-view-panel button {
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: .65rem;
+  cursor: pointer;
+}
+.os-view-nav button, .os-view-line button, .os-view-action {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  gap: .375rem;
+  padding-inline: clamp(.35rem, 1.2vw, .85rem);
+  font-weight: 600;
+}
+.os-view-nav button:last-child { margin-inline-start: auto; }
+.os-view-nav button[aria-pressed=true] {
+  color: var(--color-primary);
+  border-radius: 0;
+  box-shadow: inset 0 -2px currentColor;
+}
+.os-view-panel button:disabled { opacity: .6; cursor: default; }
+.os-view-panel button:not(:disabled):hover, .os-view-nav button:hover,
+.os-view-panel :is([aria-pressed=true], [aria-current=true]) {
+  background: color-mix(in srgb, var(--color-primary) 10%, var(--color-base-100));
+}
+.os-view-panel button:focus-visible, .os-view-nav button:focus-visible, .os-inbox-search:focus-within {
+  outline: 2px solid var(--color-primary);
+  outline-offset: -2px;
+}
+.os-view-panel, .os-view-details {
+  background: var(--color-base-200);
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  padding: .85rem;
+  font-size: .85rem;
+}
+.os-view-details {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: .2rem .75rem;
+  max-height: 30%;
+}
+.os-view-details dt { font-weight: 600; }
+.os-provider-controls > .os-view-details {
+  max-height: none;
+  overflow: visible;
+  grid-template-columns: auto minmax(0, 1fr);
+}
+.os-provider-controls > .os-view-details[data-task-provider=true] {
+  grid-template-columns: minmax(0, 42%) minmax(0, 1fr);
+  padding-inline: 0;
+}
+.os-view-panel {
+  width: clamp(16rem, 32%, 25rem);
+  border-inline-end: 1px solid var(--color-base-300);
+}
+.os-view-body[data-narrow=true] .os-view-panel { width: 100%; }
+.os-view-panel h3 { flex: 1; font-weight: 700; font-size: 1rem; }
+.os-view-panel h4 { font-weight: 700; }
+.os-view-panel p { margin-block: .4rem .75rem; }
+.os-inbox-search, .os-worker-grid button, .os-inbox li button, .os-team-link, .os-worker-detail {
+  border: 1px solid var(--color-base-300);
+  background: var(--color-base-100);
+  border-radius: .8rem;
+  padding: .75rem;
+  min-width: 0;
+}
+.os-inbox-search {
+  display: flex;
+  gap: .5rem;
+  align-items: center;
+  margin-block: .4rem .8rem;
+}
+.os-inbox-search input { flex: 1; min-width: 0; outline: none; font-size: 1rem; }
+.os-inbox li button, .os-team-link {
+  width: 100%;
+  text-align: start;
+  margin-bottom: .5rem;
+}
+.os-inbox li button {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: .1rem;
+  padding: .4rem .6rem;
+  margin-bottom: .25rem;
+}
+.os-inbox li button > :is(strong, span:not(.os-inbox-meta)), .os-inbox-meta :is(code, span) {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.os-inbox :is(code, span), .os-team-link span { font-size: .78rem; }
+.os-inbox code { opacity: .8; flex: 1; min-width: 0; }
+.os-inbox-meta { display: flex; align-items: center; gap: .25rem; }
+.os-inbox-meta b { margin-inline-start: auto; color: var(--color-primary); }
+.os-team-link { margin-top: .65rem; }
+.os-team-link strong { flex: 1; }
+/* Keep the team roster at its allotted width beside the flexible transcript.
+   On a phone the transcript is hidden and the roster owns the full pane. */
+.os-view-body[data-narrow=false] .os-view-panel:has(> .os-workbench) {
+  flex-shrink: 0;
+}
+.os-view-body[data-narrow=true] .os-view-panel:has(> .os-workbench) {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+.os-team-recipient {
+  background: var(--color-base-100);
+  border-radius: .5rem;
+  padding: 9px 12px;
+  overflow-wrap: anywhere;
+}
+.os-worker-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 105px), 1fr));
+  gap: 6px;
+}
+.os-worker-grid button {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: .25rem;
+  padding: 10px 3px;
+  overflow-wrap: anywhere;
+}
+.os-worker-grid button[aria-pressed=true] {
+  background: color-mix(in srgb, var(--color-primary) 12%, var(--color-base-100));
+  box-shadow: inset 0 -3px var(--color-primary);
+}
+.os-worker-grid + .os-worker-detail[aria-label] {
+  border-inline-start: 3px solid var(--color-primary);
+  overflow-wrap: anywhere;
+}
+.os-worker-grid button[aria-pressed=true], .os-inbox li button[aria-current=true] {
+  border-color: var(--color-primary);
+}
+.os-worker-face {
+  display: grid;
+  place-items: center;
+  width: 2.4rem;
+  height: 2.4rem;
+  background: var(--color-base-200);
+  border-radius: 50%;
+  overflow: hidden;
+  font-weight: 600;
+}
+.os-worker-grid button:has(.os-worker-state:not([data-state=Active])) .os-worker-face * {
+  animation-play-state: paused;
+}
+.os-worker-state { font-size: .78rem; }
+.os-worker-state::before { content: '●'; margin-inline-end: .3rem; opacity: .75; }
+.os-worker-state[data-state=Active]::before { color: var(--color-success); }
+.os-worker-state[data-state=Queued]::before { color: var(--color-warning); }
+.os-worker-state[data-state="Last task failed"]::before { color: var(--color-error); }
+.os-worker-detail { margin-top: .85rem; }
+.os-view-action { background: var(--color-base-100); }
+@media (max-width: 360px) {
+  .os-view-nav { gap: 0; }
+  .os-view-nav button { font-size: .75rem; gap: .18rem; }
+}

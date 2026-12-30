@@ -1,7 +1,9 @@
 import importlib.resources as pkg_resources
+import math
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import typer
@@ -39,8 +41,9 @@ except Exception:
 
 app = typer.Typer(
     help=(
-        "Operating Swarm CLI (OS CLI). `os` is a shortcut for `os-cli`. "
-        "Bare `os` / `os-cli` opens the TUI to chat with configured agents."
+        "Operating Swarm CLI (OS CLI). Use `oswarm` as the preferred command. "
+        "`os-cli` and `os` remain compatible legacy aliases. "
+        "Bare `oswarm` opens the TUI to chat with configured agents."
     ),
     add_completion=False,
     invoke_without_command=True,
@@ -88,7 +91,71 @@ def launch(
     listen: str = typer.Option(None, "--listen", "-L", help="Comma-separated blueprint names to invoke on the same inputs"),
     post: str = typer.Option(None, "--post", "-o", help="Comma-separated blueprint names to run after main task"),
     message: str = typer.Option(None, "--message", help="Message or prompt to pass through to the blueprint executable"),
+    strict_hooks: bool = typer.Option(
+        False, "--strict-hooks",
+        help="Fail closed for missing/failing pre/listen/post hooks, and propagate main task failure.",
+    ),
+    hook_timeout: float = typer.Option(
+        None, "--hook-timeout", help="Optional positive seconds per hook; default unbounded.",
+    ),
+    main_timeout: float = typer.Option(
+        None, "--main-timeout", help="Optional positive seconds for main; default unbounded.",
+    ),
+    total_timeout: float = typer.Option(
+        None, "--total-timeout", help="Optional positive seconds across all stages; default unbounded.",
+    ),
+    show_bounded_output: bool = typer.Option(
+        False, "--show-bounded-output",
+        help="Explicitly print raw capped stdout/stderr from bounded stages; may reveal secrets.",
+    ),
 ):
+    # Policy B: no explicit timeout flags means the original code path runs.
+    for label, value in (
+        ("--hook-timeout", hook_timeout),
+        ("--main-timeout", main_timeout),
+        ("--total-timeout", total_timeout),
+    ):
+        if value is not None and (not math.isfinite(value) or value <= 0):
+            raise typer.BadParameter("must be a positive finite number of seconds", param_hint=label)
+    if show_bounded_output and all(t is None for t in (hook_timeout, main_timeout, total_timeout)):
+        raise typer.BadParameter("requires an explicit timeout flag", param_hint="--show-bounded-output")
+    total_deadline = time.monotonic() + total_timeout if total_timeout is not None else None
+    main_timed_out = False
+
+    def _check_budget():
+        if total_deadline is not None and time.monotonic() >= total_deadline:
+            raise typer.Exit(code=124)
+
+    def _bounded_stage(argv: list[str], seconds: float | None):
+        from swarm.core.launch_deadlines import LaunchContainmentError, run_bounded
+
+        remaining = None if total_deadline is None else total_deadline - time.monotonic()
+        if remaining is not None and remaining <= 0:
+            raise TimeoutError("total execution budget exhausted")
+        timeout = min(seconds, remaining) if seconds is not None and remaining is not None else (
+            seconds if remaining is None else remaining
+        )
+        if timeout is None:
+            raise AssertionError("bounded stage called without any deadline")
+        try:
+            result = run_bounded(argv, timeout=timeout, capture_output=show_bounded_output)
+        except LaunchContainmentError:
+            typer.echo("Cannot guarantee bounded subprocess containment.", err=True)
+            raise typer.Exit(code=125) from None
+        if show_bounded_output:
+            if result.stdout:
+                typer.echo(result.stdout, nl=False)
+            if result.stderr:
+                typer.echo(result.stderr, err=True, nl=False)
+            if result.truncated:
+                typer.echo("Subprocess output truncated at the bounded capture limit.", err=True)
+        if not result.cleanup_confirmed:
+            typer.echo("Cannot confirm timed-out subprocess cleanup.", err=True)
+            raise typer.Exit(code=125)
+        if result.timed_out:
+            raise TimeoutError("subprocess exceeded configured execution deadline")
+        return result
+
     blueprint_name = _require_safe_blueprint_segment(blueprint_name)
     user_bin_dir = paths.get_user_bin_dir()
     executable_path = user_bin_dir / blueprint_name
@@ -126,69 +193,83 @@ def launch(
             return None
         return hook_path
 
-    extra: list[str] = []
-    if pre:
-        for bp_pre_name in [bp.strip() for bp in pre.split(",") if bp.strip()]:
-            pre_exe_path = _safe_hook_exe(bp_pre_name)
-            if pre_exe_path is not None and pre_exe_path.is_file() and os.access(pre_exe_path, os.X_OK):
-                cmd_pre = [str(pre_exe_path)] + extra
-                typer.echo(f"Invoking pre-hook '{bp_pre_name}' with: {' '.join(cmd_pre)}")
-                subprocess.run(cmd_pre)
-            elif pre_exe_path is not None:
-                typer.echo(
-                    f"Pre-hook executable '{bp_pre_name}' not found in {user_bin_dir}; skipping."
-                )
+    def _invoke_hook(stage: str, raw_name: str) -> bool:
+        _check_budget()
+        executable = _safe_hook_exe(raw_name)
+        if executable is None or not executable.is_file() or not os.access(executable, os.X_OK):
+            typer.echo(f"{stage} hook '{raw_name}' is missing, invalid, or not executable.", err=True)
+            if strict_hooks:
+                raise typer.Exit(code=124 if main_timed_out else 1)
+            return False
+        typer.echo(f"Invoking {stage} hook '{raw_name}'.")
+        try:
+            if hook_timeout is None and total_deadline is None:
+                result = subprocess.run([str(executable)], check=False)
+            else:
+                result = _bounded_stage([str(executable)], hook_timeout)
+        except TimeoutError:
+            typer.echo(f"{stage} hook '{raw_name}' timed out.", err=True)
+            if strict_hooks or (total_deadline is not None and time.monotonic() >= total_deadline):
+                raise typer.Exit(code=124) from None
+            return False
+        except OSError:
+            typer.echo(f"{stage} hook '{raw_name}' could not start.", err=True)
+            if strict_hooks:
+                raise typer.Exit(code=124 if main_timed_out else 1) from None
+            return False
+        if result.returncode != 0:
+            typer.echo(
+                f"{stage} hook '{raw_name}' failed (return code {result.returncode}).",
+                err=True,
+            )
+            if strict_hooks:
+                raise typer.Exit(code=124 if main_timed_out else 1)
+            return False
+        return True
+
+    for hook_name in [name.strip() for name in (pre or "").split(",") if name.strip()]:
+        _invoke_hook("pre", hook_name)
 
     cmd = list(launch_base)
     if message is not None:
         cmd.extend(["--message", message])
-    typer.echo(f"Launching '{blueprint_name}' with: {' '.join(cmd)}")
+    # Preserve the historical no-message diagnostic for compatibility tests,
+    # but never echo an explicit prompt or its full argv into CLI logs.
+    if message is None:
+        typer.echo(f"Launching '{blueprint_name}' with: {' '.join(cmd)}")
+    else:
+        typer.echo(f"Launching '{blueprint_name}' (message contents hidden).")
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        typer.echo(f"--- {blueprint_name} Output ---")
-        typer.echo(result.stdout)
-        if result.stderr:
-            typer.echo("--- Errors/Warnings ---")
-            typer.echo(result.stderr)
+        _check_budget()
+        if main_timeout is None and total_deadline is None:
+            result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            typer.echo(f"--- {blueprint_name} Output ---")
+            typer.echo(result.stdout)
+            if result.stderr:
+                typer.echo("--- Errors/Warnings ---")
+                typer.echo(result.stderr)
+        else:
+            result = _bounded_stage(cmd, main_timeout)
         typer.echo(f"--- '{blueprint_name}' finished (Return Code: {result.returncode}) ---")
-    except Exception as e:
-        typer.echo(f"Error launching blueprint: {e}")
+    except TimeoutError:
+        typer.echo(f"Main blueprint '{blueprint_name}' timed out.", err=True)
+        main_timed_out = True
+    except OSError:
+        typer.echo("Error launching blueprint executable.", err=True)
+        raise typer.Exit(code=1) from None
+
+    if not main_timed_out:
+        for hook_name in [name.strip() for name in (listen or "").split(",") if name.strip()]:
+            _invoke_hook("listen", hook_name)
+    for hook_name in [name.strip() for name in (post or "").split(",") if name.strip()]:
+        _invoke_hook("post", hook_name)
+
+    if main_timed_out:
+        raise typer.Exit(code=124)
+    _check_budget()
+    if strict_hooks and result.returncode != 0:
+        typer.echo(f"Blueprint '{blueprint_name}' did not succeed.", err=True)
         raise typer.Exit(code=1)
-
-    if result.returncode:
-        raise typer.Exit(code=result.returncode if result.returncode > 0 else 1)
-
-    if listen:
-        for listener_name in [bp.strip() for bp in listen.split(",") if bp.strip()]:
-            listener_exe_path = _safe_hook_exe(listener_name)
-            if (
-                listener_exe_path is not None
-                and listener_exe_path.is_file()
-                and os.access(listener_exe_path, os.X_OK)
-            ):
-                listener_cmd = [str(listener_exe_path)]
-                typer.echo(f"Invoking listener '{listener_name}' with: {' '.join(listener_cmd)}")
-                subprocess.run(listener_cmd)
-            elif listener_exe_path is not None:
-                typer.echo(
-                    f"Listener executable '{listener_name}' not found in {user_bin_dir}; skipping."
-                )
-
-    if post:
-        for bp_post_name in [bp.strip() for bp in post.split(",") if bp.strip()]:
-            post_exe_path = _safe_hook_exe(bp_post_name)
-            if (
-                post_exe_path is not None
-                and post_exe_path.is_file()
-                and os.access(post_exe_path, os.X_OK)
-            ):
-                cmd_post = [str(post_exe_path)]
-                typer.echo(f"Invoking post-hook '{bp_post_name}' with: {' '.join(cmd_post)}")
-                subprocess.run(cmd_post)
-            elif post_exe_path is not None:
-                typer.echo(
-                    f"Post-hook executable '{bp_post_name}' not found in {user_bin_dir}; skipping."
-                )
 
 
 @app.command(name="moa")
@@ -538,7 +619,11 @@ def remotes_cmd(
         help="list | get | set | health | operate | team | place | unplace",
     ),
     name: str = typer.Argument("", help="Remote id: hermes | omb | rakazo | herdr | swarm"),
-    op: str = typer.Option("list", "--op", help="For operate: list or send"),
+    op: str = typer.Option(
+        "list",
+        "--op",
+        help="For operate: list, send, or -- for a task harness (paperclip) task / cancel-task",
+    ),
     base_url: str = typer.Option("", "--base-url", help="For set: persist base URL"),
     api_key: str = typer.Option("", "--api-key", help="For set: env-var name or ${ENV} (not a token)"),
     api_key_env: str = typer.Option("", "--api-key-env", help="For set: store env-var name only"),
@@ -571,11 +656,27 @@ def remotes_cmd(
     target: str = typer.Option(
         "",
         "--target",
-        help="For operate send: OMB/Rakazo bot id, swarm blueprint, or Herdr pane/CLI",
+        help=(
+            "For operate send: OMB/Rakazo bot id, swarm blueprint, or Herdr pane/CLI. "
+            "For --op task / cancel-task: a Paperclip task id or paperclip:issue:<id>"
+        ),
     ),
     config: str = typer.Option(None, "--config", help="path to swarm_config.json"),
+    output_json: bool = typer.Option(
+        False,
+        "--json",
+        help="For list and health: emit one machine-readable JSON document on stdout.",
+    ),
 ):
-    """Configure remotes and place them in a handoff Team (not /teams/ profile aliases)."""
+    """Configure remotes and place them in a handoff Team (not /teams/ profile aliases).
+
+    ``--json`` applies to ``list`` and ``health``. Both report the dict their
+    REST endpoint already returns — ``RemoteSpec.public_dict()`` per row, which
+    is ``GET /v1/remotes/``, and ``HealthResult.as_dict()`` per probe, which is
+    ``POST /v1/remotes/<id>/health/`` — so a script reads the same fields the
+    API documents rather than a second CLI-shaped copy of them. The other
+    actions already print JSON and ignore the flag.
+    """
     import json as _json
 
     from swarm.core import remotes as _remotes
@@ -586,6 +687,17 @@ def remotes_cmd(
 
     if act == "list":
         specs = _remotes.load_all_remotes(cfg)
+        if output_json:
+            # public_dict(cfg) is passed the config already in hand: the
+            # dataclass reads the config file itself when it is not, so
+            # omitting it would re-read the file once per row.
+            typer.echo(
+                _json.dumps(
+                    {"object": "list", "data": [spec.public_dict(cfg) for spec in specs.values()]},
+                    indent=2,
+                )
+            )
+            return
         typer.echo("Remote harnesses:")
         for spec in specs.values():
             pub = spec.public_dict()
@@ -604,7 +716,7 @@ def remotes_cmd(
 
     if act == "set":
         if not rid:
-            typer.echo("remotes set requires a name (hermes|omb|rakazo|herdr|swarm|trueforge)", err=True)
+            typer.echo("remotes set requires a name (hermes|omb|rakazo|herdr|swarm|trueforge|octop|openmuse|paperclip)", err=True)
             raise typer.Exit(code=1)
         kwargs: dict = {}
         if base_url:
@@ -651,24 +763,35 @@ def remotes_cmd(
     if act == "health":
         targets = [rid] if rid else list(_remotes.added_remote_ids(cfg))
         if not targets:
-            typer.echo("No remotes added.")
+            # An empty fleet is an answer, not a special case: machine mode
+            # reports it as an empty row list so a caller never has to tell
+            # "probed nothing" apart from "printed a sentence".
+            if output_json:
+                typer.echo(_json.dumps({"object": "list", "data": []}, indent=2))
+            else:
+                typer.echo("No remotes added.")
             raise typer.Exit(code=0)
         any_down = False
+        rows: list[dict] = []
         for target_id in targets:
             try:
                 result = _remotes.check_health(target_id, config=cfg)
             except _remotes.RemoteError as exc:
                 typer.echo(str(exc), err=True)
                 raise typer.Exit(code=1)
+            rows.append(result.as_dict())
             mark = "OK" if result.ok else result.state
-            typer.echo(f"  {result.remote:<8} {mark:<8} {result.detail}")
+            if not output_json:
+                typer.echo(f"  {result.remote:<8} {mark:<8} {result.detail}")
             if not result.ok:
                 any_down = True
+        if output_json:
+            typer.echo(_json.dumps({"object": "list", "data": rows}, indent=2))
         raise typer.Exit(code=1 if any_down and rid else 0)
 
     if act == "operate":
         if not rid:
-            typer.echo("remotes operate requires a name (hermes|omb|rakazo|herdr|swarm|trueforge)", err=True)
+            typer.echo("remotes operate requires a name (hermes|omb|rakazo|herdr|swarm|trueforge|octop|openmuse|paperclip)", err=True)
             raise typer.Exit(code=1)
         result = _remotes.operate(rid, op, prompt=prompt, target=target, config=cfg)
         typer.echo(_json.dumps(result.as_dict(), indent=2, default=str))
@@ -681,7 +804,7 @@ def remotes_cmd(
 
     if act in ("place", "unplace"):
         if not rid:
-            typer.echo(f"remotes {act} requires a name (hermes|omb|rakazo|herdr|swarm|trueforge)", err=True)
+            typer.echo(f"remotes {act} requires a name (hermes|omb|rakazo|herdr|swarm|trueforge|octop|openmuse|paperclip)", err=True)
             raise typer.Exit(code=1)
         try:
             if act == "place":
@@ -781,7 +904,18 @@ def cli_agents(
     list_models: bool = typer.Option(False, "--list-models", help="Probe each catalogued CLI's real list-models command and print {cli, models: [...]} (JSON). Missing/failed probes are empty lists + warning, never a crash."),
     cli: str = typer.Option(None, "--cli", help="With --list-models, probe only this catalog CLI."),
 ):
-    """List configured CLI agents and PATH-discovered suggestions (no auth unless --check-auth)."""
+    """List configured CLI agents and PATH-discovered suggestions (no auth unless --check-auth).
+
+    The MODE column is the **CLI catalog's declared posture** for that harness
+    (``write``, ``readonly``, or the dataclass default ``default``), read
+    straight from the catalog entry and surfaced in results and logs. It is
+    **informational, not a gate**: nothing in the adapter enforces it, so a
+    ``write`` row means "this CLI's own invocation may modify things", not
+    "this command is about to". The write gate a caller can rely on is
+    ``moa --act`` / ``moa --act-write``, which refuses with exit code 5; that
+    decision belongs to the orchestrator seat, not to the catalog. ``--json``
+    carries the same value per agent as the ``mode`` field.
+    """
     import asyncio
     import json
 
@@ -816,7 +950,7 @@ def cli_agents(
     cfg_file = find_config_file(specific_path=config_path)
     config = load_config(cfg_file) if cfg_file else {}
     registry = CliAdapterRegistry.from_config(config)
-    # Auth is opt-in. Default discovery is PATH/stat only (REQ-157 / #565).
+    # Auth is opt-in. Default discovery is PATH/stat only (REQ-157).
     rows = asyncio.run(registry.discover_auth()) if check_auth else registry.discover()
     discovered = cli_catalog.discover_host_clis()
     suggestions = cli_catalog.suggested_cli_agents(config)
@@ -1034,7 +1168,7 @@ def moa_init(
     backend: str = typer.Option(
         None,
         "--backend",
-        help="Override moa.backend (fake|grok|acpx). Default template uses grok.",
+        help="Override moa.backend (fake|grok|acpx). Default template requires explicit selection.",
     ),
     participants: str = typer.Option(
         None,
@@ -1327,6 +1461,22 @@ session_app = typer.Typer(
 )
 
 
+def _inspect_provider_sessions(provider: str, *, agent: str | None, folder: str | None,
+                               config_path: str | None) -> tuple[bool, list[dict], str | None]:
+    from swarm.core.agent_folder import AgentFolderError, resolve_agent_folder
+    from swarm.core.cli_session_select import list_provider_sessions
+    from swarm.core.llm_task_routing import load_swarm_config
+
+    try:
+        if folder is not None and not (folder := resolve_agent_folder(folder)):
+            raise AgentFolderError("Provide a valid project Folder.")
+        return list_provider_sessions(
+            provider, config=load_swarm_config(config_path), folder=folder, agent_id=agent,
+        )
+    except AgentFolderError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--folder") from exc
+
+
 @session_app.command("list")
 def session_list_cmd(
     agent: str = typer.Option(None, "--agent", help="Only show records for this agent id."),
@@ -1335,13 +1485,40 @@ def session_list_cmd(
         "--provider",
         help="Also list this CLI's own sessions (read-only passthrough).",
     ),
+    folder: str = typer.Option(None, "--folder", help="Project Folder for the provider listing."),
+    config: str = typer.Option(None, "--config", "-c", help="Swarm config for the provider listing."),
     as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+    live: bool = typer.Option(False, "--live", help="List available OMP or bound Pi sessions on the server."),
+    base_url: str = typer.Option(None, "--base-url", help="Swarm server for --live."),
 ):
-    """List Swarm-side session records and the CLI session ids they hold."""
+    """List Swarm-side records, or query the server for exact native sessions."""
     import json
 
     from swarm.core import chat_store
 
+    if live:
+        from swarm.tui.client import SwarmApiError, list_bound_sessions
+
+        if provider not in {"omp", "pi"} or not agent or not agent.strip() or folder or config:
+            raise typer.BadParameter("--live needs --provider omp or pi and --agent, without --folder or --config.")
+        try:
+            sessions = list_bound_sessions(agent, provider, base_url=base_url)
+        except SwarmApiError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(1) from exc
+        if as_json:
+            typer.echo(json.dumps({
+                "sessions": [], "provider": {"name": provider, "rows": sessions,
+                    **({"bound_pi": True} if provider == "pi" else {"live_acp": True})},
+            }))
+        elif sessions:
+            for session in sessions:
+                typer.echo(session["id"])
+        else:
+            typer.echo(f"No available {provider.upper()} sessions for this seat.")
+        return
+    if base_url:
+        raise typer.BadParameter("--base-url requires --live.")
     rows = _iter_chat_session_rows()
     if agent:
         rows = [row for row in rows if row["agent_id"] == agent]
@@ -1349,9 +1526,9 @@ def session_list_cmd(
     provider_rows: list[dict] | None = None
     provider_note: str | None = None
     if provider:
-        from swarm.core.cli_session_select import list_provider_sessions
-
-        can_list, provider_rows, warning = list_provider_sessions(provider)
+        can_list, provider_rows, warning = _inspect_provider_sessions(
+            provider, agent=agent, folder=folder, config_path=config,
+        )
         if not can_list:
             provider_rows = []
             provider_note = f"{provider}: this CLI can't list sessions"
@@ -1403,6 +1580,8 @@ def session_show_cmd(
         "--provider",
         help="Check whether this CLI still reports its stored session id.",
     ),
+    folder: str = typer.Option(None, "--folder", help="Project Folder for the provider listing."),
+    config: str = typer.Option(None, "--config", "-c", help="Swarm config for the provider listing."),
 ):
     """Show one session record: its CLI session ids and transcript location."""
     rows = [
@@ -1435,9 +1614,9 @@ def session_show_cmd(
         if not stored:
             typer.echo(f"{provider}: no stored session id on this record.")
             return
-        from swarm.core.cli_session_select import list_provider_sessions
-
-        can_list, provider_rows, warning = list_provider_sessions(provider)
+        can_list, provider_rows, warning = _inspect_provider_sessions(
+            provider, agent=agent, folder=folder, config_path=config,
+        )
         if not can_list:
             typer.echo(f"{provider}: this CLI can't list sessions; stored id {stored} (unverified).")
         elif warning:
@@ -1452,14 +1631,310 @@ def session_show_cmd(
                 typer.echo(f"{provider}: stored id {stored} is NOT in the provider's current list.")
 
 
+# --- #2195: the turns a session's canonical history already holds -------------
+# `session list` reports a message_count and `session show` its transcript path,
+# so a script could learn that turns exist and not read one. These two commands
+# read the turns and nothing else — no second store, no new file format.
+#
+# Which history is read is the whole point. `chat_store`'s own docstring calls its
+# JSON a *derived cache/export* and Django `ChatConversation`/`ChatMessage`
+# canonical, so a cache-only read answers a question about canonical history from
+# the wrong source. `swarm.cli.session_transcript` therefore resolves canonical
+# rows first and falls back to the cache only when canonical history holds
+# nothing, and it goes through `chat_db`'s own resolver — which already refuses
+# another account's conversation, a retired tombstone, and a conversation bound to
+# another seat — so this CLI is not a second, weaker ownership check.
+#
+# Both default to the most recent conversation for the agent, because the common
+# case is "what did it just say" and requiring --session for that would be correct
+# and useless for automation.
+def _newest_session_record(
+    agent: str,
+    session: str = "",
+    user_key: str | None = None,
+    conversation: str = "",
+):
+    """The one record both #2195 commands read, resolved the one way.
+
+    One resolver, so the two commands cannot disagree about which conversation is
+    current or whether it is readable at all. See
+    :mod:`swarm.cli.session_transcript` for why canonical history is preferred.
+    """
+    from swarm.cli import session_transcript
+
+    return session_transcript.resolve(
+        agent, session=session or "", conversation=conversation or "", user_key=user_key
+    )
+
+
+def _paged_record(
+    agent: str,
+    session: str,
+    user_key: str | None,
+    as_json: bool,
+    conversation: str,
+    limit: int,
+    before: str,
+):
+    """Resolve one record and return its requested page.
+
+    The page is a *usage* question, so a malformed `--limit` or `--before` is exit
+    2 with no stdout — not a refusal (1) and never a silent full read. Silently
+    treating an unparsable cursor as "from the newest" would make a paging script
+    re-read page one and believe it had walked the thread.
+    """
+    from swarm.cli import session_transcript
+
+    try:
+        record = _newest_session_record(agent, session, user_key, conversation)
+    except session_transcript.UsageError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from None
+    if record is None:
+        _no_session_record(agent, session, user_key, as_json, conversation)
+    try:
+        page = record.bounded(limit, before)
+    except session_transcript.UsageError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(code=2) from None
+    if page is None:
+        # The conversation resolved by listing but reads as missing through the
+        # owner: retired, bound to another seat, or somebody else's. Same
+        # refusal as an unknown id — a caller learns nothing about why.
+        _no_session_record(agent, session, user_key, as_json, conversation)
+    if not page.messages:
+        _no_messages(page, as_json)
+    return page
+
+
+def _no_session_record(
+    agent: str,
+    session: str = "",
+    user_key: str | None = None,
+    as_json: bool = False,
+    conversation: str = "",
+) -> None:
+    """One refusal sentence for both commands, naming what was searched for."""
+    import json
+
+    wanted = f"agent '{agent}'"
+    if conversation:
+        wanted += f" conversation '{conversation}'"
+    if session:
+        wanted += f" session '{session}'"
+    if user_key:
+        wanted += f" user key '{user_key}'"
+    if as_json:
+        typer.echo(json.dumps({"error": "session record not found", "searched": wanted}))
+    typer.echo(f"No readable Swarm-side session record for {wanted}.", err=True)
+    raise typer.Exit(code=1)
+
+
+def _no_messages(row, as_json: bool) -> None:
+    """A record with no turns is a refusal, not an empty success.
+
+    Exit 0 with a null message would let a script send an empty turn, so the
+    distinction has to survive into the exit status.
+    """
+    import json
+
+    located = f"{row.agent_id}"
+    if row.conversation_id:
+        located += f" conversation '{row.conversation_id}'"
+    if row.session_id:
+        located += f" session '{row.session_id}'"
+    if as_json:
+        typer.echo(json.dumps({"error": "session record has no messages", "record": located}))
+    typer.echo(f"Session record for {located} has no messages.", err=True)
+    raise typer.Exit(code=1)
+
+
+def _plain_turn(message: dict) -> str:
+    """One turn as a block, so a multi-line answer cannot hide the next turn.
+
+    A stored turn is one record and can hold many lines — a counted list is the
+    common case. Printing ``f"[{seq}] {role}: {content}"`` raw interleaves the
+    answer's own lines with the transcript's, and the reader cannot tell where
+    one turn ends and the next begins. The prefix goes on the first line and the
+    continuation lines are indented under it, so the block boundary survives.
+    """
+    content = message.get("content")
+    body = "" if content is None else str(content)
+    head = f"  [{message.get('seq')}] {message.get('role')}: "
+    if "\n" not in body:
+        return head + body
+    lines = body.split("\n")
+    first = head + lines[0]
+    rest = [("    " + line) if line else "" for line in lines[1:]]
+    return "\n".join([first, *rest])
+
+
+@session_app.command("last-message")
+def session_last_message_cmd(
+    agent: str = typer.Argument(..., help="Seat id. Its most recent readable conversation."),
+    session: str = typer.Option(
+        "",
+        "--session",
+        help="Concurrent session id. Defaults to that seat's most recent conversation.",
+    ),
+    conversation: str = typer.Option(
+        "",
+        "--conversation",
+        help="Canonical conversation id. Read it only if it belongs to this seat and account.",
+    ),
+    user_key: str = typer.Option(
+        None, "--user-key", help="Account to read as (e.g. u1). Defaults to the primary operator."
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+):
+    """Print the newest turn of a session — usually the answer just given.
+
+    Reads canonical history first (Django `ChatMessage`) and falls back to the
+    JSON cache only when canonical history holds nothing for this seat, so
+    `source` in `--json` says which one answered. A conversation belonging to
+    another account, archived, or bound to another seat reads as not found.
+    """
+    import json
+
+    page = _paged_record(agent, session, user_key, as_json, conversation, 0, "")
+    newest = page.messages[-1]
+    if as_json:
+        payload = page.payload()
+        payload["message"] = newest
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    typer.echo(f"{page.agent_id}  {page.conversation_id or '(no conversation)'}")
+    typer.echo(_plain_turn(newest))
+    typer.echo(f"  at {newest.get('ts')}")
+
+
+@session_app.command("dump")
+def session_dump_cmd(
+    agent: str = typer.Argument(..., help="Seat id. Its most recent readable conversation."),
+    session: str = typer.Option(
+        "",
+        "--session",
+        help="Concurrent session id. Defaults to that seat's most recent conversation.",
+    ),
+    conversation: str = typer.Option(
+        "",
+        "--conversation",
+        help="Canonical conversation id. Read it only if it belongs to this seat and account.",
+    ),
+    user_key: str = typer.Option(
+        None, "--user-key", help="Account to read as (e.g. u1). Defaults to the primary operator."
+    ),
+    limit: int = typer.Option(
+        0,
+        "--limit",
+        help="Show only the newest N turns. 0 (the default) shows every turn.",
+    ),
+    before: str = typer.Option(
+        "",
+        "--before",
+        help="Exclusive seq cursor: read the page of turns older than this seq.",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit machine-readable JSON."),
+):
+    """Print turns of a session, oldest first within the page.
+
+    `--limit` takes the newest N turns — a transcript that grew past the limit is
+    interesting at its end — and `message_count` stays the conversation's real
+    size so truncation is legible. `--before` walks further back; a page reports
+    `has_more` and the `next_cursor` that fetches the previous one. A malformed
+    limit or cursor is a usage error (exit 2), never a silent full read.
+    """
+    import json
+
+    page = _paged_record(agent, session, user_key, as_json, conversation, limit, before)
+    if as_json:
+        payload = page.payload()
+        payload["has_more"] = page.has_more
+        payload["next_cursor"] = page.next_cursor
+        payload["messages"] = page.messages
+        typer.echo(json.dumps(payload, indent=2))
+        return
+    suffix = f"  (more before: {page.next_cursor})" if page.has_more else ""
+    typer.echo(
+        f"{page.agent_id}  {page.conversation_id or '(no conversation)'}  "
+        f"{len(page.messages)} of {page.message_count} turns{suffix}"
+    )
+    for message in page.messages:
+        typer.echo(_plain_turn(message))
+
+
 app.add_typer(session_app, name="session")
+
+# Provider/model connections. `llm-profiles list` reads GET /v1/llm-profiles/ —
+# the endpoint the Settings pane reads — so a stored connection's persisted
+# last-check verdict is reachable without a browser. One registration line, and
+# the command body lives in its own module next to the other resource bindings.
+from swarm.cli import llm_profiles as _llm_profiles_cli  # noqa: E402
+
+app.add_typer(_llm_profiles_cli.app, name="llm-profiles")
+
+
+# An agent's own settings, including the per-agent default model. `agent-settings
+# show/update` reads and writes GET/PATCH /v1/agents/<id>/settings/ — the same
+# endpoint and the same server-side validation the Edit Agent surface uses — so
+# the value has a non-interactive surface without a second store or a second
+# resolver. `agents` itself is already an alias for `cli-agents` (a PATH-derived
+# listing of local harnesses), so the nested resource takes the singular
+# `agent-settings` spelling; interface-parity §2 joins nested path segments with
+# a hyphen and `chat-jobs` is the same choice for `/v1/chat/jobs/`.
+from swarm.cli import agent_settings as _agent_settings_cli  # noqa: E402
+
+app.add_typer(_agent_settings_cli.app, name="agent-settings")
+
+from swarm.cli import preferences as _preferences_cli  # noqa: E402
+
+app.add_typer(_preferences_cli.app, name="preferences")
+
+from swarm.cli import sections as _sections_cli  # noqa: E402
+
+app.add_typer(_sections_cli.app, name="sections")
+
+
+# Durable background work. `chat-jobs create/show/list/cancel` read and write
+# `/v1/chat/jobs/` — the receipts the WebUI's background panel and the durable
+# API already produce — so the same server-owned turn can be submitted and then
+# *observed* without a browser. interface-parity §2 joins the nested path with a
+# hyphen, and §3 asks for a bounded wait that reattaches rather than re-sends, so
+# `--wait` keeps the job id rather than retrying the submission.
+from swarm.cli import chat_jobs as _chat_jobs_cli  # noqa: E402
+
+app.add_typer(_chat_jobs_cli.app, name="chat-jobs")
+
+
+# A seat's routines. `routines list/show/create/update/pause/resume/delete/test`
+# read and write `/v1/agents/<id>/routines/` — the endpoints the Routines editor
+# and its per-routine operations already use, over the same `core.routines` store
+# — so the operations #2129 made reachable in the product also have a
+# non-interactive surface, with no second store, validator or authorization path.
+# `routines run` is the one live fire and requires `--yes`. `routines` is the
+# resource's own name: `os-cli skills` is a local directory scan, a different
+# catalog from `GET /v1/skills/`, so it never named this one.
+from swarm.cli import routines as _routines_cli  # noqa: E402
+
+app.add_typer(_routines_cli.app, name="routines")
+
+
+# One unambiguous one-shot tasking verb. `os task --agent <seat> --prompt <text>`
+# resolves the seat kind through the existing owners (`agent_kind` for the
+# recipe, `cli_catalog` for a harness name, `chat_jobs` for a durable receipt)
+# and then does nothing new: it posts the request the WebUI already posts.
+# Registering one command rather than a Typer group is deliberate — a one-shot
+# verb must be `os task --agent …`, not `os task run --agent …`.
+from swarm.cli import task as _task_cli  # noqa: E402
+
+_task_cli.register(app)
 
 
 # REQ-111 Wave 0: Herdr-like TUI client of the same HTTP API as WebUI.
 register_tui(app)
 
 
-# #855 slice 2 — launcher/session helpers moved verbatim to swarm.cli.launcher
+# slice 2 — launcher/session helpers moved verbatim to swarm.cli.launcher
 # (patch-safe: the moved bodies resolve sibling helpers, paths, _shutil, and
 # __file__ through a late-bound swarm.core.swarm_cli handle, so monkeypatch
 # targets on this module keep landing; the binding defers to first use,

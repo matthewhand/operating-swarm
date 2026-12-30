@@ -1,9 +1,9 @@
-"""Consume REQ-44 (#360) list-models payloads for REQ-43 auto-pick.
+"""Consume REQ-44 list-models payloads for REQ-43 auto-pick.
 
-#360 owns CLI list-models probes (``swarm.core.cli_models`` +
+owns CLI list-models probes (``swarm.core.cli_models`` +
 ``GET /v1/cli-agents/<cli>/models``). This module **does not** scrape
 ``--help`` and does not spawn CLIs. When the sibling helper is importable,
-auto-pick consumes ``{cli, models: [...], warning?}``. Until #360 merges,
+auto-pick consumes ``{cli, models: [...], warning?}``. Until merges,
 the picker stubs on the OpenAI ``/v1/models`` list shape plus fixtures.
 
 User-visible warnings never include REQ/Issue ticket jargon.
@@ -40,9 +40,17 @@ _TICKET_JARGON_RE = re.compile(
 
 # Live REQ-44 probes are cached per connected CLI set so Settings / chat
 # do not re-run each CLI on every resolve. TTL matches cli_models (5–15 min).
-# Tests call clear_discovery_cache().
+# A cold nonblocking read is a placeholder ("background probe in flight")
+# and is not stored: the next caller, including one that waits, must be
+# able to observe the finished probe. Tests call clear_discovery_cache().
 _DISCOVERY_TTL_S = 10 * 60.0
+_IN_FLIGHT_WARNING = "background probe in flight"
 _DISCOVERY_CACHE: dict[tuple[str, ...], tuple[float, list[dict[str, Any]], str, list[str]]] = {}
+
+
+def _rows_are_in_flight(rows: list[dict[str, Any]]) -> bool:
+    """True when a row is still a cold-cache placeholder, not a finished probe."""
+    return any(_IN_FLIGHT_WARNING in str(row.get("warning") or "") for row in rows)
 
 
 def clear_discovery_cache() -> None:
@@ -59,7 +67,7 @@ def clear_discovery_cache() -> None:
 
 
 def req44_helper_available() -> bool:
-    """True when #360's ``swarm.core.cli_models`` helper is importable."""
+    """True when ``swarm.core.cli_models`` helper is importable."""
     return _req44_list_models() is not None
 
 
@@ -246,14 +254,14 @@ def _as_req44_dict(result: Any, name: str) -> dict[str, Any]:
     return {"cli": name, "models": [], "warning": f"{name}: list-models helper returned no payload"}
 
 
-def _probe_live_many(names: list[str]) -> tuple[list[dict[str, Any]], list[str]]:
+def _probe_live_many(names: list[str], *, nonblocking: bool = False) -> tuple[list[dict[str, Any]], list[str]]:
     """Shipped concurrent/cached probe path. Never raises."""
     from swarm.core.cli_models import list_models_many
 
     rows: list[dict[str, Any]] = []
     warnings: list[str] = []
     try:
-        raw_rows = list_models_many(names)
+        raw_rows = list_models_many(names, nonblocking=nonblocking)
     except Exception as exc:  # never crash Settings / auto-pick
         warning = f"list-models helper failed: {exc}"
         logger.warning(warning)
@@ -278,6 +286,7 @@ def discover_cli_model_lists(
     fixtures: Iterable[str | Path | dict[str, Any]] | None = None,
     probe: bool | None = None,
     installed: Iterable[str] | None = None,
+    nonblocking: bool = False,
 ) -> tuple[list[dict[str, Any]], str, list[str]]:
     """Return ``({cli, models}…, source, warnings)``.
 
@@ -289,6 +298,11 @@ def discover_cli_model_lists(
       probe runs even if ``cli_agents`` is empty.
     * Stub path consumes ``v1_models`` (OpenAI list) + fixtures + optional
       ``config['v1_models']`` / ``config['list_models']``.
+    * ``nonblocking`` — False waits on a cold CLI cache. True returns
+      immediately. An in-flight placeholder is not cached, so a later call
+      for the same CLI names can still run or observe the finished probe.
+      Settings and chat resolution use the default and therefore wait once
+      when that CLI has never been probed in this process.
     """
     warnings: list[str] = []
 
@@ -318,9 +332,10 @@ def discover_cli_model_lists(
                 ts, rows, source, cached_warnings = cached_probe
                 if time.monotonic() - ts < _DISCOVERY_TTL_S:
                     return rows, source, cached_warnings
-            rows, warnings = _probe_live_many(names)
+            rows, warnings = _probe_live_many(names, nonblocking=nonblocking)
             result = (rows, SOURCE_REQ44, sanitize_ui_warnings(warnings))
-            _DISCOVERY_CACHE[cache_key] = (time.monotonic(),) + result
+            if not _rows_are_in_flight(rows):
+                _DISCOVERY_CACHE[cache_key] = (time.monotonic(),) + result
             return result
         rows = []
         for name in names:

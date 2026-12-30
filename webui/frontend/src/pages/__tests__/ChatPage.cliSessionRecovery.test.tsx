@@ -132,6 +132,7 @@ describe('ChatPage CLI session recovery (#274)', () => {
 
   it('shows a recovery card when hydrate ends on a fatal CLI config error', async () => {
     renderChat('/chat?blueprint=cli_agent&session=poison-cli')
+    await waitFor(() => expect(MockWebSocket.instances.length).toBeGreaterThan(0))
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
@@ -146,6 +147,7 @@ describe('ChatPage CLI session recovery (#274)', () => {
 
   it('Start Fresh Session opens a new conversation with the same agent', async () => {
     renderChat('/chat?blueprint=cli_agent&session=poison-cli')
+    await waitFor(() => expect(MockWebSocket.instances.length).toBeGreaterThan(0))
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
@@ -161,6 +163,7 @@ describe('ChatPage CLI session recovery (#274)', () => {
 
   it('Retry re-sends the last user turn', async () => {
     renderChat('/chat?blueprint=cli_agent&session=poison-cli')
+    await waitFor(() => expect(MockWebSocket.instances.length).toBeGreaterThan(0))
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
@@ -176,6 +179,7 @@ describe('ChatPage CLI session recovery (#274)', () => {
 
   it('Clear History posts the clear action for the poisoned thread', async () => {
     renderChat('/chat?blueprint=cli_agent&session=poison-cli')
+    await waitFor(() => expect(MockWebSocket.instances.length).toBeGreaterThan(0))
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })

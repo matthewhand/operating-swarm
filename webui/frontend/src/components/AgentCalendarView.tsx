@@ -8,22 +8,26 @@ import {
   ExternalLink,
   Loader2,
   MessageSquare,
+  Pencil,
   Plus,
   X,
   XCircle,
 } from "lucide-react"
-import { setConversationIdForAgent } from "../lib/agentChat"
 import {
+  ROUTINE_FALLBACK_SEAT_ID,
   fetchAllRoutines,
+  routineTriggerDelivery,
   type Routine,
   type RoutineHistoryRow,
 } from "../lib/routines"
 import { isApiBlueprintId } from "../lib/cliAgentContext"
 import { humanizeCron } from "./RemotesSettings"
+import { Button } from "./DaisyUI"
 import { Tabs } from "./DaisyUI/Tabs"
 import { OverlayFocusTrap } from "./OverlayFocusTrap"
 import { RoutineEditorDialog } from "./RoutineEditorDialog"
 import { railSelectionFromParams } from "../lib/railActive"
+import { agentLabel } from "../lib/supportAgent"
 import { useLocation } from "react-router-dom"
 
 export interface CalendarDay {
@@ -63,6 +67,8 @@ export interface ExecutionChatTarget {
 
 export interface AgentCalendarViewProps {
   open?: boolean
+  /** Global workspace entry; independent of the foreground native agent. */
+  globalView?:boolean
   onClose?: () => void
   initialRoutines?: Routine[]
   agents?: Array<{
@@ -181,58 +187,113 @@ export function getRoutineScheduleString(routine: Routine): string {
   ).trim()
 }
 
-function matchesDow(expr: string, dayOfWeek: number): boolean {
-  if (expr === "*") return true
-  if (expr === "1-5") return dayOfWeek >= 1 && dayOfWeek <= 5
-  if (expr === "0,6" || expr === "6,0" || expr === "6-7" || expr === "0-1") {
-    return dayOfWeek === 0 || dayOfWeek === 6
-  }
-  const parts = expr.split(",")
-  for (const p of parts) {
-    if (p.includes("-")) {
-      const [start, end] = p.split("-").map(Number)
-      if (!isNaN(start) && !isNaN(end) && dayOfWeek >= start && dayOfWeek <= end) {
-        return true
-      }
+/**
+ * Every value one cron field can take, mirroring the scheduler's own parser
+ * (`_cron_field_values` in src/swarm/core/schedule_triggers.py).
+ *
+ * This exists because the calendar used to carry a second, hand-rolled
+ * implementation of the same grammar, and the two disagreed — a routine whose
+ * day-of-month field is every *N*th day fires on the 1st, 3rd, 5th … of the
+ * month on the server, because `_cron_field_values` walks
+ * `range(minimum, maximum + 1, step)` with `minimum = 1` for day-of-month. The
+ * old `matchesDom` tested `dayNumber % step === 0`, which is modulo-zero
+ * against a 1-based day and therefore matched the *even* days instead. The
+ * calendar showed the wrong days for a schedule the engine ran correctly.
+ *
+ * A second copy of a grammar is a second opinion about it, and this one had
+ * already been wrong in three places before it was replaced: the step anchor,
+ * `matchesMon` refusing to parse a month range or step at all (`Number("1-6")`
+ * is NaN, so a routine was silently invisible in every month it was active),
+ * and the `L` last-day token the scheduler accepts and understands.
+ *
+ * The chunk grammar is `head[/step]` where `head` is `*`, `?`, a value, or
+ * `start-end`; chunks are comma-separated, a reversed range is normalised,
+ * and the result is clamped to the field's bounds. An unparseable chunk is
+ * skipped rather than throwing, because this runs while rendering a calendar
+ * and the server has already rejected anything it could not parse.
+ */
+export function cronFieldValues(
+  expr: string,
+  minimum: number,
+  maximum: number,
+): Set<number> {
+  const out = new Set<number>()
+  for (const raw of expr.split(",")) {
+    const chunk = raw.trim()
+    if (!chunk) continue
+    let head = chunk
+    let step = 1
+    const slash = chunk.indexOf("/")
+    if (slash >= 0) {
+      head = chunk.slice(0, slash)
+      step = Number(chunk.slice(slash + 1))
+      if (!Number.isInteger(step) || step < 1) continue
+    }
+    let start: number
+    let end: number
+    if (head === "*" || head === "?") {
+      start = minimum
+      end = maximum
+    } else if (head.includes("-")) {
+      const [a, b] = head.split("-").map(Number)
+      if (Number.isNaN(a) || Number.isNaN(b)) continue
+      start = a
+      end = b
     } else {
-      const n = Number(p)
-      if (!isNaN(n)) {
-        if (n === dayOfWeek || (n === 7 && dayOfWeek === 0)) return true
-      }
+      const n = Number(head)
+      if (Number.isNaN(n)) continue
+      start = n
+      end = n
+    }
+    if (start > end) [start, end] = [end, start]
+    for (let value = start; value <= end; value += step) {
+      if (value >= minimum && value <= maximum) out.add(value)
     }
   }
-  return false
+  return out
 }
 
-function matchesDom(expr: string, dayNumber: number): boolean {
-  if (expr === "*") return true
-  if (expr.startsWith("*/")) {
-    const step = Number(expr.slice(2))
-    return !isNaN(step) && step > 0 && dayNumber % step === 0
-  }
-  const parts = expr.split(",")
-  for (const p of parts) {
-    if (p.includes("-")) {
-      const [start, end] = p.split("-").map(Number)
-      if (!isNaN(start) && !isNaN(end) && dayNumber >= start && dayNumber <= end) {
-        return true
-      }
-    } else {
-      const n = Number(p)
-      if (!isNaN(n) && n === dayNumber) return true
-    }
-  }
-  return false
+/**
+ * Day-of-month, including the `L` (last day) token the scheduler supports —
+ * `0 9 L * *` is the only way to express "the last day of the month", and the
+ * calendar previously showed it on *no* day at all.
+ *
+ * The token is compared lower-cased: `routineRunsOnDate` lower-cases the whole
+ * schedule before parsing, and the scheduler only accepts an uppercase `L`
+ * (`normalize_cron_expression` rejects a lowercase one outright), so an `l` here
+ * can only have come from a stored `L`.
+ */
+function matchesDom(expr: string, dayNumber: number, daysInMonth: number): boolean {
+  const chunks = expr.split(",").map((c) => c.trim())
+  const wantsLast = chunks.some((c) => c === "l")
+  if (wantsLast && dayNumber === daysInMonth) return true
+  const numeric = chunks.filter((c) => c !== "l").join(",")
+  if (!numeric) return false
+  return cronFieldValues(numeric, 1, 31).has(dayNumber)
 }
 
+/**
+ * Month field. Ranges and steps are the whole point: `1-6` (Jan–Jun) and a
+ * quarterly every-third-month step are both valid input to the scheduler, and
+ * the old comma-only reader could represent neither, so those routines were
+ * absent from the calendar for every month they actually ran in.
+ */
 function matchesMon(expr: string, monthNumber: number): boolean {
-  if (expr === "*") return true
-  const parts = expr.split(",")
-  for (const p of parts) {
-    const n = Number(p)
-    if (!isNaN(n) && n === monthNumber) return true
-  }
-  return false
+  return cronFieldValues(expr, 1, 12).has(monthNumber)
+}
+
+/**
+ * Day-of-week, Sunday = 0 … Saturday = 6. The scheduler's field is 0–7 with
+ * 7 folded onto 0, so `7` is accepted here for the same reason.
+ *
+ * This no longer special-cases `1-5` or `0,6`: the general parser produces
+ * both correctly, and the hand-written list was one more place for the two
+ * implementations to drift.
+ */
+function matchesDow(expr: string, dayOfWeek: number): boolean {
+  const values = cronFieldValues(expr, 0, 7)
+  if (values.has(7)) values.add(0)
+  return values.has(dayOfWeek)
 }
 
 export function routineRunsOnDate(routine: Routine, day: CalendarDay): boolean {
@@ -250,13 +311,28 @@ export function routineRunsOnDate(routine: Routine, day: CalendarDay): boolean {
   const parts = sched.split(/\s+/)
   if (parts.length === 5) {
     const [, , dom, mon, dow] = parts
-    const monOk = matchesMon(mon, day.monthNumber)
-    if (!monOk) return false
+    if (!matchesMon(mon, day.monthNumber)) return false
 
-    if (dom === "*" && dow === "*") return true
-    if (dom !== "*" && dow === "*") return matchesDom(dom, day.dayNumber)
-    if (dom === "*" && dow !== "*") return matchesDow(dow, day.dayOfWeek)
-    return matchesDom(dom, day.dayNumber) || matchesDow(dow, day.dayOfWeek)
+    // Only a literal `*` is a star here, matching the scheduler: `?` parses as
+    // a full-range field but is not `dom_star`, so a dom/dow pair containing it
+    // still goes through the OR rather than short-circuiting.
+    const domStar = dom === "*"
+    const dowStar = dow === "*"
+    if (domStar && dowStar) return true
+
+    // `L` needs the length of the month it is being compared against, and
+    // `day.date` is a real Date, so this reads the month off the day rather
+    // than importing a second month-length table.
+    const daysInMonth = new Date(
+      day.date.getFullYear(),
+      day.date.getMonth() + 1,
+      0,
+    ).getDate()
+    const dayOk = domStar ? false : matchesDom(dom, day.dayNumber, daysInMonth)
+    const dowOk = dowStar ? false : matchesDow(dow, day.dayOfWeek)
+    if (domStar) return dowOk
+    if (dowStar) return dayOk
+    return dayOk || dowOk
   }
 
   if (sched === "daily" || sched === "every day" || sched === "everyday") {
@@ -439,6 +515,7 @@ function ExecutionStatusIcon({ status }: { status: string | undefined }) {
 
 export const AgentCalendarView = memo(function AgentCalendarView({
   open = true,
+  globalView=false,
   onClose,
   initialRoutines,
   agents = [],
@@ -459,9 +536,13 @@ export const AgentCalendarView = memo(function AgentCalendarView({
   const [selectedEntry, setSelectedEntry] = useState<CalendarEntry | null>(null)
   // #513: empty-day creation. The prefill date is the clicked cell; the agent
   // is the current seat (URL params, same source the rail highlights).
-  const [editorPrefill, setEditorPrefill] = useState<{ date: string; agentId: string } | null>(null)
+  const [editorPrefill, setEditorPrefill] = useState<{ date?: string; agentId: string } | null>(null)
+  // Editing an existing routine opens the SAME shared editor. Nothing mounted
+  // it with `initial` outside the proof pages, so every operation the editor
+  // offers — pause, dry-run test, delete — was unreachable in the product.
+  const [editingRoutine, setEditingRoutine] = useState<Routine | null>(null)
   const railSelection = railSelectionFromParams(new URLSearchParams(location.search))
-  const currentAgentId = railSelection.blueprintId || "api_agent"
+  const currentAgentId = globalView ? "" : railSelection.blueprintId || "api_agent"
 
   const routinesQuery = useQuery({
     queryKey: ["all-routines"],
@@ -509,9 +590,6 @@ export const AgentCalendarView = memo(function AgentCalendarView({
     e.stopPropagation()
     const agentId = routine.agent_id || "api_agent"
     const conversationId = history.conversation_id?.trim() || undefined
-    if (conversationId) {
-      setConversationIdForAgent(agentId, conversationId)
-    }
     onSelectAgent?.(agentId)
     onSelectExecution?.({ routine, history, agentId, conversationId })
     navigate(executionChatHref(agentId, conversationId))
@@ -529,11 +607,63 @@ export const AgentCalendarView = memo(function AgentCalendarView({
     routine.agent_id ||
     "API Agent"
 
-  const editorDialog = editorPrefill ? (
+  /** The seat a routine acts as, named through the app's one display-name funnel. */
+  const targetSeatLabel = (routine: Routine) => {
+    const id = routine.agent_id || ROUTINE_FALLBACK_SEAT_ID
+    return agentLabel({ id, name: agents.find((a) => a.id === id)?.name || routine.agent_name || null })
+  }
+
+  /**
+   * The last recorded outcome, or the honest "nothing recorded yet".
+   *
+   * `history` is the only place a run's outcome is persisted; a routine that has
+   * never fired has no outcome, and rendering an empty badge for it would claim
+   * something the store does not say.
+   */
+  const lastOutcomeLabel = (routine: Routine) => {
+    const last = routine.history?.[0]
+    if (!last) return "No runs recorded yet"
+    const when = last.ran_at ? last.ran_at.slice(0, 16).replace("T", " ") : ""
+    const where = [when, last.status].filter(Boolean).join(" · ")
+    return last.error ? `${where} — ${last.error}` : where
+  }
+
+  const closeEditor = () => {
+    setEditorPrefill(null)
+    setEditingRoutine(null)
+  }
+  /**
+   * The editor is a CHILD of this overlay, rendered after its panel — and that
+   * placement is the fix, not a decoration.
+   *
+   * It used to be a sibling rendered *before* the overlay, and both layers are
+   * `fixed inset-0 z-50`. Equal `z-index` leaves document order as the only
+   * tiebreak, so the overlay painted over the whole editor and took every
+   * pointer event: on a deployed build, 0 of 25 `elementFromPoint` samples
+   * across the editor's root, panel, three stages, Trigger select, Test and
+   * Close reached it (the top interceptor was this overlay's own
+   * `calendar-grid`), real clicks on it timed out, 24 `Tab` presses never
+   * entered it, and the full-viewport pixel diff was 1.47 % — its scrim and
+   * nothing else — while `getByTestId('routine-editor-dialog')` still found it.
+   * No z-index bump is claimed here: as this overlay's own child, later than its
+   * panel, the editor cannot be painted under it at any z-index, and
+   * `nestedInModalOverlay` gives it the overlay's own trap stack so Tab and
+   * Escape belong to it while it is open. Measured by
+   * `scripts/measure-routines-editor-1754.mjs`.
+   *
+   * The overlay's own backdrop stays reachable through the editor's: the editor
+   * covers the viewport while it is open, and its backdrop closes the editor —
+   * after which the overlay's own scrim is there again.
+   */
+  const editorDialog = editorPrefill || editingRoutine ? (
     <RoutineEditorDialog
       open={true}
+      nestedInModalOverlay
+      showGlobalProviderCapability={globalView}
       prefill={editorPrefill}
-      onClose={() => setEditorPrefill(null)}
+      initial={editingRoutine}
+      agents={agents}
+      onClose={closeEditor}
       onSaved={() => {
         // #513: the created routine must appear on the clicked day
         // immediately — the calendar reads the ["all-routines"] cache.
@@ -542,8 +672,6 @@ export const AgentCalendarView = memo(function AgentCalendarView({
     />
   ) : null
   return (
-    <>
-      {editorDialog}
       <OverlayFocusTrap onClose={onClose}>
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-2 sm:p-4 backdrop-blur-xs"
@@ -559,6 +687,9 @@ export const AgentCalendarView = memo(function AgentCalendarView({
         data-testid="agent-calendar-view"
         className="relative flex flex-col w-full max-w-6xl h-[90vh] bg-base-100 rounded-xl shadow-2xl border border-base-300 overflow-hidden"
       >
+        {globalView&&<p className="px-4 py-2 text-xs text-base-content/70 border-b border-base-300" role="status">
+          Global Swarm-managed routines are separate from an agent’s own conversation schedules. Native provider scheduling is not available here; configured API, CLI and remote routine targets remain available.
+        </p>}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-base-300 px-4 py-3 bg-base-200/50">
           <div className="flex items-center gap-2.5">
             <div className="p-1.5 rounded-lg bg-primary/10 text-primary">
@@ -577,6 +708,26 @@ export const AgentCalendarView = memo(function AgentCalendarView({
           </div>
 
           <div className="flex items-center gap-3">
+            {/* The per-day `+` is `hidden group-hover/cell:block`, so before this
+                button there was no way to create a routine on a touch screen, by
+                keyboard, or without a cell's hover — and no way to create a
+                trigger that is not a one-shot. The rail's seat is the same seat
+                the day cells prefill, so this is the same operation. */}
+            <Button
+              type="button"
+              size="sm"
+              variant="primary"
+              className="gap-1"
+              data-testid="calendar-new-routine"
+              onClick={() => {
+                setEditingRoutine(null)
+                setEditorPrefill({ agentId: currentAgentId })
+              }}
+            >
+              <Plus className="h-3 w-3" aria-hidden="true" />
+              New routine
+            </Button>
+
             {/* REQ-913 / #512: this group is a time-range scope, not a view
                 shape — relabelled now that a real Calendar/List toggle sits
                 beside it. */}
@@ -908,6 +1059,19 @@ export const AgentCalendarView = memo(function AgentCalendarView({
                     {selectedRoutine.name}
                   </h3>
                 </div>
+                {selectedEntry.kind === "scheduled" ? (
+                  <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    className="gap-1 shrink-0"
+                    data-testid="routine-details-edit"
+                    onClick={() => setEditingRoutine(selectedRoutine)}
+                  >
+                    <Pencil className="h-3 w-3" aria-hidden="true" />
+                    Edit
+                  </Button>
+                ) : null}
                 <button
                   type="button"
                   className="btn btn-ghost btn-xs btn-circle"
@@ -974,13 +1138,16 @@ export const AgentCalendarView = memo(function AgentCalendarView({
                   </>
                 ) : (
                   <>
+                    {/* The same three questions the editor asks, in the same
+                        order and the same words: when it runs, what it does,
+                        which seat acts. */}
                     <div>
                       <span className="text-base-content/50 uppercase text-[10px] font-bold block mb-0.5">
-                        Schedule
+                        When to run
                       </span>
                       <div className="flex items-center gap-1.5 font-medium">
                         <Clock className="h-3.5 w-3.5 text-primary" />
-                        <span>
+                        <span data-testid="routine-details-trigger">
                           {humanizeCron(getRoutineScheduleString(selectedRoutine)) ||
                             getRoutineScheduleString(selectedRoutine) ||
                             selectedRoutine.when_to_run ||
@@ -992,20 +1159,49 @@ export const AgentCalendarView = memo(function AgentCalendarView({
                           {getRoutineScheduleString(selectedRoutine)}
                         </code>
                       )}
+                      {selectedRoutine.trigger?.kind ? (
+                        <p
+                          className="text-[11px] text-base-content/60 mt-1"
+                          data-testid="routine-details-trigger-delivery"
+                        >
+                          {routineTriggerDelivery(selectedRoutine.trigger.kind)}
+                        </p>
+                      ) : null}
                     </div>
+
+                    {selectedRoutine.instruction && (
+                      <div>
+                        <span className="text-base-content/50 uppercase text-[10px] font-bold block mb-0.5">
+                          What to do
+                        </span>
+                        <p
+                          className="p-2 rounded bg-base-100 border border-base-300/80 text-[11px] leading-relaxed break-words whitespace-pre-wrap"
+                          data-testid="routine-details-instruction"
+                        >
+                          {selectedRoutine.instruction}
+                        </p>
+                      </div>
+                    )}
 
                     <div>
                       <span className="text-base-content/50 uppercase text-[10px] font-bold block mb-0.5">
-                        Assigned Agent
+                        Runs as
                       </span>
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-medium">{agentDisplayName(selectedRoutine)}</span>
+                        <span className="flex min-w-0 flex-col items-start gap-0.5">
+                          <span className="font-medium truncate" data-testid="routine-details-seat">
+                            {targetSeatLabel(selectedRoutine)}
+                          </span>
+                          <code className="text-[10px] text-base-content/60 bg-base-300 px-1 py-0.5 rounded">
+                            {selectedRoutine.agent_id || ROUTINE_FALLBACK_SEAT_ID}
+                          </code>
+                        </span>
                         <button
                           type="button"
                           data-testid="routine-details-chat-button"
-                          className="btn btn-xs btn-primary gap-1"
+                          className="btn btn-xs btn-primary gap-1 shrink-0"
                           onClick={(e) =>
-                            handleAgentClick(selectedRoutine.agent_id || "api_agent", e)
+                            handleAgentClick(selectedRoutine.agent_id || ROUTINE_FALLBACK_SEAT_ID, e)
                           }
                         >
                           <MessageSquare className="h-3 w-3" />
@@ -1014,27 +1210,17 @@ export const AgentCalendarView = memo(function AgentCalendarView({
                       </div>
                     </div>
 
-                    {selectedRoutine.instruction && (
-                      <div>
-                        <span className="text-base-content/50 uppercase text-[10px] font-bold block mb-0.5">
-                          Instruction
-                        </span>
-                        <p className="p-2 rounded bg-base-100 border border-base-300/80 text-[11px] leading-relaxed break-words whitespace-pre-wrap">
-                          {selectedRoutine.instruction}
-                        </p>
-                      </div>
-                    )}
-
-                    {selectedRoutine.when_to_run && (
-                      <div>
-                        <span className="text-base-content/50 uppercase text-[10px] font-bold block mb-0.5">
-                          Trigger
-                        </span>
-                        <p className="text-[11px] text-base-content/70">
-                          {selectedRoutine.when_to_run}
-                        </p>
-                      </div>
-                    )}
+                    <div>
+                      <span className="text-base-content/50 uppercase text-[10px] font-bold block mb-0.5">
+                        Last run
+                      </span>
+                      <p
+                        className="text-[11px] text-base-content/70"
+                        data-testid="routine-details-last-run"
+                      >
+                        {lastOutcomeLabel(selectedRoutine)}
+                      </p>
+                    </div>
 
                     {selectedRoutine.history && selectedRoutine.history.length > 0 && (
                       <div>
@@ -1067,9 +1253,11 @@ export const AgentCalendarView = memo(function AgentCalendarView({
           )}
         </div>
       </div>
+      {/* After the panel, inside this overlay's own layer — see the note on
+          `editorDialog`. */}
+      {editorDialog}
     </div>
       </OverlayFocusTrap>
-    </>
   )
 })
 

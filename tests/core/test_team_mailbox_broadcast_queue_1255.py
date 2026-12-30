@@ -107,8 +107,8 @@ def test_send_to_busy_target_queues_fifo_until_turn_ends(tmp_path):
     begin_agent_turn("cos")
     try:
         ctx = _ctx("pat", user_key="u1", chat_base_dir=tmp_path)
-        first = ctx.send("cos", "first please")
-        second = ctx.send("cos", "second please")
+        first = ctx.send("cos", "first please", priority=True)
+        second = ctx.send("cos", "second please", priority=True)
         assert first["ok"] is True
         assert first["queued"] is True
         assert first["delivered"] is False
@@ -134,7 +134,7 @@ def test_send_to_busy_target_queues_fifo_until_turn_ends(tmp_path):
 
 def test_idle_target_delivers_immediately_not_queued(tmp_path):
     ctx = _ctx("pat", user_key="u1", chat_base_dir=tmp_path)
-    result = ctx.send("cos", "straight through")
+    result = ctx.send("cos", "straight through", priority=True)
     assert result["delivered"] is True
     assert result["queued"] is False
     assert "warning" not in result
@@ -144,7 +144,7 @@ def test_idle_target_delivers_immediately_not_queued(tmp_path):
 
 def test_send_all_broadcasts_to_team_api_peers(tmp_path):
     ctx = _ctx("pat", user_key="u1", chat_base_dir=tmp_path)
-    result = ctx.send_message("all", "standup in 5")
+    result = ctx.send_message("all", "standup in 5", priority=True)
     assert result["ok"] is True
     assert result["broadcast"] is True
     assert set(result["recipients"]) == {"cos", "support"}
@@ -161,7 +161,7 @@ def test_send_all_broadcasts_to_team_api_peers(tmp_path):
 
 def test_broadcast_flag_without_all_id(tmp_path):
     ctx = _ctx("pat", user_key="u1", chat_base_dir=tmp_path)
-    result = ctx.send_message("", "ping", broadcast=True)
+    result = ctx.send_message("", "ping", priority=True, broadcast=True)
     assert result["broadcast"] is True
     assert set(result["recipients"]) == {"cos", "support"}
 
@@ -170,7 +170,7 @@ def test_broadcast_mixes_immediate_and_queued(tmp_path):
     begin_agent_turn("cos")
     try:
         ctx = _ctx("pat", user_key="u1", chat_base_dir=tmp_path)
-        result = ctx.send_message("all", "mixed")
+        result = ctx.send_message("all", "mixed", priority=True)
         assert set(result["recipients"]) == {"cos", "support"}
         assert result["queued_count"] == 1
         assert result["delivered_count"] == 1
@@ -205,7 +205,7 @@ def test_broadcast_with_no_discoverable_peers_is_honest(tmp_path):
         user_key="u1",
         chat_base_dir=tmp_path,
     )
-    result = ctx.send_message("all", "anyone?")
+    result = ctx.send_message("all", "anyone?", priority=True)
     assert result["ok"] is True
     assert result["recipients"] == []
     assert result["delivered_count"] == 0
@@ -213,31 +213,31 @@ def test_broadcast_with_no_discoverable_peers_is_honest(tmp_path):
 
 
 def test_unknown_target_is_honest_error():
-    result = _ctx("pat").send_message("ghost", "hi")
+    result = _ctx("pat").send_message("ghost", "hi", priority=True)
     assert result["ok"] is False
     assert result["error"] == ERROR_UNKNOWN_ID
 
 
 def test_cross_team_target_is_not_discoverable():
-    result = _ctx("pat").send_message("ivy", "hi")
+    result = _ctx("pat").send_message("ivy", "hi", priority=True)
     assert result["ok"] is False
     assert result["error"] == ERROR_NOT_DISCOVERABLE
 
 
 def test_cli_caller_broadcast_rejected():
-    result = _ctx("lee", caller_kind="cli").send_message("all", "hi")
+    result = _ctx("lee", caller_kind="cli").send_message("all", "hi", priority=True)
     assert result["ok"] is False
     assert result["error"] == ERROR_CALLER_KIND
 
 
 def test_cli_target_is_kind_mismatch():
-    result = _ctx("pat").send_message("lee", "hi")
+    result = _ctx("pat").send_message("lee", "hi", priority=True)
     assert result["ok"] is False
     assert result["error"] == ERROR_KIND_MISMATCH
 
 
 def test_empty_broadcast_content_rejected():
-    result = _ctx("pat").send_message("all", "   ")
+    result = _ctx("pat").send_message("all", "   ", priority=True)
     assert result["ok"] is False
 
 
@@ -259,7 +259,7 @@ async def test_install_marks_turn_busy_and_flushes_queued_on_exit(tmp_path):
     assert await stream.__anext__() == {"type": "start"}
     assert is_agent_busy("cos") is True
 
-    queued = sender.send("cos", "while you were out")
+    queued = sender.send("cos", "while you were out", priority=True)
     assert queued["queued"] is True
     assert chat_store.load("u1", "cos", base_dir=tmp_path) is None
 

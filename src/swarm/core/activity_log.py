@@ -1,4 +1,4 @@
-"""#1314 — operator activity log (Paperclip-style ActivityEvent).
+"""operator activity log (Paperclip-style ActivityEvent).
 
 Append-only audit spine for operator mutations. Every write redacts
 ``ActivityEvent.detail`` before it hits disk so credential-shaped values
@@ -117,7 +117,13 @@ def _file_lock(path: Path) -> FileLock:
 
 
 def _harden_log_file(path: Path) -> None:
-    """User-only mode, same idea as the sqlite file. Best-effort."""
+    """User-only mode/ACL, same idea as the sqlite file. Best-effort."""
+    if os.name == "nt":
+        from swarm.tui.session_auth import restrict_file_to_owner
+
+        with contextlib.suppress(OSError):
+            restrict_file_to_owner(path)
+        return
     with contextlib.suppress(OSError):
         os.chmod(path, _PRIVATE_FILE_MODE)
 

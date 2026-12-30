@@ -2,7 +2,7 @@
 
 REQ-153 / [#561](https://github.com/matthewhand/open-swarm/issues/561). Graph ADR: [ADR-009](./adr/009-peer-mailbox.md).
 
-This is **not** an openai-agents handoff graph ([REQ-156](./examples/openai-agents-handoff-graphs/README.md)). Handoff enforces a programmed topology. The mailbox lets an **API** agent **list peers** and **send a message** into another API agent’s chat transcript so the user can say “ask X to do Y” without copy-paste.
+This is **not** an openai-agents handoff graph (internal reference omitted from source export). Handoff enforces a programmed topology. The mailbox lets an **API** agent **list peers** and **send a message** into another API agent’s chat transcript so the user can say “ask X to do Y” without copy-paste.
 
 ## Who gets the tools
 
@@ -46,7 +46,7 @@ locked. Unlock restores the team+ACL reach above. CoS/Support allow-all does
 **not** bypass a locked section. SPA chrome persists the flag on
 `swarm_rail_sections`; chat turns snapshot it as `params.rail_sections`.
 Denied sends return `section_internal_only`. See
-[ISSUE-163-section-internal-talk.md](./qa/ISSUE-163-section-internal-talk.md).
+internal reference omitted from source export.
 
 ## Code
 

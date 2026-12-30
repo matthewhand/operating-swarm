@@ -11,7 +11,7 @@ function renderSheet() {
   render(
     <QueryClientProvider client={client}>
       <ToastProvider>
-        <SettingsSheet isOpen={true} onClose={vi.fn()} />
+        <SettingsSheet isOpen={true} onClose={vi.fn()} initialSurface="operator" />
       </ToastProvider>
     </QueryClientProvider>,
   )
@@ -102,14 +102,19 @@ describe('Settings Speech (REQ-77)', () => {
       expect(screen.getByTestId('speech-stt-status')).toHaveTextContent(/browser\/OS/i)
     })
 
+    // Custom fields are not visible while system/browser source is active
+    expect(screen.queryByLabelText('STT base URL')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('STT API key env')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText(/^API key$/i)).not.toBeInTheDocument()
+
+    // Switching to custom reveals the custom endpoint inputs
+    fireEvent.change(screen.getByLabelText('STT source'), { target: { value: 'custom' } })
     expect(screen.getByLabelText('STT base URL')).toHaveAttribute(
       'placeholder',
       'Leave empty to keep custom off',
     )
     expect(screen.getByLabelText('STT API key env')).toBeInTheDocument()
-    expect(screen.queryByLabelText(/^API key$/i)).not.toBeInTheDocument()
 
-    fireEvent.change(screen.getByLabelText('STT source'), { target: { value: 'custom' } })
     fireEvent.change(screen.getByLabelText('STT base URL'), {
       target: { value: 'http://127.0.0.1:9' },
     })
@@ -117,6 +122,13 @@ describe('Settings Speech (REQ-77)', () => {
     fireEvent.change(screen.getByLabelText('STT API key env'), {
       target: { value: 'STT_API_KEY' },
     })
+
+    // Switching back to system hides the fields, but switching back to custom preserves values
+    fireEvent.change(screen.getByLabelText('STT source'), { target: { value: 'system' } })
+    expect(screen.queryByLabelText('STT base URL')).not.toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('STT source'), { target: { value: 'custom' } })
+    expect(screen.getByLabelText('STT base URL')).toHaveValue('http://127.0.0.1:9')
+
     fireEvent.click(screen.getByRole('button', { name: 'Save speech' }))
 
     await waitFor(() => {
@@ -138,5 +150,51 @@ describe('Settings Speech (REQ-77)', () => {
     })
     expect(JSON.stringify(patchPayload)).not.toMatch(/sk-/)
     expect(JSON.stringify(patchPayload)).not.toContain(':8001')
+  })
+
+  it('reveals TTS custom fields when custom selected and displays missing URL warning when empty (#2306)', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          object: 'speech',
+          stt: { source: 'system', configured: false, base_url: '', model: '', api_key_env: '', status: 'system', detail: 'Using the browser/OS implementation.' },
+          tts: { source: 'system', configured: false, base_url: '', model: '', api_key_env: '', status: 'system', detail: 'Using the browser/OS implementation.' },
+        }),
+      })),
+    )
+
+    renderSheet()
+    fireEvent.click(screen.getByRole('button', { name: 'Speech' }))
+
+    await waitFor(() => {
+      expect(screen.getByTestId('speech-tts-status')).toBeInTheDocument()
+    })
+
+    // Neither custom fields are present initially
+    expect(screen.queryByTestId('stt-custom-fields')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('tts-custom-fields')).not.toBeInTheDocument()
+
+    // Switch TTS to custom
+    fireEvent.change(screen.getByLabelText('TTS source'), { target: { value: 'custom' } })
+    expect(screen.getByTestId('tts-custom-fields')).toBeInTheDocument()
+    expect(screen.getByTestId('tts-missing-url-warning')).toBeInTheDocument()
+    expect(screen.queryByTestId('stt-custom-fields')).not.toBeInTheDocument()
+
+    // Type a base URL clears the missing URL warning
+    fireEvent.change(screen.getByLabelText('TTS base URL'), {
+      target: { value: 'https://example.com/audio' },
+    })
+    expect(screen.queryByTestId('tts-missing-url-warning')).not.toBeInTheDocument()
+
+    // Switch back to system hides the fields
+    fireEvent.change(screen.getByLabelText('TTS source'), { target: { value: 'system' } })
+    expect(screen.queryByTestId('tts-custom-fields')).not.toBeInTheDocument()
+
+    // Switch back to custom restores the typed URL
+    fireEvent.change(screen.getByLabelText('TTS source'), { target: { value: 'custom' } })
+    expect(screen.getByLabelText('TTS base URL')).toHaveValue('https://example.com/audio')
   })
 })

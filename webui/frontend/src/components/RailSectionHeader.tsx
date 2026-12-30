@@ -4,7 +4,7 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from 'react'
-import { MessageSquareOff } from 'lucide-react'
+import { Folder, MessageSquareOff } from 'lucide-react'
 import { DisclosureChevron } from './DisclosureChevron'
 import {
   EMPTY_SECTION_HINT,
@@ -19,6 +19,13 @@ export interface RailSectionHeaderProps {
   collapsed: boolean
   custom: boolean
   internalOnly?: boolean
+  /**
+   * #2364: the Section's default working Folder. The indicator is rendered
+   * only when this is a non-empty string — a section with no folder shows
+   * nothing at all, not an empty or placeholder glyph, so "unset" and "this
+   * build has no such feature" are not two different-looking rails.
+   */
+  folder?: string
   editing: boolean
   editValue: string
   dropActive?: boolean
@@ -39,6 +46,7 @@ export default function RailSectionHeader({
   collapsed,
   custom,
   internalOnly,
+  folder,
   editing,
   editValue,
   dropActive,
@@ -53,6 +61,8 @@ export default function RailSectionHeader({
 }: RailSectionHeaderProps) {
   const inputRef = useRef<HTMLInputElement | null>(null)
   const displayName = name.trim() || NEW_SECTION_PLACEHOLDER
+  const folderPath = (folder ?? '').trim()
+  const hasFolder = folderPath.length > 0
 
   useEffect(() => {
     if (!editing) return
@@ -82,6 +92,7 @@ export default function RailSectionHeader({
       data-custom={custom ? 'true' : 'false'}
       data-collapsed={collapsed ? 'true' : 'false'}
       data-internal-only={internalOnly ? 'true' : 'false'}
+      data-has-folder={hasFolder ? 'true' : 'false'}
       onDragOver={onDragOver}
       onDrop={onDrop}
       onContextMenu={custom ? openMenu : undefined}
@@ -144,6 +155,24 @@ export default function RailSectionHeader({
                 >
                   <MessageSquareOff className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
+              ) : null}
+              {/* #2364 — a folder indicator, rendered only when a folder is
+                  actually set. It is a non-interactive <span> inside the
+                  toggle button on purpose: the affordance that CHANGES the
+                  folder is the section context menu, so this icon is not a
+                  control and must not swallow the click that collapses the
+                  section. The full path is the accessible name, so the icon is
+                  not the only way to find out what the default is. */}
+              {hasFolder ? (
+                <span
+                  className="os-rail-section-folder inline-flex items-center text-base-content/50"
+                  data-testid="rail-section-folder"
+                  data-folder={folderPath}
+                  title={`Working folder: ${folderPath}`}
+                  aria-label={`Working folder ${folderPath}`}
+                >
+                  <Folder className="h-3.5 w-3.5" aria-hidden="true" />
+                </span>
               ) : null}
               <span
                 className="os-rail-section-count inline group-hover/section:hidden"

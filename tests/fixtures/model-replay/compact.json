@@ -1,0 +1,52 @@
+{
+  "format": "oswarm-model-replay/v1",
+  "provenance": "synthetic",
+  "model_revision": "synthetic-model/v1",
+  "cases": [
+    {
+      "path": "/v1/chat/completions",
+      "request": {
+        "model": "fixture-model",
+        "messages": [
+          {
+            "role": "system",
+            "content": "Write a concise conversation summary for later context. Preserve names, decisions, and open tasks. Do not answer the user or continue the task. Do not invent secrets, tokens, or credentials. Return only the summary text."
+          },
+          {
+            "role": "user",
+            "content": "Write a concise conversation summary for later context. Preserve names, decisions, and open tasks. Do not answer the user or continue the task.\nTranscript:\nuser: synthetic"
+          }
+        ],
+        "temperature": 0.2,
+        "max_tokens": 600
+      },
+      "request_key": "745779ec56e8226cfb317df03f4205c54c1f6d5cfc09c69857325a0fb061f312",
+      "status": 200,
+      "response_type": "json",
+      "response": {
+        "id": "fixture-response-2",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "fixture-model",
+        "choices": [
+          {
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "synthetic summary"
+            },
+            "finish_reason": "stop"
+          }
+        ],
+        "usage": {
+          "prompt_tokens": 500,
+          "completion_tokens": 10,
+          "total_tokens": 510,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        }
+      }
+    }
+  ]
+}

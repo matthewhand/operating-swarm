@@ -19,7 +19,7 @@ swarm-cli remotes set rakazo --base-url http://198.51.100.32:3100 --ui-url http:
 swarm-cli remotes set swarm --base-url http://127.0.0.1:9 --api-key-env SWARM_REMOTE_API_KEY
 ```
 
-Or `PATCH /v1/remotes/<id>/`. See [docs/REMOTE_HARNESSES.md](../../../docs/REMOTE_HARNESSES.md).
+Or `PATCH /v1/remotes/<id>/`. See docs/REMOTE_HARNESSES.md.
 
 ## Grammar
 

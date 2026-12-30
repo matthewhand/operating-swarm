@@ -50,8 +50,15 @@ Notes:
   queued in the SPA (REQ-90 / #447 pane). ``tool_decision`` / ``status`` /
   ``edit`` frames are not blocked by that lock.
 - `Origin` must match `ALLOWED_HOSTS` (AllowedHostsOriginValidator).
-- The consumer streams completions from `OPENAI_API_KEY` / `OPENAI_MODEL`
-  (optionally `LITELLM_BASE_URL`/`OPENAI_BASE_URL`).
+- The environment-only consumer uses `OPENAI_COMPAT_MODEL`,
+  `OPENAI_COMPAT_API_BASE`, and `OPENAI_COMPAT_API_KEY` together when any of
+  those variables is set. All three must be nonempty; an incomplete bundle
+  fails before an SDK request, without borrowing OpenAI or LiteLLM values.
+  With the entire generic namespace unset, legacy `LITELLM_*` / `OPENAI_*`
+  settings remain supported. A stalled generic stream retries non-streaming
+  on its own connection. Named blueprint profiles keep their explicit
+  model, endpoint, and key. Configure multiple services with
+  [separate provider connections](./reference/configuration.md#separate-provider-connections).
 - Frames are HTMx-style HTML partials (`websocket_partials/*.html`); the SPA
   parses the same frames.
 - No channel layer is required (the consumer never uses group sends), so
@@ -69,7 +76,7 @@ Journey capture (`scripts/capture_user_journey.py`) logs in as `journey-admin`
 before `/chat`, then waits for the connection-status badge so a healthy regen
 of `spa-chat.png` shows **Connected**. The checked-in desktop/mobile frames
 (2026-08-19) show **Connected**; **Unavailable** appears for 4401 / unreachable
-— see [SCREENSHOTS.md](./SCREENSHOTS.md).
+— see [User guide](guides/user-guide.md).
 
 ### Per-agent persistence (REQ-14)
 

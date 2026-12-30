@@ -43,8 +43,3 @@ class TestCatalogAdvertisesCliCompact:
     def test_bundled_catalog_declares_no_unverified_hooks(self) -> None:
         payload = cli_agents_catalog_payload(config={})
         assert payload["cli_compact"] == {}
-
-    def test_declared_provider_would_be_advertised(self) -> None:
-        # The publication path is capability-driven: any CliKindBase subclass
-        # declaring cli_compact is advertised once its catalog entry exists.
-        assert _GrokLike.supports_cli_compact() is True

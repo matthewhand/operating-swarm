@@ -1,4 +1,4 @@
-"""Unified agent template export/import APIs (#1398).
+"""Unified agent template export/import APIs.
 
 GET  ``/v1/agents/<id>/template/`` — export the stacked pack as JSON
 POST ``/v1/agents/<id>/template/`` — same pack as a downloadable file
@@ -9,7 +9,7 @@ POST ``/v1/agent-templates/validate/`` — JSON Schema plus scrub, no writes
 POST ``/v1/agent-templates/from-grok/`` — file mapper, Grok shape to canonical pack
 GET  ``/v1/agent-templates/grok-mapper/`` — documented file-only mapper
 
-Backend only — SPA gallery / installer is #1399.
+Backend only.
 """
 
 from __future__ import annotations
@@ -24,7 +24,9 @@ from rest_framework import status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from swarm.auth import api_permission_classes
 
+from swarm.core.agent_memory import convention_owner
 from swarm.core.agent_template import (
     TemplateValidationError,
     create_agent_from_template,
@@ -119,17 +121,18 @@ def _download(agent_id: str, pack: dict) -> HttpResponse:
 class AgentTemplateAPIView(APIView):
     """GET /v1/agents/<agent_id>/template/ — export the unified pack."""
 
-    permission_classes = TEMPLATE_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_agent_template_export",
         summary="Export a secret-free agent template pack (#1398)",
         responses={200: OpenApiTypes.OBJECT, 400: OpenApiTypes.OBJECT},
     )
-    def get(self, _request, agent_id: str, *_args, **_kwargs):
+    def get(self, request, agent_id: str, *_args, **_kwargs):
         agent = normalize_agent_id(agent_id)
         try:
-            pack = export_template(agent)
+            pack = export_template(agent, memory_owner=convention_owner(request))
         except TemplateValidationError as exc:
             return _error(str(exc), status.HTTP_400_BAD_REQUEST, error_code=exc.code)
         except ValueError as exc:
@@ -141,10 +144,10 @@ class AgentTemplateAPIView(APIView):
         summary="Download the agent template pack as a JSON file (#1398)",
         responses={200: OpenApiTypes.OBJECT, 400: OpenApiTypes.OBJECT},
     )
-    def post(self, _request, agent_id: str, *_args, **_kwargs):
+    def post(self, request, agent_id: str, *_args, **_kwargs):
         agent = normalize_agent_id(agent_id)
         try:
-            pack = export_template(agent)
+            pack = export_template(agent, memory_owner=convention_owner(request))
         except TemplateValidationError as exc:
             return _error(str(exc), status.HTTP_400_BAD_REQUEST, error_code=exc.code)
         except ValueError as exc:
@@ -155,17 +158,18 @@ class AgentTemplateAPIView(APIView):
 class AgentTemplateGrokAPIView(APIView):
     """GET /v1/agents/<agent_id>/template/grok/ — Grok Bot dogfood projection."""
 
-    permission_classes = TEMPLATE_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_agent_template_grok_export",
         summary="Export the agent as a Grok Bot template (#1398)",
         responses={200: OpenApiTypes.OBJECT, 400: OpenApiTypes.OBJECT},
     )
-    def get(self, _request, agent_id: str, *_args, **_kwargs):
+    def get(self, request, agent_id: str, *_args, **_kwargs):
         agent = normalize_agent_id(agent_id)
         try:
-            pack = to_grok_template(export_template(agent))
+            pack = to_grok_template(export_template(agent, memory_owner=convention_owner(request)))
         except TemplateValidationError as exc:
             return _error(str(exc), status.HTTP_400_BAD_REQUEST, error_code=exc.code)
         except ValueError as exc:
@@ -176,7 +180,8 @@ class AgentTemplateGrokAPIView(APIView):
 class AgentTemplateImportAPIView(APIView):
     """POST /v1/agents/<agent_id>/template/import/ — apply a pack onto a seat."""
 
-    permission_classes = TEMPLATE_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_agent_template_import",
@@ -186,7 +191,7 @@ class AgentTemplateImportAPIView(APIView):
     def post(self, request, agent_id: str, *_args, **_kwargs):
         agent = normalize_agent_id(agent_id)
         try:
-            payload = import_template(agent, _template_payload(request))
+            payload = import_template(agent, _template_payload(request), memory_owner=convention_owner(request))
         except TemplateValidationError as exc:
             return _error(str(exc), status.HTTP_400_BAD_REQUEST, error_code=exc.code)
         except ValueError as exc:
@@ -202,7 +207,8 @@ class AgentTemplateImportAPIView(APIView):
 class AgentTemplateValidateAPIView(APIView):
     """POST /v1/agent-templates/validate/ — schema check, no writes."""
 
-    permission_classes = TEMPLATE_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_agent_template_validate",
@@ -222,7 +228,8 @@ class AgentTemplateValidateAPIView(APIView):
 class AgentTemplateFromGrokAPIView(APIView):
     """POST /v1/agent-templates/from-grok/ — Grok → canonical pack, no writes."""
 
-    permission_classes = TEMPLATE_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_agent_template_from_grok",
@@ -242,7 +249,8 @@ class AgentTemplateFromGrokAPIView(APIView):
 class AgentTemplateCreateAPIView(APIView):
     """POST /v1/agent-templates/import/ — create an agent from a pack or file."""
 
-    permission_classes = TEMPLATE_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_agent_template_create",
@@ -253,7 +261,7 @@ class AgentTemplateCreateAPIView(APIView):
         try:
             payload = _template_payload(request)
             result = create_agent_from_template(
-                payload, agent_id=_preferred_agent_id(request)
+                payload, agent_id=_preferred_agent_id(request), memory_owner=convention_owner(request)
             )
         except TemplateValidationError as exc:
             return _error(str(exc), status.HTTP_400_BAD_REQUEST, error_code=exc.code)
@@ -270,7 +278,8 @@ class AgentTemplateCreateAPIView(APIView):
 class AgentTemplateGrokMapperAPIView(APIView):
     """GET /v1/agent-templates/grok-mapper/ — documented file mapper, no live call."""
 
-    permission_classes = TEMPLATE_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_agent_template_grok_mapper",

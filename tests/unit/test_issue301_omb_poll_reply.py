@@ -263,3 +263,236 @@ def test_req301_waveshare_target_id_is_not_replaced_by_minted_bot(omb_http, monk
     message_posts = [path for path, _ in router.posted if path == f"/api/bots/{WAVESHARE_ID}/messages"]
     assert message_posts
     assert "open-swarm" not in json.dumps(sent.as_dict())
+
+
+def test_native_threads_keep_ownership_and_route_exact_send(omb_http, monkeypatch):
+    host, port, router = omb_http
+    monkeypatch.setattr(remotes_core, "_OMB_POLL_INTERVAL_S", 0.01)
+    bot = {"id": WAVESHARE_ID, "threadId": "active", "tasks": [
+        {"threadId": "active", "title": "Active"},
+        {"threadId": "wanted", "title": "Wanted"},
+    ]}
+    user = {"id": "u-accepted", "role": "user", "kind": "text", "text": "hello", "sendId": "request-1", "turnId": "turn-1"}
+    stale = {"id": "old", "role": "bot", "text": "earlier", "turnTerminal": True}
+    unrelated = {"id": "other", "role": "bot", "text": "wrong turn", "turnTerminal": True, "turnId": "turn-2"}
+    reply = {"id": "done", "role": "bot", "text": "verified", "turnTerminal": True, "turnId": "turn-1"}
+    complete = [stale, user, unrelated, reply]
+    pages = iter([[stale], complete, complete, complete, [{**user, "turnId": None}, unrelated]])
+    router.routes = {
+        ("GET", "/api/bots"): (200, {"bots": [bot, {"id": "other-bot", "tasks": [{"threadId": "foreign"}]}]}),
+        ("POST", f"/api/bots/{WAVESHARE_ID}/tasks/wanted"): (200, {"bot": {**bot, "threadId": "wanted"}}),
+        ("POST", f"/api/bots/{WAVESHARE_ID}/messages"): (202, {"threadId": "wanted", "message": user}),
+        ("GET", "/api/threads/wanted/messages"): lambda: (200, {"messages": next(pages)}),
+    }
+    request = dict(target=WAVESHARE_ID, config=_cfg(host, port))
+    catalog = remotes_core.operate("omb", "list-threads", **request)
+    assert catalog.ok and catalog.data["active_thread_id"] == "active"
+    wrong = remotes_core.operate("omb", "activate-thread", thread_id="foreign", **request)
+    assert not wrong.ok and not router.posted
+    activated = remotes_core.operate("omb", "activate-thread", thread_id="wanted", **request)
+    assert activated.ok and activated.data["active_thread_id"] == "wanted"
+    sent = remotes_core.operate(
+        "omb", "send-thread", thread_id="wanted", send_id="request-1", prompt="hello", **request
+    )
+    assert sent.ok and sent.http_status == 202
+    assert sent.data["user_message_id"] == "u-accepted"
+    assert sent.data["message_id"] == "done"
+    reopened = remotes_core.operate("omb", "open-thread", thread_id="wanted", **request)
+    assert reopened.ok and reopened.data["thread_id"] == "wanted"
+    opened = remotes_core.operate("omb", "open-thread", thread_id="wanted", send_id="request-1", **request)
+    assert opened.data["confirmed_send_id"] == "request-1"
+    assert opened.data["message_id"] == "done"
+    assert opened.data["turn_id"] == "turn-1"
+    ambiguous = remotes_core.operate("omb", "open-thread", thread_id="wanted", send_id="request-1", **request)
+    assert ambiguous.ok and "confirmed_send_id" not in ambiguous.data
+    assert [row["id"] for row in reopened.data["messages"]][-1] == "done"
+    assert [(path, json.loads(body)) for path, body in router.posted] == [
+        (f"/api/bots/{WAVESHARE_ID}/tasks/wanted", {}),
+        (f"/api/bots/{WAVESHARE_ID}/messages", {"text": "hello", "threadId": "wanted", "sendId": "request-1"}),
+    ]
+
+
+@pytest.mark.parametrize("receipt_status,body,gap", [
+    (409, {}, "omb_thread_conflict"),
+    (202, {"threadId": "active", "message": {"id": "u", "role": "user", "sendId": "request-1"}}, "omb_thread_receipt_unconfirmed"),
+    (202, {"threadId": "wanted", "queued": True}, "omb_thread_receipt_unconfirmed"),
+])
+def test_native_thread_uncertain_or_refused_sends_are_one_shot(omb_http, receipt_status, body, gap):
+    host, port, router = omb_http
+    router.routes = {
+        ("GET", "/api/bots"): (200, {"bots": [{"id": "bot", "threadId": "active", "tasks": [{"threadId": "wanted"}]}]}),
+        ("POST", "/api/bots/bot/messages"): (receipt_status, body),
+    }
+    result = remotes_core.operate(
+        "omb", "send-thread", target="bot", thread_id="wanted", send_id="request-1", prompt="hello", config=_cfg(host, port),
+    )
+    assert not result.ok and result.gap == gap
+    assert len(router.posted) == 1
+
+
+def test_thread_reply_must_agree_with_admission_turn():
+    from swarm.remotes.omb_threads import _confirmed_reply
+
+    rows = [
+        {"id": "u", "role": "user"},
+        {"id": "other", "role": "bot", "text": "unrelated", "turnTerminal": True, "turnId": "B"},
+    ]
+    assert _confirmed_reply(rows, "u", "A") is None
+    rows[0]["turnId"] = "B"
+    assert _confirmed_reply(rows, "u", "A") is None
+
+
+def _named_config(host, port):
+    spec = _cfg(host, port)["remotes"]["omb"]
+    return {"llm": {}, "remotes": {"desk-west": {**spec, "kind": "omb"}}}
+
+
+def test_named_omb_preserves_instance_on_list_and_reply(omb_http, monkeypatch):
+    host, port, router = omb_http
+    _fast_poll(monkeypatch)
+    config = _named_config(host, port)
+    router.routes = {
+        ("GET", "/api/bots"): (200, {"bots": [{"id": "desk-1", "name": "West"}]}),
+        ("POST", "/api/bots/desk-1/messages"): (
+            202, {"threadId": "west-1", "message": {"id": "u1"}},
+        ),
+        ("GET", "/api/threads/west-1/messages"): (200, {"messages": [
+            {"id": "u1", "role": "user", "text": "hello"},
+            {"id": "a1", "role": "bot", "text": "west", "turnTerminal": True},
+        ]}),
+    }
+    listed = remotes_core.operate("desk-west", "list", config=config)
+    assert listed.ok and listed.remote == "desk-west", listed.detail
+    sent = remotes_core.operate("desk-west", "send", config=config, target="desk-1", prompt="hello")
+    assert sent.ok and sent.remote == "desk-west", sent.detail
+    assert sent.data["bot_id"] == "desk-1"
+    assert [path for path, _ in router.posted] == ["/api/bots/desk-1/messages"]
+
+
+@pytest.mark.parametrize("target", ["", "desk-west", "omb", "stale-id"])
+def test_named_omb_requires_current_explicit_bot(omb_http, target):
+    host, port, router = omb_http
+    router.routes = {
+        ("GET", "/api/bots"): (200, {"bots": [{"id": "chief-1", "name": "Chief of Staff"}]}),
+    }
+    sent = remotes_core.operate(
+        "desk-west", "send", target=target, prompt="hold", config=_named_config(host, port)
+    )
+    assert router.posted == []
+    assert not sent.ok and sent.remote == "desk-west"
+    assert sent.gap == remotes_core.OMB_BOT_REQUIRED_GAP
+
+
+def test_named_omb_non_bot_word_is_not_the_default_instance(omb_http):
+    host, port, router = omb_http
+    router.routes = {("GET", "/api/bots"): (200, {"bots": []})}
+    config = _named_config(host, port)
+    config["remotes"]["openmous"] = config["remotes"].pop("desk-west")
+    result = remotes_core.operate("openmous", "send", prompt="hold", config=config)
+    assert not result.ok and result.remote == "openmous"
+    assert router.posted == []
+
+
+@pytest.mark.parametrize("late_binding", [False, True])
+def test_thread_waits_for_native_turn_before_confirming(omb_http, monkeypatch, late_binding):
+    host, port, router = omb_http
+    _fast_poll(monkeypatch)
+    user = {"id": "u", "role": "user", "sendId": "one"}
+    other = {"id": "other", "role": "bot", "text": "unrelated", "turnTerminal": True, "turnId": "B"}
+    reply = {**other, "id": "correct", "text": "confirmed", "turnId": "A"}
+    reads = 0
+
+    def history():
+        nonlocal reads
+        reads += 1
+        if late_binding and reads >= 2:
+            return 200, {"messages": [{**user, "turnId": "A"}, other, reply]}
+        return 200, {"messages": [user, other]}
+
+    router.routes = {
+        ("GET", "/api/bots"): (200, {"bots": [
+            {"id": "bot", "threadId": "current", "tasks": [{"threadId": "current"}]},
+        ]}),
+        ("POST", "/api/bots/bot/messages"): (202, {"threadId": "current", "message": user}),
+        ("GET", "/api/threads/current/messages"): history,
+    }
+    result = remotes_core.operate(
+        "omb", "send-thread", target="bot", thread_id="current", send_id="one",
+        prompt="hello", timeout=0.3, config=_cfg(host, port),
+    )
+    assert len(router.posted) == 1
+    if late_binding:
+        assert result.ok and result.data["message_id"] == "correct"
+        assert result.data["text"] == "confirmed"
+    else:
+        assert not result.ok and result.gap == "omb_thread_reply_pending"
+        assert "text" not in result.data
+    assert reads > 1
+
+
+def test_direct_child_receipt_confirms_send_and_reopen(omb_http, monkeypatch):
+    host, port, router = omb_http
+    _fast_poll(monkeypatch)
+    user = {"id": "user-1", "role": "user", "sendId": "one"}
+    reply = {
+        "id": "answer", "role": "bot", "parentId": "user-1",
+        "turnId": "native-turn", "turnTerminal": True, "text": "confirmed",
+    }
+    router.routes = {
+        ("GET", "/api/bots"): (200, {"bots": [
+            {"id": "bot", "threadId": "current", "tasks": [{"threadId": "current"}]},
+        ]}),
+        ("POST", "/api/bots/bot/messages"): (202, {"threadId": "current", "message": user}),
+        ("GET", "/api/threads/current/messages"): (200, {"messages": [user, reply]}),
+    }
+    params = dict(target="bot", thread_id="current", send_id="one", timeout=0.3, config=_cfg(host, port))
+    sent = remotes_core.operate("omb", "send-thread", prompt="hello", **params)
+    opened = remotes_core.operate("omb", "open-thread", **params)
+    assert len(router.posted) == 1
+    assert sent.ok and sent.data["user_message_id"] == "user-1"
+    assert opened.ok and opened.data["confirmed_send_id"] == "one"
+    for result in (sent, opened):
+        assert result.data["message_id"] == "answer"
+        assert result.data["turn_id"] == "native-turn"
+
+
+def test_direct_child_receipt_never_guesses_across_turns():
+    from swarm.remotes.omb_threads import _confirmed_reply
+
+    user = {"id": "u", "role": "user", "sendId": "one"}
+    reply = {
+        "id": "a", "role": "bot", "text": "answer", "parentId": "u",
+        "turnId": "A", "turnTerminal": True,
+    }
+    wrong = {**reply, "id": "b", "turnId": "B"}
+    for rows in (
+        [user, {**reply, "parentId": "foreign"}],
+        [user, {**reply, "turnId": ""}],
+        [user, {**reply, "turnTerminal": False}],
+        [user, wrong, reply],
+        [user, {**user, "id": "second"}, reply],
+        [user, {**user, "id": "second", "sendId": "two"}, reply],
+        [{**user, "sendId": "other"}, reply],
+        [{**user, "turnId": "B"}, reply],
+    ):
+        assert _confirmed_reply(rows, "u", send_id="one") is None
+    assert _confirmed_reply([user, reply], "u", "B", send_id="one") is None
+
+
+@pytest.mark.parametrize("conflict", ["send", "parent", "duplicate"])
+def test_confirmed_turn_rejects_contradictory_owner(conflict):
+    from swarm.remotes.omb_threads import _confirmed_reply
+
+    user = {"role": "user", "id": "u", "sendId": "one", "turnId": "A"}
+    reply = {
+        "id": "a", "role": "bot", "text": "answer", "parentId": "u",
+        "turnId": "A", "turnTerminal": True,
+    }
+    rows = [user, reply]
+    if conflict == "send":
+        user["sendId"] = "other"
+    elif conflict == "parent":
+        reply["parentId"] = "other"
+    else:
+        rows.append({**user, "id": "other"})
+    assert _confirmed_reply(rows, "u", "A", send_id="one") is None

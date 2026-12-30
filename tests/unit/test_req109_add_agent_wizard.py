@@ -31,7 +31,7 @@ The affordance and its behaviour are asserted by RENDERING:
   * ``webui/frontend/src/components/__tests__/AddBotMenu1674.test.tsx``
     drives the menu: it offers the create actions, filters, is keyboard
     navigable, and closes on Escape / outside press.
-  * ``webui/frontend/src/components/__tests__/AddAgentWizard.test.tsx``
+  * ``webui/frontend/src/components/AddAgentWizard.test.tsx``
     covers the three-kind wizard the create action opens.
 
 What stays here is the *kind coverage of the wizard itself* — the one claim

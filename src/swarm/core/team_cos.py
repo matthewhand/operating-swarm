@@ -124,9 +124,9 @@ def normalize_cos_instructions(raw: Any, *, has_cos: bool) -> str:
 
 
 def restore_cos_id_from_roles(members: list[dict[str, Any]]) -> str | None:
-    """Legacy-tag fallback: recover a CoS id from a pre-#739 stamped member.
+    """Legacy-tag fallback: recover a CoS id from a pre- stamped member.
 
-    #739 retired the member-level CoS tag — new rosters carry ``chief_of_staff_id``
+    retired the member-level CoS tag — new rosters carry ``chief_of_staff_id``
     only. This stays as a read-only migration path so an unstamped payload never
     silently loses its leader; it never stamps anything back.
     """
@@ -141,7 +141,7 @@ def restore_cos_id_from_roles(members: list[dict[str, Any]]) -> str | None:
 
 
 def stamp_cos_role(members: list[dict[str, Any]], cos_id: str | None) -> list[dict[str, Any]]:
-    """Demote leftover CoS role tags (#739): leadership lives on ``chief_of_staff_id``.
+    """Demote leftover CoS role tags: leadership lives on ``chief_of_staff_id``.
 
     The member-level ``role: chief_of_staff`` stamp is retired — CoS is a
     roster-level designation, not a composable member role. New selections

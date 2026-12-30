@@ -1,7 +1,7 @@
-"""GET/POST/PATCH/DELETE ``/v1/companies/`` — Company model policy (#1315).
+"""GET/POST/PATCH/DELETE ``/v1/companies/`` — Company model policy.
 
 Persist named Companies and their model policy. New-bot create requires a
-Company via ``company_attach`` (#1317). Permissions follow
+Company via ``company_attach``. Permissions follow
 ``api_permission_classes()``. Responses never include secrets.
 SQLite/Postgres only; no Neon.
 """

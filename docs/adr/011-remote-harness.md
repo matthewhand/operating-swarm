@@ -142,7 +142,7 @@ OpenMousBot product name stays **OpenMousBot** (id `omb`). Never “OMB” in UI
 - [ADR-007](./007-local-computer-control.md) — computer operate later
 - [HERDR.md](../HERDR.md) — SSH-shaped hop
 - [GLOSSARY](../GLOSSARY.md) — harness kind / Herdr member
-- [REQ-814](../requirements/REQ-814.md) — Slack (NemoHermes) threads as sessions
+- internal reference omitted from source export — Slack (NemoHermes) threads as sessions
 
 ---
 

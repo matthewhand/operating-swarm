@@ -41,7 +41,7 @@ control (DaisyUI `modal-end` Settings sheet is not in this tree).
 - `kind`: `api` | `cli` | `remote`
 - `name`: optional display label (rail / favourites / chat header). Missing
   name falls back to `id`. Showoff Mode A vs Mode B:
-  [SHOWOFF_DEMO_AGENTS.md](./SHOWOFF_DEMO_AGENTS.md) (REQ-135).
+  internal reference omitted from source export (REQ-135).
 - `role`: `support` | `gate` | `skeptic` | `default` | `chief_of_staff`
 - `chief_of_staff_id`: optional member id already on the roster (API or CLI).
   Empty / omitted = no CoS. Never auto-picked.
@@ -51,7 +51,7 @@ control (DaisyUI `modal-end` Settings sheet is not in this tree).
 - `wires.handoff` / `wires.as_tool`: default **both on**. These are roster
   toggles, not a per-seat edge list. Forced / circular **handoff graphs**
   live on API blueprints (`sdlc_handoff`); CLI/remote members stay native.
-  See [openai-agents-handoff-graphs](./examples/openai-agents-handoff-graphs/README.md).
+  See internal reference omitted from source export.
 - Gate runtime (REQ-314) is **not** in this tree. Unwired gate = all tools
   approved (UI copy only). Do not reimplement a gate here.
 

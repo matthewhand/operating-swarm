@@ -1,8 +1,8 @@
-"""#903 — in-memory log capture for the diagnostics surface.
+"""in-memory log capture for the diagnostics surface.
 
 A thread-safe ring buffer of recent ``swarm.*`` log lines. Volatile by
 design: no file I/O, no shipping, no persistence. The diagnostics payload
-(#904) composes :meth:`LogCapture.recent` output and owns masking; this
+composes :meth:`LogCapture.recent` output and owns masking; this
 module records formatted messages as-is.
 
 Never raises: a failing formatter must not take down the app (the failure

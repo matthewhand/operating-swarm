@@ -33,7 +33,7 @@ _SUFFIX = re.compile(r"[^A-Za-z0-9_.-]")
 
 
 def _truthy(value: str | None) -> bool:
-    """Interpret a flag value with the shared TRUTHY set (#1344).
+    """Interpret a flag value with the shared TRUTHY set.
 
     This is the switch that stands between a stranger on a public host and
     /v1/responses, so it must not have its own idea of what ``false`` means.

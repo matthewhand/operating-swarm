@@ -89,7 +89,7 @@ export function useChatCompact(opts: UseChatCompactOptions) {
         message: detail || 'Could not compact this chat. Sign in and try again.',
       })
     }
-  }, [addToast, conversationId, messages, selectedBlueprint, teamFromUrl, threadKey])
+  }, [addToast, conversationId, messages, selectedBlueprint, setContextUsage, teamFromUrl, threadKey])
 
   const handleCompressToHere = useCallback(
     async (message: ChatMessage) => {
@@ -132,7 +132,7 @@ export function useChatCompact(opts: UseChatCompactOptions) {
         })
       }
     },
-    [addToast, conversationId, messages, selectedBlueprint, teamFromUrl, threadKey],
+    [addToast, conversationId, messages, selectedBlueprint, setContextUsage, teamFromUrl, threadKey],
   )
 
   const applyStartFromHere = useCallback(

@@ -1,4 +1,4 @@
-"""#1314 — operator activity log REST.
+"""operator activity log REST.
 
 GET/POST ``/v1/activity/`` — append-only ``ActivityEvent`` feed. ``detail``
 is redacted before persist and again on read. No secrets leave this view.
@@ -20,6 +20,7 @@ from rest_framework import status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from swarm.auth import api_permission_classes
 
 from swarm.core.activity_log import (
     VISIBILITY_ALL,
@@ -77,7 +78,8 @@ def _visibility_denied(request, *, write: bool = False):
 class ActivityLogAPIView(APIView):
     """GET/POST /v1/activity/ — operator activity feed."""
 
-    permission_classes = ACTIVITY_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_activity_list",

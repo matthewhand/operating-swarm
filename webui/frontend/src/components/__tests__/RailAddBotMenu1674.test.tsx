@@ -16,6 +16,7 @@ import AddBotMenu from '../AddBotMenu'
 import { PINNED_AGENTS_STORAGE_KEY } from '../../lib/pinnedAgents'
 import { RAIL_ORDER_STORAGE_KEY } from '../../lib/railOrder'
 import { OPEN_TEAM_COMPOSER_EVENT } from '../teamComposerKernel'
+import { OPEN_CREATE_ROOM_EVENT } from '../RoomRail'
 
 function seat(id: string, name: string) {
   return {
@@ -44,6 +45,7 @@ function jsonOk(data: unknown, status = 200) {
 
 interface RailFetchState {
   sessionPosts: string[]
+  roomsStatus?: number
 }
 
 function mockRailFetch(state: RailFetchState) {
@@ -87,6 +89,12 @@ function mockRailFetch(state: RailFetchState) {
     }
     if (url.includes('/sessions')) return jsonOk({ object: 'agent_session_list', sessions: [] })
     if (url.includes('/v1/blueprints')) return jsonOk({ object: 'list', data: CATALOG })
+    if (url.includes('/v1/rooms')) {
+      if (state.roomsStatus && state.roomsStatus >= 400) {
+        return jsonOk({ detail: 'forbidden' }, state.roomsStatus)
+      }
+      return jsonOk({ rooms: [] })
+    }
     return jsonOk({ object: 'list', data: [] })
   })
 }
@@ -177,7 +185,7 @@ describe('#1674 rail Add-bot menu', () => {
     expect(state.sessionPosts).toHaveLength(0)
   })
 
-  it('Create group chat reaches the existing group-chat composer entry point', async () => {
+  it('Create group reaches the existing group-chat composer entry point', async () => {
     const state: RailFetchState = { sessionPosts: [] }
     vi.stubGlobal('fetch', mockRailFetch(state))
     renderRail()
@@ -189,9 +197,41 @@ describe('#1674 rail Add-bot menu', () => {
     fireEvent.click(within(menu).getByTestId('os-add-bot-menu-create-group'))
 
     expect(onComposer).toHaveBeenCalledTimes(1)
-    // Same event the rail footer's "Group chats" button dispatches.
+    // Same event the rail footer's "Groups" button dispatches.
     expect(OPEN_TEAM_COMPOSER_EVENT).toBe('swarm:open-team-composer')
     window.removeEventListener(OPEN_TEAM_COMPOSER_EVENT, onComposer)
+  })
+
+  it('Create room opens the collapsed empty room form and cancel closes it', async () => {
+    const state: RailFetchState = { sessionPosts: [] }
+    vi.stubGlobal('fetch', mockRailFetch(state))
+    renderRail()
+
+    const menu = await openAddMenu()
+    const createRoom = await within(menu).findByTestId('os-add-bot-menu-create-room')
+    expect(screen.queryByRole('region', { name: 'Agent rooms' })).not.toBeInTheDocument()
+    fireEvent.click(createRoom)
+
+    expect(await screen.findByRole('form', { name: 'Create agent room' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    await waitFor(() => expect(screen.queryByRole('region', { name: 'Agent rooms' })).not.toBeInTheDocument())
+    expect(OPEN_CREATE_ROOM_EVENT).toBe('open-create-room')
+  })
+
+  it('hides Create room when the room list is refused', async () => {
+    const state: RailFetchState = { sessionPosts: [], roomsStatus: 403 }
+    const fetchMock = mockRailFetch(state)
+    vi.stubGlobal('fetch', fetchMock)
+    renderRail()
+
+    const menu = await openAddMenu()
+    await within(menu).findByTestId('os-add-bot-menu-agent-codey')
+    await waitFor(() => {
+      expect(fetchMock.mock.calls.some((call) => String(call[0]).includes('/v1/rooms'))).toBe(true)
+    })
+    expect(within(menu).queryByTestId('os-add-bot-menu-create-room')).toBeNull()
+    expect(within(menu).getByTestId('os-add-bot-menu-create-group')).toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: 'Agent rooms' })).not.toBeInTheDocument()
   })
 
   it('lists a pin-renamed agent under the name the rail shows', async () => {

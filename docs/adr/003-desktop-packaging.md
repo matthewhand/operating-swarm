@@ -57,9 +57,9 @@ These are not blockers for the ADR; they are **Phase 1 must-fix env**, not silen
 |---|---|---|
 | `HOST` / `--host` = `0.0.0.0` | `src/swarm/core/swarm_api.py` | Publishes the UI on every interface. Desktop binds **`127.0.0.1` only**. |
 | Sqlite `NAME` = `/tmp/db.sqlite3` | `src/swarm/settings.py` | Not a durable Windows profile path; lost on reboot / missing on Win. |
-| Prod (`DEBUG=False`) requires `${DJANGO_SECRET_KEY}`, `${DJANGO_ALLOWED_HOSTS}`, and an API token unless `${SWARM_ALLOW_NO_AUTH}` | `src/swarm/settings.py`, `CONFIGURATION.md` | First-run must **materialize** a secret **outside the repo** (see §5.2). |
+| Prod (`DEBUG=False`) requires `${DJANGO_SECRET_KEY}`, `${DJANGO_ALLOWED_HOSTS}`, and an API token unless `${SWARM_ALLOW_NO_AUTH}` | `src/swarm/settings.py`, `docs/reference/configuration.md` | First-run must **materialize** a secret **outside the repo** (see §5.2). |
 | Prod Secure cookies | `SWARM_SECURE_COOKIES` default on when `DEBUG=False` | Loopback HTTP needs Secure cookies **off** or the session never sticks. |
-| `X_FRAME_OPTIONS` `DENY` | `CONFIGURATION.md` / middleware | Fine: the window **navigates** to loopback. Do **not** iframe Django inside a foreign origin. |
+| `X_FRAME_OPTIONS` `DENY` | `docs/reference/configuration.md` / middleware | Fine: the window **navigates** to loopback. Do **not** iframe Django inside a foreign origin. |
 
 Pinokio already sets `DJANGO_DEBUG=true` and `DJANGO_ALLOWED_HOSTS=localhost,127.0.0.1` (`pinokio/start.js`). A published desktop build should stay **`DEBUG=False`** with an explicit loopback allow-list, not ship a debug server.
 

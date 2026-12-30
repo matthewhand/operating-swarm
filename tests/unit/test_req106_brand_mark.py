@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import struct
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -244,9 +245,9 @@ def test_django_static_finder_resolves_brand_icons():
     """
     from django.contrib.staticfiles import finders
 
-    ico = finders.find("brand/favicon.ico")
-    png = finders.find("brand/favicon-16.png")
-    geo = finders.find("brand/webui-geometric.svg")
+    ico = finders.find(os.path.join("brand", "favicon.ico"))
+    png = finders.find(os.path.join("brand", "favicon-16.png"))
+    geo = finders.find(os.path.join("brand", "webui-geometric.svg"))
     assert ico and Path(ico).read_bytes() == (BRAND / "favicon.ico").read_bytes()
     assert png and Path(png).read_bytes() == (BRAND / "favicon-16.png").read_bytes()
     assert geo and Path(geo).read_bytes() == GEOMETRIC_SVG.read_bytes()

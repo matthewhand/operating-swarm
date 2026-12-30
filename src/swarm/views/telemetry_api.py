@@ -1,4 +1,4 @@
-"""#800 — telemetry diagnostic endpoints.
+"""telemetry diagnostic endpoints.
 
 GET ``/v1/telemetry/requests/``   the caller's own burst window (per-IP)
 GET ``/v1/telemetry/throttles/``  recent 429 incidents (ring, capped)

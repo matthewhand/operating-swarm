@@ -8,7 +8,7 @@ Missing CLI → catalog ``CLI_MODELS`` presets when known (display hint for a
 CLI that is not installed). Unknown name, nonzero exit, empty stdout, or
 timeout → last-good cached models when available, otherwise an honest
 ``{cli, models: []}``, plus a warning — a probe that ran and failed never
-reports fabricated presets (#272). Never raises to the caller. Never hangs.
+reports fabricated presets. Never raises to the caller. Never hangs.
 Secrets are stripped from parsed ids and redacted from warnings.
 
 Profile loading (``/v1/llm-profiles/``) uses ``list_models_many``: concurrent
@@ -19,6 +19,7 @@ block on CLI subprocesses.
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import os
@@ -32,7 +33,7 @@ from typing import Any
 from swarm.core import cli_catalog
 from swarm.core.async_utils import run_coro_sync
 from swarm.core.cli_adapter import TERM_GRACE
-from swarm.core.proc import spawn_kwargs
+from swarm.core.proc import create_subprocess_exec, spawn_kwargs
 from swarm.utils.redact import (
     SENSITIVE_PATTERNS,
     is_sensitive_key,
@@ -83,7 +84,7 @@ RunExec = Callable[[list[str], float], Awaitable[tuple[int | None, str, str]]]
 
 # REQ-877: profile-loading probes stay bounded, cached, and concurrent.
 PROBE_TIMEOUT_S = 1.5
-# #1278: the explicit, user-triggered picker may wait longer than the profile
+# the explicit, user-triggered picker may wait longer than the profile
 # cap. opencode/agy list their models in ~2s+, so 1.5s emitted empty lists.
 ON_DEMAND_PROBE_TIMEOUT_S = 10.0
 PROBE_CACHE_TTL_S = 10 * 60.0  # 10 minutes (within the 5–15 min window)
@@ -130,8 +131,15 @@ class _CacheEntry:
 
 
 _RESULT_CACHE: dict[str, _CacheEntry] = {}
-_CACHE_LOCK = threading.Lock()
+_CACHE_LOCK = threading.RLock()
 _IN_FLIGHT: set[str] = set()
+
+# Bounded worker pool for background CLI model probes (Track C / #2426).
+MAX_PROBE_WORKERS = 4
+_PROBE_EXECUTOR = ThreadPoolExecutor(
+    max_workers=MAX_PROBE_WORKERS,
+    thread_name_prefix="cli-model-probe",
+)
 
 
 def clear_probe_cache() -> None:
@@ -139,6 +147,22 @@ def clear_probe_cache() -> None:
     with _CACHE_LOCK:
         _RESULT_CACHE.clear()
         _IN_FLIGHT.clear()
+
+
+def invalidate_probe_cache(name: str | None = None) -> None:
+    """Invalidate cached probe result(s) without dropping last_good fallback.
+
+    Setting timestamp to 0.0 marks entry as expired/stale so the next read
+    triggers a background re-probe while serving stale data immediately (#2426).
+    """
+    with _CACHE_LOCK:
+        if name is None:
+            for entry in _RESULT_CACHE.values():
+                entry.ts = 0.0
+        else:
+            entry = _RESULT_CACHE.get(str(name))
+            if entry is not None:
+                entry.ts = 0.0
 
 
 def cached_models(name: str) -> list[str]:
@@ -165,43 +189,85 @@ def list_models(name: str, *, timeout: float | None = None) -> ListModelsResult:
 
 
 def list_models_for_picker(
-    name: str, *, timeout: float | None = None
+    name: str,
+    *,
+    timeout: float | None = None,
+    nonblocking: bool = False,
 ) -> ListModelsResult:
     """On-demand list-models for the CLI picker: longer cap, still cached.
 
-    The profile-hydration path (:func:`list_models_many`, REQ-877) caps probes
-    at 1.5s so ``/v1/llm-profiles/`` never blocks on a CLI subprocess. opencode
-    and agy list their models slower than that (#1278), so this path waits up
-    to ``ON_DEMAND_PROBE_TIMEOUT_S``. A cached entry that holds real models is
-    served immediately; an empty/failed cached entry is re-probed rather than
-    pinning the picker to an empty list for the whole TTL. Never raises.
+    When `nonblocking=True` (the request path default for #2426):
+    - Serves valid cached or last-good models immediately.
+    - If entry is stale (older than TTL), serves last-good and schedules a background
+      refresh via the bounded worker pool.
+    - If missing from cache, schedules a background probe and returns catalog presets
+      when available (or empty) with an honest warning, without blocking the request
+      thread on a slow CLI subprocess.
+
+    When `nonblocking=False` (synchronous mode / tests):
+    - Waits synchronously up to `timeout` or `ON_DEMAND_PROBE_TIMEOUT_S`.
     """
     cli = str(name)
     cap = ON_DEMAND_PROBE_TIMEOUT_S if timeout is None else float(timeout)
+    now = time.monotonic()
+    needs_refresh = False
+    result: ListModelsResult | None = None
     with _CACHE_LOCK:
         entry = _RESULT_CACHE.get(cli)
-        if entry is not None and entry.result.models:
-            return _serve_entry(entry)
+        if entry is not None:
+            if now - entry.ts >= PROBE_CACHE_TTL_S:
+                needs_refresh = True
+            if entry.result.models or (entry.last_good and entry.last_good.models):
+                result = _serve_entry(entry)
+            elif nonblocking and cli == "pi" and now - entry.ts < 15 and cli not in _IN_FLIGHT:
+                # Let the picker observe a completed empty probe. Immediately
+                # relaunching it would return "in flight" on every poll.
+                result = entry.result
+
+    if needs_refresh:
+        _schedule_refresh([cli], cap)
+
+    if result is not None:
+        return result
+
+    if nonblocking:
+        _schedule_refresh([cli], cap)
+        presets = _catalog_presets(cli)
+        if presets:
+            return ListModelsResult(
+                cli=cli,
+                models=presets,
+                warning=f"{cli}: background probe in flight; serving catalog presets",
+            )
+        return ListModelsResult(
+            cli=cli,
+            models=[],
+            warning=f"{cli}: background probe in flight",
+        )
+
     rows = _run_many_sync([cli], cap)
     if not rows:
         return ListModelsResult(cli=cli, models=[])
     return _remember(rows[0])
 
 
-def list_models_all(*, timeout: float | None = None) -> list[ListModelsResult]:
+def list_models_all(
+    *, timeout: float | None = None, nonblocking: bool = False
+) -> list[ListModelsResult]:
     """Probe every catalogued CLI (sorted). Never raises."""
     names = [
         n
         for n in cli_catalog.catalog_names()
         if n in cli_catalog.LIST_MODELS or n in cli_catalog.CLI_MODELS
     ]
-    return list_models_many(names, timeout=timeout)
+    return list_models_many(names, timeout=timeout, nonblocking=nonblocking)
 
 
 def list_models_many(
     names: Iterable[str],
     *,
     timeout: float | None = None,
+    nonblocking: bool = False,
 ) -> list[ListModelsResult]:
     """Probe ``names`` concurrently with TTL cache. Never raises.
 
@@ -209,6 +275,7 @@ def list_models_many(
     cap, cache with TTL, last-good fallback, and stale-while-revalidate so a
     warm or expired cache never blocks the caller on a CLI subprocess.
     An explicit ``timeout`` bypasses the cache (tests / one-shot CLI).
+    ``nonblocking=True`` never spawns subprocesses on the request path (#2426).
     """
     ordered = [str(n) for n in names]
     if not ordered:
@@ -233,8 +300,25 @@ def list_models_many(
     if stale:
         _schedule_refresh(stale, t)
     if missing:
-        for row in _run_many_sync(missing, t):
-            hits[row.cli] = _remember(row)
+        if nonblocking:
+            _schedule_refresh(missing, t)
+            for name in missing:
+                presets = _catalog_presets(name)
+                if presets:
+                    hits[name] = ListModelsResult(
+                        cli=name,
+                        models=presets,
+                        warning=f"{name}: background probe in flight; serving catalog presets",
+                    )
+                else:
+                    hits[name] = ListModelsResult(
+                        cli=name,
+                        models=[],
+                        warning=f"{name}: background probe in flight",
+                    )
+        else:
+            for row in _run_many_sync(missing, t):
+                hits[row.cli] = _remember(row)
     empty = "list-models helper returned no payload"
     return [
         hits.get(
@@ -279,7 +363,7 @@ def _result_with_optional_presets(name: str, warning: str) -> ListModelsResult:
     """Known-CLI-missing → catalog presets when known, else empty + warning.
 
     Presets are a display hint for a CLI that is not installed on this host,
-    never a substitute for a probe that ran and failed (#272): timeouts, auth
+    never a substitute for a probe that ran and failed: timeouts, auth
     failures, and empty stdout report honestly empty so the cache's last-good
     survives and the UI does not pin fabricated model ids.
     """
@@ -318,7 +402,7 @@ async def probe_list_models(
 
     exe = _resolve_executable(argv[0], which=which)
     if exe is None:
-        # #716: name the searched scope — a container deployment scans only
+        # name the searched scope — a container deployment scans only
         # its mounts, and a bare "on PATH" reads as nonsense to a user whose
         # host install is simply not visible in-container.
         return _result_with_optional_presets(
@@ -488,8 +572,8 @@ def _safe_warning(message: str) -> str:
 def _resolve_executable(
     argv0: str, *, which: Callable[[str], str | None] | None = None
 ) -> str | None:
-    if os.path.sep in argv0:
-        return argv0 if os.path.isfile(argv0) and os.access(argv0, os.X_OK) else None
+    if os.path.sep in argv0 or (os.altsep and os.altsep in argv0):
+        return cli_catalog.which_cli(argv0) if which is None else which(argv0)
     finder = which or cli_catalog.which_cli
     return finder(argv0)
 
@@ -517,7 +601,7 @@ def _remember(row: ListModelsResult) -> ListModelsResult:
         if row.models and "not installed" not in (row.warning or ""):
             # A real probe result refreshes last-good. Catalog presets from a
             # missing-CLI probe are a display hint only and must not evict the
-            # last real model list (#272).
+            # last real model list.
             last_good = row
         entry = _CacheEntry(ts=time.monotonic(), result=row, last_good=last_good)
         _RESULT_CACHE[row.cli] = entry
@@ -538,12 +622,16 @@ def _schedule_refresh(names: list[str], timeout: float) -> None:
             to_start.append(name)
     if not to_start:
         return
-    threading.Thread(
-        target=_refresh_names,
-        args=(to_start, timeout),
-        name="cli-model-probe",
-        daemon=True,
-    ).start()
+    try:
+        _PROBE_EXECUTOR.submit(_refresh_names, to_start, timeout)
+    except Exception:
+        # Fallback to daemon thread if executor is not running
+        threading.Thread(
+            target=_refresh_names,
+            args=(to_start, timeout),
+            name="cli-model-probe-fallback",
+            daemon=True,
+        ).start()
 
 
 def _refresh_names(names: list[str], timeout: float) -> None:
@@ -563,7 +651,7 @@ async def _run_exec(argv: list[str], timeout: float) -> tuple[int | None, str, s
     env = os.environ.copy()
     env["PATH"] = cli_catalog.host_cli_path(env.get("PATH", ""))
     try:
-        proc = await asyncio.create_subprocess_exec(
+        proc = await create_subprocess_exec(
             *argv,
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,

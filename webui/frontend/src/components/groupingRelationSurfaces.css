@@ -1,0 +1,150 @@
+/**
+ * Relation surfaces for the grouping taxonomy (#1905).
+ *
+ * Its own file rather than appended to `src/index.css`: that file is large,
+ * shared, and under concurrent edit, so a narrow new file avoids both a merge
+ * conflict and a chance of reverting someone else's hunk. It is imported by
+ * BOTH `TeamComposer.tsx` and `RigTopologyView.tsx` rather than by the settings
+ * pane, because the composer renders the view without that pane's chunk and
+ * would otherwise get unstyled markup. One file for one concept: if the editor
+ * and the diagram styled the relation differently, they would read as two
+ * different things, which is the confusion this change removes.
+ *
+ * Every colour is a DaisyUI theme token, so light and dark are both covered by
+ * the tokens themselves — there is no `prefers-color-scheme` block here because
+ * hardcoding one would override the operator's chosen theme. Nothing here
+ * animates, and the reduced-motion guard is declared anyway so that a later
+ * transition cannot arrive without its opt-out in the same edit.
+ *
+ * The relation is a **word**, never a hue. `.os-composer-relation__name` and
+ * `.os-rig-relation__name` carry no background, no border and no fill, which is
+ * deliberate: a relation is a structural property of the roster, and colouring
+ * it would make the colour the signal — the mistake the role badge already
+ * learned to avoid, since role colour belongs only on `.os-agent-role-badge` and
+ * must never reach a rail row. The one coloured box below is
+ * `.os-rig-unconfigured`, which is a *state*, not a relation.
+ */
+
+/* The relation, named where a roster is edited. */
+.os-composer-relation {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 0.5rem;
+  border: 1px solid var(--color-base-300);
+  border-radius: var(--radius-box, 0.5rem);
+  padding: 0.375rem 0.5rem;
+}
+.os-composer-relation__name {
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: color-mix(in srgb, var(--color-base-content) 85%, transparent);
+}
+.os-composer-relation__short {
+  font-size: 0.75rem;
+  color: color-mix(in srgb, var(--color-base-content) 60%, transparent);
+}
+.os-composer-relation__summary {
+  flex-basis: 100%;
+  font-size: 0.8125rem;
+  color: color-mix(in srgb, var(--color-base-content) 70%, transparent);
+}
+.os-composer-relation__note {
+  flex-basis: 100%;
+  font-size: 0.75rem;
+  color: color-mix(in srgb, var(--color-base-content) 60%, transparent);
+}
+.os-rig-relation {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.5rem;
+  margin: 0 0 0.25rem;
+}
+.os-rig-relation__name {
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: color-mix(in srgb, var(--color-base-content) 85%, transparent);
+}
+.os-rig-relation__short {
+  font-size: 0.75rem;
+  color: color-mix(in srgb, var(--color-base-content) 60%, transparent);
+}
+
+/* Unconfigured borrows the warning token, so it reads as "not finished" without
+   a second meaning competing for the hue. This is a *state*, not a relation,
+   which is why it is the only coloured box on this surface. */
+.os-rig-unconfigured {
+  font-size: 0.8125rem;
+  color: var(--color-warning-content, var(--color-base-content));
+  background-color: color-mix(in srgb, var(--color-warning) 18%, transparent);
+  border: 1px solid var(--color-warning);
+  border-radius: var(--radius-box, 0.5rem);
+  padding: 0.375rem 0.5rem;
+  margin: 0 0 0.375rem;
+}
+
+/* The lead's grants on a concurrent roster. `handoff` and `as_tool` are
+   different relationships (`rig_topology.py` maps them to `delegates_to` and
+   `collaborates_with`), so they carry different marks — and the channel name is
+   in the text beside each, so removing colour entirely loses nothing. */
+.os-rig-grants {
+  margin-top: 0.5rem;
+  border-top: 1px solid var(--color-base-300);
+  padding-top: 0.375rem;
+}
+.os-rig-grants__caption {
+  font-size: 0.75rem;
+  color: color-mix(in srgb, var(--color-base-content) 60%, transparent);
+  margin: 0 0 0.25rem;
+}
+.os-rig-grants__list {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+  margin: 0;
+  padding: 0;
+}
+.os-rig-grant {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.375rem;
+  font-size: 0.8125rem;
+  border: 1px solid var(--color-base-300);
+  border-radius: var(--radius-box, 0.5rem);
+  padding: 0.1875rem 0.5rem;
+}
+.os-rig-grant[data-grant-channel="handoff"] {
+  border-left: 2px solid var(--color-primary);
+}
+.os-rig-grant[data-grant-channel="as_tool"] {
+  border-left: 2px dashed var(--color-secondary);
+}
+.os-rig-grant__channel {
+  font-size: 0.6875rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: color-mix(in srgb, var(--color-base-content) 60%, transparent);
+}
+.os-rig-grant__target {
+  font-weight: 500;
+}
+
+/* Nothing on this surface animates today. The block is here so that adding a
+   transition later cannot arrive without the opt-out in the same edit, and so a
+   test can assert the guard exists rather than asserting the absence of motion
+   from a stylesheet that happens to declare none. */
+@media (prefers-reduced-motion: reduce) {
+  .os-composer-relation,
+  .os-rig-relation,
+  .os-rig-unconfigured,
+  .os-rig-grant {
+    animation: none !important;
+    transition: none !important;
+  }
+}

@@ -1,4 +1,4 @@
-"""#855 slice 2 — swarm_cli.py launcher/session helpers, moved verbatim.
+"""slice 2 — swarm_cli.py launcher/session helpers, moved verbatim.
 
 ``R`` is a late-bound handle to the ``swarm.core.swarm_cli`` module: every
 reference to a sibling helper, the ``paths`` module, the ``_shutil`` alias,
@@ -284,8 +284,16 @@ def _remove_blueprint_binary(blueprint_name: str) -> tuple[bool, str]:
 
 
 
-def _iter_chat_session_rows() -> list[dict]:
-    """Every active chat-store record, newest first. Read-only; no fake rows."""
+def _iter_chat_session_rows(*, include_messages: bool = False) -> list[dict]:
+    """Every active chat-store record, newest first. Read-only; no fake rows.
+
+    ``include_messages`` is opt-in and defaults off so ``session list --json``
+    stays byte-identical: that payload is consumed by scripts, and inlining
+    every turn body into it would change a published shape to serve a new
+    command. The turns are already loaded here — ``chat_store.load`` reads the
+    whole record — so a reader that wants them pays no second store read rather
+    than becoming a second place that knows how to resolve a record.
+    """
     from swarm.core import chat_store
 
     root = chat_store.store_dir() / "active"
@@ -298,18 +306,19 @@ def _iter_chat_session_rows() -> list[dict]:
             record = chat_store.load(user_dir.name, agent_id, session_id=session_id)
             if record is None:
                 continue
-            rows.append(
-                {
-                    "user_key": user_dir.name,
-                    "agent_id": agent_id,
-                    "session_id": session_id if separator else "",
-                    "conversation_id": record.get("conversation_id") or "",
-                    "updated_at": record.get("updated_at") or "",
-                    "message_count": len(record.get("messages") or []),
-                    "cli_sessions": record.get("cli_sessions") or {},
-                    "path": str(path),
-                }
-            )
+            row = {
+                "user_key": user_dir.name,
+                "agent_id": agent_id,
+                "session_id": session_id if separator else "",
+                "conversation_id": record.get("conversation_id") or "",
+                "updated_at": record.get("updated_at") or "",
+                "message_count": len(record.get("messages") or []),
+                "cli_sessions": record.get("cli_sessions") or {},
+                "path": str(path),
+            }
+            if include_messages:
+                row["messages"] = list(record.get("messages") or [])
+            rows.append(row)
     rows.sort(key=lambda row: row.get("updated_at") or "", reverse=True)
     return rows
 

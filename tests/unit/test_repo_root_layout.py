@@ -83,6 +83,7 @@ def test_root_swarm_config_json_is_not_tracked():
 
 def test_docs_point_at_example_config():
     readme = (REPO / "README.md").read_text(encoding="utf-8")
-    config_md = (REPO / "CONFIGURATION.md").read_text(encoding="utf-8")
+    # Example-config mention moved with the reference. The assertion is unchanged.
+    config_md = (REPO / "docs" / "reference" / "configuration.md").read_text(encoding="utf-8")
     assert "swarm_config.example.json" in readme
     assert "swarm_config.example.json" in config_md

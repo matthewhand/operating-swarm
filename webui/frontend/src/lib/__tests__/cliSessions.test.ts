@@ -194,3 +194,15 @@ describe('cliSessions #139 folder on select', () => {
   })
 })
 
+
+it.each([{cli_session_id:'another'}, {cli:'other'}, {agent_id:'other'}, {conversation_id:''}])(
+  'refuses mismatched native session selection %o before navigation', async mismatch => {
+    vi.spyOn(api, 'apiPost').mockResolvedValue({
+      agent_id:'cli_agent', cli:'echo', cli_session_id:'wanted', conversation_id:'swarm-id',
+      ...mismatch,
+    })
+    await expect(selectCliSession({agentId:'cli_agent', cli:'echo', sessionId:'wanted',
+      fromConversationId:'prior'})).rejects.toThrow('could not be verified')
+    vi.restoreAllMocks()
+  },
+)

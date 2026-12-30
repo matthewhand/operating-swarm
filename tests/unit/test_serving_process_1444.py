@@ -66,6 +66,26 @@ def test_uvicorn_token_and_basename_count():
     )
 
 
+def test_python_module_uvicorn_starts_serving_hooks(monkeypatch):
+    from swarm.apps import SwarmConfig
+
+    app = "swarm.asgi:application"
+    monkeypatch.setattr(sys, "argv", ["/packages/uvicorn/__main__.py", app, "--workers", "1"])
+    monkeypatch.setattr(sys, "orig_argv", ["python", "-P", "-m", "uvicorn", app, "--workers", "1"])
+    role = detect_process_role()
+    assert role.serving and role.warn_auth and role.check_workers
+    assert "uvicorn" in role.reason
+    with patch("swarm.core.schedule_engine.start_loop") as start:
+        assert SwarmConfig._maybe_start_schedule_engine() == "started"
+    start.assert_called_once_with()
+
+
+def test_python_module_hint_does_not_reclassify_management(monkeypatch):
+    monkeypatch.setattr(sys, "argv", ["manage.py", "migrate"])
+    monkeypatch.setattr(sys, "orig_argv", ["python", "-P", "-m", "uvicorn", "swarm.asgi:application"])
+    assert not detect_process_role().serving
+
+
 def test_path_that_merely_contains_uvicorn_is_not_a_server():
     argv = [
         "/usr/bin/python",

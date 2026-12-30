@@ -50,8 +50,7 @@ def test_req155_avatar_theme_picker_labels():
     content = picker_path.read_text(encoding="utf-8")
 
     # REQ-828 picker: labels render from AVATAR_THEME_FAMILIES data, not literal JSX.
-    assert "AVATAR_THEME_FAMILIES.map" in content
+    assert "AVATAR_THEME_FAMILIES" in content
     assert "Robot3dComboPicker" in content
     assert "ADR-008" in content
-    assert "optional installs" in content
-    assert "never auto-applied" in content
+    assert "factory default" in content

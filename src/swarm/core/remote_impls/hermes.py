@@ -1,4 +1,4 @@
-"""#812 slice 5 — Hermes impl bodies, moved verbatim out of
+"""slice 5 — Hermes impl bodies, moved verbatim out of
 ``swarm.core.remotes``. References to other moved names go
 through ``R`` (the remotes module object) so monkeypatching on
 ``remotes`` still lands: behaviorally this is the same code.
@@ -17,7 +17,8 @@ import urllib.error  # noqa: F401
 import urllib.request  # noqa: F401
 from pathlib import Path  # noqa: F401
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote, urlparse, urlunparse  # noqa: F401
+from urllib.parse import quote, urlparse
+from uuid import uuid4
 
 import httpx
 
@@ -36,39 +37,88 @@ R: Any = importlib.import_module("swarm.core.remotes")
 __all__ = ['_hermes_find_job', '_hermes_job_status', '_hermes_job_text', '_hermes_jobs_from', '_hermes_list', '_hermes_poll_run', '_hermes_run_id', '_hermes_send', '_hermes_session_messages', '_hermes_messages_to_transcript', 'read_hermes_recent_turns']
 
 
+def gateway_base_url(base_url: str) -> str:
+    """Resolve a gateway or OpenAI-style base URL to the Hermes gateway root."""
+    parsed = urlparse(base_url)
+    path = parsed.path.rstrip("/").removesuffix("/v1")
+    return parsed._replace(path=path).geturl()
+
+
 def _hermes_list(spec: RemoteSpec, timeout: float) -> OperateResult:
     headers = R._auth_headers(spec)
     models = R.http_json("GET", f"{spec.base_url}/v1/models", headers=headers, timeout=timeout)
     sessions = R.http_json("GET", f"{spec.base_url}/api/sessions", headers=headers, timeout=timeout)
     jobs = R.http_json("GET", f"{spec.base_url}/api/jobs", headers=headers, timeout=timeout)
     data: dict[str, Any] = {"models": models.body, "sessions": sessions.body, "jobs": jobs.body}
-    statuses = [models.status, sessions.status, jobs.status]
-    if any(s in R._UP for s in statuses):
+    # Model or job discovery succeeding says nothing about access to sessions.
+    rows = sessions.body
+    if isinstance(rows, dict):
+        rows = next((rows[key] for key in ("data", "sessions", "items") if key in rows), None)
+    if sessions.status not in R._UP or not isinstance(rows, list):
         return R.OperateResult(
-            remote="hermes",
-            op="list",
-            ok=True,
-            detail="listed Hermes models/sessions/jobs (missing slices stay null)",
-            http_status=next((s for s in statuses if s in R._UP), None),
-            data=data,
-        )
-    if any(s in R._AUTH for s in statuses):
-        return R.OperateResult(
-            remote="hermes",
-            op="list",
-            ok=False,
-            detail="Hermes list endpoints require API_SERVER_KEY (Bearer). Set remotes.hermes.api_key or HERMES_API_KEY.",
-            http_status=401,
-            data=data,
+            remote=spec.id, op="list", ok=False, http_status=sessions.status,
+            detail="Could not read Hermes sessions. Check this profile's access.",
+            gap="hermes_sessions_unavailable",
         )
     return R.OperateResult(
-        remote="hermes",
-        op="list",
-        ok=False,
-        detail=models.error or sessions.error or jobs.error or "Hermes list failed",
-        http_status=models.status,
-        data=data,
+        remote=spec.id, op="list", ok=True, detail="Listed Hermes sessions",
+        http_status=sessions.status, data=data,
     )
+
+
+def create_hermes_session(spec: RemoteSpec, timeout: float) -> OperateResult:
+    sid = f"api_{uuid4().hex}"
+    result = R.http_json(
+        "POST", f"{gateway_base_url(spec.base_url)}/api/sessions",
+        headers=R._auth_headers(spec), timeout=timeout, body={"id": sid},
+    )
+    payload = result.body if isinstance(result.body, dict) else {}
+    session = payload.get("session")
+    if result.status == 201 and isinstance(session, dict) and session.get("id") == sid:
+        return R.OperateResult(spec.id, "create-session", True, "Created Hermes conversation", data={"session_id": sid})
+    if result.status in (405, 501):
+        detail = "This Hermes gateway does not support creating conversations here."
+    elif result.status in R._AUTH:
+        detail = "Hermes refused access. Check this connection in Settings."
+    else:
+        detail = "Hermes did not confirm creation. Check History before creating another conversation."
+    return R.OperateResult(spec.id, "create-session", False, detail, http_status=result.status)
+
+
+def send_hermes_diagnostic(spec: RemoteSpec, session_id: str, prompt: str, timeout: float) -> OperateResult:
+    """Use the session resource API, whose chat endpoint requires an existing ID."""
+    op = "diagnostic-send"
+
+    def refuse(detail: str, status: int | None = None) -> OperateResult:
+        return R.OperateResult(spec.id, op, False, detail, http_status=status)
+
+    if not prompt.strip():
+        return refuse("Enter a test message.")
+    if spec.allowed_models is not None:
+        return refuse("This profile requires a model selection. Send from its conversation.")
+    sid = quote(session_id, safe="")
+    url = f"{gateway_base_url(spec.base_url)}/api/sessions/{sid}"
+    headers = R._auth_headers(spec)
+    deadline = time.monotonic() + timeout
+    found = R.http_json("GET", url, headers=headers, timeout=min(timeout, 8.0))
+    data = found.body if isinstance(found.body, dict) else {}
+    session = data.get("session")
+    if found.status != 200 or not isinstance(session, dict) or session.get("id") != session_id:
+        return refuse("Hermes could not confirm this conversation. Refresh the list before testing.", found.status)
+    if session.get("source") != "api_server":
+        return refuse("Use this conversation's original client. Diagnostic send requires an API-owned Hermes conversation.")
+    if session.get("archived") or session.get("is_internal_child") or session.get("ended_at"):
+        return refuse("Select an active Hermes API conversation before testing.")
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return refuse("Could not verify the conversation within the diagnostic deadline.")
+    result = R.http_json("POST", f"{url}/chat", body={"message": prompt}, headers=headers, timeout=remaining)
+    payload = result.body if isinstance(result.body, dict) else {}
+    if result.status == 404:
+        return refuse("The selected Hermes conversation is unavailable. Refresh the list before testing.", result.status)
+    if result.status != 200 or payload.get("session_id") != session_id or payload.get("status") != "completed":
+        return refuse("Hermes did not confirm completion in this conversation. Check its history before sending again.", result.status)
+    return R.OperateResult(spec.id, op, True, "Hermes confirmed completion in the selected conversation.", http_status=200)
 
 
 def _hermes_run_id(payload: Any) -> str:
@@ -136,39 +186,60 @@ def _hermes_job_status(job: Any) -> str:
     return str(job.get("status") or job.get("state") or "").strip().lower()
 
 
+def _hermes_reply(job: Any, http_status: int | None) -> str:
+    """Messages can be progress notices. Only a terminal state makes one a reply."""
+    if not isinstance(job, dict):
+        return ""
+    state = _hermes_job_status(job)
+    if state in ("completed", "complete", "succeeded", "success", "done", "finished"):
+        return _hermes_job_text(job)
+    if state or http_status == 202:
+        return ""
+    return _hermes_job_text({key: value for key, value in job.items() if key != "message"})
+
+
+def _matches_session(job: Any, expected: str | None) -> bool:
+    if not expected or not isinstance(job, dict):
+        return True
+    return all(job.get(key) in (None, "", expected) for key in ("session_id", "sessionId"))
+
+
 def _hermes_poll_run(
     spec: R.RemoteSpec,
     *,
     run_id: str,
-    timeout: float,
+    deadline: float,
     seed: Any = None,
+    remote_model: str = "",
+    session_id: str | None = None,
 ) -> tuple[str, str, dict[str, Any] | None]:
-    """Poll Hermes jobs/runs until output or timeout. Returns (text, error, job)."""
+    """Poll for output within the send deadline. Returns (text, error, job)."""
     headers = R._auth_headers(spec)
     base_url = (spec.base_url or "").rstrip("/")
-    deadline = time.monotonic() + max(float(timeout), 0.0)
-    http_timeout = min(R._HERMES_POLL_HTTP_TIMEOUT_S, max(float(timeout), 0.5))
-    job = seed if isinstance(seed, dict) else None
+    # An admission message is never a completed poll, even if it carries text.
+    job = seed if _hermes_job_status(seed) in ("failed", "error", "cancelled", "canceled") else None
+    poll_status = None
     while True:
-        # Partial output is not terminal. Keep refreshing a running job even
-        # after it has text, otherwise its status stays "running" forever.
-        terminal = ("", "completed", "complete", "succeeded", "success", "done", "finished",
-                    "failed", "error", "cancelled", "canceled")
-        if job is None or not _hermes_job_text(job) or _hermes_job_status(job) not in terminal:
-            for path in (
-                f"{base_url}/api/jobs/{run_id}",
-                f"{base_url}/v1/runs/{run_id}",
-                f"{base_url}/api/jobs",
-                f"{base_url}/api/sessions",
+        if job is None:
+            key = quote(run_id, safe="")
+            for path, detail in (
+                (f"{base_url}/v1/runs/{key}", True),
+                (f"{base_url}/api/jobs/{key}", True),
+                (f"{base_url}/api/jobs", False),
+                (f"{base_url}/api/sessions", False),
             ):
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    return "", "Hermes run timed out", job
-                polled = R.http_json("GET", path, headers=headers, timeout=min(http_timeout, remaining))
+                    break
+                polled = R.http_json(
+                    "GET", path, headers=headers, timeout=min(R._HERMES_POLL_HTTP_TIMEOUT_S, remaining)
+                )
+                if time.monotonic() >= deadline:
+                    break
                 if polled.status not in R._UP:
                     continue
                 found = _hermes_find_job(polled.body, run_id)
-                if found is None and isinstance(polled.body, dict):
+                if found is None and detail and isinstance(polled.body, dict):
                     wrapper = any(k in polled.body for k in ("jobs", "sessions", "items", "runs"))
                     body_id = _hermes_run_id(polled.body)
                     if not wrapper and body_id in ("", run_id) and (
@@ -176,21 +247,28 @@ def _hermes_poll_run(
                     ):
                         found = polled.body
                 if found:
+                    if not _matches_session(found, session_id):
+                        return "", "Hermes reported a different session", None
+                    if remote_model and found.get("model") not in (None, "", remote_model):
+                        return "", "Hermes reported a different model", None
                     job = found
-                    if _hermes_job_text(job):
+                    poll_status = polled.status
+                    if _hermes_job_text(job) or _hermes_job_status(job) in ("failed", "error", "cancelled", "canceled"):
                         break
-        text = _hermes_job_text(job)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return "", "Hermes run timed out", job
+        text = _hermes_reply(job, poll_status)
         status = _hermes_job_status(job)
-        if text and status in ("", "completed", "complete", "succeeded", "success", "done", "finished"):
+        if text:
             return text, "", job
         if status in ("failed", "error", "cancelled", "canceled"):
             err = ""
             if isinstance(job, dict):
                 err = str(job.get("error") or job.get("message") or "").strip()
             return "", err or f"Hermes run {run_id} ended with status {status}", job
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return "", "Hermes run timed out", job
+        # Discard progress text so the next iteration always fetches fresh state.
+        job = None
         R.interruptible_sleep(min(max(R._HERMES_POLL_INTERVAL_S, 0.0), remaining))
 
 
@@ -200,26 +278,50 @@ def _hermes_send(
     timeout: float,
     *,
     session_id: str | None = None,
+    remote_model: str = "",
 ) -> R.OperateResult:
     if not prompt.strip():
-        return R.OperateResult(remote="hermes", op="send", ok=False, detail="prompt is required")
+        return R.OperateResult(remote=spec.id, op="send", ok=False, detail="prompt is required")
     headers = R._auth_headers(spec)
     body: dict[str, Any] = {"input": prompt}
+    if remote_model == "" and spec.allowed_models is not None:
+        return R.OperateResult(
+            remote=spec.id, op="send", ok=False,
+            detail="Choose a permitted model for this Hermes profile.", gap="remote_model_required",
+        )
+    if remote_model != "":
+        from swarm.core.remote_models import model_error
+
+        error = model_error(spec, remote_model, session_id, timeout)
+        if error:
+            return R.OperateResult(remote=spec.id, op="send", ok=False, detail=error, gap="remote_model_invalid")
+        body["model"] = remote_model
     if session_id:
         body["session_id"] = session_id
     timeout_s = float(timeout or R._OPERATE_SEND_TIMEOUT_S)
-    started = time.monotonic()
-    start_timeout = min(timeout_s, 10.0)
+    deadline = time.monotonic() + timeout_s
     result = R.http_json(
         "POST",
         f"{spec.base_url}/v1/runs",
         headers=headers,
         body=body,
-        timeout=start_timeout,
+        timeout=min(timeout_s, 10.0),
     )
+    payload = result.body if isinstance(result.body, dict) else {}
+    run_id = _hermes_run_id(payload)
+    if time.monotonic() >= deadline:
+        return R.OperateResult(
+            remote=spec.id,
+            op="send",
+            ok=False,
+            detail="Hermes run timed out",
+            http_status=result.status,
+            data={"run_id": run_id, "job": payload},
+            gap="hermes_reply_timeout",
+        )
     if result.status in R._AUTH:
         return R.OperateResult(
-            remote="hermes",
+            remote=spec.id,
             op="send",
             ok=False,
             detail="Hermes POST /v1/runs requires Bearer API_SERVER_KEY",
@@ -227,21 +329,31 @@ def _hermes_send(
             data=result.body,
         )
     if result.status not in R._UP:
+        error = payload.get("error")
+        code = error.get("code") if isinstance(error, dict) else None
+        if result.status == 409 and code == "permission_denied":
+            detail = "Hermes denied this connection access to continue the selected conversation. Open it in its original client or start a separate Hermes conversation."
+        elif result.status == 409:
+            detail = "Hermes refused the selected conversation. Check its state in Hermes before sending again."
+        else:
+            detail = "Hermes did not confirm the send. Check the selected conversation before sending again."
         return R.OperateResult(
-            remote="hermes",
-            op="send",
-            ok=False,
-            detail=R._unreachable_detail(result, "Hermes send"),
-            http_status=result.status,
-            data=result.body or result.text,
+            spec.id, "send", False, detail, http_status=result.status, gap="hermes_send_unconfirmed",
         )
-    payload = result.body if isinstance(result.body, dict) else {}
-    run_id = _hermes_run_id(payload)
-    immediate = _hermes_job_text(payload)
-    status = _hermes_job_status(payload)
-    if immediate and status in ("", "completed", "complete", "succeeded", "success", "done", "finished"):
+    if not _matches_session(payload, session_id):
         return R.OperateResult(
-            remote="hermes",
+            remote=spec.id, op="send", ok=False,
+            detail="Hermes reported a different session", gap="hermes_session_mismatch",
+        )
+    if remote_model and payload.get("model") not in (None, "", remote_model):
+        return R.OperateResult(
+            remote=spec.id, op="send", ok=False, gap="hermes_model_mismatch",
+            detail="Hermes reported a different model. Reopen the session before retrying.",
+        )
+    immediate = _hermes_reply(payload, result.status)
+    if immediate:
+        return R.OperateResult(
+            remote=spec.id,
             op="send",
             ok=True,
             detail="Hermes reply",
@@ -250,7 +362,7 @@ def _hermes_send(
         )
     if not run_id:
         return R.OperateResult(
-            remote="hermes",
+            remote=spec.id,
             op="send",
             ok=False,
             detail="Hermes POST /v1/runs did not return a run id",
@@ -258,14 +370,20 @@ def _hermes_send(
             data=payload or result.text,
             gap="hermes_run_id_missing",
         )
-    poll_budget = max(0.0, timeout_s - (time.monotonic() - started))
-    text, err, job = _hermes_poll_run(spec, run_id=run_id, timeout=poll_budget, seed=payload)
+    text, err, job = _hermes_poll_run(
+        spec, run_id=run_id, deadline=deadline, seed=payload, session_id=session_id, remote_model=remote_model
+    )
+    if remote_model and isinstance(job, dict) and job.get("model") not in (None, "", remote_model):
+        return R.OperateResult(
+            remote=spec.id, op="send", ok=False, gap="hermes_model_mismatch",
+            detail="Hermes reported a different model. Reopen the session before retrying.",
+        )
     if text:
         data: dict[str, Any] = {"run_id": run_id, "text": text, "response": text}
         if isinstance(job, dict):
             data["job"] = job
         return R.OperateResult(
-            remote="hermes",
+            remote=spec.id,
             op="send",
             ok=True,
             detail="Hermes reply",
@@ -273,7 +391,7 @@ def _hermes_send(
             data=data,
         )
     return R.OperateResult(
-        remote="hermes",
+        remote=spec.id,
         op="send",
         ok=False,
         detail=err or "Hermes run timed out",
@@ -285,30 +403,33 @@ def _hermes_send(
 
 def _hermes_session_messages(
     spec: R.RemoteSpec, session_id: str, timeout: float
-) -> list[dict[str, Any]]:
+) -> list[dict[str, Any]] | None:
     """GET /api/sessions/{sid}/messages → raw message rows (chat hydration).
 
-    Never raises: an unreachable or erroring harness returns ``[]`` and the
-    caller renders an honest empty thread instead of fabricating one.
+    None indicates a failed read. An empty list is a verified empty session.
     """
     base_url = (spec.base_url or "").rstrip("/")
     sid = (session_id or "").strip()
     if not base_url or not sid:
-        return []
+        return None
     result = R.http_json(
         "GET",
-        f"{base_url}/api/sessions/{quote(sid)}/messages",
+        f"{base_url}/api/sessions/{quote(sid, safe='')}/messages",
         headers=R._auth_headers(spec),
         timeout=min(float(timeout or R._OPERATE_TIMEOUT_S), 12.0),
     )
     if result.status not in R._UP:
-        return []
+        return None
     body = result.body
-    rows: Any = []
+    rows: Any = None
+    if not _matches_session(body, sid):
+        return None
     if isinstance(body, dict):
-        rows = body.get("data") or body.get("messages") or body.get("turns") or []
+        rows = next((body[k] for k in ("data", "messages", "turns") if body.get(k) is not None), None)
     elif isinstance(body, list):
         rows = body
+    if not isinstance(rows, list) or any(not isinstance(row, dict) or not _matches_session(row, sid) for row in rows):
+        return None
     return [row for row in rows if isinstance(row, dict)]
 
 
@@ -345,20 +466,27 @@ def read_hermes_recent_turns(
     session_id: str,
     config: dict[str, Any] | None = None,
     timeout: float | None = None,
+    *, strict: bool = False,
 ) -> list[dict[str, str]]:
     """Public hydration hook for chat_thread (Hermes session history).
 
     Resolves the remote spec (works with the bare kind id the SPA sends),
-    fetches the session's messages, and maps them to transcript rows. Never
-    raises — any failure is an empty list and the thread stays empty.
+    fetches the session's messages, and maps them to transcript rows. Strict
+    mode distinguishes an unreadable session from a verified empty one.
     """
+    from swarm.core.native_session_history import verified_rows
     try:
-        spec = R.load_remote(remote_id, config)
+        cfg = config if config is not None else R.load_raw_config()[0]
+        if not R.is_configured(remote_id, cfg):
+            return verified_rows(None, strict)
+        spec = R.load_remote(remote_id, cfg)
+        if spec.kind != "hermes":
+            return verified_rows(None, strict)
     except Exception:
         R.logger.debug(
             "hermes hydrate: cannot resolve remote %s", remote_id, exc_info=True
         )
-        return []
+        return verified_rows(None, strict)
     try:
         rows = _hermes_session_messages(
             spec, session_id, timeout or R._OPERATE_TIMEOUT_S
@@ -370,7 +498,7 @@ def read_hermes_recent_turns(
             session_id,
             exc_info=True,
         )
-        return []
-    return _hermes_messages_to_transcript(rows)
+        return verified_rows(None, strict)
+    return _hermes_messages_to_transcript(verified_rows(rows, strict))
 
 

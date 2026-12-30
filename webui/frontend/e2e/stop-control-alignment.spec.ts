@@ -29,7 +29,7 @@ async function stubApis(page: Page) {
   await page.route('**/v1/remotes**', (route) =>
     route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ object: 'list', kinds: [], configured: [], data: [] }) }),
   )
-  await page.route('**/health**', (route) =>
+  await page.route(/\/health(?:\/|\?|$)/, (route) =>
     route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: 'ok' }) }),
   )
   await page.route('**/chat/thread**', (route) =>

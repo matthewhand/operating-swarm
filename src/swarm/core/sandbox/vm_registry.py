@@ -1,4 +1,4 @@
-"""#1329 — persistent per-bot local sandbox VMs (stable dirs + LRU cap).
+"""persistent per-bot local sandbox VMs (stable dirs + LRU cap).
 
 Before this module a ``local`` / ``bare_metal`` sandbox received a fresh
 ``tempfile`` directory per :class:`~swarm.core.sandbox.manager.SandboxManager`
@@ -30,7 +30,7 @@ import os
 import re
 import shutil
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -41,7 +41,7 @@ logger = logging.getLogger(__name__)
 #: Environment override for the VM root (tests / explicit installs).
 ENV_SANDBOX_VMS_DIR = "SWARM_SANDBOX_VMS_DIR"
 
-#: Maximum number of live VM dirs per owner (#1329).
+#: Maximum number of live VM dirs per owner.
 DEFAULT_VM_CAP = 8
 
 _ID_MAX = 128
@@ -209,12 +209,14 @@ def resolve_bot_vm_dir(
 
 @dataclass(frozen=True)
 class BotContext:
-    """Owner/bot identity for the current agent turn (#1329)."""
+    """Owner/bot identity for the current agent turn."""
 
     owner_key: str
     bot_id: str
     conversation_id: str = ""
     user: Any = None
+    browser_seat: str = ""
+    browser_lease: str = field(default="", repr=False)
 
 
 _current_bot: contextvars.ContextVar[BotContext | None] = contextvars.ContextVar(
@@ -228,6 +230,8 @@ def bind_bot_context(
     bot_id: str | None,
     conversation_id: str = "",
     user: Any = None,
+    browser_seat: str = "",
+    browser_lease: str = "",
 ) -> contextvars.Token:
     """Bind the current owner/bot for the duration of an agent turn."""
     return _current_bot.set(
@@ -236,6 +240,8 @@ def bind_bot_context(
             bot_id=_safe_id(bot_id) or "_default",
             conversation_id=str(conversation_id or "")[:255],
             user=user,
+            browser_seat=browser_seat,
+            browser_lease=browser_lease,
         )
     )
 

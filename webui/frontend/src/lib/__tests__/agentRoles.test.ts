@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { AGENT_EDITS_KEY, saveAgentEdit } from '../agentEdits'
 import type { Blueprint } from '../api'
+import { MAX_SUGGESTIONS, MIN_SUGGESTIONS, SUGGESTIONS_KEY } from '../suggestions'
 import {
   ROLE_CHIEF_OF_STAFF,
   agentHasRole,
@@ -53,14 +54,18 @@ describe('agentRoles', () => {
   })
 
   it('detects example roles from id/name when API omits role', () => {
-    expect(agentRole({ id: 'support', name: 'Support' })).toBe('support')
+    // The seat's role is `primary` now (#2096). Recognised from its **id** when
+    // the API omits the role, and from the id again when it carries the retired
+    // `support` spelling — never from the display name, which is now "Primary"
+    // and is exactly the field a Settings rename edits.
+    expect(agentRole({ id: 'support', name: 'Primary' })).toBe('primary')
     expect(agentRole({ id: 'gate', name: 'Safety' })).toBe('gate')
     expect(agentRole({ id: 'safety', name: 'Safety' })).toBe('gate')
     expect(normalizeAgentRole('safety')).toBe('gate')
     expect(agentRole({ id: 'skeptic', name: 'Skeptic' })).toBe('skeptic')
     expect(agentRole({ id: 'cos', name: 'Chief of Staff' })).toBe('chief_of_staff')
     expect(agentRole(codey)).toBe('default')
-    expect(agentHasRole({ id: 'support', name: 'Support' })).toBe(true)
+    expect(agentHasRole({ id: 'support', name: 'Primary' })).toBe(true)
     expect(agentHasRole({ id: 'gate', name: 'Safety' })).toBe(true)
     expect(agentHasRole(codey)).toBe(false)
   })
@@ -86,6 +91,14 @@ describe('agentRoles', () => {
     expect(fallbackBlueprintSource('skeptic', 'skeptic')).toMatch(/SKEPTIC_MAX_RETRIES/)
     expect(fallbackBlueprintSource('skeptic', 'skeptic')).toMatch(/submit_skeptic_verdict/)
     expect(fallbackBlueprintSource('support', 'support')).toMatch(/Socratic/)
+  })
+
+  it('the suggestions recipe states the JSON contract, not an older range', () => {
+    const recipe = fallbackBlueprintSource('suggestion', 'suggestions')
+    expect(recipe).toContain(SUGGESTIONS_KEY)
+    expect(recipe).toContain(String(MIN_SUGGESTIONS))
+    expect(recipe).toContain(String(MAX_SUGGESTIONS))
+    expect(recipe).not.toMatch(/2-5|2–5/)
   })
 })
 

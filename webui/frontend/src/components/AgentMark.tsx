@@ -1,7 +1,7 @@
 import { LifeBuoy, MessageSquare, ScanSearch, Shield } from 'lucide-react'
 import type { Blueprint } from '../lib/api'
 import { agentMarkIndex } from '../lib/hiddenAgents'
-import { roleTone } from '../lib/supportAgents'
+import { SUPPORT_ROLE, roleTone } from '../lib/supportAgents'
 
 type AgentRef = Pick<Blueprint, 'id' | 'role'> | null | undefined
 
@@ -25,7 +25,7 @@ export function AgentMark({
   if (!ident) {
     return <MessageSquare className={size === 'lg' ? 'h-8 w-8' : 'h-4 w-4'} aria-hidden="true" />
   }
-  if (tone === 'support') {
+  if (tone === SUPPORT_ROLE) {
     return <LifeBuoy className={iconClass} aria-hidden="true" />
   }
   if (tone === 'gate') {

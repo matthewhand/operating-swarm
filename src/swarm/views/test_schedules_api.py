@@ -1,4 +1,4 @@
-"""Test schedule API (#222) — fleet proofs, harness checks, run-now.
+"""Test schedule API — fleet proofs, harness checks, run-now.
 
 GET/POST ``/v1/test-schedules/``
 GET/PATCH/DELETE ``/v1/test-schedules/<schedule_id>/``
@@ -16,6 +16,7 @@ from rest_framework import status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from swarm.auth import api_permission_classes
 
 from swarm.core.test_schedules import (
     create_schedule,
@@ -54,7 +55,8 @@ def _list_payload(rows: list[dict]) -> dict:
 class TestSchedulesAPIView(APIView):
     """GET/POST /v1/test-schedules/"""
 
-    permission_classes = TEST_SCHEDULES_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_test_schedules_list",
@@ -84,7 +86,8 @@ class TestSchedulesAPIView(APIView):
 class TestScheduleStatusAPIView(APIView):
     """GET /v1/test-schedules/status/ — rail badge / toast surfacing."""
 
-    permission_classes = TEST_SCHEDULES_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_test_schedules_status",
@@ -115,7 +118,8 @@ class TestScheduleStatusAPIView(APIView):
 class TestScheduleDetailAPIView(APIView):
     """GET/PATCH/DELETE /v1/test-schedules/<schedule_id>/"""
 
-    permission_classes = TEST_SCHEDULES_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_test_schedule_get",
@@ -160,7 +164,8 @@ class TestScheduleDetailAPIView(APIView):
 class TestScheduleRunNowAPIView(APIView):
     """POST /v1/test-schedules/<schedule_id>/run-now/"""
 
-    permission_classes = TEST_SCHEDULES_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_test_schedule_run_now",

@@ -14,21 +14,35 @@ The argv pins below are all traceable to pi 0.74.2's own ``--help``:
 from __future__ import annotations
 
 from swarm.core import cli_catalog
-from swarm.core.cli_adapter import CliAdapter
+from swarm.core.cli_adapter import CliAdapter, CliAdapterRegistry
 
 WORKDIR = "/tmp/proj"
 
 
-def test_pi_catalog_cmd_pins_gateway_default():
+def test_pi_registration_defaults_to_stdin_without_overriding_explicit_modes():
+    registry = CliAdapterRegistry.from_config({"cli_agents": {
+        "pi": {"cmd": ["pi", "-p"]},
+        "grok": {"cmd": ["grok", "-p={prompt}"]},
+    }})
+    assert registry.get("pi")._build_invocation("@fixture", WORKDIR) == (
+        ["pi", "-p"], b"@fixture"
+    )
+    legacy = CliAdapter.from_config("pi", {"cmd": ["pi", "-p", "{prompt}"]})
+    assert legacy._build_invocation("@fixture", WORKDIR) == (["pi", "-p"], b"@fixture")
+    explicit = CliAdapter.from_config(
+        "pi", {"cmd": ["pi", "-p", "{prompt}"], "prompt_mode": "arg"}
+    )
+    assert explicit._build_invocation("hello", WORKDIR) == (["pi", "-p=hello"], None)
+    assert registry.get("grok").config.prompt_mode == "arg"
+
+
+def test_pi_catalog_inherits_native_default():
     e = cli_catalog.catalog_entry("pi")
     assert e is not None
     cmd = e["cmd"]
     assert cmd[0] == "pi"
-    # #1186: the catalog ships a WORKING default — a bare slug makes pi fall
-    # back to the openai provider and 401, and the stale `litellm/tiny` pin no
-    # longer resolves. apply_model replaces this pin.
-    assert cmd[cmd.index("--model") + 1] == "litellm-fly/orchestration"
-    assert cmd.count("--model") == 1
+    assert "--model" not in cmd
+    assert e["model_source"] == "provider_default"
     # -p/--print is the non-interactive switch; --mode text is the plain-text
     # output the `parse: text` spec expects.
     assert cmd[1] == "-p"
@@ -77,8 +91,6 @@ def test_pi_feeds_the_prompt_on_stdin_not_argv():
             "-p",
             "--mode",
             "text",
-            "--model",
-            "litellm-fly/orchestration",
         ], prompt
 
 

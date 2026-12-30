@@ -4,7 +4,7 @@ import { AlertCircle, Pencil, Plus, Users } from 'lucide-react'
 import { Alert, Button, Input, Modal, useToast } from '../DaisyUI'
 import { createTeam, fetchTeams } from '../../lib/api'
 import { notifyOverlayClosed } from '../../lib/chromeOverlay'
-import { RIG, RIGS } from '../../lib/rigLabels'
+import { PROFILE, PROFILES, PROFILES_LOWER } from '../../lib/rigLabels'
 import { openTeamEditor } from '../teamEditorKernel'
 
 export interface TeamsSheetProps {
@@ -15,13 +15,24 @@ export interface TeamsSheetProps {
 type SheetView = 'browse' | 'create'
 
 /**
- * Right-docked Teams sheet over Chat (REQ-48; redesigned by #763).
+ * Right-docked registry sheet over Chat (REQ-48; redesigned by #763).
+ *
+ * What this sheet lists is the Django `/teams/` + `/v1/teams/`
+ * LLM-profile alias registry, so it is named **Profiles** and not
+ * "Groups": an alias is one seat's model profile under a second name, so
+ * it has no relation between members and groups nothing. `docs/GLOSSARY.md`
+ * already resolved this surface to "Profile" and forbade calling those
+ * aliases a Team; this is that decision applied. The groupings — a Section,
+ * a Concurrent group, a Sequential group — are named in
+ * `lib/groupingTaxonomy.ts` and declared in
+ * `src/swarm/core/grouping.py`. The `/teams/` route and the `teams.json`
+ * store keep their names, so Django /teams/ stays a power-user link; this
+ * is not a React route that unmounts ChatPage.
  *
  * List-first: the primary view is a clean, readable list of registered
- * teams with per-row Edit (opening the team editor overlay). Creation is
- * a dedicated "+ New Team" flow in its own modal — no more inline form
- * crammed at the bottom of the list. Django /teams/ stays a power-user
- * link; this is not a React route that unmounts ChatPage.
+ * profiles with per-row Edit (opening the profile editor overlay).
+ * Creation is a dedicated "+ New Profile" flow in its own modal — no more
+ * inline form crammed at the bottom of the list.
  */
 export default function TeamsSheet({ isOpen, onClose }: TeamsSheetProps) {
   const { success, error: toastError } = useToast()
@@ -42,7 +53,7 @@ export default function TeamsSheet({ isOpen, onClose }: TeamsSheetProps) {
   const createMutation = useMutation({
     mutationFn: createTeam,
     onSuccess: (team) => {
-      success(`${RIG} created`, `${team.id} is now an LLM-profile alias.`)
+      success(`${PROFILE} created`, `${team.id} is now an LLM-profile alias.`)
       setName('')
       setDescription('')
       setLlmProfile('default')
@@ -50,8 +61,8 @@ export default function TeamsSheet({ isOpen, onClose }: TeamsSheetProps) {
       void queryClient.invalidateQueries({ queryKey: ['overlay-teams'] })
     },
     onError: (err: unknown) => {
-      const message = err instanceof Error ? err.message : 'Could not create group chat.'
-      toastError(`${RIG} create failed`, message)
+      const message = err instanceof Error ? err.message : 'Could not create profile.'
+      toastError(`${PROFILE} create failed`, message)
     },
   })
 
@@ -75,7 +86,7 @@ export default function TeamsSheet({ isOpen, onClose }: TeamsSheetProps) {
     <Modal
       isOpen={isOpen}
       onClose={handleClose}
-      title={RIGS}
+      title={PROFILES}
       placement="end"
       size="sheet"
       className="flex min-h-0 flex-col"
@@ -84,35 +95,35 @@ export default function TeamsSheet({ isOpen, onClose }: TeamsSheetProps) {
         <div className="min-h-[24rem] space-y-5">
           <div className="flex items-center justify-between gap-2">
             <p className="text-sm text-base-content/70">
-              Registered group chats for multi-agent workflows and LLM-profile aliases.
+              Registered profiles. Each is one seat's model profile under a second name.
             </p>
             <Button
               type="button"
               variant="primary"
               size="sm"
-              aria-label={`+ New ${RIG}`}
+              aria-label={`+ New ${PROFILE}`}
               data-testid="teams-new-team"
               onClick={() => setView('create')}
             >
               <Plus className="h-4 w-4" aria-hidden="true" />
-              {`New ${RIG}`}
+              {`New ${PROFILE}`}
             </Button>
           </div>
 
           {teamsQuery.isPending ? (
-            <p className="text-sm text-base-content/60">Loading group chats…</p>
+            <p className="text-sm text-base-content/60">Loading profiles…</p>
           ) : teamsQuery.isError ? (
             <Alert type="warning" icon={<AlertCircle className="h-5 w-5" />}>
-              <span className="text-sm">Could not load group chats. Chat stays open behind this sheet.</span>
+              <span className="text-sm">Could not load profiles. Chat stays open behind this sheet.</span>
             </Alert>
           ) : teams.length === 0 ? (
             <Alert type="info" icon={<Users className="h-5 w-5" />}>
-              <span className="text-sm">No group chats registered yet — create one to get started.</span>
+              <span className="text-sm">No profiles registered yet — create one to get started.</span>
             </Alert>
           ) : (
             <ul
               className="max-h-[55vh] space-y-2 overflow-y-auto pr-1"
-              aria-label="Registered group chats"
+              aria-label={`Registered ${PROFILES_LOWER}`}
             >
               {teams.map((team) => (
                 <li
@@ -143,7 +154,7 @@ export default function TeamsSheet({ isOpen, onClose }: TeamsSheetProps) {
 
           <div className="modal-action mt-4">
             <a href="/teams/" className="btn btn-ghost btn-sm">
-              Operator group chats
+              Operator registry
             </a>
             <Button type="button" variant="ghost" size="sm" onClick={handleClose}>
               Close
@@ -154,12 +165,12 @@ export default function TeamsSheet({ isOpen, onClose }: TeamsSheetProps) {
         <Modal
           isOpen
           onClose={() => setView('browse')}
-          title={`New ${RIG}`}
+          title={`New ${PROFILE}`}
           size="sm"
         >
-          <form className="space-y-3" onSubmit={handleCreate} aria-label="Create group chat">
+          <form className="space-y-3" onSubmit={handleCreate} aria-label={`Create ${PROFILE}`}>
             <Input
-              label="Group chat name"
+              label={`${PROFILE} name`}
               name="team-name"
               value={name}
               onChange={(event) => setName(event.target.value)}
@@ -195,7 +206,7 @@ export default function TeamsSheet({ isOpen, onClose }: TeamsSheetProps) {
                 size="sm"
                 disabled={!name.trim() || createMutation.isPending}
               >
-                {`Create ${RIG}`}
+                {`Create ${PROFILE}`}
               </Button>
             </div>
           </form>

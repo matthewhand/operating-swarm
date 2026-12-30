@@ -240,7 +240,7 @@ _CHILD = textwrap.dedent(
 )
 
 
-def test_fresh_interpreter_discovery_publishes_on_the_parent(blueprint_dir):
+def test_fresh_interpreter_discovery_publishes_on_the_parent(blueprint_dir, tmp_path):
     """Discovery-first, nothing imported up front: one object, no cycle.
 
     A fresh interpreter, because that is the only order where discovery has to
@@ -248,17 +248,25 @@ def test_fresh_interpreter_discovery_publishes_on_the_parent(blueprint_dir):
     Also pins that publishing on the parent does not re-trigger the
     ``agent_router`` import cycle.
     """
+    from tests.helpers.swarm_subprocess import windows_swarm_paths
+
+    _os = __import__("os")
+    _env = {
+        "PATH": "/usr/bin:/bin:/usr/local/bin",
+        "HOME": str(tmp_path / "home"),
+        "SWARM_TEST_BP_DIR": blueprint_dir,
+        "SWARM_USER_BLUEPRINT_SANDBOX": "false",
+    }
+    _env.update(windows_swarm_paths(tmp_path))
+    for _k in ("SYSTEMROOT", "WINDIR", "TEMP", "TMP"):
+        if _k in _os.environ:
+            _env[_k] = _os.environ[_k]
     proc = subprocess.run(
         [sys.executable, "-c", _CHILD],
         capture_output=True,
         text=True,
         timeout=300,
-        env={
-            "PATH": "/usr/bin:/bin:/usr/local/bin",
-            "HOME": __import__("os").environ.get("HOME", "/root"),
-            "SWARM_TEST_BP_DIR": blueprint_dir,
-            "SWARM_USER_BLUEPRINT_SANDBOX": "false",
-        },
+        env=_env,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "OK" in proc.stdout

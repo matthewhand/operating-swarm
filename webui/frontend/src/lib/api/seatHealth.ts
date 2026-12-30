@@ -1,13 +1,32 @@
-/** Seat health endpoints (#1658 follow-up) — one batch call per poll tick. */
+/** Seat health endpoints — one batch call per poll tick. */
+import type { SeatKind } from './types'
 import { apiPost } from './client'
 
 export interface SeatHealthRefPayload {
-  kind: 'api' | 'cli' | 'remote'
+  /**
+   * The canonical seat vocabulary, not a local list. This field is what goes
+   * on the wire, so it must be able to *name* every seat kind — including one
+   * the probe endpoint has no answer for. Which of those it is sensible to send
+   * is the store's decision (`isProbeableSeatKind`), not a narrowing of the
+   * type here: a narrow union here made a team seat unrepresentable and
+   * silently un-healthable, and read like a deliberate choice rather than a gap.
+   */
+  kind: SeatKind
   seat_id: string
   cli?: string
   base_url?: string
   api_key_env?: string
   model?: string
+}
+
+export interface SeatHealthInventory {
+  total: number | null
+  active: number | null
+  idle: number | null
+  attention: number | null
+  complete: boolean
+  scope?: string
+  reason?: string
 }
 
 export interface SeatHealthRow {
@@ -20,6 +39,18 @@ export interface SeatHealthRow {
   broken: boolean
   /** #1783: the remote probe's machine-readable "nothing was probed" code. */
   gap?: string
+  /**
+   * #1876: the harness KIND the server resolved for this remote instance.
+   *
+   * Absent for every non-remote row, and for a remote whose verdict is missing.
+   * A remote id routinely does not name its kind — `nemohermes` is a `hermes`,
+   * `trueforge-2` is a `trueforge` — so a surface holding only a kind (an agent
+   * row, a pinned agent tile) cannot work the mapping out for itself, and
+   * guessing it is what let a dead instance hide behind a healthy sibling.
+   */
+  remote_kind?: string
+  /** Normalized live agent counts when reported by a probe (e.g. Orca). */
+  inventory?: SeatHealthInventory | null
 }
 
 export interface SeatHealthBatchResponse {

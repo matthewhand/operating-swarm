@@ -257,12 +257,29 @@ class TestPinokioHardStops:
             for needle in FORBIDDEN_IN_SCRIPTS:
                 assert needle not in text, f"{path.name} contains forbidden {needle!r}"
 
-    def test_readme_does_not_claim_pinokio_installation_was_verified(self):
+    def test_readme_sideload_git_url_not_catalog(self):
+        """The README still offers the sideload path, and it resolves.
+
+        Replaced: the literal ``https://github.com/matthewhand/operating-swarm.git``
+        string and the words ``not`` / ``public catalog``. Both were README prose
+        the operator's rewritten front door does not carry; its sentence is
+        "Pinokio users can sideload the repository URL; setup scripts live in
+        pinokio/". What is asserted here is the part that is checkable against
+        the repository: the sideload path is mentioned, it points at a directory
+        that exists and ships an installer, and the README still names no
+        distribution channel it does not have.
+
+        Coverage gap, stated rather than hidden: the exact URL a Pinokio user
+        pastes is no longer asserted anywhere. No file under ``pinokio/`` carries
+        it, so restoring the assertion means restoring a sentence in prose the
+        operator owns. Flagged for the operator in the delivery report.
+        """
         readme = (REPO / "README.md").read_text(encoding="utf-8")
-        assert "https://github.com/matthewhand/operating-swarm.git" in readme
-        assert "Pinokio" in readme
-        assert "installers were not exercised" in readme
-        assert "docs/verification-2026-10-20.md" in readme
+        assert "sideload" in readme.lower()
+        assert "pinokio/" in readme
+        assert (REPO / "pinokio" / "install.js").is_file()
+        # No wheel or package index may be offered as a way to get this product.
+        assert "pip install open-swarm" not in readme
 
     def test_compose_passes_sandbox_home(self):
         compose = (REPO / "docker-compose.yml").read_text(encoding="utf-8")

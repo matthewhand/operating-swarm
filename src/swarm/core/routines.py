@@ -1,4 +1,4 @@
-"""Per-agent Routines store (REQ-80 / #432, REQ-884 / #285, #222).
+"""Per-agent Routines store (REQ-80, REQ-884).
 
 File-backed JSON so the computer-icon pane, Test run, GitHub events,
 time-based schedules, and mailbox triggers share one source of truth.
@@ -14,11 +14,11 @@ Trigger kinds: ``github_pr_merged``, ``github_event``, ``interval``,
 Schedules tick inside the Django process (see ``schedule_engine``). No
 distributed claims. No secrets in the store.
 
-Concurrency (#1666): the store is a shared file, so every read-modify-write
+Concurrency: the store is a shared file, so every read-modify-write
 goes through :func:`_mutate_store` — reload from disk under a ``FileLock``,
 mutate, write — and the in-process cache is never the base of a write. Two
 sidecars live next to it, each with its own sibling lock file: ``.lock``
-(the store lock) and ``agent_routines.webhook_deliveries.json`` (#1667, the
+(the store lock) and ``agent_routines.webhook_deliveries.json``the
 GitHub delivery dedupe record).
 
 Layout::
@@ -106,8 +106,10 @@ from swarm.core.schedule_triggers import (
     TRIGGER_MAILBOX_MESSAGE,
     TRIGGER_ONE_SHOT,
     compute_next_run,
+    default_schedule_timezone,
     is_due,
     mailbox_event_matches,
+    normalize_schedule_timezone,
     parse_dt,
     public_history_extras,
     public_time_trigger,
@@ -154,7 +156,7 @@ GITHUB_OBJECT_PULL_REQUEST = "pull_request"
 GITHUB_OBJECT_KINDS = frozenset({GITHUB_OBJECT_ISSUE, GITHUB_OBJECT_PULL_REQUEST})
 
 _OWNER_REPO_RE = re.compile(r"^[\w.-]+/[\w.-]+$")
-# Pack fill-ins (#1394): {{owner_repo}} is a slot, not a live GitHub repo.
+# Pack fill-ins: {{owner_repo}} is a slot, not a live GitHub repo.
 FILL_IN_TOKEN_RE = re.compile(r"^\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}$")
 FILL_IN_SCAN_RE = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 OWNER_REPO_FILL_IN = "{{owner_repo}}"
@@ -207,7 +209,7 @@ def routine_fill_in_keys(routine: dict[str, Any] | None) -> list[str]:
 
 
 def assert_fill_ins_allow_enable(routine: dict[str, Any]) -> None:
-    """Refuse to arm a routine that still has ``{{fill_in}}`` slots (#1394)."""
+    """Refuse to arm a routine that still has ``{{fill_in}}`` slots."""
     if not routine.get("active"):
         return
     keys = routine_fill_in_keys(routine)
@@ -261,7 +263,7 @@ _cache_stamp: tuple[int, int] | None = None
 _fired_prompts: list[dict[str, str]] = []
 InstructionRunner = Callable[[str, str, str], None]
 _instruction_runner: InstructionRunner | None = None
-# #1666: the store is a shared JSON file, and two writers routinely touch it at
+# the store is a shared JSON file, and two writers routinely touch it at
 # once — a tick-driven fire and an operator PATCH/"Run now" in the same second.
 # Both read-modify-write the same rows, so the writer that finishes second
 # publishes a snapshot that never saw the first writer's edit and the edit is
@@ -409,6 +411,7 @@ def _load_store() -> dict[str, Any]:
     return {
         "schema": SCHEMA,
         "agents": dict(agents) if isinstance(agents, dict) else {},
+        **({"profile_schedules": data["profile_schedules"]} if isinstance(data.get("profile_schedules"), dict) else {}),
     }
 
 
@@ -456,6 +459,8 @@ def _write_store(store: dict[str, Any]) -> None:
     path = routines_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {"schema": SCHEMA, "agents": store.get("agents") or {}}
+    if store.get("profile_schedules"):
+        payload["profile_schedules"] = store["profile_schedules"]
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
     os.close(fd)
     try:
@@ -670,7 +675,7 @@ def public_github_event_filters(raw: Any) -> dict[str, Any]:
     if branch is not None and str(branch).strip():
         out["branch"] = str(branch).strip()
     excluded = incoming.get("exclude_authors")
-    if excluded is not None:  # #862 loop prevention
+    if excluded is not None:  # loop prevention
         if isinstance(excluded, str):
             excluded = [excluded]
         if not isinstance(excluded, list):
@@ -802,7 +807,7 @@ def public_routine(raw: dict[str, Any] | None = None) -> dict[str, Any]:
         active = True
     trigger = public_trigger(incoming.get("trigger") if isinstance(incoming.get("trigger"), dict) else None)
     tools, tools_explicit = public_routine_tools(incoming, trigger)
-    # #1404: imported here rather than at module scope — routine_tools pulls in
+    # imported here rather than at module scope — routine_tools pulls in
     # the plugin catalog, and this module is imported by that catalog's own
     # consumers. `routine_memories_block` returns None when the tool is not
     # attached, which is how removing the tool clears the stored document.
@@ -822,7 +827,7 @@ def public_routine(raw: dict[str, Any] | None = None) -> dict[str, Any]:
             "trigger": trigger,
         }
     )
-    return {
+    result = {
         "id": str(incoming.get("id") or "").strip() or _new_id(),
         "slug": slug,
         "name": name,
@@ -841,6 +846,11 @@ def public_routine(raw: dict[str, Any] | None = None) -> dict[str, Any]:
         "history": history,
         "next_run": next_run,
     }
+    if str(trigger.get("kind") or "") == TRIGGER_CRON:
+        timezone_name = str(trigger.get("timezone") or "").strip()
+        if timezone_name:
+            result["timezone"] = timezone_name
+    return result
 
 
 def trigger_summary(trigger: dict[str, Any] | None) -> str:
@@ -948,7 +958,7 @@ def _replace_row(
 
 
 class DuplicateRoutineError(Exception):
-    """Raised when an agent already has an identical routine (#1316).
+    """Raised when an agent already has an identical routine.
 
     Carries the conflicting routine so the API/UI can point the caller at the
     existing row instead of minting a silent twin.
@@ -981,7 +991,7 @@ def _routine_fingerprint(row: dict[str, Any] | None) -> str:
     """Deterministic fingerprint of ``{normalized name, instruction, trigger}``.
 
     Deliberately excludes ``id``, ``history``, ``active`` and ``next_run`` so
-    that re-creating the same logical routine is detected (#1316).
+    that re-creating the same logical routine is detected.
     """
     incoming = row if isinstance(row, dict) else {}
     raw_trigger = incoming.get("trigger") if isinstance(incoming.get("trigger"), dict) else None
@@ -1023,6 +1033,19 @@ def _active_for_create(incoming: dict[str, Any]) -> bool:
     return bool(incoming.get("active", True))
 
 
+def _trigger_for_create(incoming: dict[str, Any]) -> Any:
+    """Cron schedules store an IANA timezone; omitted ones take the user/server default."""
+    raw = incoming.get("trigger")
+    trigger = dict(raw) if isinstance(raw, dict) else raw
+    top_timezone = incoming.get("timezone")
+    if top_timezone and isinstance(trigger, dict) and not str(trigger.get("timezone") or "").strip():
+        trigger = {**trigger, "timezone": top_timezone}
+    if isinstance(trigger, dict) and str(trigger.get("kind") or "") == TRIGGER_CRON:
+        if not str(trigger.get("timezone") or "").strip():
+            trigger = {**trigger, "timezone": default_schedule_timezone()}
+    return trigger
+
+
 def create_routine(agent_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
     incoming = payload if isinstance(payload, dict) else {}
     create_row: dict[str, Any] = {
@@ -1033,12 +1056,17 @@ def create_routine(agent_id: str, payload: dict[str, Any] | None = None) -> dict
         "instruction": incoming.get("instruction") or "",
         "active": _active_for_create(incoming),
         "model": incoming.get("model") or "",
-        "trigger": incoming.get("trigger"),
+        "trigger": _trigger_for_create(incoming),
         "history": [],
     }
     if "tools" in incoming:
         create_row["tools"] = incoming.get("tools")
         create_row["tools_explicit"] = True
+    if "memories" in incoming:
+        # The operator's memory document travels with the create. It used to be
+        # dropped here: the row builder never saw the key, so the document came
+        # back empty with a 201 and the run read a file nobody wrote.
+        create_row["memories"] = incoming.get("memories")
     routine = public_routine(create_row)
     assert_fill_ins_allow_enable(routine)
     agent = normalize_agent_id(agent_id)
@@ -1077,9 +1105,10 @@ def _apply_routine_patch(current: dict[str, Any], incoming: dict[str, Any]) -> N
             "enabled",
             "model",
             "trigger",
+            "timezone",
             "next_run",
             "tools",
-            # #1404: without this field the PATCH silently dropped the
+            # without this field the PATCH silently dropped the
             # document, so the affordance existed but could never be saved.
             "memories",
         }
@@ -1106,17 +1135,45 @@ def _apply_routine_patch(current: dict[str, Any], incoming: dict[str, Any]) -> N
     if "model" in incoming:
         current["model"] = reject_secrets(str(incoming.get("model") or "").strip(), "model")
     if "trigger" in incoming:
-        current["trigger"] = public_trigger(incoming.get("trigger") if isinstance(incoming.get("trigger"), dict) else None)
+        trigger_in = incoming.get("trigger") if isinstance(incoming.get("trigger"), dict) else None
+        if (
+            isinstance(trigger_in, dict)
+            and incoming.get("timezone")
+            and not str(trigger_in.get("timezone") or "").strip()
+        ):
+            trigger_in = {**trigger_in, "timezone": incoming.get("timezone")}
+        current["trigger"] = public_trigger(trigger_in)
         current["next_run"] = None
         if not current.get("tools_explicit"):
             # Unset tools follow the new trigger (issue → default-on Open PR).
             current.pop("tools", None)
             current["tools_explicit"] = False
+    if "timezone" in incoming:
+        trigger = dict(current.get("trigger") or {})
+        if str(trigger.get("kind") or "") == TRIGGER_CRON:
+            raw_tz = incoming.get("timezone")
+            if raw_tz is None or not str(raw_tz).strip():
+                trigger.pop("timezone", None)
+            else:
+                trigger["timezone"] = normalize_schedule_timezone(raw_tz)
+            current["trigger"] = public_trigger(trigger)
+            current["next_run"] = None
     if "tools" in incoming:
         current["tools"] = incoming.get("tools")
         current["tools_explicit"] = True
+    if "memories" in incoming:
+        # Validated and stored, or dropped when the tool is no longer attached
+        # (removing the tool clears the attachment).
+        from swarm.core.routine_tools import routine_memories_block
+        current["memories"] = routine_memories_block(incoming, current.get("tools"))
+    elif "tools" in incoming:
+        # A tools-only patch must not wipe the document. It clears only when the
+        # edit took the Memories tool back off the row.
+        from swarm.core.routine_tools import routine_has_memories
+        if not routine_has_memories(current.get("tools")):
+            current.pop("memories", None)
     if "next_run" in incoming:
-        # #531 / REQ-896: the field was whitelisted but silently dropped, so an
+        # REQ-896: the field was whitelisted but silently dropped, so an
         # operator/API-supplied next_run (e.g. forcing a schedule due, or
         # deferring one) never took effect. Apply it after the trigger branch
         # so an explicit value wins over the trigger-change reset.
@@ -1165,7 +1222,7 @@ def apply_routine_fill_ins(
     routine_id: str,
     mapping: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Replace leftover ``{{key}}`` slots without enabling the row (#1394)."""
+    """Replace leftover ``{{key}}`` slots without enabling the row."""
     raw = mapping if isinstance(mapping, dict) else {}
     cleaned: dict[str, str] = {}
     for key, value in raw.items():
@@ -1214,7 +1271,7 @@ def apply_routine_fill_ins(
         return FILL_IN_SCAN_RE.sub(_replace, value)
 
     # The row is read inside the store lock so a fill-in is substituted into
-    # the text on disk, not into a copy another writer may have replaced (#1666).
+    # the text on disk, not into a copy another writer may have replaced.
     return _patch_routine(
         agent_id,
         routine_id,
@@ -1228,7 +1285,7 @@ def apply_routine_fill_ins(
 
 
 def enable_routine(agent_id: str, routine_id: str) -> dict[str, Any]:
-    """Turn a routine on after required fill-ins are supplied (#1394)."""
+    """Turn a routine on after required fill-ins are supplied."""
     return update_routine(agent_id, routine_id, {"active": True})
 
 
@@ -1264,7 +1321,7 @@ def run_instruction(agent_id: str, instruction: str, source: str) -> None:
     runner(normalize_agent_id(agent_id), instruction, source)
 
 
-# --- #862: live background runner -------------------------------------------------
+# --- live background runner -------------------------------------------------------
 
 _live_instruction_runner: Callable[[str, str, str], None] | None = None
 _live_job_log: dict[str, list[dict[str, Any]]] = {}
@@ -1404,7 +1461,7 @@ def _run_live_job_in_thread(
     *,
     routine_id: str = "",
     model: str = "",
-    # #1404: the operator-editable memories document, handed to the job so the
+    # the operator-editable memories document, handed to the job so the
     # brief is injected and the runtime attached. None when not configured.
     memories: dict[str, Any] | None = None,
 ) -> None:
@@ -1446,7 +1503,7 @@ def append_history(
     thread settles a run's tokens on the same store — see the seat-budget
     accounting block) **and** under the store's file lock, so a tick-driven fire
     cannot lose its run row to a concurrent operator PATCH, in this process or
-    another (#1666). The settlement lock is the outer one: the file lock is
+    another. The settlement lock is the outer one: the file lock is
     never taken on its own here.
     """
     agent = normalize_agent_id(agent_id)
@@ -1776,7 +1833,7 @@ def settle_routine_tokens(
 
     The row is located and the usage stamped inside one store mutation, so a
     run that lands while a fire is appending history is settled on the row
-    that is really on disk (#1666).
+    that is really on disk.
     """
     agent = normalize_agent_id(agent_id)
     wanted = str(routine_id or "").strip()
@@ -2130,7 +2187,7 @@ def _refreshed_routine(
 def dry_run_preview(routine: dict[str, Any] | None) -> dict[str, Any]:
     """Documented trigger-match + prompt preview. No live side effects.
 
-    #1405 — builder Test is a dry-run: it never calls ``run_instruction``,
+    builder Test is a dry-run: it never calls ``run_instruction``,
     never dispatches a live job, and never merges a PR or sends a message.
     """
     row = public_routine(routine if isinstance(routine, dict) else None)
@@ -2155,7 +2212,7 @@ def dry_run_preview(routine: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def test_run(agent_id: str, routine_id: str) -> dict[str, Any]:
-    """Non-destructive dry-run preview of trigger match + prompt (#1405).
+    """Non-destructive dry-run preview of trigger match + prompt.
 
     Does not fire the instruction, append history, or dispatch live jobs.
     Use :func:`run_now` for an operator-initiated live run.
@@ -2200,8 +2257,20 @@ def tick_due_routines(now: datetime | None = None) -> list[dict[str, Any]]:
     return fired
 
 
-def deliver_mailbox_message(payload: dict[str, Any] | None) -> list[dict[str, Any]]:
-    """Fire matching Active mailbox_message routines. Tests inject the event."""
+def deliver_mailbox_message(
+    payload: dict[str, Any] | None,
+    *,
+    delivery_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Fire matching Active mailbox_message routines. Tests inject the event.
+
+    With a client-supplied delivery id (``Idempotency-Key``, or a
+    ``delivery_id``/``message_id``/``id`` field) the delivery is claimed in the
+    durable ledger *before* anything fires, so a retried request fires nothing
+    the second time, adds no second turn to the conversation, and charges the
+    seat's token budget once. Without one there is deliberately no fallback —
+    see :func:`mailbox_delivery_keys` for why a content hash is not safe here.
+    """
     incoming = payload if isinstance(payload, dict) else {}
     content = reject_secrets(str(incoming.get("content") or incoming.get("body") or incoming.get("text") or ""), "content")
     event = {
@@ -2212,6 +2281,21 @@ def deliver_mailbox_message(payload: dict[str, Any] | None) -> list[dict[str, An
         "text": content,
         "message": content,
     }
+    keys = mailbox_delivery_keys(delivery_id=str(delivery_id or ""))
+    if keys and not _claim_delivery(keys):
+        logger.info("Ignoring a redelivered mailbox message (already delivered)")
+        return DeliveryOutcome(deduplicated=True)
+    try:
+        return DeliveryOutcome(_deliver_mailbox_message(event))
+    except Exception:
+        # A delivery that never completed is not "done" — release the claim so
+        # the client's retry can have another go.
+        if keys:
+            _release_delivery(keys)
+        raise
+
+
+def _deliver_mailbox_message(event: dict[str, str]) -> list[dict[str, Any]]:
     fired: list[dict[str, Any]] = []
     for row in list_all_routines():
         if not row.get("active"):
@@ -2339,13 +2423,40 @@ def parse_github_merge_event(payload: dict[str, Any] | None) -> dict[str, str]:
     }
 
 
-def deliver_github_pr_merged(payload: dict[str, Any] | None) -> list[dict[str, Any]]:
+def deliver_github_pr_merged(
+    payload: dict[str, Any] | None,
+    *,
+    delivery_id: str | None = None,
+) -> list[dict[str, Any]]:
     """Fire matching Active routines. Inactive rows stay quiet.
 
     This is the inbound merge-event delivery. Tests inject a fake event.
     Live GitHub delivery is a follow-on; this path is not a silent no-op.
+
+    The delivery is claimed in the durable ledger before anything fires, so
+    retrying a merge request — from a connector that timed out, or an operator
+    hammering the button — triggers the target routine once. Unlike
+    ``/v1/routines/events/github/`` this path does not require a signature, so it
+    has no ``X-GitHub-Delivery`` to lean on; the key is the client-supplied id
+    when there is one, plus the merge *occurrence* ``owner/repo#number``.
     """
     event = parse_github_merge_event(payload)
+    keys = pr_merge_delivery_keys(
+        payload if isinstance(payload, dict) else {},
+        delivery_id=str(delivery_id or ""),
+    )
+    if keys and not _claim_delivery(keys):
+        logger.info("Ignoring a redelivered PR-merge event (already delivered)")
+        return DeliveryOutcome(deduplicated=True)
+    try:
+        return DeliveryOutcome(_deliver_github_pr_merged(event))
+    except Exception:
+        if keys:
+            _release_delivery(keys)
+        raise
+
+
+def _deliver_github_pr_merged(event: dict[str, str]) -> list[dict[str, Any]]:
     store = _read_store()
     fired: list[dict[str, Any]] = []
     for agent_id, rows in list((store.get("agents") or {}).items()):
@@ -2626,7 +2737,7 @@ def spawn_github_event_session(agent_id: str, conversation_id: str, prompt: str)
     return cid
 
 
-# --- #1667: GitHub webhook delivery dedupe ----------------------------------------
+# --- GitHub webhook delivery dedupe -----------------------------------------------
 #
 # GitHub redelivers a delivery it did not get a fast 2xx for, and it routinely
 # does so *after* a restart. Without a dedupe key the redelivery was a second
@@ -2662,9 +2773,39 @@ MAX_TRACKED_DELIVERIES = 512
 _delivery_lock = threading.RLock()
 _DELIVERY_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,200}")
 
+# Ledger namespaces. The ledger is one file, so every delivery source
+# keys into its own slice of it: a mailbox id must not be able to collide with a
+# GitHub ``X-GitHub-Delivery`` id and suppress an unrelated webhook.
+MAILBOX_DELIVERY_CHANNEL = "mailbox"
+PR_MERGE_DELIVERY_CHANNEL = "merge"
+
+# Where a client may put its delivery id: header first, then body. An unusable
+# value at one position does not hide a usable one at the next.
+IDEMPOTENCY_KEY_HEADER = "Idempotency-Key"
+_IDEMPOTENCY_BODY_FIELDS = ("delivery_id", "message_id", "id", "idempotency_key")
+
+
+class DeliveryOutcome(list):
+    """The rows one delivery fired, plus whether it was suppressed as a duplicate.
+
+    A ``list`` subclass rather than a new return type: every existing caller
+    does ``fired[0]["agent_id"]`` / ``len(fired)`` / ``fired == []``, and this is
+    an additive change rather than a migration. The views read
+    :attr:`deduplicated` to tell "already delivered" apart from "matched
+    nothing" — to a retrying client the two are otherwise the same
+    ``count: 0``, which is how a client concludes its retry did nothing and
+    sends it a third time.
+    """
+
+    __slots__ = ("deduplicated",)
+
+    def __init__(self, rows: Any = (), *, deduplicated: bool = False) -> None:
+        super().__init__(rows or ())
+        self.deduplicated = deduplicated
+
 
 def delivery_log_path() -> Path:
-    """Sidecar recording delivered GitHub webhook ids (#1667)."""
+    """Sidecar recording delivered GitHub webhook ids."""
     return Path(f"{routines_path()}.webhook_deliveries.json")
 
 
@@ -2674,10 +2815,29 @@ def delivery_id_key(value: Any) -> str:
     Bounded and plain on purpose: the value arrives in a request header and is
     written to disk, so a hostile or broken id must not be able to grow the
     record without limit. An unusable id is simply not a key — the delivery then
-    behaves as it did before #1667 rather than being recorded.
+    behaves as it did before rather than being recorded.
     """
     text = str(value or "").strip()
     return text if _DELIVERY_ID_RE.fullmatch(text) else ""
+
+
+def request_delivery_id(payload: Any, header: Any = "") -> str:
+    """The client-supplied delivery id for a request: header first, then body.
+
+    Header first because ``Idempotency-Key`` is the cross-protocol spelling and
+    a body field is the convenient one. This reads the id and nothing else: it
+    never decides whether a delivery is a duplicate, so it cannot become a way
+    around the view's own authentication — the permission check has already run
+    by the time any key is consulted.
+    """
+    candidates: list[Any] = [header]
+    body = payload if isinstance(payload, dict) else {}
+    candidates.extend(body.get(field) for field in _IDEMPOTENCY_BODY_FIELDS)
+    for candidate in candidates:
+        key = delivery_id_key(candidate)
+        if key:
+            return key
+    return ""
 
 
 def delivery_keys(
@@ -2685,19 +2845,90 @@ def delivery_keys(
     *,
     event_header: str = "",
     delivery_id: str = "",
+    channel: str = "",
 ) -> list[str]:
-    """Every key that identifies this delivery, most precise first."""
+    """Every key that identifies this delivery, most precise first.
+
+    ``channel`` namespaces the keys so several delivery sources can share one
+    ledger file without colliding. The default is empty, which is the original
+    GitHub-webhook key spelling, byte for byte.
+    """
+    prefix = f"{channel}:" if channel else ""
     keys: list[str] = []
     header_id = delivery_id_key(delivery_id)
     if header_id:
-        keys.append(f"id:{header_id}")
+        keys.append(f"{prefix}id:{header_id}")
     try:
         blob = json.dumps(
-            [str(event_header or ""), payload], sort_keys=True, default=str
+            [prefix, str(event_header or ""), payload], sort_keys=True, default=str
         )
     except (TypeError, ValueError):
         blob = repr(payload)
-    keys.append("sha256:" + hashlib.sha256(blob.encode("utf-8")).hexdigest())
+    keys.append(prefix + "sha256:" + hashlib.sha256(blob.encode("utf-8")).hexdigest())
+    return keys
+
+
+def _pull_request_number(payload: Any) -> str:
+    """The pull-request number a merge payload names, or "" when it names none.
+
+    Bounded on purpose: this ends up in a key that is written to disk, so an
+    absurd or non-numeric value is not a number and the delivery is simply not
+    recorded rather than being recorded under a nonsense key.
+    """
+    body = payload if isinstance(payload, dict) else {}
+    pull = body.get("pull_request") if isinstance(body.get("pull_request"), dict) else {}
+    for candidate in (pull.get("number"), body.get("pr_number")):
+        if isinstance(candidate, bool):
+            continue
+        text = str(candidate or "").strip()
+        if text.isdigit() and 0 < int(text) < 10**9:
+            return text
+    return ""
+
+
+def mailbox_delivery_keys(*, delivery_id: str = "") -> list[str]:
+    """Ledger keys for a mailbox delivery — empty when the client sent no key.
+
+    A mailbox message has no natural occurrence id the way a merged pull request
+    does: an agent may legitimately send the *same text* twice (a status ping to
+    two seats, a follow-up the user asked for). A content hash here would
+    therefore suppress a real second message — trading a duplicate for a silent
+    data-loss bug. So the key is opt-in and client-supplied, which is the
+    stronger contract anyway: with a key, a retried request is one effect; with
+    no key the delivery behaves exactly as it did before it was deduplicated.
+    """
+    client_key = delivery_id_key(delivery_id)
+    if not client_key:
+        return []
+    return [f"{MAILBOX_DELIVERY_CHANNEL}:id:{client_key}"]
+
+
+def pr_merge_delivery_keys(payload: Any, *, delivery_id: str = "") -> list[str]:
+    """Ledger keys for a PR-merge delivery.
+
+    Two keys, and both are safe to dedupe on:
+
+    - the client-supplied delivery id, when there is one; and
+    - the *occurrence* key ``owner/repo#number``.
+
+    The occurrence key is what makes a retry safe even from a connector that
+    cannot forward an id. A pull request is merged at most once — the event is
+    terminal, not repeatable — so ``owner/repo#17`` names one real event in the
+    life of an install. It is deliberately **not** a content hash: a redelivery
+    whose ``merged_at``/``merged_by``/whitespace differ is still the same merge,
+    and a hash would miss it. A payload that names no pull request has no
+    occurrence to record, so the delivery is not claimed (the behaviour from
+    before any deduplication).
+    """
+    keys: list[str] = []
+    client_key = delivery_id_key(delivery_id)
+    if client_key:
+        keys.append(f"{PR_MERGE_DELIVERY_CHANNEL}:id:{client_key}")
+    body = payload if isinstance(payload, dict) else {}
+    number = _pull_request_number(body)
+    if number:
+        owner_repo = parse_github_merge_event(body)["owner_repo"]
+        keys.append(f"{PR_MERGE_DELIVERY_CHANNEL}:pr:{owner_repo}#{number}")
     return keys
 
 
@@ -2708,7 +2939,7 @@ def _read_delivery_log(path: Path) -> list[str]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         # A missing or unreadable record must not block a delivery: the worst
-        # case is the pre-#1667 behaviour (a redelivery is not recognised).
+        # case is the pre- behaviour (a redelivery is not recognised).
         logger.warning("Could not read the delivery record at %s", path, exc_info=True)
         return []
     keys = data.get("keys") if isinstance(data, dict) else None
@@ -2800,6 +3031,24 @@ def deliver_github_event(
         raise
 
 
+def _pr_review_gate(
+    agent_id: str, routine: dict[str, Any], event: dict[str, Any]
+) -> Any | None:
+    """The PR-review dispatch gate, or ``None`` when this is not a PR review."""
+    from swarm.core.pr_review_routine import review_delivery_gate
+
+    return review_delivery_gate(agent_id, routine, event)
+
+
+def _pr_review_tools(
+    tools: list[str] | None, *, write_authority: bool
+) -> list[str]:
+    """Effective tools for a PR review. Review-only unless write authority."""
+    from swarm.core.pr_review_routine import review_tools
+
+    return review_tools(tools, write_authority=write_authority)
+
+
 def _deliver_github_event(event: dict[str, Any]) -> list[dict[str, Any]]:
     store = _read_store()
     fired: list[dict[str, Any]] = []
@@ -2826,8 +3075,42 @@ def _deliver_github_event(event: dict[str, Any]) -> list[dict[str, Any]]:
                 continue
             if not github_event_filters_match(trigger, event):
                 continue
-            prompt = format_github_event_briefing(event, str(routine.get("instruction") or ""))
             conversation_id = github_event_conversation_id(event)
+            # A PR-review routine is a privileged, unattended reviewer. It is
+            # gated before anything is spawned or dispatched, and a refusal is
+            # recorded as a refusal — never a successful run with no review.
+            gate = _pr_review_gate(agent_id, routine, event)
+            if gate is not None and not gate.proceed:
+                reason = gate.error or "PR review refused before dispatch"
+                logger.warning(
+                    "Refused PR review routine %s for %s: %s",
+                    routine.get("id"),
+                    agent_id,
+                    reason,
+                )
+                fired.append(
+                    {
+                        "agent_id": normalize_agent_id(agent_id),
+                        "routine": _blocked_routine(
+                            agent_id,
+                            routine["id"],
+                            source=SOURCE_GITHUB_WEBHOOK,
+                            event=event_label,
+                            conversation_id=conversation_id,
+                            message=reason,
+                        ),
+                        "refused": True,
+                        "reason": reason,
+                    }
+                )
+                continue
+            if gate is not None:
+                routine = dict(routine)
+                routine["tools"] = _pr_review_tools(
+                    routine.get("tools"),
+                    write_authority=bool(routine.get("tools_explicit")),
+                )
+            prompt = format_github_event_briefing(event, str(routine.get("instruction") or ""))
             spawn_github_event_session(agent_id, conversation_id, prompt)
             if live_dispatch_enabled():
                 _dispatch_live_job(
@@ -2851,7 +3134,7 @@ def _deliver_github_event(event: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 
-# --- #862: presets + live dispatch --------------------------------------------------
+# --- presets + live dispatch --------------------------------------------------------
 
 ROUTINE_PRESETS: list[dict[str, Any]] = [
     {

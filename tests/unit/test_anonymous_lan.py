@@ -61,3 +61,30 @@ def test_middleware_logs_in_lan_debug(monkeypatch):
                 AllowAnonymousPreviewMiddleware(_next)(request)
                 login.assert_called_once()
                 assert login.call_args.args[1] is preview
+
+
+@pytest.mark.django_db
+def test_reserved_preview_created_passwordless_and_reused():
+    from swarm.middleware import PREVIEW_USERNAME, get_or_create_preview_user
+
+    user = get_or_create_preview_user()
+    assert user.username == PREVIEW_USERNAME
+    assert not user.has_usable_password()
+    assert get_or_create_preview_user().pk == user.pk
+
+
+@pytest.mark.django_db
+def test_reserved_preview_collision_is_refused_without_account_mutation():
+    from django.contrib.auth import get_user_model
+    from django.core.exceptions import PermissionDenied
+    from swarm.middleware import PREVIEW_USERNAME, get_or_create_preview_user
+
+    existing = get_user_model().objects.create_user(
+        username=PREVIEW_USERNAME, password="synthetic-fixture-password"
+    )
+    original = existing.password
+    with pytest.raises(PermissionDenied, match="Shared preview account is unavailable"):
+        get_or_create_preview_user()
+    existing.refresh_from_db()
+    assert existing.password == original
+    assert existing.has_usable_password()

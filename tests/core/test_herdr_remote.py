@@ -5,10 +5,12 @@ from __future__ import annotations
 import json
 import subprocess
 import threading
+from functools import partial
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
+from helpers.private_net import assert_no_private_ip
 
 from swarm.core import remotes as remotes_core
 from swarm.herdr import (
@@ -18,8 +20,6 @@ from swarm.herdr import (
     is_localhost_base,
 )
 from swarm.herdr.remote import KIND_ID
-from helpers.private_net import assert_no_private_ip
-from functools import partial
 
 
 class _Router(BaseHTTPRequestHandler):
@@ -94,26 +94,22 @@ def test_herdr_default_is_not_a_lan_host():
         assert_no_private_ip(spec.notes)
 
 
-def test_persist_herdr_then_it_appears(tmp_path: Path, monkeypatch):
+def test_persist_local_herdr_then_it_appears(tmp_path: Path, monkeypatch):
     cfg = tmp_path / "swarm_config.json"
     cfg.write_text(json.dumps({"llm": {}}), encoding="utf-8")
     monkeypatch.delenv("HERDR_BASE_URL", raising=False)
     spec, path = remotes_core.persist_remote(
-        "herdr",
-        base_url="http://127.0.0.1:9",
-        api_key="${HERDR_API_KEY}",
-        config_path=cfg,
+        "herdr", herdr_mode="local", config_path=cfg
     )
     assert path == cfg
     assert spec.id == "herdr"
-    assert spec.base_url == "http://127.0.0.1:9"
+    assert spec.herdr_mode == "local"
     data = json.loads(cfg.read_text(encoding="utf-8"))
-    assert data["remotes"]["herdr"]["base_url"] == "http://127.0.0.1:9"
-    assert data["remotes"]["herdr"]["api_key"] == "${HERDR_API_KEY}"
-    assert "sk-" not in cfg.read_text(encoding="utf-8")
-    loaded = remotes_core.load_all_remotes(data)
-    assert "herdr" in loaded
-    pub = loaded["herdr"].public_dict()
+    saved = data["remotes"]["herdr"]
+    assert saved["herdr_mode"] == "local"
+    assert "base_url" not in saved
+    assert "api_key" not in saved
+    pub = remotes_core.load_all_remotes(data)["herdr"].public_dict()
     assert pub["kind"] == "herdr"
     assert pub["api_key_set"] is False
 
@@ -178,172 +174,16 @@ def test_herdr_health_and_list_stub_http(http_router, monkeypatch):
     assert listed.data["members"][0]["kind"] == "herdr"
 
 
-def test_operate_send_uses_per_spec_client_exact_argv(monkeypatch):
-    """C-H4: operate send is HerdrClient.from_remote_config, not a stub / 'prompt' in argv."""
-    import subprocess
-    from unittest.mock import patch
-
-    calls: list[list[str]] = []
-    from_remote_calls: list[object] = []
-
-    def runner(argv, timeout=None):
-        del timeout
-        calls.append(list(argv))
-        if "get" in argv:
-            return subprocess.CompletedProcess(argv, 0, '{"result":{"state":"idle"}}', "")
-        if "read" in argv:
-            return subprocess.CompletedProcess(argv, 0, "HERDR_PONG", "")
-        return subprocess.CompletedProcess(argv, 0, '{"type":"agent_prompted"}', "")
-
-    from swarm.herdr.remote import herdr_client_from_spec as real_factory
-
-    def spy(spec=None, **kwargs):
-        kwargs.setdefault("runner", runner)
-        return real_factory(spec, **kwargs)
-
-    cfg = {"remotes": {"herdr": {"herdr_mode": "local"}}}
-    monkeypatch.delenv("HERDR_BASE_URL", raising=False)
-    monkeypatch.delenv("HERDR_SSH_HOST", raising=False)
-    with patch("swarm.herdr.remote.herdr_client_from_spec", side_effect=spy):
-        sent = remotes_core.operate(
-            "herdr",
-            "send",
-            prompt="HERDR_PING_OK",
-            target="w3:p1",
-            config=cfg,
-            timeout=1.0,
-        )
-    assert sent.ok is True
-    assert sent.data["text"] == "HERDR_PONG"
-    # #849: construction is per-spec; argv flows through the injected runner.
-    assert calls
-    assert calls == [
-        ["herdr", "agent", "get", "w3:p1"],
-        [
-            "herdr",
-            "agent",
-            "prompt",
-            "w3:p1",
-            "HERDR_PING_OK",
-            "--wait",
-            # #470: idle | done | blocked — a turn that finishes settles in
-            # ``done``, so ``--until idle`` alone could only expire.
-            "--until",
-            "idle",
-            "--until",
-            "done",
-            "--until",
-            "blocked",
-            "--timeout",
-            "1000",
-        ],
-        ["herdr", "agent", "read", "w3:p1", "--source", "recent", "--format", "text"],
-    ]
-    assert "--remote" not in calls[1]
-    assert "gap" not in (sent.detail or "").lower()
-    assert getattr(sent, "gap", None) in (None, "")
 
 
-def _timed_out_prompt_runner(state: dict, *, moved_by: int, text: str):
-    """Runner where ``agent prompt --wait`` expires but the pane may have moved.
-
-    Live shape (#470): ``{"error":{"code":"timeout","message":"timed out
-    waiting for agent status"}}`` on the prompt, while ``agent get`` later
-    reports an advanced ``state_change_seq``.
-    """
-
-    def runner(argv, timeout=None):
-        del timeout
-        if "prompt" in argv:
-            state["seq"] += moved_by
-            return subprocess.CompletedProcess(
-                argv,
-                1,
-                '{"error":{"code":"timeout","message":"timed out waiting for agent status"}}',
-                "timed out waiting for agent status",
-            )
-        if "get" in argv:
-            return subprocess.CompletedProcess(
-                argv,
-                0,
-                json.dumps(
-                    {"result": {"agent": {"agent_status": "done", "state_change_seq": state["seq"]}}}
-                ),
-                "",
-            )
-        if "read" in argv:
-            return subprocess.CompletedProcess(argv, 0, text, "")
-        return subprocess.CompletedProcess(argv, 0, "{}", "")
-
-    return runner
 
 
-def _run_herdr_send_with_runner(runner):
-    from unittest.mock import patch
-
-    from swarm.herdr.remote import herdr_client_from_spec as real_factory
-
-    def spy(spec=None, **kwargs):
-        kwargs.setdefault("runner", runner)
-        return real_factory(spec, **kwargs)
-
-    cfg = {"remotes": {"herdr": {"herdr_mode": "local"}}}
-    with patch("swarm.herdr.remote.herdr_client_from_spec", side_effect=spy):
-        return remotes_core.operate(
-            "herdr",
-            "send",
-            prompt="HERDR_PING_OK",
-            target="w3:p5",
-            config=cfg,
-            timeout=1.0,
-        )
 
 
-def test_herdr_send_recovers_the_reply_when_the_stopped_wait_expires(monkeypatch):
-    """#470: a completed turn was reported as a timeout and its reply discarded."""
-    monkeypatch.delenv("HERDR_BASE_URL", raising=False)
-    monkeypatch.delenv("HERDR_SSH_HOST", raising=False)
-    state = {"seq": 100}
-    sent = _run_herdr_send_with_runner(
-        _timed_out_prompt_runner(state, moved_by=900, text="HERDR-PROOF-OK")
-    )
-    assert sent.ok is True
-    assert sent.data["text"] == "HERDR-PROOF-OK"
-    assert sent.data["target"] == "w3:p5"
-    assert "recovered" in sent.detail
-    assert getattr(sent, "gap", None) in (None, "")
 
 
-def test_herdr_send_timeout_without_state_movement_stays_an_honest_gap(monkeypatch):
-    """No state movement means nothing ran — never present stale pane text."""
-    monkeypatch.delenv("HERDR_BASE_URL", raising=False)
-    monkeypatch.delenv("HERDR_SSH_HOST", raising=False)
-    state = {"seq": 100}
-    sent = _run_herdr_send_with_runner(
-        _timed_out_prompt_runner(state, moved_by=0, text="STALE PREVIOUS REPLY")
-    )
-    assert sent.ok is False
-    assert sent.gap == "herdr_reply_timeout"
-    assert "text" not in (sent.data or {})
-    assert "timed out" in sent.detail
 
 
-def test_herdr_send_still_refuses_a_blocked_pane(monkeypatch):
-    """The blocked guard moved out of ``check_blocked`` into the shared agent get."""
-    monkeypatch.delenv("HERDR_BASE_URL", raising=False)
-    monkeypatch.delenv("HERDR_SSH_HOST", raising=False)
-
-    def runner(argv, timeout=None):
-        del timeout
-        if "get" in argv:
-            return subprocess.CompletedProcess(
-                argv, 0, '{"result":{"agent":{"agent_status":"blocked"}}}', ""
-            )
-        raise AssertionError(f"must not submit to a blocked pane: {argv}")
-
-    sent = _run_herdr_send_with_runner(runner)
-    assert sent.ok is False
-    assert "blocked" in sent.detail
 
 
 def test_operate_list_uses_per_spec_client_exact_argv(monkeypatch):
@@ -449,34 +289,8 @@ def test_sanitize_herdr_response_strips_box_drawing_and_status_footers():
     assert "35.3K (4%)" not in cleaned.splitlines()[-1]
 
 
-def test_herdr_send_includes_raw_response_in_data():
-    """#850: Herdr send captures raw unstripped pane text in data['raw_response']."""
-    from unittest.mock import patch
 
-    raw_output = (
-        "Hello from Herdr Grok!\n"
-        "┃ ┃ ┃ ┃ Build GLM-5.3-Flash Nvidia ╹▀▀▀▀ 35.3K (4%) ctrl+p commands"
-    )
 
-    def runner(argv, timeout=None):
-        del timeout
-        if "get" in argv:
-            return subprocess.CompletedProcess(
-                argv, 0, '{"result":{"agent":{"agent_status":"idle","last_seq":10}}}', ""
-            )
-        if "read" in argv:
-            return subprocess.CompletedProcess(
-                argv, 0, json.dumps({"text": raw_output}), ""
-            )
-        return subprocess.CompletedProcess(
-            argv, 0, '{"type":"agent_prompted"}', ""
-        )
-
-    res = _run_herdr_send_with_runner(runner)
-    assert res.ok is True
-    assert res.data["text"] == "Hello from Herdr Grok!"
-    assert "ctrl+p commands" not in res.data["text"]
-    assert res.data["raw_response"] == raw_output
 
 
 def test_read_herdr_recent_raw_and_sanitized():

@@ -9,11 +9,13 @@
  * fails loudly instead of silently "passing" against a permissive stub.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, act } from '@testing-library/react'
+import { render, screen, act, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import ChatPage from '../ChatPage'
 import { ToastProvider } from '../../components/DaisyUI'
+import { VERIFIED_REMOTE_CONVERSATION_EVENT } from '../../components/searchPaletteKernel'
+import { remoteThreadId } from '../../features/chat/threadLoadState'
 import { resetConversationThreads } from '../../lib/chatMeter'
 
 type WsHandler = ((ev?: Event) => void) | null
@@ -65,7 +67,7 @@ function renderChat(entry: string) {
 }
 
 /** Rows exist for exactly one conversation id; every other id loads empty. */
-function strictStub(requested: string[]) {
+function strictStub(requested: string[], storedId = CID) {
   return () =>
     vi.fn().mockImplementation(async (input: RequestInfo) => {
       const url = String(input)
@@ -73,10 +75,10 @@ function strictStub(requested: string[]) {
         const u = new URL(url, 'http://localhost')
         const cid = u.searchParams.get('conversation_id') || ''
         requested.push(cid)
-        if (cid === CID) {
+        if (cid === storedId) {
           return okJson({
             agent_id: 'remote_harness',
-            conversation_id: CID,
+            conversation_id: storedId,
             kind: 'remote',
             editable: false,
             messages: [
@@ -163,6 +165,32 @@ describe('#1793 remote seat thread survives a remount', () => {
     expect(screen.getByText(AGENT_TURN)).toBeInTheDocument()
     expect(screen.queryByTestId('chat-thread-loading')).not.toBeInTheDocument()
     expect(screen.queryByTestId('chat-hydrate-error')).not.toBeInTheDocument()
+  })
+
+  it('publishes a shortcut only for confirmed remote history', async () => {
+    const requested: string[] = []
+    const verified: unknown[] = []
+    const remember = (event: Event) => verified.push((event as CustomEvent).detail)
+    window.addEventListener(VERIFIED_REMOTE_CONVERSATION_EVENT, remember)
+    try {
+      vi.stubGlobal('fetch', strictStub(requested, remoteThreadId(SEAT, 'saved'))())
+      const stale = renderChat('/chat?remote=' + SEAT + '&session=stale')
+      await openSockets()
+      await waitFor(() => {
+        expect(requested).toContain(remoteThreadId(SEAT, 'stale'))
+        expect(screen.queryByTestId('chat-thread-loading')).not.toBeInTheDocument()
+        expect(screen.queryByTestId('chat-hydrate-error')).not.toBeInTheDocument()
+      })
+      expect(verified).toEqual([])
+      stale.unmount()
+
+      renderChat('/chat?remote=' + SEAT + '&session=saved')
+      await openSockets()
+      expect(await screen.findByText(USER_TURN)).toBeInTheDocument()
+      expect(verified).toEqual([{ remote: SEAT, session: 'saved' }])
+    } finally {
+      window.removeEventListener(VERIFIED_REMOTE_CONVERSATION_EVENT, remember)
+    }
   })
 
   it('derives the same conversation id on remount as on first mount', async () => {

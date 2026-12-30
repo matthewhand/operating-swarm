@@ -2,6 +2,9 @@ import { apiGet, apiPatch, apiPost } from './api'
 import { agentIdFromBlueprint } from './agentChat'
 import { parseVoiceBind, type AgentVoiceBind } from './agentVoiceBind'
 import { parseProfileFromUnknown, rememberProfile, type AgentProfile } from './agentProfile'
+import { sanitizeSpecialty } from './agentSpecialty'
+import { clampSuggestionsCount } from './suggestions'
+import { parseStarterPrompts } from './starterPrompts'
 import {
   hydrateEnabledPluginToolIds,
   loadEnabledPluginToolIds,
@@ -14,7 +17,14 @@ export const NEW_CHAT_PER_TASK_LABEL = 'New chat per task'
 export const NEW_CHAT_PER_TASK_TOOLTIP =
   'Agents reuse one session by default so they remember the thread. Turn this on for a worker that scales out: each task gets a fresh chat, and several can run at once.'
 
-export { USE_SUGGESTIONS_LABEL, USE_SUGGESTIONS_TOOLTIP } from './suggestions'
+export {
+  USE_SUGGESTIONS_LABEL,
+  USE_SUGGESTIONS_TOOLTIP,
+  SUGGESTIONS_COUNT,
+  SUGGESTIONS_COUNT_CHOICES,
+  SUGGESTIONS_COUNT_LABEL,
+  SUGGESTIONS_COUNT_TOOLTIP,
+} from './suggestions'
 
 export const AGENT_SETTINGS_CHANGED_EVENT = 'swarm:agent-settings-changed'
 export const AGENT_DROPDOWNS_CHANGED_EVENT = 'swarm:agent-dropdowns-changed'
@@ -67,6 +77,12 @@ export interface AgentSettings extends AgentVoiceBind {
   agent_id: string
   new_chat_per_task: boolean
   use_suggestions: boolean
+  /**
+   * #1742 — how many follow-up chips this seat asks for, 3 or 4. Persisted per
+   * agent by the server, which clamps it with the same numbers the validator
+   * enforces, so a value read here is always inside the contract.
+   */
+  suggestions_count: number
   cli_session_id?: string | null
   remote_session_id?: string | null
   folder?: string | null
@@ -78,6 +94,8 @@ export interface AgentSettings extends AgentVoiceBind {
    * list (every connector tool Off). False means the server has no policy yet.
    */
   mcp_tool_grants_set: boolean
+  starter_prompts: string[]
+  starter_prompts_set: boolean
   active_sessions?: string[]
   /** #1388/#1389 storefront identity — present on settings GET. */
   display_name?: string
@@ -88,25 +106,82 @@ export interface AgentSettings extends AgentVoiceBind {
   avatar_color?: string
   avatar_path?: string | null
   profile?: AgentProfile
+  /**
+   * #1834 — the per-agent default model, and the **home** for it. Two explicit
+   * values rather than one profile id, so the provider dimension is
+   * representable; empty means "inherit" and is not the same as unset-with-a-
+   * value. The three client stores that used to hold this are read through
+   * `agentModelStore.ts`'s one ladder and written by its one PATCH.
+   */
+  default_model_provider: string
+  default_model: string
+  /**
+   * What the server's single resolver made of the four rungs, so a caller never
+   * re-derives the ladder. `source` is `'agent' | 'preferences' | 'task' |
+   * 'installation' | 'unset'`.
+   */
+  default_model_resolution?: AgentModelDefaultResolution
+  /**
+   * #2096 — one line, the seat's statement of what it is FOR. Optional and
+   * gating nothing: a routed group chat reads it to choose which member
+   * answers, and falls back to the system instruction when it is empty. Not
+   * `profile.description`, which is the multi-line storefront blurb.
+   */
+  specialty?: string
+}
+
+/** `default_model_resolution` as the settings payload publishes it. */
+export interface AgentModelDefaultResolution {
+  default_model_provider?: string
+  default_model?: string
+  source?: string
+  explicit?: boolean
+  inherited?: boolean
+  configured?: boolean
+  dangling?: boolean
+  problems?: string[]
 }
 
 export type AgentSettingsPatch = Partial<
   Pick<
     AgentSettings,
-    'new_chat_per_task' | 'use_suggestions' | 'folder' | 'command_allowlist' | 'mcp_tool_grants'
+    | 'new_chat_per_task'
+    | 'use_suggestions'
+    // #1742 — the chip count, same reasoning as `specialty` below: the store
+    // answers it on every read, so a local copy could only disagree silently.
+    | 'suggestions_count'
+    | 'folder'
+    | 'command_allowlist'
+    | 'mcp_tool_grants'
+    // #1834 — the per-agent default model. Per-field merge on the server, so a
+    // patch that carries only the folder cannot clear it.
+    | 'default_model_provider'
+    | 'default_model'
+    // #2096 — the one line of purpose, written by the same PATCH the pane
+    // saves through. Excluded from the localStorage mirror on purpose (see
+    // `LOCAL_ONLY_PATCH_KEYS`): a stale local copy would render as though the
+    // seat had a specialty when the store had never heard of one.
+    | 'specialty'
   > &
-    AgentVoiceBind
+    AgentVoiceBind & { starter_prompts?: string[] | null }
 >
 
 export interface OpenAgentEditorDetail {
   agentId: string
   agentName?: string
+  /** Agent-editor section id; `subagents` opens the parent-history tab. */
+  section?: string
+  /** Focus a read-only subagent run inside the Subagents section. */
+  runId?: string
 }
 
 export interface AgentSettingsChangedDetail extends Partial<AgentVoiceBind> {
+  starter_prompts?: string[] | null
+  starter_prompts_set?: boolean
   agentId: string
   new_chat_per_task?: boolean
   use_suggestions?: boolean
+  suggestions_count?: number
 }
 
 export function openAgentEditor(detail: OpenAgentEditorDetail): void {
@@ -133,6 +208,10 @@ function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null
+}
+
+function trimmedText(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
 }
 
 export function parseAgentDropdownChoice(value: unknown): AgentDropdownChoice | null {
@@ -306,15 +385,33 @@ export function loadLocalUseSuggestions(agentId: string): boolean {
   return readLocalSettings(agentId).use_suggestions === true
 }
 
+/**
+ * Patch keys that must NOT reach the localStorage mirror (#2096, #1742).
+ *
+ * The mirror exists for the two toggles and the folder, which are read back
+ * before the server answers on a cold load. The specialty is read from the
+ * store on every mount, so a local copy would only be able to disagree with
+ * the store — and would disagree silently, which is the exact failure mode
+ * this field was added to avoid. The chip count is the same case: it is read
+ * from the store on every mount and clamped by it, so a mirrored copy could
+ * show four chips on a seat the server still holds at three.
+ */
+const SERVER_ONLY_PATCH_KEYS = [
+  'specialty',
+  'suggestions_count',
+] as const satisfies readonly (keyof AgentSettingsPatch)[]
+
 function writeLocalSettings(
   agentId: string,
   patch: AgentSettingsPatch,
 ): void {
   const agent = agentIdFromBlueprint(agentId)
+  const mirrored = { ...patch } as Record<string, unknown>
+  for (const key of SERVER_ONLY_PATCH_KEYS) delete mirrored[key]
   try {
     const key = localSettingsKey(agent)
     const parsed = readLocalSettings(agent)
-    window.localStorage.setItem(key, JSON.stringify({ ...parsed, ...patch }))
+    window.localStorage.setItem(key, JSON.stringify({ ...parsed, ...mirrored }))
   } catch {
     /* persistence is best-effort */
   }
@@ -349,12 +446,30 @@ function asSettings(
       typeof data?.new_chat_per_task === 'boolean' ? data.new_chat_per_task : fallback.new_chat_per_task,
     use_suggestions:
       typeof data?.use_suggestions === 'boolean' ? data.use_suggestions : fallback.use_suggestions,
+    // #1742 — the server clamps this with the contract's own numbers, and the
+    // mirror is told again here rather than trusted: a stale or absent value
+    // must read as the default, never as a promise the server never made.
+    suggestions_count: clampSuggestionsCount(data?.suggestions_count),
     cli_session_id: data?.cli_session_id ?? null,
     remote_session_id: data?.remote_session_id ?? null,
     folder: typeof data?.folder === 'string' && data.folder.trim() ? data.folder.trim() : null,
     command_allowlist: parseCommandAllowlist(data?.command_allowlist),
     mcp_tool_grants: asStringList(data?.mcp_tool_grants),
     mcp_tool_grants_set: data?.mcp_tool_grants_set === true,
+    starter_prompts: parseStarterPrompts(data?.starter_prompts),
+    starter_prompts_set: data?.starter_prompts_set === true,
+    // #1834 — a blank string is "inherit", so it must survive parsing as `''`
+    // rather than becoming undefined and being read as "the server said
+    // nothing". They are different states and only one of them is a choice.
+    default_model_provider: trimmedText(data?.default_model_provider),
+    default_model: trimmedText(data?.default_model),
+    // #2096: the server already collapsed this to one line, so it is taken as
+    // sent rather than re-trimmed here — the editor must render the same
+    // string a routing prompt would read, not an approximation of it.
+    specialty: sanitizeSpecialty(data?.specialty),
+    ...(data?.default_model_resolution
+      ? { default_model_resolution: data.default_model_resolution }
+      : {}),
     active_sessions: Array.isArray(data?.active_sessions) ? data.active_sessions : [],
     ...bind,
   }
@@ -384,6 +499,19 @@ export async function fetchAgentSettings(agentId: string): Promise<AgentSettings
       command_allowlist: parseCommandAllowlist(readLocalSettings(agent).command_allowlist),
       mcp_tool_grants: loadEnabledPluginToolIds(agent),
       mcp_tool_grants_set: false,
+      starter_prompts: [],
+      starter_prompts_set: false,
+      // #1834 — a fetch that never reached the server has no opinion about the
+      // default model. Reporting the local settings bag here would present a
+      // cache as the home's answer, so this stays blank and the reader's
+      // ladder falls through to the legacy stores, which is where an unsaved
+      // pick actually lives.
+      default_model_provider: '',
+      default_model: '',
+      // #1742 — the same reasoning as the model default above: the fetch never
+      // reached the server, so this reports the contract default rather than
+      // reading a cache the store may not hold.
+      suggestions_count: clampSuggestionsCount(undefined),
       active_sessions: [],
       ...parseVoiceBind(readLocalSettings(agent)),
     }
@@ -421,11 +549,22 @@ export async function saveAgentSettings(
       agent_id: agent,
       new_chat_per_task: patch.new_chat_per_task ?? loadLocalNewChatPerTask(agent),
       use_suggestions: patch.use_suggestions ?? loadLocalUseSuggestions(agent),
+      // #1742 — the write was not heard from, so the contract default is
+      // reported rather than echoing back what was asked for, exactly as the
+      // model default reports "inheriting" below.
+      suggestions_count: clampSuggestionsCount(undefined),
       command_allowlist: parseCommandAllowlist(
         patch.command_allowlist ?? readLocalSettings(agent).command_allowlist,
       ),
       mcp_tool_grants: patch.mcp_tool_grants ?? loadEnabledPluginToolIds(agent),
       mcp_tool_grants_set: patch.mcp_tool_grants !== undefined,
+      starter_prompts: Array.isArray(patch.starter_prompts) ? parseStarterPrompts(patch.starter_prompts) : [],
+      starter_prompts_set: Array.isArray(patch.starter_prompts),
+      // #1834 — same rule as the fetch fallback: the server was not heard
+      // from, so the model default is reported as inheriting rather than
+      // echoing back what was asked for.
+      default_model_provider: '',
+      default_model: '',
       active_sessions: [],
       ...parseVoiceBind({ ...readLocalSettings(agent), ...patch }),
     }

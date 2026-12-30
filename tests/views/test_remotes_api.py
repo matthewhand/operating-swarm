@@ -76,10 +76,10 @@ class TestRemotesList:
         for row in rows:
             caps = row["capabilities"]
             assert "operate" not in caps, row["id"]
-            # The keys a client can act on are still there.
-            assert caps["list"] is True
-            assert caps["send"] is True
-            assert caps["health"] is True
+            # Inventory-only Orca and scoped OpenRig omit generic list and send.
+            assert caps["list"] == (row["id"] not in {"orca", "openrig"})
+            assert caps["send"] == (row["id"] not in {"orca", "herdr", "openrig"})
+            assert caps["health"] == (row["id"] != "openrig")
         omb = next(row for row in data["kinds"] if row["id"] == "omb")
         assert "sessions" in omb["capabilities"]
 
@@ -302,6 +302,19 @@ class TestRemoteHealth:
 
 class TestRemoteOperate:
     @patch("swarm.views.remotes_api.remotes_core.operate")
+    def test_exact_thread_send_does_not_substitute_session_for_bot(self, mock_op, api_client):
+        body = {"op": "send-thread", "thread_id": "wanted", "send_id": "test-id", "session_id": "old", "prompt": "hi"}
+        assert api_client.post("/v1/remotes/omb/operate/", body, format="json").status_code == 400
+        mock_op.assert_not_called()
+        mock_op.return_value = OperateResult("omb", "send-thread", True, "replied")
+        body["target"] = "chosen-bot"
+        assert api_client.post("/v1/remotes/omb/operate/", body, format="json").status_code == 200
+        assert mock_op.call_args.args == ("omb", "send-thread")
+        assert mock_op.call_args.kwargs["target"] == "chosen-bot"
+        assert mock_op.call_args.kwargs["thread_id"] == "wanted"
+        assert mock_op.call_args.kwargs["send_id"] == "test-id"
+
+    @patch("swarm.views.remotes_api.remotes_core.operate")
     def test_list(self, mock_op, api_client):
         mock_op.return_value = OperateResult(
             remote="omb", op="list", ok=True, detail="listed", data={"bots": []}
@@ -482,3 +495,90 @@ class TestAgentTeam:
     def test_patch_empty(self, api_client):
         resp = api_client.patch("/v1/agent-team/", {}, format="json")
         assert resp.status_code == 400
+
+
+@pytest.mark.parametrize("payload", [None, [], {"models": None}, {"models": ["", 123]}])
+def test_models_malformed_success_is_a_typed_failure(api_client, payload):
+    result = OperateResult("hermes", "models", True, "ok", data=payload)
+    with patch("swarm.views.remotes_api.remotes_core.operate", return_value=result):
+        response = api_client.post("/v1/remotes/hermes/operate/", {"op": "models"}, format="json")
+    assert response.status_code == 200
+    assert not response.json()["ok"]
+    assert response.json()["gap"] == "remote_models_unavailable"
+    assert not (response.json().get("data") or {}).get("scope")
+
+
+def test_create_is_conflict_for_existing_canonical_id_and_patch_still_updates(api_client, tmp_path, monkeypatch):
+    from swarm.core import remotes
+
+    path = tmp_path / "config.json"
+    monkeypatch.setattr(remotes, "resolve_config_path", lambda override=None: path)
+    payload = {"kind": "hermes", "id": "test-profile", "title": "Original", "base_url": "http://example.test"}
+    assert api_client.post("/v1/remotes/", payload, format="json").status_code == 201
+    original = path.read_bytes()
+    for identifier in ("test-profile", " TEST-PROFILE "):
+        result = api_client.post("/v1/remotes/", {**payload, "id": identifier, "title": "Overwrite"}, format="json")
+        assert result.status_code == 409
+        assert result.json()["code"] == "remote_id_conflict"
+        assert path.read_bytes() == original
+    result = api_client.patch("/v1/remotes/test-profile/", {"title": "Renamed"}, format="json")
+    assert result.status_code == 200
+    assert json.loads(path.read_bytes())["remotes"]["test-profile"]["title"] == "Renamed"
+
+
+def test_concurrent_create_has_one_winner(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from swarm.core import remotes
+
+    path = tmp_path / "config.json"
+    monkeypatch.setattr("swarm.core.config_ownership.refresh_app_config", lambda cfg: None)
+    barrier = Barrier(2)
+
+    def create(title):
+        barrier.wait()
+        try:
+            remotes.persist_remote("test-profile", kind="hermes", title=title, config_path=path, create_only=True)
+            return title
+        except remotes.RemoteAlreadyConfigured:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(create, ("First", "Second")))
+    [winner] = [result for result in results if result is not None]
+    assert json.loads(path.read_bytes())["remotes"]["test-profile"]["title"] == winner
+
+
+@pytest.mark.parametrize("address", [{}, {"session_id": "api_1"}, {"target": "api_1"},
+                                      {"session_id": "api_1", "target": "api_2"},
+                                      {"session_id": "api_1", "bot_id": "api_1"},
+                                      {"session_id": "api_1", "target": "", "bot_id": "api_1"}])
+def test_diagnostic_send_requires_two_matching_explicit_route_fields(api_client, address):
+    with patch("swarm.views.remotes_api.remotes_core.operate") as operate:
+        resp = api_client.post("/v1/remotes/hermes/operate/",
+                               {"op": "diagnostic-send", "prompt": "Test", **address}, format="json")
+    assert resp.status_code == 400
+    operate.assert_not_called()
+
+
+def test_anonymous_cannot_operate_an_exact_hermes_conversation(api_client):
+    with patch("swarm.views.remotes_api.remotes_core.operate") as operate:
+        response = api_client.post("/v1/remotes/hermes/operate/", {
+            "op": "diagnostic-send", "prompt": "fixture", "session_id": "api-fixture", "target": "api-fixture",
+        }, format="json")
+    assert response.status_code == 403
+    operate.assert_not_called()
+
+
+@pytest.mark.parametrize("required", [False, True])
+def test_unavailable_native_model_catalog_retains_exact_selection_policy_scope(api_client, required):
+    result = OperateResult("hermes", "models", False, "No selectable models available.",
+                           data={"models": [], "required": required})
+    with patch("swarm.views.remotes_api.remotes_core.operate", return_value=result):
+        response = api_client.post("/v1/remotes/hermes/operate/", {"op": "models"}, format="json")
+    assert response.status_code == 200
+    body = response.json()
+    assert not body["ok"]
+    assert body["data"]["required"] is required
+    assert body["data"]["models"] == []
+    assert isinstance(body["data"]["scope"], str) and body["data"]["scope"]

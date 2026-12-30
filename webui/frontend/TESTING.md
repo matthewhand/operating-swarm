@@ -1,5 +1,9 @@
 # Testing notes (webui/frontend)
 
+See [test organization and naming](../../tests/README.md) for placement,
+behavior names, and the migration checklist. Keep these frontend reset rules
+when moving a test beside its owning module.
+
 Vitest conventions and the shared-state reset contract established by **#592**
 (a full `npx vitest run` must be green and order-independent).
 

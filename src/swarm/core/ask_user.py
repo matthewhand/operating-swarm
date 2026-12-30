@@ -1,4 +1,4 @@
-"""Agent-initiated questions to the human (issue #221).
+"""Agent-initiated questions to the human.
 
 Cheapest honest path: an ``ask_user`` function_tool that reuses the
 gate-approval elicit pattern (in-memory Future + WS frame). The openai-agents
@@ -10,6 +10,7 @@ question per turn. Ask/choices/answer pass :func:`sanitize_model_text`.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from contextvars import ContextVar
@@ -39,6 +40,8 @@ ERROR_CAP = "ask_user: a question is already pending this turn"
 ERROR_INVALID = "ask_user: ask and at least one choice are required"
 TIMEOUT_RESULT = "timed out; user did not answer"
 INTERRUPTED_RESULT = "interrupted"
+CANCELLED_BY_USER = "Question cancelled by user; continue without an answer."
+CANCELLED_BY_AGENT = "Question cancelled by agent; continue without an answer."
 
 DEMO_ASK = "Which profile should I deploy?"
 DEMO_CHOICES = ["staging", "canary", "prod"]
@@ -168,9 +171,20 @@ class AskUserSession:
     elicit_fn: ElicitQuestionFn | None = None
     outstanding: int = 0
     asked_ids: list[str] = field(default_factory=list)
+    _pending_task: asyncio.Future | None = field(default=None, init=False, repr=False)
+    _agent_cancelled: bool = field(default=False, init=False, repr=False)
 
     def enabled(self) -> bool:
         return uses_swarm_approval(self.channel) and self.elicit_fn is not None
+
+    def cancel_pending(self) -> bool:
+        """Retire this run's only outstanding question, not a sibling turn."""
+        task = self._pending_task
+        if task is None or task.done():
+            return False
+        self._agent_cancelled = True
+        task.cancel()
+        return True
 
     async def ask(self, ask: str, choices: Any, other: str = "Other") -> str:
         if not self.enabled():
@@ -190,13 +204,21 @@ class AskUserSession:
         try:
             result = self.elicit_fn(question)
             if hasattr(result, "__await__"):
-                answer = await result  # type: ignore[misc]
+                self._agent_cancelled = False
+                self._pending_task = asyncio.ensure_future(result)
+                answer = await self._pending_task
             else:
                 answer = result
+        except asyncio.CancelledError:
+            if self._agent_cancelled and not asyncio.current_task().cancelling():
+                return CANCELLED_BY_AGENT
+            raise
         except Exception:
             logger.debug("ask_user elicit failed", exc_info=True)
             return ERROR_INVALID
         finally:
+            self._pending_task = None
+            self._agent_cancelled = False
             self.outstanding = max(0, self.outstanding - 1)
         cleaned = normalize_answer(answer)
         return cleaned or TIMEOUT_RESULT
@@ -260,7 +282,15 @@ def _iter_agents(blueprint: Any) -> list[Any]:
     return agents
 
 
-def as_function_tools() -> list[Any]:
+async def cancel_ask_user() -> str:
+    """Cancel only this run's outstanding ask_user question, if any."""
+    session = current_ask_user_session()
+    if session is None or not session.cancel_pending():
+        return "No question is pending in this run."
+    return CANCELLED_BY_AGENT
+
+
+def as_function_tools(*, include_cancel: bool = False) -> list[Any]:
     """openai-agents ``function_tool`` wrappers, or ``[]`` if the SDK is missing."""
     try:
         from agents import function_tool
@@ -268,21 +298,24 @@ def as_function_tools() -> list[Any]:
         logger.debug("agents SDK not available; ask_user as_function_tools() -> []")
         return []
     try:
-        return [function_tool(ask_user, name_override=TOOL_NAME)]
+        tools = [function_tool(ask_user, name_override=TOOL_NAME)]
+        if include_cancel:
+            tools.append(function_tool(cancel_ask_user, name_override="cancel_ask_user"))
+        return tools
     except TypeError:
         wrapped = function_tool(ask_user)
         try:
             wrapped.name = TOOL_NAME
         except Exception:
             pass
-        return [wrapped]
+        return [wrapped, function_tool(cancel_ask_user)] if include_cancel else [wrapped]
 
 
 def attach_ask_user_to_agent(agent: Any) -> list[str]:
     """Append ``ask_user`` onto one Agent-like object."""
-    extras = as_function_tools()
+    extras = as_function_tools(include_cancel=True)
     if not extras:
-        extras = [ask_user]
+        extras = [ask_user, cancel_ask_user]
     attached: list[str] = []
     for attr in ("tools", "functions"):
         current = getattr(agent, attr, None)

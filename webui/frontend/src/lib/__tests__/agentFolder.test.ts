@@ -5,11 +5,14 @@ import {
   folderRequestValue,
   isValidFolderPath,
   loadAgentFolder,
+  loadInheritedSectionFolder,
 } from '../agentFolder'
+import { RAIL_SECTIONS_STORAGE_KEY, saveRailSections } from '../railSections'
 
-describe('agentFolder (REQ-167)', () => {
+describe('agentFolder (REQ-167 / #2364)', () => {
   afterEach(() => {
     localStorage.removeItem(AGENT_EDITS_KEY)
+    localStorage.removeItem(RAIL_SECTIONS_STORAGE_KEY)
   })
 
   it('persists folder on the agent edit record', () => {
@@ -30,5 +33,22 @@ describe('agentFolder (REQ-167)', () => {
     expect(isValidFolderPath('/home/dev/tool')).toBe(true)
     expect(isValidFolderPath('./project')).toBe(true)
     expect(isValidFolderPath('/invalid/*/path')).toBe(false)
+  })
+
+  it('#2364: a section folder is never sent as a request param (server resolves inheritance)', () => {
+    saveRailSections({
+      sections: [{ id: 'sec_1', name: 'Work', folder: '/path/to/section_workspace' }],
+      membership: { dev_bot: 'sec_1' },
+      unassignedCollapsed: false,
+    })
+    expect(loadInheritedSectionFolder('dev_bot')).toBe('/path/to/section_workspace')
+    expect(loadInheritedSectionFolder('stranger')).toBe('')
+    expect(loadAgentFolder('dev_bot')).toBe('')
+    expect(folderRequestValue('dev_bot')).toBeUndefined()
+    expect(chatFolderParams('dev_bot')).toBeUndefined()
+
+    saveAgentEdit('dev_bot', { folder: '/custom/bot/override' })
+    expect(folderRequestValue('dev_bot')).toBe('/custom/bot/override')
+    expect(chatFolderParams('dev_bot')).toEqual({ folder: '/custom/bot/override' })
   })
 })

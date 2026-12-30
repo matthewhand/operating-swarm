@@ -145,7 +145,9 @@ def test_probe_cli_help_resolves_via_which_cli(tmp_path, monkeypatch):
     assert seen["argv"][0] == str(grok)
     env = seen["env"]
     assert isinstance(env, dict)
-    assert str(local_bin) in str(env.get("PATH", "")).split(":")
+    import os
+
+    assert str(local_bin) in str(env.get("PATH", "")).split(os.pathsep)
     assert "--mcp-config" in text
 
 

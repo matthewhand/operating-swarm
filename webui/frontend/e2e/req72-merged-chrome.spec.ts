@@ -143,7 +143,7 @@ async function stubChromeApis(page: import('@playwright/test').Page) {
       body: JSON.stringify({ object: 'list', data: [] }),
     })
   })
-  await page.route('**/health**', async (route) => {
+  await page.route(/\/health(?:\/|\?|$)/, async (route) => {
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
@@ -282,12 +282,12 @@ test('REQ-28 #345: CoS badge and nested team rows render in the rail', async ({ 
   await expect(research.locator('xpath=ancestor::ul[contains(@class,"os-agent-team-nest")]')).toHaveCount(1)
 })
 
-test('REQ-21 #332: Herdr rail row links to Teams#herdr-members', async ({ page }) => {
+test('REQ-21 #332: Herdr rail row links to chat session', async ({ page }) => {
   await stubChromeApis(page)
   await page.goto('/chat')
   const herdr = page.getByRole('navigation', { name: 'Agent list' }).getByRole('link', { name: /w3:p1/ })
   await expect(herdr).toBeVisible()
-  await expect(herdr).toHaveAttribute('href', '/teams/#herdr-members')
+  await expect(herdr).toHaveAttribute('href', '/chat?remote=herdr&session=w3%3Ap1')
   await expect(herdr).toContainText('Herdr · localhost')
 })
 
@@ -315,11 +315,12 @@ test('REQ-24 #342: dragging a team row onto Hidden stores team:<id>', async ({ p
     .toContain('team:demo-team')
 })
 
-test('REQ-5c #322 / #805: / canonicalizes onto Support; Plugins popup searches tools', async ({ page }) => {
+test('REQ-5c #322 / #805: /chat canonicalizes onto OS Bot; Plugins popup searches tools', async ({ page }) => {
   await stubChromeApis(page)
-  await page.goto('/')
+  // Bare `/` is the passive provider overview; `/chat` is the OS Bot chat surface.
+  await page.goto('/chat')
   await expect(page).toHaveURL(/blueprint=support/)
-  await expect(page.getByRole('heading', { name: 'Support' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'OS Bot' })).toBeVisible()
 
   await page.getByRole('button', { name: /Plugins/i }).click()
   const plugins = page.getByRole('dialog', { name: 'Plugins' })

@@ -65,9 +65,9 @@ describe('BUG #697: Agent rename updates rail and top navbar in real time', () =
       MockWebSocket.instances[0]?.open()
     })
 
-    // Initially says Support
+    // Initially says Primary — the day-to-day seat's name, which is not its role
     const headerIdentity = screen.getByTestId('selected-agent-header')
-    expect(headerIdentity).toHaveTextContent('Support')
+    expect(headerIdentity).toHaveTextContent('Primary')
 
     // Now rename agent via saveAgentEdit (as done in right sidepane editor)
     await act(async () => {

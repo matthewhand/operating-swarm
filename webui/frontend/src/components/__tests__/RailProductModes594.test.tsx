@@ -8,7 +8,7 @@
  * ever disabled.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import AgentSidebar from '../AgentSidebar'
@@ -167,6 +167,8 @@ describe('#736 the rail is always-on if configured', () => {
 
   it('#685: no notice, no enable-in-Settings copy — nothing is ever disabled', async () => {
     renderRail()
+    await flush()
+    await waitFor(() => expect(rowIds()).toContain('localc'))
     await settle({ clis: ['grok'], rail: CLI_RAIL, modes: ALL_OFF_MODES }, () =>
       expect(rowIds()).toContain('cli_agent'),
     )
@@ -179,13 +181,17 @@ describe('#736 the rail is always-on if configured', () => {
 
   it('Hide stays its own axis — absence by hide is never confused with a mode', async () => {
     renderRail()
+    await flush()
+    await waitFor(() => expect(rowIds()).toContain('localc'))
     await settle({ clis: ['grok'], rail: CLI_RAIL, modes: ALL_OFF_MODES }, () =>
       expect(rowIds()).toContain('cli_agent'),
     )
 
     // No row is hidden by the (ignored) modes payload, so Hidden stays empty
     // and offers no Unhide.
-    expect(screen.getByTestId('hidden-bots-row').getAttribute('data-empty')).toBe('true')
+    expect(screen.queryByTestId('hidden-bots-row')).toBeNull()
     expect(screen.queryByTestId('os-hidden-bots-count')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByTestId('os-rail-footer-more'))
+    expect(screen.getByTestId('os-hidden-bots-count')).toHaveTextContent('0')
   })
 })

@@ -79,7 +79,7 @@ def write_bytes(user, attachment_id, data: bytes, *, base_dir: Path | None = Non
     return path
 
 
-# REQ-38 / #1329: small extension → content-type guess so a tool-attached file
+# REQ-38: small extension → content-type guess so a tool-attached file
 # behaves like a composer upload (text excerpts, image parts) without the
 # browser-supplied MIME type. Unknown extensions stay opaque bytes.
 _EXT_CONTENT_TYPES: dict[str, str] = {
@@ -144,7 +144,7 @@ def store_for_user(
     """Create the metadata row and write bytes — the one attachment write path.
 
     Shared by the composer upload view (``chat_attachment_upload``) and the
-    ``sandbox_attach_file`` agent tool (#1329). Callers may pre-check the size
+    ``sandbox_attach_file`` agent tool. Callers may pre-check the size
     for a friendlier response; this is the enforcement point of record.
     """
     if len(data) > MAX_ATTACHMENT_BYTES:
@@ -226,7 +226,7 @@ def is_audio_content_type(content_type: str) -> bool:
 
 
 def content_path(attachment_id) -> str:
-    """Same-origin URL the SPA audio bubble plays (#1322)."""
+    """Same-origin URL the SPA audio bubble plays."""
     aid = str(attachment_id).strip()
     uuid.UUID(aid)
     return f"/v1/chat/attachments/{aid}/content"
@@ -277,11 +277,17 @@ def is_multimodal_content(content: Any) -> bool:
 
 
 def display_text_from_content(content: Any) -> str:
-    """Plain text for UI / test-mode echo; ignores image parts."""
+    """Plain text for UI / test-mode echo; ignores image parts.
+
+    A leading timestamp tag is removed. The rest of the text, including
+    its own whitespace, is kept.
+    """
+    from swarm.core.time_awareness import strip_message_timestamp
+
     if isinstance(content, str):
-        return content
+        return strip_message_timestamp(content)
     if not isinstance(content, list):
-        return str(content or "")
+        return strip_message_timestamp(str(content or ""))
     texts: list[str] = []
     for part in content:
         if not isinstance(part, dict):
@@ -290,7 +296,7 @@ def display_text_from_content(content: Any) -> str:
         if kind in {"text", "input_text"}:
             text = part.get("text")
             if isinstance(text, str) and text.strip():
-                texts.append(text)
+                texts.append(strip_message_timestamp(text))
     return "\n".join(texts)
 
 
@@ -366,7 +372,7 @@ def compose_user_content(
     Text files stay inlined excerpts. ``image/*`` becomes OpenAI-style
     ``image_url`` data-URL parts so a vision-capable seat sees pixels.
     """
-    text = (display_text or "").strip()
+    text = (display_text or "").rstrip()
     if not attachments:
         return text
     image_parts = _image_parts(attachments)
@@ -458,3 +464,50 @@ def parse_attachment_ids(raw) -> list[str]:
         if len(ids) >= MAX_ATTACHMENTS_PER_MESSAGE:
             break
     return ids
+
+
+def resume_tool_context(messages: Any, instruction: Any) -> Any:
+    """Carry an unanswered tool chain into the queued API turn.
+
+    Ordinary calls retain the existing latest-user input. An interrupted tool
+    chain carries its real user turns and paired SDK results until a completed
+    assistant reply closes it; it is not converted to a guessed text summary.
+    """
+    from swarm.core.transcript_roles import messages_for_model, tool_metadata_from_turn
+
+    rows = messages_for_model(messages)
+    start = 0
+    for index, row in enumerate(rows):
+        if row["role"] == "assistant" and not row.get("tool_calls") and row.get("content"):
+            start = index + 1
+    rows = rows[start:]
+    outputs = {row.get("tool_call_id"): row for row in rows if row["role"] == "tool"}
+    paired = {
+        call["id"] for row in rows
+        for call in tool_metadata_from_turn(row).get("tool_calls", [])
+        if call["id"] in outputs
+    }
+    if not paired and sum(row["role"] == "user" for row in rows) <= 1:
+        return instruction
+    result = []
+    for row in rows:
+        role = row["role"]
+        for call in tool_metadata_from_turn(row).get("tool_calls", []):
+            if call["id"] in paired:
+                result.append({"type": "function_call", "call_id": call["id"],
+                               "name": call["function"]["name"], "arguments": call["function"]["arguments"]})
+        if role == "tool":
+            call_id = row.get("tool_call_id")
+            if call_id in paired:
+                result.append({"type": "function_call_output", "call_id": call_id,
+                               "output": row["content"]})
+        elif role in {"user", "assistant", "system", "developer"} and row.get("content"):
+            content = row["content"]
+            if isinstance(content, list):
+                converted = to_runner_input(content)
+                if isinstance(converted, list):
+                    result.extend([{**item, "role": role} for item in converted])
+                    continue
+                content = converted
+            result.append({"role": role, "content": content})
+    return result

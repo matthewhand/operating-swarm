@@ -82,6 +82,31 @@ describe('cli agents catalog (REQ-157)', () => {
     expect(focusedCliName('llm:local')).toBeNull()
   })
 
+  it('copies ACP probe status onto compact rows', () => {
+    const listed = {
+      clis: [...KNOWN_CLI_NAMES],
+      configured: ['grok', 'pi'],
+      discovered: ['grok', 'pi'],
+      native_consensus: {},
+      catalog: {},
+      acp: {
+        grok: { status: 'acp' as const },
+        pi: { status: 'adapter_missing' as const, warning: 'pi needs pi-acp' },
+      },
+    }
+    const rows = compactCliRows(listed, {
+      grok: { cmd: ['grok'], acp_mode: 'auto' },
+      pi: { cmd: ['pi'], acp_mode: 'raw' },
+    })
+    const grok = rows.find((row) => row.name === 'grok')
+    const pi = rows.find((row) => row.name === 'pi')
+    expect(grok?.acpStatus).toBe('acp')
+    expect(grok?.acpMode).toBe('auto')
+    expect(pi?.acpStatus).toBe('adapter_missing')
+    expect(pi?.acpWarning).toMatch(/pi-acp/)
+    expect(pi?.acpMode).toBe('raw')
+  })
+
   it('tokenizes CLI wrapper strings with quote grouping (splitCliString)', () => {
     expect(splitCliString('claude -p="hello world" --output-format json')).toEqual([
       'claude',

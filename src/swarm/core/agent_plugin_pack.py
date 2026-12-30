@@ -1,4 +1,4 @@
-"""Per-agent plugin pack (#1396).
+"""Per-agent plugin pack.
 
 Export packs marketplace plugin ids only (``pluginId``, optional name and
 description). Custom / non-marketplace MCP servers are named in a scrubbed

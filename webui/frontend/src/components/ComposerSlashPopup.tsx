@@ -132,7 +132,9 @@ export function ComposerSlashPopup({
                         ? 'cursor-not-allowed opacity-50 hover:bg-transparent'
                         : ''
                     }`}
-                    onMouseEnter={() => onSelectIndex(currentIndex)}
+                    onMouseEnter={() => {
+                      if (!item.unavailableReason) onSelectIndex(currentIndex)
+                    }}
                     onClick={(e) => {
                       e.preventDefault()
                       if (item.unavailableReason) return
@@ -161,20 +163,18 @@ export function ComposerSlashPopup({
                           Recent
                         </span>
                       ) : null}
-                      {item.kind === 'action' ? (
+                      {item.unavailableReason ? (
+                        <span className="badge badge-xs badge-warning badge-outline text-[10px] tracking-wide uppercase px-1.5 py-0.5">
+                          Unavailable
+                        </span>
+                      ) : item.kind === 'action' ? (
                         <span className="badge badge-xs badge-primary badge-outline text-[10px] tracking-wide uppercase px-1.5 py-0.5">
                           Action
                         </span>
                       ) : item.kind === 'cli' ? (
-                        item.unavailableReason ? (
-                          <span className="badge badge-xs badge-warning badge-outline text-[10px] tracking-wide uppercase px-1.5 py-0.5">
-                            Unavailable
-                          </span>
-                        ) : (
-                          <span className="badge badge-xs badge-accent badge-outline text-[10px] tracking-wide uppercase px-1.5 py-0.5">
-                            CLI
-                          </span>
-                        )
+                        <span className="badge badge-xs badge-accent badge-outline text-[10px] tracking-wide uppercase px-1.5 py-0.5">
+                          CLI
+                        </span>
                       ) : (
                         <span className="badge badge-xs badge-neutral text-[10px] tracking-wide uppercase px-1.5 py-0.5">
                           Skill

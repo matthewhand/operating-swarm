@@ -9,7 +9,7 @@ list (custom blueprints already have their own API at /v1/blueprints/custom/).
 
 Note: like the Django views it mirrors, the library is a single file per OS
 user / server deployment, not per Django user. Scoped publish/import
-(#1311) is a separate SharedLibraryItem catalog addressed with ``?scope=``.
+is a separate SharedLibraryItem catalog addressed with ``?scope=``.
 Omitting scope — or passing personal — keeps this file-backed list.
 
 Endpoints:
@@ -28,11 +28,10 @@ import logging
 
 from drf_spectacular.utils import OpenApiExample, extend_schema, inline_serializer
 from rest_framework import serializers, status
-from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from swarm.auth import request_principal
+from swarm.auth import request_principal, api_permission_classes
 from swarm.core.agent_lifecycle import LifecycleError, materialize_preset_bot
 from swarm.core.blueprint_discovery import (
     apply_blueprint_aliases,
@@ -46,8 +45,7 @@ from swarm.core.workspace_library import (
     publish,
     unpublish,
 )
-from swarm.permissions import HasValidTokenOrSession
-from swarm.settings import BLUEPRINT_DIRECTORY, BLUEPRINT_EXTRA_DIRS, ENABLE_API_AUTH
+from swarm.settings import BLUEPRINT_DIRECTORY, BLUEPRINT_EXTRA_DIRS
 from swarm.views.blueprint_library_views import (
     BLUEPRINT_METADATA,
     get_user_blueprint_library,
@@ -55,9 +53,6 @@ from swarm.views.blueprint_library_views import (
 )
 
 logger = logging.getLogger(__name__)
-
-# Mirrors REST_FRAMEWORK DEFAULT_PERMISSION_CLASSES in swarm/settings.py.
-LIBRARY_API_PERMISSIONS = [HasValidTokenOrSession] if ENABLE_API_AUTH else [AllowAny]
 
 
 def _serialize_entry(blueprint_name: str) -> dict:
@@ -85,7 +80,8 @@ class LibraryAPIView(APIView):
     POST /v1/library/  -> add a blueprint to the library
     """
 
-    permission_classes = LIBRARY_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     def get(self, request, *_args, **_kwargs):
         scope = _shared_scope(request)
@@ -203,7 +199,12 @@ class LibraryAPIView(APIView):
                 )
                 return Response(item, status=status.HTTP_200_OK)
             if action == "create_preset":
-                result = materialize_preset_bot(str(body.get("preset_id") or ""))
+                result = materialize_preset_bot(
+                    str(body.get("preset_id") or ""),
+                    provider=str(body.get("provider") or ""),
+                    model=str(body.get("model") or ""),
+                    company_id=str(body.get("company_id") or body.get("company") or ""),
+                )
                 if not result.get("ok"):
                     code = status.HTTP_409_CONFLICT if result.get("error") == "already_exists" else status.HTTP_400_BAD_REQUEST
                     return Response(result, status=code)
@@ -229,7 +230,8 @@ class LibraryDetailAPIView(APIView):
     DELETE /v1/library/<blueprint_name>/ -> remove a blueprint from the library
     """
 
-    permission_classes = LIBRARY_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     def delete(self, request, blueprint_name: str, *_args, **_kwargs):
         try:

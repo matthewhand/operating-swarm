@@ -109,7 +109,7 @@ def test_an_api_probe_that_explodes_is_unknown_not_a_500():
     provider actually returned may be `broken`.
     """
     with patch("swarm.core.llm_profile_probe.probe_llm_profile", side_effect=RuntimeError("boom")):
-        verdict = probe_seat("api", "some_agent", base_url="http://x.invalid", model="m")
+        verdict = probe_seat("api", "some_agent", base_url="http://x.invalid", model="m", force=True)
     assert verdict.state == STATE_UNKNOWN
     assert "RuntimeError" in verdict.reason
 
@@ -140,9 +140,10 @@ def test_a_cli_with_no_name_at_all_is_unknown():
 def test_a_cli_that_answers_version_is_ok():
     import shutil
 
-    if not shutil.which("python3") and not shutil.which("python"):
+    exe = shutil.which("python3") or shutil.which("python")
+    if not exe:
         pytest.skip("no python on PATH to stand in for a CLI")
-    verdict = probe_seat("cli", "python3")
+    verdict = probe_seat("cli", "python3" if shutil.which("python3") else "python")
     assert verdict.state == STATE_OK
 
 
@@ -164,7 +165,7 @@ def test_an_api_seat_with_no_provider_is_unknown_not_broken():
     Calling that broken labelled every API seat broken, including ones a live
     sweep had just seen answer.
     """
-    verdict = probe_seat("api", "mystery_agent", base_url="", model="")
+    verdict = probe_seat("api", "mystery_agent", base_url="", model="", force=True)
     assert verdict.state == STATE_UNKNOWN
     assert "inherits its profile" in verdict.reason
 
@@ -182,6 +183,7 @@ def test_an_api_seat_uses_the_existing_profile_probe():
             "security_reviewer",
             base_url="http://203.0.113.30:8000/v1",
             model="auxiliary",
+            force=True,
         )
     assert verdict.state == STATE_OK
     assert captured["action"] == "test"
@@ -199,7 +201,7 @@ def test_a_rejected_api_model_is_broken_with_the_hint_not_the_secret():
             "hint": "That model is not available on this gateway.",
         },
     ):
-        verdict = probe_seat("api", "roadmap", base_url="http://gw/v1", model="nope-9")
+        verdict = probe_seat("api", "roadmap", base_url="http://gw/v1", model="nope-9", force=True)
     assert verdict.state == STATE_BROKEN
     assert "not available" in verdict.reason
 
@@ -215,7 +217,7 @@ def test_a_bad_base_url_is_unknown_not_broken():
     with patch(
         "swarm.core.llm_profile_probe.probe_llm_profile", side_effect=ValueError("bad url")
     ):
-        verdict = probe_seat("api", "roadmap", base_url="::::", model="auxiliary")
+        verdict = probe_seat("api", "roadmap", base_url="::::", model="auxiliary", force=True)
     assert verdict.state == STATE_UNKNOWN
     assert "ValueError" in verdict.reason
     assert verdict.as_dict()["seat_id"] == "roadmap"
@@ -238,8 +240,10 @@ def test_a_turn_failure_promotes_a_reachable_seat_and_recovers():
     transition for `note_turn_failure`; nothing asserted the reason, which is
     why replacing it with a real assertion is a tightening, not a relaxation.
     """
+    import shutil
+
     ref = ("cli", "grok")
-    probe_seat("cli", "grok", cli="python3")  # reachable
+    probe_seat("cli", "grok", cli="python3" if shutil.which("python3") else "python")  # reachable
     assert seat_state(*ref) == STATE_OK
 
     reason = "API error (status 402): usage balance exhausted"

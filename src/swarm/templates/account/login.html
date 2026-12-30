@@ -13,7 +13,6 @@
         <div class="brand">
             <img src="{% static 'brand/webui-geometric.svg' %}" alt="" width="64" height="64" class="brand-mark">
             <h1 class="brand-name">Operating Swarm</h1>
-            <p class="brand-sub">Sign in to continue</p>
         </div>
         {% if messages %}
             {# Required: SocialAuthExceptionMiddleware adds the refusal reason
@@ -29,6 +28,25 @@
         {% if social_auth_error %}
             <p class="error-message" role="alert">{{ social_auth_error }}</p>
         {% endif %}
+        {% if remembered_owner %}
+            <form method="post" class="trusted-login" action="{% url 'custom_login' %}">
+                {% csrf_token %}
+                <input type="hidden" name="next" value="{% firstof request.POST.next request.GET.next %}">
+                <button type="submit" name="remembered_owner" value="1"><span>Trusted login</span><small>Remembered account</small></button>
+            </form>
+        {% endif %}
+        {% if trusted_users %}
+            <form method="post" class="trusted-login" action="{% url 'custom_login' %}">
+                {% csrf_token %}
+                <input type="hidden" name="next" value="{% firstof request.POST.next request.GET.next %}">
+                {% for account in trusted_users %}
+                    <button type="submit" name="trusted_user" value="{{ account.username }}">
+                        <span>Shared preview</span>
+                        <small>{% if account.username == 'swarm-anon-preview' %}Shared preview{% else %}{{ account.username }}{% endif %}</small>
+                    </button>
+                {% endfor %}
+            </form>
+        {% endif %}
         {% if oauth_providers %}
             {# social-auth-app-django 6.x marks the begin view @require_POST, so
                each provider is a form, not a link. The callback endpoint stays
@@ -37,7 +55,7 @@
                 {% for provider in oauth_providers %}
                     <form method="post" action="{% url 'social:begin' provider.backend %}" class="oauth-form">
                         {% csrf_token %}
-                        <input type="hidden" name="next" value="{{ request.GET.next }}">
+                        <input type="hidden" name="next" value="{% firstof request.POST.next request.GET.next %}">
                         <button type="submit" class="oauth-button oauth-{{ provider.backend }}"
                                 data-testid="oauth-{{ provider.backend }}">{{ provider.label }}</button>
                     </form>
@@ -47,7 +65,7 @@
         {% endif %}
         <form method="post" action="{% url 'custom_login' %}">
             {% csrf_token %}
-            <input type="hidden" name="next" value="{{ request.GET.next }}">
+            <input type="hidden" name="next" value="{% firstof request.POST.next request.GET.next %}">
             <div class="field">
                 <label for="username">Username</label>
                 <input type="text" id="username" name="username" autocomplete="username" autofocus required>
@@ -56,6 +74,9 @@
                 <label for="password">Password</label>
                 <input type="password" id="password" name="password" autocomplete="current-password" required>
             </div>
+            {% if remember_owner_available %}
+                <label><input type="checkbox" name="remember_owner" value="1"> Trust this private browser for 30 days</label>
+            {% endif %}
             <button type="submit">Sign in</button>
         </form>
     </main>

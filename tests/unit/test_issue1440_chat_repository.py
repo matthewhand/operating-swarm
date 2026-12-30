@@ -121,6 +121,26 @@ def test_assistant_turn_inserts_one_row_and_keeps_the_send(user, isolate_chat_di
     assert cached is not None
     assert [row["content"] for row in cached["messages"]] == ["the send", "ack"]
 
+    # A typed upstream failure must survive canonical reload and stale
+    # disconnect snapshots without inserting a model-authored ChatMessage.
+    from swarm.core.transcript_roles import append_event, messages_for_model, reconstruct_display
+    from swarm.core.chat_db import load_db_thread
+    from swarm.core.thread_load import public_message
+
+    detail = "AnythingLLM upstream error: invalid model"
+    div = "message-response-" + "a" * 32
+    append_event(consumer.messages, consumer.ui_events, "status", detail,
+                 kind="transport_error", transport_event_id=div)
+    _save_conversation(consumer, cid, consumer.messages)
+    consumer.ui_events = []
+    _save_conversation(consumer, cid, consumer.messages)
+    assert ChatMessage.objects.filter(conversation_id=cid).count() == 2
+    turns, events = load_db_thread(user, cid)
+    assert len(events) == 1
+    assert public_message(reconstruct_display(turns, events)[-1])["transport_event_id"] == div
+    assert detail not in str(messages_for_model(turns))
+    assert detail not in str(messages_for_model([*turns, *events]))
+
 
 @pytest.mark.django_db
 def test_append_message_inserts_one_row_and_caches_json(user, isolate_chat_dir):

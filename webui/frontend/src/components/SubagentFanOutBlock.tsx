@@ -9,7 +9,7 @@ import {
   Sparkles,
 } from 'lucide-react'
 import { DisclosureChevron } from './DisclosureChevron'
-import AgentAvatar from './AgentAvatar'
+import SubagentGlyph from './SubagentGlyph'
 import { registerDynamicSubagent } from '../lib/dynamicSubagents'
 import {
   parseSubagentFanOut,
@@ -28,6 +28,8 @@ export interface SubagentFanOutBlockProps {
   summary?: string
   className?: string
   onSelectAgent?: (agentId: string) => void
+  /** Chat that is open when the payload itself names no parent. */
+  parentAgentId?: string
 }
 
 function normalizeStatus(status?: string): 'completed' | 'running' | 'failed' | 'idle' {
@@ -75,6 +77,7 @@ export default function SubagentFanOutBlock({
   summary: directSummary,
   className = '',
   onSelectAgent,
+  parentAgentId,
 }: SubagentFanOutBlockProps) {
   const parsedEvent = useMemo(() => {
     if (!event) return null
@@ -118,23 +121,30 @@ export default function SubagentFanOutBlock({
     return []
   }, [directComms, alternateComms, parsedEvent])
 
+  const fallbackParent = String(parentAgentId || '').trim()
+
   // Register dynamic subagents automatically when component mounts/receives them
   useEffect(() => {
     for (const subagent of subagents) {
       if (subagent.id) {
+        const rowParent = String(subagent.parentAgentId || '').trim() || fallbackParent
         registerDynamicSubagent({
           id: subagent.id,
           name: subagent.name || subagent.id,
-          parentAgentId: subagent.parentAgentId,
+          ...(rowParent ? { parentAgentId: rowParent } : {}),
           role: subagent.role,
           status: subagent.status || 'running',
           summary: subagent.summary || subagent.task,
           task: subagent.task,
-          avatar_path: subagent.avatar_path,
+          prompt: subagent.prompt || subagent.task,
+          result: subagent.result,
+          events: subagent.events,
+          startedAt: subagent.startedAt,
+          finishedAt: subagent.finishedAt,
         })
       }
     }
-  }, [subagents])
+  }, [subagents, fallbackParent])
 
   const [expandedCommIds, setExpandedCommIds] = useState<Set<string>>(new Set())
 
@@ -218,13 +228,7 @@ export default function SubagentFanOutBlock({
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
                   <div className="shrink-0">
-                    <AgentAvatar
-                      agentId={subagent.id}
-                      src={subagent.avatar_path}
-                      size="xs"
-                      status={normalizeStatus(status) === 'running' ? 'working' : 'idle'}
-                      active={normalizeStatus(status) === 'running'}
-                    />
+                    <SubagentGlyph agentId={subagent.id} status={status} />
                   </div>
                   <span
                     className="font-medium text-base-content truncate cursor-pointer hover:underline"

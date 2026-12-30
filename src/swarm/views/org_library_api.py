@@ -1,4 +1,4 @@
-"""Org-shared bot library API (#1311).
+"""Org-shared bot library API.
 
 GET    /v1/org-library/                 list presets + org/team-visible bots
 POST   /v1/org-library/                 publish a bot recipe to the org library
@@ -19,6 +19,7 @@ from rest_framework import serializers, status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from swarm.auth import api_permission_classes
 
 from swarm.core.org_bot_library import (
     OBJECT_BOT,
@@ -53,7 +54,8 @@ def _actor(request) -> str:
 class OrgLibraryAPIView(APIView):
     """GET/POST /v1/org-library/"""
 
-    permission_classes = ORG_LIBRARY_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_org_library_list",
@@ -106,7 +108,8 @@ class OrgLibraryAPIView(APIView):
 class OrgLibraryDetailAPIView(APIView):
     """GET/DELETE /v1/org-library/<bot_id>/"""
 
-    permission_classes = ORG_LIBRARY_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_org_library_get",
@@ -137,7 +140,8 @@ class OrgLibraryDetailAPIView(APIView):
 class OrgLibraryShareAPIView(APIView):
     """POST /v1/org-library/<bot_id>/share/ — whole-team share."""
 
-    permission_classes = ORG_LIBRARY_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_org_library_share",

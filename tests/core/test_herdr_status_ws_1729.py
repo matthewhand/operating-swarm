@@ -9,6 +9,24 @@ this design exists to prevent.
 
 NEW file for #1729; it does not edit ``tests/test_spa_multiplex.py``, which
 another agent may own.
+
+**Why every ``django_db`` marker here is ``transaction=True``.** These five tests
+are ``async def`` and each mints a real ``User`` through
+``database_sync_to_async``. Under a *plain* marker that write commits for real --
+it never reaches the connection pytest-django's atomic block wraps, so nothing
+rolls it back -- and the five users outlive the file. Their usernames are fixed,
+so a second run against a reused database collides on the unique index, and a
+whole-tree run hands the rows to any later test that counts users without a
+filter. That is the same shape as the ``MultipleObjectsReturned`` that made a test
+in one file flake in another; here it is measured and owned rather than
+discovered later.
+
+``transaction=True`` is the right shape rather than a style choice: each test
+needs its own user *visible within itself* -- the consumer resolves the socket's
+user key from the database while connecting -- so a rollback-only wrapper is not
+available. The price is a real commit, which pytest-django then flushes at
+teardown. ``tests/core/test_zzz_herdr_leak_probe.py`` asserts the outcome by
+those five usernames, so the conversion cannot quietly regress.
 """
 
 from __future__ import annotations
@@ -61,7 +79,7 @@ def no_live_poller(monkeypatch):
     return stub
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 @pytest.mark.asyncio
 async def test_a_status_event_reaches_a_connected_socket(no_live_poller):
     communicator = WebsocketCommunicator(HerdrStatusConsumer.as_asgi(), "/ws/herdr-status/")
@@ -98,7 +116,7 @@ async def test_a_status_event_reaches_a_connected_socket(no_live_poller):
     await communicator.disconnect()
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 @pytest.mark.asyncio
 async def test_a_closing_socket_stops_receiving(no_live_poller):
     """A leaked registration would keep a dead queue filling, and the watcher
@@ -129,7 +147,7 @@ async def test_a_closing_socket_stops_receiving(no_live_poller):
     assert watch.registered_consumer_count() == baseline
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 @pytest.mark.asyncio
 async def test_registration_failure_does_not_close_the_socket(monkeypatch):
     """Status is an enhancement. A failing feed must leave a usable socket."""
@@ -156,7 +174,7 @@ async def test_registration_failure_does_not_close_the_socket(monkeypatch):
     await communicator.disconnect()
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 @pytest.mark.asyncio
 async def test_the_socket_ignores_inbound_frames(no_live_poller):
     """Push-only. Answering a client frame would imply a request/response
@@ -177,7 +195,7 @@ async def test_the_socket_ignores_inbound_frames(no_live_poller):
     await communicator.disconnect()
 
 
-@pytest.mark.django_db
+@pytest.mark.django_db(transaction=True)
 @pytest.mark.asyncio
 async def test_status_does_not_arrive_on_the_chat_multiplex(no_live_poller):
     """The separation, asserted. A status frame on the mux would interleave

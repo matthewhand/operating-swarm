@@ -35,7 +35,6 @@ from swarm.core.message_reactions import (
     ensure_reaction,
     normalize_emoji,
     respond_with_reaction,
-    toggle_reaction,
 )
 from swarm.core.safety import CHANNEL_API, CHANNEL_CLI
 from swarm.core.thread_load import public_message
@@ -43,25 +42,34 @@ from swarm.core.transcript_roles import messages_for_model
 
 
 def test_toggle_adds_then_removes_user_reaction():
+    """Re-pointed for #1927. The operator's toggle is gone.
+
+    ``toggle_reaction`` was the only store primitive with on/off semantics, and
+    on/off is an operator affordance — the agent's write is add-only by design.
+    In its place: a user author is refused outright, and nothing is left behind
+    on the message.
+    """
     message = {"role": "user", "content": "hi"}
-    first = toggle_reaction(message, "👍", ACTOR_USER)
-    assert first == [{"emoji": "👍", "actors": [ACTOR_USER]}]
-    assert message["reactions"] == first
-    second = toggle_reaction(message, "👍", ACTOR_USER)
-    assert second == []
+    assert ensure_reaction(message, "👍", ACTOR_USER) is None
     assert "reactions" not in message
 
 
 def test_toggle_rejects_unknown_emoji_and_keeps_store():
     message = {"role": "assistant", "content": "ok"}
-    assert toggle_reaction(message, "🔥", ACTOR_USER) is None
+    assert ensure_reaction(message, "🦄", actor_for_agent("jeeves")) is None
     assert "reactions" not in message
 
 
 def test_agent_and_user_share_a_pill():
+    """#1927: only the seeded half of this case is reachable any more.
+
+    A ``user`` row can no longer be written, so it is seeded here the way a
+    transcript written before the write path was removed would carry it. The
+    aggregation is unchanged: both authors land on one pill.
+    """
     message = {"role": "user", "content": "ship it"}
-    toggle_reaction(message, "🎉", ACTOR_USER)
-    toggle_reaction(message, "🎉", actor_for_agent("jeeves"))
+    message["reactions"] = [{"emoji": "🎉", "actors": [ACTOR_USER]}]
+    ensure_reaction(message, "🎉", actor_for_agent("jeeves"))
     pub = public_reactions(message["reactions"])
     assert pub == [
         {
@@ -77,7 +85,7 @@ def test_agent_and_user_share_a_pill():
 def test_normalize_and_public_drop_unknown_emoji():
     raw = [
         {"emoji": "👍", "actors": ["user", "user", "agent:jeeves"]},
-        {"emoji": "🔥", "actors": ["user"]},
+        {"emoji": "🦄", "actors": ["user"]},
         "nope",
     ]
     assert normalize_reactions(raw) == [
@@ -180,7 +188,7 @@ async def test_add_reaction_tool_errors():
         ReactionSession(messages=messages, agent_id="jeeves", channel=CHANNEL_API)
     )
     try:
-        assert await add_reaction("🔥") == ERROR_EMOJI
+        assert await add_reaction("🦄") == ERROR_EMOJI
         assert await add_reaction("👍") == ERROR_NO_TARGET
         assert await add_reaction("👍", 4) == ERROR_INDEX
     finally:
@@ -198,20 +206,35 @@ def test_install_reaction_runtime_api_only():
     assert attach_reaction_to_agent(agent) == []
 
 
-def test_palette_is_the_eight_slack_style_emoji():
-    assert REACTION_EMOJIS == ("👍", "👎", "❤️", "😂", "🎉", "👀", "🚀", "✅")
+def test_palette_is_the_slack_style_eight_plus_the_punk_four():
+    assert REACTION_EMOJIS == (
+        "👍",
+        "👎",
+        "❤️",
+        "😂",
+        "🎉",
+        "👀",
+        "🚀",
+        "✅",
+        "🤘",
+        "⚡",
+        "🔥",
+        "💀",
+    )
 
 
 def test_normalize_emoji_accepts_unqualified_heart():
     assert normalize_emoji("❤") == "❤️"
     assert normalize_emoji("❤️") == "❤️"
     assert normalize_emoji("👍\ufe0f") == "👍"
-    assert normalize_emoji("🔥") is None
+    assert normalize_emoji("🔥") == "🔥"
+    assert normalize_emoji("🦄") is None
 
 
 def test_ensure_reaction_is_idempotent_add():
+    """#1927: the ``user`` row is seeded, not written — see the re-point above."""
     message = {"role": "user", "content": "hi"}
-    toggle_reaction(message, "👀", ACTOR_USER)
+    message["reactions"] = [{"emoji": "👀", "actors": [ACTOR_USER]}]
     first = ensure_reaction(message, "❤", "agent:jeeves")
     assert first == [
         {"emoji": "❤️", "actors": ["agent:jeeves"]},
@@ -226,6 +249,9 @@ def test_bubble_themes_define_reaction_sets():
     assert reactions_for_theme("speech") == REACTION_EMOJIS
     assert reactions_for_theme("simple") == ("👍", "👎", "❤️", "😂", "✅")
     assert reactions_for_theme("irc") == ("👍", "👎", "👀", "🎉")
+    assert reactions_for_theme("trajectory") == ("👍", "👎", "👀", "🚀", "✅", "⚡")
+    assert "⚡" in reactions_for_theme("speech")
+    assert "⚡" not in reactions_for_theme("irc")
     assert reactions_for_theme("nope") == REACTION_EMOJIS
     speech = reaction_tool_schema("speech")
     irc = reaction_tool_schema("irc")
@@ -233,6 +259,14 @@ def test_bubble_themes_define_reaction_sets():
     assert speech["parameters"]["properties"]["emoji"]["enum"] == list(REACTION_EMOJIS)
     assert irc["parameters"]["properties"]["emoji"]["enum"] == list(reactions_for_theme("irc"))
     assert "🚀" not in irc["parameters"]["properties"]["emoji"]["enum"]
+    trajectory = reaction_tool_schema("trajectory")
+    assert trajectory["parameters"]["properties"]["emoji"]["enum"] == list(
+        reactions_for_theme("trajectory")
+    )
+    assert "⚡" in trajectory["parameters"]["properties"]["emoji"]["enum"]
+    assert "⚡" in speech["parameters"]["properties"]["emoji"]["enum"]
+    assert "🤘" in speech["parameters"]["properties"]["emoji"]["enum"]
+    assert "🤘" not in irc["parameters"]["properties"]["emoji"]["enum"]
 
 
 def test_installed_tool_schema_follows_theme():
@@ -317,7 +351,7 @@ def test_reaction_only_turn_persists_and_model_sees_the_emoji():
             "role": "assistant",
             "content": "",
             "reaction_only": True,
-            "reactions": [{"emoji": "🔥", "actors": ["agent:jeeves"]}],
+            "reactions": [{"emoji": "🦄", "actors": ["agent:jeeves"]}],
         }
     )
     assert "reaction_only" not in ghost
@@ -329,7 +363,7 @@ def test_reaction_only_turn_persists_and_model_sees_the_emoji():
                 "role": "assistant",
                 "content": "",
                 "reaction_only": True,
-                "reactions": [{"emoji": "🔥", "actors": ["agent:jeeves"]}],
+                "reactions": [{"emoji": "🦄", "actors": ["agent:jeeves"]}],
             }
         ]
     )
@@ -390,7 +424,7 @@ def test_django_extra_round_trips_reaction_only_turn():
             "role": "assistant",
             "content": "",
             "reaction_only": True,
-            "reactions": [{"emoji": "🔥", "actors": ["agent:jeeves"]}],
+            "reactions": [{"emoji": "🦄", "actors": ["agent:jeeves"]}],
         }
     )
     assert "reaction_only" not in ghost
@@ -410,7 +444,7 @@ def test_django_extra_round_trips_reaction_only_turn():
             content="",
             extra={
                 "reaction_only": True,
-                "reactions": [{"emoji": "🔥", "actors": ["agent:jeeves"]}],
+                "reactions": [{"emoji": "🦄", "actors": ["agent:jeeves"]}],
             },
             timestamp=None,
         )
@@ -591,3 +625,12 @@ async def test_respond_with_blueprint_text_reply_is_not_reaction_only(monkeypatc
     turn = consumer.messages[-1]
     assert turn["content"] == "landed it"
     assert "reaction_only" not in turn
+
+
+@pytest.fixture(autouse=True)
+def no_persisted_role_plan(monkeypatch):
+    # These unit-level transport doubles carry no database-backed plan.
+    from unittest.mock import AsyncMock
+    from swarm.core.role_pipeline import RoleTurn
+
+    monkeypatch.setattr(RoleTurn, "open_direct", AsyncMock(return_value=None))

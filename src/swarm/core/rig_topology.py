@@ -1,4 +1,4 @@
-"""Rig topology (Issue #1222).
+"""Rig topology.
 
 A read-only projection of a **team roster** (``team_rosters.json``) into the
 OpenRig node/edge vocabulary. There is no parallel model: nodes come from the

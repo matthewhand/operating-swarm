@@ -29,12 +29,16 @@ FRONTEND_SRC = REPO_ROOT / "webui" / "frontend" / "src"
 
 _ORCHESTRATORS: dict[str, Path] = {
     "chat": FRONTEND_SRC / "pages" / "ChatPage.tsx",
+    "openrig": FRONTEND_SRC / "pages" / "ChatPage.tsx",
+    "computer": FRONTEND_SRC / "components" / "ComputerControlStub.tsx",
     "sidebar": FRONTEND_SRC / "components" / "AgentSidebar.tsx",
     "settings": FRONTEND_SRC / "components" / "SettingsSheet.tsx",
 }
 
 _PACKAGES: dict[str, list[Path]] = {
     "chat": [FRONTEND_SRC / "features" / "chat"],
+    "openrig": [FRONTEND_SRC / "features" / "openrig"],
+    "computer": [FRONTEND_SRC / "features" / "computer"],
     "sidebar": [FRONTEND_SRC / "components" / "sidebar", FRONTEND_SRC / "features" / "sidebar"],
     # #1016 split SettingsSheet into components/settings/ (kernel + panes).
     "settings": [FRONTEND_SRC / "components" / "settings"],
@@ -100,6 +104,8 @@ def api_surface() -> str:
 
 _SURFACE_PARTS = {
     "chat": [("pages/ChatPage.tsx", _ORCHESTRATORS["chat"])],
+    "openrig": [("pages/ChatPage.tsx", _ORCHESTRATORS["openrig"])],
+    "computer": [("components/ComputerControlStub.tsx", _ORCHESTRATORS["computer"])],
     "sidebar": [("components/AgentSidebar.tsx", _ORCHESTRATORS["sidebar"])],
     "settings": [("components/SettingsSheet.tsx", _ORCHESTRATORS["settings"])],
 }

@@ -23,32 +23,32 @@ describe('seatParamsForPick (#804)', () => {
   it('routes a CLI pick to ?cli= (the seat ChatPage actually resolves)', () => {
     expect(seatParamsForPick('cli', 'codex')).toEqual({
       set: { cli: 'codex' },
-      delete: ['blueprint', 'remote', 'team', 'session', 'model'],
+      delete: ['blueprint', 'remote', 'team', 'session', 'model', 'seatView'],
     })
   })
 
   it('routes an API pick to ?blueprint=api_agent — never an inert drop', () => {
     expect(seatParamsForPick('api', '')).toEqual({
       set: { blueprint: 'api_agent' },
-      delete: ['cli', 'remote', 'team', 'session', 'model'],
+      delete: ['cli', 'remote', 'team', 'session', 'model', 'seatView'],
     })
     expect(seatParamsForPick('api', 'support')).toEqual({
       set: { blueprint: 'support' },
-      delete: ['cli', 'remote', 'team', 'session', 'model'],
+      delete: ['cli', 'remote', 'team', 'session', 'model', 'seatView'],
     })
   })
 
   it('routes a remote pick to ?remote=', () => {
     expect(seatParamsForPick('remote', 'trueforge-max')).toEqual({
       set: { remote: 'trueforge-max' },
-      delete: ['blueprint', 'cli', 'team', 'session', 'model'],
+      delete: ['blueprint', 'cli', 'team', 'session', 'model', 'seatView'],
     })
   })
 
   it('routes a team pick to ?team=', () => {
     expect(seatParamsForPick('team', 'ba_eng_tester')).toEqual({
       set: { team: 'ba_eng_tester' },
-      delete: ['blueprint', 'cli', 'remote', 'session', 'model'],
+      delete: ['blueprint', 'cli', 'remote', 'session', 'model', 'seatView'],
     })
   })
 
@@ -65,7 +65,7 @@ describe('seatParamsForPick (#804)', () => {
     // profile rides ?model= which applyApiRoutingChange understands.
     const patch = seatParamsForPick('api', '', { apiModel: 'claude-work' })
     expect(patch.set).toEqual({ blueprint: 'api_agent', model: 'claude-work' })
-    expect(patch.delete).toEqual(['cli', 'remote', 'team', 'session'])
+    expect(patch.delete).toEqual(['cli', 'remote', 'team', 'session', 'seatView'])
   })
 
   it('a non-api pick clears a leftover ?model= (no bleed)', () => {
@@ -127,12 +127,13 @@ describe('#815 canonical seat identity', () => {
 
 describe('applySeatParamPatch / headerSeatKey (#1445)', () => {
   it('drops leftover team when a remote seat is applied', () => {
-    const prev = new URLSearchParams('team=demo-team&session=codey&remote=stale')
+    const prev = new URLSearchParams('team=demo-team&session=codey&remote=stale&seatView=browse')
     const next = applySeatParamPatch(prev, seatParamsForPick('remote', 'anythingllm'))
     expect(next.get('remote')).toBe('anythingllm')
     expect(next.get('team')).toBeNull()
     expect(next.get('session')).toBeNull()
     expect(next.get('blueprint')).toBeNull()
+    expect(next.get('seatView')).toBeNull()
   })
 
   it('drops leftover AnythingLLM when a team seat is applied', () => {

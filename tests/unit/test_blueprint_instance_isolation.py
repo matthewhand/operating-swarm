@@ -20,12 +20,16 @@ class _MutableBlueprint:
 
 @pytest.mark.asyncio
 async def test_repeated_gets_return_distinct_instances(monkeypatch):
-    async def _available():
+    def _available():
         return {
             "demo": {"class_type": _MutableBlueprint, "metadata": {"name": "demo"}},
         }
 
-    monkeypatch.setattr(view_utils, "get_available_blueprints", _available)
+    # The seam is the accessor get_blueprint_instance reads the map through.
+    # It is the sync one: an awaited @sync_to_async cannot be reached from a
+    # Django sync view, which already runs on asgiref's CurrentThreadExecutor.
+    # See A-090 and views/utils.py::get_blueprint_instance.
+    monkeypatch.setattr(view_utils, "get_available_blueprints_sync", _available)
     monkeypatch.setattr(view_utils, "load_dynamic_registry", lambda: {})
 
     first = await view_utils.get_blueprint_instance("demo")
@@ -39,12 +43,12 @@ async def test_repeated_gets_return_distinct_instances(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_concurrent_gets_return_distinct_instances(monkeypatch):
-    async def _available():
+    def _available():
         return {
             "demo": {"class_type": _MutableBlueprint, "metadata": {"name": "demo"}},
         }
 
-    monkeypatch.setattr(view_utils, "get_available_blueprints", _available)
+    monkeypatch.setattr(view_utils, "get_available_blueprints_sync", _available)
     monkeypatch.setattr(view_utils, "load_dynamic_registry", lambda: {})
 
     instances = await asyncio.gather(

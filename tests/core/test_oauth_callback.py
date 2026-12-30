@@ -105,11 +105,11 @@ def test_approved_login_creates_user_and_session(github_api, monkeypatch, client
 def test_unapproved_login_creates_no_user(github_api, monkeypatch, client):
     """The core security property: a refused sign-in leaves no account behind."""
     monkeypatch.setenv("SWARM_OAUTH_ALLOWED_EMAILS", "someone-else@example.com")
-    github_api(email="stranger@evil.net", login="stranger")
+    github_api(email="stranger@fixture-domain-1.test", login="stranger")
 
     resp = _complete_github(client)
 
-    assert not User.objects.filter(email="stranger@evil.net").exists()
+    assert not User.objects.filter(email="stranger@fixture-domain-1.test").exists()
     assert not client.session.get("_auth_user_id")
     # Not "< 500": a 404 satisfies that, and so does a *successful* fail-open
     # login (302 -> "/"). The real guarantee is that the refusal is redirected
@@ -137,9 +137,9 @@ def test_domain_allowlist_admits_org_user(github_api, monkeypatch, client):
 def test_lookalike_domain_is_refused(github_api, monkeypatch, client):
     monkeypatch.delenv("SWARM_OAUTH_ALLOWED_EMAILS", raising=False)
     monkeypatch.setenv("SWARM_OAUTH_ALLOWED_DOMAINS", "example.com")
-    github_api(email="attacker@example.com.evil.net", login="attacker")
+    github_api(email="attacker@fixture-domain-2.test", login="attacker")
     _complete_github(client)
-    assert not User.objects.filter(email="attacker@example.com.evil.net").exists()
+    assert not User.objects.filter(email="attacker@fixture-domain-2.test").exists()
 
 
 def test_session_user_maps_to_user_principal(github_api, monkeypatch, client):

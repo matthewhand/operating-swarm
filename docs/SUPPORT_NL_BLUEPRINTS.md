@@ -72,7 +72,7 @@ Support (abridged):
 > hidden unless you choose **View code**.
 
 That is the same topology as
-[`docs/examples/openai-agents-handoff-graphs/sdlc-pipeline.json`](./examples/openai-agents-handoff-graphs/sdlc-pipeline.json)
+internal reference omitted from source export
 and the `sdlc_handoff` recipe. Support copies the idea into a **new**
 custom seat so the product builds more of itself.
 

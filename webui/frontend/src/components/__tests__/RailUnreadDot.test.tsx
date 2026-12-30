@@ -1,3 +1,4 @@
+import { __resetRailPreviewScopeForTests } from '../../lib/railPreviewScope'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
@@ -7,8 +8,9 @@ import { ToastProvider } from '../DaisyUI'
 import { markAgentUnread, UNREAD_AGENTS_STORAGE_KEY } from '../../lib/unreadAgents'
 import { GENERATION_COMPLETE_EVENT } from '../../lib/railOrder'
 
-describe('REQ-210: Unread blue dot (replaces timestamp) + Mark as unread', () => {
+describe('REQ-210: Unread blue dot coexists with timestamp + Mark as unread', () => {
   beforeEach(() => {
+    __resetRailPreviewScopeForTests('a'.repeat(64))
     localStorage.clear()
     vi.stubGlobal(
       'fetch',
@@ -19,7 +21,7 @@ describe('REQ-210: Unread blue dot (replaces timestamp) + Mark as unread', () =>
             json: async () => ({
               data: [
                 { id: 'codey', name: 'Codey', role: 'default', rail: true },
-                { id: 'stewie', name: 'Stewie', role: 'default', rail: true },
+                { id: 'stewie', name: 'Stewie', role: 'default', rail: true, last_message: 'Known reply', rail_cache_scope: 'a'.repeat(64), last_message_at: '2026-12-28T21:00:00Z' },
               ],
             }),
           } as Response)
@@ -55,7 +57,7 @@ describe('REQ-210: Unread blue dot (replaces timestamp) + Mark as unread', () =>
     )
   }
 
-  it('renders blue dot in place of timestamp for unread agent seat', async () => {
+  it('renders blue dot alongside timestamp for unread agent seat', async () => {
     markAgentUnread('stewie')
 
     renderRail('/chat?blueprint=codey')
@@ -77,9 +79,9 @@ describe('REQ-210: Unread blue dot (replaces timestamp) + Mark as unread', () =>
     expect(dotInStewie?.className).not.toContain('group-hover/row:hidden')
     expect(dotInStewie?.className).toContain('bg-sky-500')
 
-    // Verify timestamp is replaced (no rail-row-timestamp inside stewie row)
+    // Verify known time is still visible while unread.
     const timestampInStewie = stewieRow.querySelector('[data-testid="rail-row-timestamp"]')
-    expect(timestampInStewie).toBeNull()
+    expect(timestampInStewie).toBeInTheDocument()
   })
 
   it('context menu provides Mark as unread and restores blue dot', async () => {

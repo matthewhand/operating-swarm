@@ -19,7 +19,7 @@ from swarm.core.moa.config import (
 def test_merge_moa_config_defaults():
     cfg = merge_moa_config({})
     assert "moa" in cfg
-    assert cfg["moa"]["backend"] == "grok"
+    assert cfg["moa"]["backend"] == ""
     assert "analyst" in cfg["moa"]["participants"]
     assert "presets" in cfg["moa"]
 

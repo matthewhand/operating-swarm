@@ -2,8 +2,8 @@
 
 Read this file top-to-bottom; it is a worked tour of the API extension
 point. For the full interface (every hook, every capability axis), see
-the Blueprint SDK documentation (REQ-921 / #540) — these examples are
-the worked half of that deliverable (REQ-920 / #539).
+the Blueprint SDK documentation (REQ-921) — these examples are
+the worked half of that deliverable (REQ-920).
 
 Base: ApiKindBase (``swarm.core.kind_bases``). Why: this recipe hosts an
 openai-agents agent graph that runs *inside* Operating Swarm — the API kind is

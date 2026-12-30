@@ -1,5 +1,6 @@
 import type { Blueprint } from './api'
 import { editedAgentLabel } from './agentEdits'
+import { PRIMARY_SEAT_NAME, primarySeatDisplayName } from './agentProfile'
 import { isCliBlueprintId } from './cliAgentContext'
 import { seatDisplayName, type SeatKind } from './seatHealth'
 import { buildSkillRequest } from './skills'
@@ -21,8 +22,53 @@ export function seatRefForAgent(
   return { kind: 'api', seatId: id }
 }
 
-/** Default Support seat — first in the conversation rail (badge-only role colour). */
+/**
+ * Default Primary seat — first in the conversation rail (badge-only role colour).
+ *
+ * **This string is a blueprint id, not a seat id and not a role.** It is what
+ * `discover_blueprints` finds, and the backend's seat is `starter-support`. The
+ * three namespaces are still three namespaces; consolidating them is its own
+ * change, and naming this one honestly is the first half of that.
+ */
 export const SUPPORT_AGENT_ID = 'support'
+
+/**
+ * The seat's **role**. Renaming a role is safe — many seats share one, and
+ * nothing durable is keyed by it — which is why the rename was made here rather
+ * than on the seat id.
+ *
+ * Mirrors `ROLE_PRIMARY` in `src/swarm/core/agent_roles.py`. Two languages cannot
+ * import each other, so the contract between them is asserted on both sides.
+ */
+export const PRIMARY_ROLE_ID = 'primary'
+
+/**
+ * Every spelling that denotes this seat's role, under `normalizeAgentRole`'s
+ * normalisation.
+ *
+ * Two groups, and the difference matters:
+ *
+ *  - the **current** spellings — `primary`, `os_bot`, `osbot` — which
+ *    `ROLE_ALIASES` in `lib/agentRoles.ts` already maps onto the canonical id;
+ *  - the **retired** spelling — `support`, `helper` — which `ROLE_ALIASES`
+ *    deliberately still maps onto *itself*, so a stored assignment is not
+ *    silently re-labelled. `roles/registry.py` keeps the retired role registered
+ *    for exactly that reason, and this list is the recognition half of the same
+ *    promise: recognised as the hub, not relabelled as one.
+ *
+ * This is a *recognition* vocabulary, not a role vocabulary, which is why it
+ * lives beside the seat rather than in `ROLE_ALIASES`. `isPrimaryRole` in
+ * `agentRoles` answers the narrower question and must keep answering it with the
+ * canonical id only.
+ */
+export const PRIMARY_SEAT_ROLE_SPELLINGS: readonly string[] = [
+  PRIMARY_ROLE_ID,
+  'os_bot',
+  'osbot',
+  'support',
+  'helper',
+]
+
 /** Default Admin seat — zero-config onboarding seat (#893). */
 export const ADMIN_AGENT_ID = 'starter-admin'
 /** Catalog ids that ship for the gate seat (`tool_gate` is an alias). */
@@ -33,6 +79,39 @@ export const SKEPTIC_AGENT_ID = 'skeptic'
 const GATE_ID_ALIASES = new Set([GATE_AGENT_ID, TOOL_GATE_AGENT_ID, 'tool-gate', 'toolgate'])
 const SKEPTIC_ID_ALIASES = new Set([SKEPTIC_AGENT_ID, 'reviewer'])
 const ADMIN_ID_ALIASES = new Set([ADMIN_AGENT_ID, 'admin', 'administrator'])
+
+/**
+ * The role id *value* denotes, resolved onto {@link PRIMARY_ROLE_ID}, or the
+ * normalised value when it is neither.
+ *
+ * An identity rather than a verdict, so callers compare against
+ * {@link PRIMARY_ROLE_ID} instead of matching a string a rename invalidates.
+ */
+export function resolvePrimaryRole(raw: unknown): string {
+  const role = roleKey(raw)
+  if (!role) return ''
+  return PRIMARY_SEAT_ROLE_SPELLINGS.includes(role) ? PRIMARY_ROLE_ID : role
+}
+
+/**
+ * True when `raw` is the seat's role, under the current or the retired spelling.
+ *
+ * Same normalisation as `normalizeAgentRole`, deliberately: a role written
+ * `OS Bot` on a badge must be recognised here too, or recognition would depend
+ * on the spelling after all — just a different spelling.
+ */
+export function isPrimarySeatRole(raw: unknown): boolean {
+  return resolvePrimaryRole(raw) === PRIMARY_ROLE_ID
+}
+
+/** `normalizeAgentRole`'s key normalisation, restated so this module needs no import. */
+function roleKey(raw: unknown): string {
+  return String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '_')
+    .replace(/-/g, '_')
+}
 
 function stubBlueprint(
   id: string,
@@ -57,9 +136,9 @@ function stubBlueprint(
 
 export const SYNTHETIC_SUPPORT: Blueprint = stubBlueprint(
   SUPPORT_AGENT_ID,
-  'Support',
+  PRIMARY_SEAT_NAME,
   'Talk about the other agents.',
-  'support',
+  PRIMARY_ROLE_ID,
 )
 
 /** Synthetic Admin blueprint stub (#893) — shown when /v1/blueprints has no admin seat. */
@@ -92,8 +171,28 @@ function agentName(agent: { name?: string | null }): string {
   return (agent.name || '').trim().toLowerCase()
 }
 
-export function isSupportAgent(agent: { id: string; name?: string | null }): boolean {
-  return agentId(agent) === SUPPORT_AGENT_ID || agentName(agent) === 'support'
+/**
+ * True for the day-to-day Primary seat.
+ *
+ * Resolved through the seat's **role**, never through its display name. The old
+ * second clause was `agentName(agent) === 'support'`, and a display name is the
+ * one field the operator edits in Settings: the day the seat is renamed to
+ * Primary that clause goes false, the id clause stops matching too once the row
+ * is a renamed seat rather than the catalog entry, and sixteen non-test modules
+ * stop special-casing the seat the operator is talking to — silently, with
+ * nothing raised anywhere. `renameSeatInSettings` in the tests is that rename.
+ *
+ * The role clause covers both the current and the retired spellings, so a seat
+ * carrying `support` — every install that has not re-saved it since — is still
+ * recognised. That is the same promise `roles/registry.py` makes when it keeps
+ * the retired role registered.
+ */
+export function isSupportAgent(agent: {
+  id: string
+  name?: string | null
+  role?: unknown
+}): boolean {
+  return isPrimarySeatRole(agent.role) || agentId(agent) === SUPPORT_AGENT_ID
 }
 
 export function isAdminAgent(agent: { id: string; name?: string | null }): boolean {
@@ -116,7 +215,10 @@ export function isSkepticAgent(agent: { id: string; name?: string | null }): boo
 
 /** Ensure Support / Admin / gate / skeptic exist even when /v1/blueprints has no such seat. */
 export function ensureSupportAgent(agents: Blueprint[]): Blueprint[] {
-  const next = [...agents]
+  const next = agents.map(agent => {
+    const name = primarySeatDisplayName(agent.name || '', agent.role)
+    return name === agent.name ? agent : { ...agent, name }
+  })
   if (!next.some(isAdminAgent)) next.unshift(SYNTHETIC_ADMIN)
   if (!next.some(isSupportAgent)) next.unshift(SYNTHETIC_SUPPORT)
   if (!next.some(isGateAgent)) next.push(SYNTHETIC_GATE)

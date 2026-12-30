@@ -64,7 +64,8 @@ describe('#856 slice C: rail model module', () => {
   it('maps herdr rows onto the namespaced herdr: id', () => {
     const row = toSidebarHerdr({ name: 'alpha', remote: 'rc' } as never)
     expect(row.id).toBe('herdr:alpha')
-    expect(row.description).toContain('Herdr · rc')
+    expect(row.name).toBe('herdr')
+    expect(row.description).toBe('Saved history')
   })
 
   it('maps dynamic subagents with their spawn timestamp (#843)', () => {
@@ -259,6 +260,57 @@ describe('#856 slice C: useRailResize', () => {
     const { result } = renderHook(() => useRailResize({ narrow: false }))
     expect(result.current.railSide).toBe('left')
   })
+})
+
+it('normalizes programmatic desktop widths at the two-column labelled minimum', () => {
+  const { result } = renderHook(() => useRailResize({ narrow: false, minimumLabelledColumns: 2 }))
+  act(() => result.current.setRailWidth(ONE_COL_RAIL_WIDTH))
+  expect(result.current.railWidth).toBe(TWO_COL_RAIL_WIDTH)
+  act(() => result.current.setRailWidth((previous) => previous - 10))
+  expect(result.current.railWidth).toBe(TWO_COL_RAIL_WIDTH)
+})
+
+it.each([
+  [24, 301, false],
+  [36, ULTRACOMPACT_RAIL_WIDTH, true],
+])('resizes safely at a %ipx root font size', (fontSize, labelledWidth, compact) => {
+  const root = document.documentElement
+  const previousFontSize = root.style.fontSize
+  root.style.fontSize = `${fontSize}px`
+  saveRailWidth(TWO_COL_RAIL_WIDTH)
+  const { result, unmount } = renderHook(() => useRailResize({
+    narrow: false,
+    minimumLabelledColumns: 2,
+    pinnedCount: 3,
+  }))
+  try {
+    expect(result.current.railWidth).toBe(labelledWidth)
+    expect(result.current.isAvatarOnly).toBe(compact)
+
+    act(() => result.current.concealSidebar())
+    act(() => result.current.expandSidebar())
+    expect(result.current.railWidth).toBe(labelledWidth)
+    expect(loadRailWidth()).toBe(labelledWidth)
+
+    act(() => result.current.setRailWidth(ULTRACOMPACT_RAIL_WIDTH))
+    const direction = result.current.railSide === 'left' ? 1 : -1
+    act(() => result.current.handleResizeKeyDown({
+      key: direction === 1 ? 'ArrowRight' : 'ArrowLeft',
+      preventDefault: () => {},
+    } as React.KeyboardEvent<HTMLDivElement>))
+    expect(result.current.railWidth).toBe(labelledWidth)
+
+    act(() => result.current.setRailWidth(ULTRACOMPACT_RAIL_WIDTH))
+    act(() => result.current.beginResizeDrag(400, 1, null))
+    const clientX = 400 + direction * 150
+    act(() => window.dispatchEvent(new PointerEvent('pointermove', { clientX, pointerId: 1 })))
+    expect(result.current.railWidth).toBe(labelledWidth)
+    act(() => window.dispatchEvent(new PointerEvent('pointerup', { clientX, pointerId: 1 })))
+    expect(loadRailWidth()).toBe(labelledWidth)
+  } finally {
+    unmount()
+    root.style.fontSize = previousFontSize
+  }
 })
 
 describe('#1289 useRailResize — pinned-grid snap points', () => {

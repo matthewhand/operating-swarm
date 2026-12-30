@@ -28,6 +28,18 @@ What the replacement asserts
   badge at all, that a team row carries none, and that a pinned tile's badge
   sits in ``.os-fav-tile__badge``. A badge that leaked onto row two would fail
   that suite; it could not fail this file's regexes.
+* the badge's *class list* — that the role's colour class reaches the element —
+  is asserted by rendering too, in
+  ``webui/frontend/src/components/__tests__/RoleBadgeClassAssembly.test.tsx``.
+  This file used to ask for it with a regex over the row's source, requiring
+  ``os-agent-role-badge`` and ``roleCssClass(role)`` to sit adjacently in one
+  template literal. They stopped being adjacent because the badge became the
+  ``RoleBadgeIcon`` component, which owns the base class and appends the
+  caller's: the class list is assembled from two sources and is spelled in
+  neither, so no adjacency to require existed. The requirement itself did not
+  change, and the rendering suite pins it more tightly than the regex did — it
+  checks the class the role maps to, read from ``roleCssClass`` itself, so a
+  change to that mapping moves the assertion with it.
 """
 
 import re
@@ -62,12 +74,6 @@ def test_role_badge_is_handed_to_the_name_row_slot_not_inlined_on_row_two():
         "inlined chip on the snippet line is exactly what REQ-175 forbids"
     )
     assert "roleBadgeNode" in content
-
-    # The badge's className still carries the role's colour class — REQ-67.
-    assert re.search(
-        r"os-agent-role-badge[^\"`]*\$\{roleCssClass\(role\)\}",
-        content,
-    ), "the badge no longer applies roleCssClass(agent.role)"
 
     # No avatar-overlay badge remains: the Sep-2026 parity sweep moved the role
     # badge off the avatar onto the name line, and #849 aligned Team/Remote
@@ -122,7 +128,7 @@ def test_no_row_kind_carries_a_role_badge_on_its_snippet_line():
         f"expected one snippet line per row kind, found {len(snippet_lines)}"
     )
     for expression in snippet_lines:
-        assert "badge" not in expression.lower(), (
+        assert not re.search(r"roleBadgeNode|RoleBadgeIcon|roleCssClass|os-agent-role-badge", expression), (
             f"a rail row's snippet line references a badge: {expression[:80]}"
         )
 

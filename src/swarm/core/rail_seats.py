@@ -8,7 +8,7 @@ This is not a Django Agent archive. Live ``:8001`` had
 ``marketplace_blueprint`` count 0 — discovery *is* the seed. The cleanup
 helpers still archive leftover marketplace / custom-library clones of the
 demo recipe pack when those stores are non-empty, without deleting
-user-created seats. ``django_chat`` is already retired (#419 / #828); leftover
+user-created seats. ``django_chat`` is already retired; leftover
 ids stay in the denylist so a stale row cannot reappear as a rail agent.
 """
 
@@ -20,8 +20,8 @@ from typing import Any, Iterable, Mapping
 # Role seats that belong on the Grok AGENTS rail (gate/skeptic stay hide-seeded).
 RAIL_ROLE_IDS = frozenset({"support", "gate", "tool_gate", "skeptic"})
 
-# Catalog recipes that must not be peer Agent rows (audit #595 / #599).
-# Includes retired django_chat leftover ids (#419 / #828).
+# Catalog recipes that must not be peer Agent rows (audit).
+# Includes retired django_chat leftover ids.
 DEMO_CATALOG_IDS = frozenset(
     {
         "poets",
@@ -77,7 +77,7 @@ DEMO_CATALOG_IDS = frozenset(
 
 USER_SOURCE_MARKERS = frozenset({"user", "wizard", "custom", "add-agent"})
 
-# Add-agent custom seats (REQ-171B / #607). Remote uses /v1/remotes/, not this store.
+# Add-agent custom seats (REQ-171B). Remote uses /v1/remotes/, not this store.
 ADD_AGENT_SEAT_KINDS = frozenset({"cli", "api", "blueprint"})
 ADD_AGENT_SOURCE = "add-agent"
 
@@ -96,7 +96,7 @@ class CustomSeatError(ValueError):
 
 
 def _reject_incapable_seat_role(item: Mapping[str, Any], kind: str) -> None:
-    """#1706 D.16 — refuse a role write this seat kind cannot carry.
+    """D.16 — refuse a role write this seat kind cannot carry.
 
     ``build_custom_rail_item`` is the one chokepoint every custom rail-seat
     write passes through, so putting the check here means a caller cannot
@@ -313,7 +313,7 @@ def extract_cli_command(item: Mapping[str, Any] | None) -> str:
 
 
 def _stamp_cli_remote(raw: Any, *, command: str = "") -> dict[str, Any] | None:
-    """Issue #180: persist a serve-mode endpoint only for remote-capable CLIs."""
+    """persist a serve-mode endpoint only for remote-capable CLIs."""
     from swarm.core.cli_remote import (
         can_remote,
         cli_name_from_command,
@@ -359,7 +359,7 @@ def build_custom_rail_item(body: Mapping[str, Any], *, existing: Mapping[str, An
     if kind == "cli" and not command:
         raise CustomSeatError(CLI_COMMAND_REQUIRED_ERROR)
 
-    # #1706 D.16 — every rail-seat create/update funnels through here
+    # D.16 — every rail-seat create/update funnels through here
     # (the custom-blueprint POST and PATCH, the lifecycle create tool, the
     # Support NL path), so this is where a role the seat cannot carry is
     # refused. It asks the single decision point rather than restating the
@@ -434,10 +434,12 @@ def custom_library_to_blueprint_rows(
                 "source": raw.get("source") or ADD_AGENT_SOURCE,
                 "user_created": True,
                 "role": normalize_agent_role(raw.get("role")),
-                # #932: the agent popup's inline customisation reads these.
+                # the agent popup's inline customisation reads these.
                 "instructions": raw.get("instructions") or "",
                 "provider": raw.get("provider") or None,
                 "model": raw.get("model") or None,
+                "upstream_model": raw.get("upstream_model") or None,
+                "model_source": raw.get("model_source") or None,
                 "company_id": raw.get("company_id") or None,
                 "company_slug": raw.get("company_slug") or None,
                 "company_name": raw.get("company_name") or None,

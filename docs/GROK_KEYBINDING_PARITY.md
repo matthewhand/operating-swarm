@@ -5,7 +5,7 @@
 - **Issue:** [#552](https://github.com/matthewhand/open-swarm/issues/552) (REQ-150)
 - **Related:** [#547](https://github.com/matthewhand/open-swarm/issues/547) (REQ-147 discoverable tips + ⌘K search), [#492](https://github.com/matthewhand/open-swarm/issues/492) (search size)
 - **Snapshot:** `origin/main` @ `f6be01cd` (2026-09-04)
-- **Supersedes:** none. Complements [ADR-001](./ADR-001-primary-ui.md) (chrome) and [REQ-16 / REQ-17](./archive/requirements/REQ-16.md) (Grok-Bot rail + Search palette).
+- **Supersedes:** none. Complements [ADR-001](./ADR-001-primary-ui.md) (chrome) and internal reference omitted from source export (Grok-Bot rail + Search palette).
 
 **Decision for implementers:** stay consistent with **Grok Bot desktop** (xAI / Cursor Grok Bot app) where a binding is documented or owner-verified. Do not invent a second primary launcher. Expand only with chords Grok does not use (Alt/⌥ first). First implement ticket is [#547](https://github.com/matthewhand/open-swarm/issues/547): **⌘K / Ctrl+K opens the main Search palette**.
 
@@ -17,7 +17,7 @@ No secrets are documented here.
 
 ## 1. Scope and products (do not mix)
 
-Open-swarm’s product chrome is **Grok-Bot**: left rail + selected-agent chat (`App.tsx`, [FEATURE_STATUS.md](../FEATURE_STATUS.md), archived [REQ-16](./archive/requirements/REQ-16.md)). The parity target is that desktop chat UI, not every product named “Grok”.
+Open-swarm’s product chrome is **Grok-Bot**: left rail + selected-agent chat (`App.tsx`, [FEATURE_STATUS.md](../FEATURE_STATUS.md), archived internal reference omitted from source export). The parity target is that desktop chat UI, not every product named “Grok”.
 
 | Product | What it is | Use for this map |
 |---------|------------|------------------|
@@ -61,8 +61,8 @@ Chords are written `Ctrl+…` / `⌘…`. Windows and Linux use Control; macOS u
 | **⌘K / Ctrl+K** | Open **Search / command palette** (switch Bots, find messages / files / links / routines, open settings and actions) | **gap** | **Must match.** Owner (Matthew, [#547](https://github.com/matthewhand/open-swarm/issues/547)): “In Grok Bot UI, Ctrl+K / ⌘K opens search agents.” Official docs name the palette but **do not print the chord** ([chat-and-collaboration](https://docs.x.ai/grok-bot/chat-and-collaboration)). Community demo: Command+K jumps to a named Bot and tabs across Messages / Routines / Groups ([YouTube walkthrough](https://www.youtube.com/watch?v=XgkW4A6lrDY), transcript via youtube-distilled). **Today:** `experimental/CommandPalette.tsx` steals ⌘K/Ctrl+K (default **ON**) for leftover operator IA (Home / Blueprints / Teams…). Product `SearchPalette` opens only via rail click / `swarm:open-search` — **no global chord**. Confidence: **High** (owner + demo); official chord **unprinted**. |
 | **⌘N / Ctrl+N** | Sidebar **New** → New chat → **Create new agent** (also the New-chat entry for groups) | **gap** | Official: [Create and manage Bots](https://docs.x.ai/grok-bot/bots). Repeated in [Cursor Grok Bot docs](https://cursor.com/docs/grok-bot/work) and [DataCamp tutorial](https://www.datacamp.com/tutorial/grok-bot-tutorial). open-swarm has no New-agent chord on the Grok rail. Confidence: **High**. |
 | **⌘, / Ctrl+,** | Open **Settings** | **gap** | Official: [Settings and notifications](https://docs.x.ai/grok-bot/settings-and-notifications). Community: “sidebar account button, Cmd+,, or the command palette item Open settings” ([dennisyu.com playbook](https://dennisyu.com/how-i-use-grok-bot/)). open-swarm Settings is the gear / `swarm:open-settings` sheet only. Confidence: **High**. |
-| **Search / command palette** (open) | Switch Bots & groups; find messages, files, links, routines; open settings and common actions; jump to a hit in a conversation | **match** (surface) / **gap** (launcher) | Official: [Find prior work](https://docs.x.ai/grok-bot/chat-and-collaboration). open-swarm `SearchPalette` clones the same tabs: All · Messages · Bots · Groups · Files · Links · Routines · Actions ([REQ-17](./archive/requirements/REQ-17.md), `SEARCH_PALETTE_TABS`). Messages / Files / Links / Routines rows are still mostly empty chrome. Confidence: **High** that the *palette* is the Grok object; **High** that ⌘K should open it (row above). |
-| **⌃1 … ⌃9** (palette open) | Choose visible result row *N* | **match** | In-repo Grok-clone contract: “Rows: icon + name + one-line desc + ⌃N” ([REQ-17](./archive/requirements/REQ-17.md)). Implemented in `SearchPalette.tsx` (`Ctrl+1`…`9`; `SessionPicker.tsx` same). Official docs do **not** list this chord. Confidence: **Medium** (clone + tests; not printed by xAI). |
+| **Search / command palette** (open) | Switch Bots & groups; find messages, files, links, routines; open settings and common actions; jump to a hit in a conversation | **match** (surface) / **gap** (launcher) | Official: [Find prior work](https://docs.x.ai/grok-bot/chat-and-collaboration). open-swarm `SearchPalette` clones the same tabs: All · Messages · Bots · Groups · Files · Links · Routines · Actions (internal reference omitted from source export, `SEARCH_PALETTE_TABS`). Messages / Files / Links / Routines rows are still mostly empty chrome. Confidence: **High** that the *palette* is the Grok object; **High** that ⌘K should open it (row above). |
+| **⌃1 … ⌃9** (palette open) | Choose visible result row *N* | **match** | In-repo Grok-clone contract: “Rows: icon + name + one-line desc + ⌃N” (internal reference omitted from source export). Implemented in `SearchPalette.tsx` (`Ctrl+1`…`9`; `SessionPicker.tsx` same). Official docs do **not** list this chord. Confidence: **Medium** (clone + tests; not printed by xAI). |
 | **↑ / ↓**, **Enter**, **Esc** (palette open) | Move highlight; choose; close (click-outside also closes) | **match** | Same REQ-17 contract; wired in `SearchPalette.tsx`. YouTube demo uses Enter after Command+K. Confidence: **Medium**. |
 | **`/` in composer** | Reference a **saved skill** (`/` menu) | **gap** | Official: [Skills and routines](https://docs.x.ai/grok-bot/skills-routines-and-automations), [computer-and-apps](https://docs.x.ai/grok-bot/computer-and-apps). open-swarm Grok composer is a single-line `<input>` with no slash menu. **Do not** reuse leftover Agent Router “bare `/` opens search when not in an input” (`AgentSidebar/AgentSidebar.tsx`) — that collides with Grok’s composer `/`. Confidence: **High**. |
 | **`@` in composer** | Mention a Bot, group, routine, or connector | **gap** | Official: same pages as `/`. open-swarm has no mention picker. Confidence: **High**. |
@@ -111,7 +111,7 @@ Evidence on `main` @ `f6be01cd`. **No fake shortcuts.**
 
 ### 4.3 Known debt (already written down)
 
-[docs/debt/qa-wave1-webui.md](./debt/qa-wave1-webui.md) and [docs/debt/webui.md](./debt/webui.md): two launchers; experimental ⌘K is leftover operator IA; “If Search stays, delete ⌘K catalog or point ⌘K at `SearchPalette`.” #547 / #552 make that the **product** rule, not optional cleanup.
+internal reference omitted from source export and internal reference omitted from source export: two launchers; experimental ⌘K is leftover operator IA; “If Search stays, delete ⌘K catalog or point ⌘K at `SearchPalette`.” #547 / #552 make that the **product** rule, not optional cleanup.
 
 ---
 
@@ -191,9 +191,9 @@ If a live check disagrees with this table, **update this file** rather than codi
 
 - [#552](https://github.com/matthewhand/open-swarm/issues/552) (this map)
 - [#547](https://github.com/matthewhand/open-swarm/issues/547) — ⌘K = search agents; Alt/⌥ favourites; tip lace
-- [REQ-16](./archive/requirements/REQ-16.md), [REQ-17](./archive/requirements/REQ-17.md) — rail + Search overlay clone (`⌃N`, Esc, arrows, Enter)
+- internal reference omitted from source export, internal reference omitted from source export — rail + Search overlay clone (`⌃N`, Esc, arrows, Enter)
 - `webui/frontend/src/components/SearchPalette.tsx`, `App.tsx`, `experimental/CommandPalette.tsx`, `experimental/README.md`, `pages/ChatPage.tsx`
-- [docs/debt/qa-wave1-webui.md](./debt/qa-wave1-webui.md) — two-launcher debt
+- internal reference omitted from source export — two-launcher debt
 
 ### Community (mark as such)
 

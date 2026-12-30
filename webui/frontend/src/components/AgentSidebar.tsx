@@ -1,4 +1,12 @@
+import { activityReveal } from '../lib/activityContext'
+import { fleetNavigationForSeat } from '../lib/fleetNavigation'
+import { useManagedQuestionAgents } from '../lib/managedQuestions'
+import { useDecisionAttention } from '../features/chat/useDecisionAttention'
+import { folderRequestValue } from '../lib/agentFolder'
+import { peekConversationIdForAgent } from '../lib/agentChat'
+import { pageModalIsOpen } from '../lib/typingFocus'
 import { RailSections } from './sidebar/RailSections'
+import { cliKey, remoteKey, useSessionLabel } from '../lib/selectedSessionLabel'
 import { createRowRenderers } from './sidebar/rowsRender'
 import RailBulkBar from './RailBulkBar'
 import {
@@ -15,16 +23,20 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react'
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  ChartColumn,
+  Plug,
   Calendar,
+  MessagesSquare,
   ChevronRight,
   EyeOff,
-  Plug,
+  Menu,
   Search,
-  Server,
+  Settings,
   Pin,
   PinOff,
   Trash2,
@@ -46,11 +58,6 @@ import {
   terminateCliRun,
   type RouterDesign,
 } from '../lib/api'
-import {
-  DYNAMIC_SUBAGENT_SPAWNED_EVENT,
-  loadDynamicSubagents,
-  type DynamicSubagent,
-} from '../lib/dynamicSubagents'
 import { useOptionalToast } from './DaisyUI'
 import {
   CLI_PROCESS_STOPPED_TOAST,
@@ -67,7 +74,8 @@ import {
 } from '../lib/agentAttention'
 import { useAgentTurns } from '../lib/agentTurns'
 import AgentAvatar from './AgentAvatar'
-import { remoteThemeFace } from './RemoteThemeFace'
+import { AGENTS_SIDEBAR_ID } from './RailChrome'
+import { OPEN_CREATE_ROOM_EVENT, RoomRail } from './RoomRail'
 import {
   agentRole,
   isChiefOfStaff,
@@ -76,6 +84,7 @@ import {
   roleFromAgent,
 } from '../lib/agentRoles'
 import { isNonCatalogRailPinId, railSeatAgents } from '../lib/railSeats'
+import { listRooms, ROOMS_QUERY_KEY } from '../lib/rooms'
 import {
   HIDDEN_AGENTS_CHANGED_EVENT,
   hasHiddenAgentsStorage,
@@ -87,9 +96,7 @@ import {
 import {
   defaultHostname,
   loadHostname,
-  saveHostname,
   HOSTNAME_CHANGED_EVENT,
-  dispatchHostnameChanged,
 } from '../lib/hostname'
 import {
   GENERATION_COMPLETE_EVENT,
@@ -118,7 +125,6 @@ import {
   loadBumpCompleted,
   loadBumpScope,
   type BumpScope,
-  saveHostnameOverride,
 } from '../lib/settingsPrefs'
 import {
   activeRailNavIndex,
@@ -159,6 +165,13 @@ import {
   unpinAgent,
   type PinnedAgent,
 } from '../lib/pinnedAgents'
+import { relationForRoster } from '../lib/groupingTaxonomy'
+import {
+  experimentalStorageKey,
+  GROUP_CHATS_IN_RAIL_CHANGED,
+  hydrateExperimentalFlags,
+  isExperimentalFeatureEnabled,
+} from '../lib/experimentalFeatures'
 import { hydrateRailPrefs, saveUserPrefs } from '../lib/userPrefs'
 import {
   listAgentSessions,
@@ -167,31 +180,37 @@ import {
   sessionHref,
   shouldOpenSessionPicker,
 } from '../lib/scaleOutSessions'
-import { agentLabel, defaultBlueprintId, isSupportAgent } from '../lib/supportAgent'
+import { agentLabel, defaultBlueprintId, isSupportAgent, SUPPORT_AGENT_ID } from '../lib/supportAgent'
 import { seatHasSessions } from '../lib/seatCapabilities'
 import { AGENT_CHAT_SESSIONS_EVENT } from '../lib/agentChatSessions'
+import { ensureRailPreviewScope, getRailPreviewScope, subscribeRailPreviewScope, refreshRailPreviewScope, ownsRailPreview } from '../lib/railPreviewScope'
+import { fetchAsOwner, readApiJson } from '../lib/api/client'
+import type { RemotesListResponse } from '../lib/api/types'
 import {
-  agentBubbleThemeOverrides,
-  loadBubbleTheme,
+  bubbleThemeLayers,
+  type BubbleThemeTarget,
 } from '../lib/bubbleTheme'
-import { formatRailTimestamp, getRowLastMessage } from '../lib/chatTime'
-import { fetchTeamRosters, parseTeamRosters, teamHideId,   } from '../lib/teamRosters'
+import { formatRailTimestamp } from '../lib/chatTime'
+import { fetchTeamRosters, parseTeamRosters, teamHideId, type TeamRoster } from '../lib/teamRosters'
 import {
   fetchConfiguredRemotes,
   remoteDisplayName,
   remoteHideId,
   type RemoteEntry,
 } from '../lib/remotesCatalog'
-import { emptyArray, emptyObject } from '../lib/stableEmpty'
+import { emptyArray } from '../lib/stableEmpty'
 import {
   activeCliRailAgentId,
   activeRailId,
   herdrRowIdFromParams,
   railSelectionFromParams,
 } from '../lib/railActive'
-import { configuredRemotes } from '../lib/remotes'
+import { configuredRemotes, hermesProfileConnection, projectHermesConnections, preferredHermesProfile, isRemoteOpenEligible } from '../lib/remotes'
+import { readNativeBotPreference } from '../lib/nativeBotPreference'
 import { configuredCliNames, discoveredCliNames } from '../lib/cliAgents'
-import RemoteSessionsPopup from './RemoteSessionsPopup'
+import SectionFolderDialog from './SectionFolderDialog'
+import RemoteSessionsPopup, {isSwarmInstance} from './RemoteSessionsPopup'
+import RailFeedbackItem from './RailFeedbackItem'
 import UpdateChrome from './UpdateChrome'
 import {
   CHAT_CONNECTION_EVENT,
@@ -222,15 +241,15 @@ import {
   REMOTE_HEALTH_CHANGED_EVENT,
   isRemoteOffline,
   startRemoteHealthPolling,
+  syncRemoteHealthConfigurations,
   stopRemoteHealthPolling,
 } from '../lib/remoteHealth' // #1196
 import { stopTrackingSeatHealth, trackSeatHealth, type SeatRef } from '../lib/seatHealth' // #1658
 import {
   AGENT_CONVERSATION_EVENT,
   activeTaskSessionCount,
-  agentChatHref,
-  setConversationIdForAgent,
 } from '../lib/agentChat'
+import { osSessionListState } from '../lib/agentSessions'
 import {
   copyableConversationId,
   paneMenuItems,
@@ -246,6 +265,8 @@ import {
   railMoveToDestinations,
   railSectionsHasContent,
   partitionRowsBySection,
+  sectionFolder,
+  sectionHasFolder,
   sectionIdForAgent,
   toggleSectionCollapsed,
   toggleSectionInternalOnly,
@@ -256,26 +277,22 @@ import {
   isRailIdDeleted,
   loadDeletedRailIds,
 } from '../lib/deletedRailIds'
-import { openSearchPalette, type HiddenRailRow } from './searchPaletteKernel'
+import { OPEN_BOT_PICKER_EVENT, VERIFIED_REMOTE_CONVERSATION_EVENT, openSearchPalette, type BotPickerRow, type HiddenRailRow } from './searchPaletteKernel'
 import { isMacPlatform, searchShortcutLabel } from '../lib/keybindingTips'
 import {
   AGENT_EDITS_CHANGED_EVENT,
 } from '../lib/agentEdits'
 import { AGENT_PROFILE_CHANGED_EVENT } from '../lib/agentProfile'
 import { TEAM_EDITS_CHANGED_EVENT } from '../lib/teamEdits'
-import { declaredRosterForTeam,   } from '../lib/declaredRoster'
+import { declaredRosterForTeam } from '../lib/declaredRoster'
 import PersonaRoster from './PersonaRoster'
-import {
-  fetchCliSessions,
-  latestCliActivityMs,
-} from '../lib/cliSessions'
 import {
   hopContinueTargets,
 } from '../lib/cliSessionHop'
 import { FALLBACK_CLIS } from '../lib/chatStatus'
 import { OPEN_TEAM_COMPOSER_EVENT, TEAM_CREATED_EVENT } from './teamComposerKernel'
 import { openSettingsSheet } from './settings/kernel'
-import { OPEN_PLUGINS_EVENT } from '../lib/chromeOverlay'
+import { OPEN_CALENDAR_EVENT, OPEN_PLUGINS_EVENT } from '../lib/chromeOverlay'
 import { useCurrentAgent, isSwarmOwnedSeat } from '../lib/currentAgent'
 import RailContextMenu from './RailContextMenu'
 import RailSectionHeader, { RailSectionEmpty } from './RailSectionHeader'
@@ -287,13 +304,31 @@ import {
   COLLAPSED_RAIL_WIDTH,
 } from '../lib/railResize'
 import { SidebarConcealButton, SidebarExpandButton } from './SidepaneConceal'
+import '../features/chat/workspace/instanceFooter.css'
+import DisclosureChevron from './DisclosureChevron'
 import RailRowSlot from './RailRowSlot'
+// Mobile rail overflow: the tier that owns the rail's two mobile
+// accommodations — the pinned grid's placement (consumed by `RailSections`) and
+// the footer's collapsed/popout presentation. Declared in `responsivePrefs.ts`,
+// which already owns this app's tiered rail preferences, so the breakpoint is the
+// canonical `MOBILE_MAX_PX` rather than a width this component invented for
+// itself.
+import {
+  RAIL_FOOTER_MODE_CHANGED_EVENT,
+  loadRailFooterMode,
+  useResponsivePref,
+  type RailFooterMode,
+  type ResponsivePref,
+} from '../lib/responsivePrefs'
+import {
+  applySidePaneBottomLayoutAttribute,
+  useSidePaneBottomLayout,
+} from '../lib/sidePaneBottomLayoutPrefs'
 
 // #856 slice 3: module-scope rail-row surface moved verbatim to
 // features/sidebar/rows.ts; re-imported here so the component body and the
 // './AgentSidebar' import surface are unchanged.
 import {
-  API_ONLY_REASON,
   EMPTY_BLUEPRINTS,
   type AgentSidebarProps,
   type CliPickerState,
@@ -309,10 +344,10 @@ import {
   isCliRailAgent,
   isHerdrAgent,
   isRemoteRailAgent,
+  railSeatChatHref,
   sidebarHref,
   toSidebarCli,
   toSidebarCliName,
-  toSidebarDynamic,
   toSidebarHerdr,
 } from '../features/sidebar/rows'
 import { useRailRowOps } from '../features/sidebar/useRailRowOps'
@@ -322,9 +357,18 @@ import { useRailMenuCommands } from '../features/sidebar/useRailMenuCommands'
 import { useRailSessionCommands } from '../features/sidebar/useRailSessionCommands'
 import { useRailReveal } from '../features/sidebar/useRailReveal'
 import { sideAwarePopupAlign } from '../lib/railSide'
+// #1692: one avatar contract. Both row builders below used to copy
+// `agent.avatar_path` into a narrower prop, which silently dropped the other
+// three spellings `lib/seatAvatar` owns — so a row that carries its face under
+// `avatarSrc` / `avatar` / `src` showed the themed default in the Hidden-agents
+// list and in the Add-bot menu while the rail row showed the real face.
+import { seatAvatarSrc } from '../lib/seatAvatar'
+import { BLUEPRINTS_STALE_TIME_MS } from '../lib/blueprintsCatalog'
 import { useRailResize } from './sidebar/useRailResize'
+import { useRailDrawerFocusReturn } from '../lib/railDrawerFocusReturn'
 import type { AgentKind } from './AddAgentWizard'
 import AddBotMenu from './AddBotMenu'
+import DirectoryPickerModal from './DirectoryPickerModal'
 import { RailOverlays } from './sidebar/RailOverlays'
 
 const AgentCalendarView = lazy(() => import('./AgentCalendarView'))
@@ -332,18 +376,28 @@ const SessionPicker = lazy(() => import('./SessionPicker'))
 const CliSessionPicker = lazy(() => import('./CliSessionPicker'))
 const PluginsPopup = lazy(() => import('./PluginsPopup'))
 
-export const OPEN_CALENDAR_EVENT = 'open-calendar-view'
-/**
- * #1784 — how many CLI session reads the rail-activity fan-out keeps in flight.
- *
- * One per CLI rail row, so a busy host queues twenty-plus of them the instant
- * the query key settles. They all go through `apiGet`, which inherits
- * `pacedApiGet`'s shared `MAX_CONCURRENT_GETS = 4` gate — but that gate PACES a
- * burst, it does not reduce the request COUNT, so the rail's own reads occupy
- * every slot and the rest of the cold mount queues behind them. Two-wide keeps
- * the activity timestamps arriving without monopolising the gate.
- */
-const CLI_ACTIVITY_READ_WIDTH = 2
+function RailSettingsButton({ onOpen }: { onOpen?: () => void }) {
+  return (
+    <button
+      type="button"
+      className="os-rail-footer-btn os-rail-icon-badge flex w-full items-center gap-2 rounded-md px-1 py-1.5 text-sm text-base-content/60 hover:bg-base-300/30 hover:text-base-content"
+      onClick={(event) => {
+        const trigger = event.currentTarget
+        onOpen?.()
+        openSettingsSheet({ section: 'workspace', openNavigation: true, trigger })
+      }}
+      title="Settings"
+      aria-label="Open settings"
+      aria-haspopup="dialog"
+      data-testid="os-rail-settings-button"
+    >
+      <Settings className="h-4 w-4 shrink-0" aria-hidden="true" />
+      <span className="os-settings-label">Settings</span>
+    </button>
+  )
+}
+
+export { OPEN_CALENDAR_EVENT }
 export default function AgentSidebar({
   open = false,
   narrow = false,
@@ -354,27 +408,19 @@ export default function AgentSidebar({
   tabletDocked = false,
   onToggleTabletDock,
 }: AgentSidebarProps) {
-  const [dynamicSubagents, setDynamicSubagents] = useState<DynamicSubagent[]>(() =>
-    loadDynamicSubagents(),
-  )
-  const [subagentsCollapsed, setSubagentsCollapsed] = useState(false)
+  useEffect(() => ensureRailPreviewScope(), [])
+  const [, setSubagentsCollapsed] = useState(false)
   const [cliCollapsed, setCliCollapsed] = useState(false)
   const [remoteCollapsed, setRemoteCollapsed] = useState(false)
   const [apiCollapsed, setApiCollapsed] = useState(false)
   const [osCollapsed, setOsCollapsed] = useState(false)
 
-  useEffect(() => {
-    const onSpawned = () => {
-      setDynamicSubagents(loadDynamicSubagents())
-    }
-    window.addEventListener(DYNAMIC_SUBAGENT_SPAWNED_EVENT, onSpawned)
-    return () => window.removeEventListener(DYNAMIC_SUBAGENT_SPAWNED_EVENT, onSpawned)
-  }, [])
   const pickOrClose = onPick ?? onClose
   const drawerHidden = Boolean(narrow && !open)
-  const { pathname } = useLocation()
+  const { pathname, state: navigationState } = useLocation()
   const navigate = useNavigate()
   const queryClient = useQueryClient()
+  const decisionAgentIds = [...new Set([...(useDecisionAttention().agent_ids ?? []), ...useManagedQuestionAgents()])]
   const [searchParams] = useSearchParams()
   const onChat = pathname.startsWith('/chat') || pathname === '/'
   const selectedTeamId = onChat ? (searchParams.get('team') ?? '') : ''
@@ -389,6 +435,11 @@ export default function AgentSidebar({
   // row stands down — the URL names a seat, but the operator is in a chat.
   const activeSessionId = onChat ? (searchParams.get('session') ?? '').trim() : ''
   const activeRail = onChat ? activeRailId(railSelectionFromParams(searchParams)) : ''
+  const fleetRevealId = !selectedTeamId && !selectedRemoteId
+    ? fleetNavigationForSeat(navigationState, activeRail)?.seatId
+    : undefined
+  const activityRevealId = !selectedTeamId && !selectedRemoteId && activeRail === selectedId &&
+    activityReveal(navigationState, selectedId, activeSessionId) ? selectedId : undefined
   // #543: when the chat targets a herdr agent, that row is the active one.
   const activeHerdrRow = onChat ? herdrRowIdFromParams(searchParams) : ''
   // A `?blueprint=cli_agent&cli=<cli>` URL names a derived `<cli>_agent` row;
@@ -400,31 +451,146 @@ export default function AgentSidebar({
   const [deletedIds, setDeletedIds] = useState<string[]>(() => loadDeletedRailIds())
   const [deleteConfirm, setDeleteConfirm] = useState<ContextMenuState | null>(null)
   const [pins, setPins] = useState<PinnedAgent[]>(() => loadOrSeedPinnedAgents())
-  const [hoveringHidden, setHoveringHidden] = useState(false)
   const [pluginsOpen, setPluginsOpen] = useState(false)
+  const [pluginsGlobal,setPluginsGlobal]=useState(false)
   const [calendarOpen, setCalendarOpen] = useState(false)
   const [remotesPopupOpen, setRemotesPopupOpen] = useState(false)
+  const [remoteCatalogRevision,setRemoteCatalogRevision]=useState(0)
+  const remoteCatalogOwner=useSyncExternalStore(subscribeRailPreviewScope,getRailPreviewScope,getRailPreviewScope)
+  const remotesAnchorRef=useRef<HTMLElement|null>(null)
+  /* Side pane bottom items — collapsed/expanded presentation.
+   *
+   * `bottomLayout` is the DECLARED per-tier answer (sidePaneBottomLayoutPrefs),
+   * not a width read here, so "which tiers collapse the footer" has one owner
+   * and the component cannot drift from it. When it is `'expanded'` the trigger
+   * is never rendered and every row below is mounted exactly as it was — which
+   * is why this is a conditional render of the rows and not a `hidden` wrapper:
+   * a `hidden` ancestor still leaves its buttons in the tab order in some
+   * engines and in jsdom, and a collapsed menu whose entries you can still Tab
+   * onto is the "hidden tabbable control" the operator asked not to ship.
+   * Unmounting is the only way to make the claim true. Settings stays outside
+   * that group so the cog remains reachable while the hamburger is closed.
+   *
+   * The preference is read live rather than once, because it is an operator
+   * setting (Aesthetics → Responsive & Viewport) and a rail that ignored a change
+   * made two minutes ago would be a rail that cannot be configured. */
+  const [railFooterModePref, setRailFooterModePref] = useState<ResponsivePref<RailFooterMode>>(
+    () => loadRailFooterMode(),
+  )
+  useEffect(() => {
+    const sync = () => setRailFooterModePref(loadRailFooterMode())
+    window.addEventListener(RAIL_FOOTER_MODE_CHANGED_EVENT, sync)
+    window.addEventListener('storage', sync)
+    return () => {
+      window.removeEventListener(RAIL_FOOTER_MODE_CHANGED_EVENT, sync)
+      window.removeEventListener('storage', sync)
+    }
+  }, [])
+  const railFooterMode = useResponsivePref(railFooterModePref)
+  const bottomLayout = useSidePaneBottomLayout()
+  const compactFooter = bottomLayout === 'collapsed'
+  const [footerMoreOpen, setFooterMoreOpen] = useState(false)
+  const footerMoreRef = useRef<HTMLButtonElement | null>(null)
+  const footerRef = useRef<HTMLDivElement | null>(null)
+
+  /* Leaving the tier that owns the disclosure closes it. An open More that
+     survived a rotate into tablet would leave that footer rendering rows for a
+     state the trigger no longer describes — and `aria-expanded` is the whole
+     contract of that control, so a stale one is a wrong one. */
+  useEffect(() => {
+    setFooterMoreOpen(false)
+    setRemotesPopupOpen(false)
+  }, [compactFooter])
+
+  /* So does closing the drawer: reopening the rail on a phone starts from the
+     compact footer rather than from a six-row wall the operator has to dismiss
+     again. `open` is `true` unconditionally off the mobile tier, so this cannot
+     fire where there is no disclosure. */
+  useEffect(() => {
+    if (!open) { setFooterMoreOpen(false); setRemotesPopupOpen(false) }
+  }, [open])
+
+  /* Escape closes and hands focus back to the trigger. The revealed rows are a
+     menu of controls, so a keyboard user who opened it has to be able to put it
+     back the way they found it without Tab-ing through every row it revealed —
+     and returning focus is what stops the next Tab from starting somewhere
+     else in the rail entirely. */
+  useEffect(() => {
+    applySidePaneBottomLayoutAttribute(
+      document.documentElement,
+      footerMoreOpen ? 'expanded' : bottomLayout,
+    )
+  }, [bottomLayout, footerMoreOpen])
+
+  useEffect(() => {
+    if (!footerMoreOpen) return
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return
+      // A modal dialog already consumes Escape. Closing the footer as well
+      // pulls focus onto this toggle and fights that dialog's restore.
+      if (pageModalIsOpen()) return
+      setFooterMoreOpen(false)
+      footerMoreRef.current?.focus()
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => document.removeEventListener('keydown', onKeyDown)
+  }, [footerMoreOpen])
+
+  /* A press outside the footer closes it. `pointerdown` and not `click`,
+     because a press that BEGINS outside and ends inside — dragging a text
+     selection back into the rail — must not count as a dismissal, and
+     `pointerdown` fires before that can happen. The listener only exists while
+     the menu is open, so an idle rail has no document listener at all, and the
+     unmount path is the same cleanup. */
+  useEffect(() => {
+    if (!footerMoreOpen) return
+    const panel = footerRef.current?.querySelector<HTMLElement>('.os-rail-footer-popout')
+    const position = () => {
+      const button = footerMoreRef.current?.getBoundingClientRect()
+      if (!panel || !button) return
+      panel.style.right = Math.max(6, Math.min(window.innerWidth - panel.offsetWidth - 6, window.innerWidth - button.right)) + 'px'
+      panel.style.bottom = Math.max(6, window.innerHeight - Math.min(button.top, footerRef.current?.getBoundingClientRect().top ?? button.top) + 6) + 'px'
+    }
+    if (panel?.showPopover) {
+      panel.setAttribute('popover','manual')
+      panel.showPopover()
+      position()
+      window.addEventListener('resize', position)
+    }
+    panel?.querySelector<HTMLElement>('button:not(:disabled),a[href]')?.focus({ preventScroll: true })
+    const onPointerDown = (event: Event) => {
+      const target = event.target as Node | null
+      if (!target) return
+      if (footerMoreRef.current?.contains(target) || footerRef.current?.querySelector('.os-rail-footer-popout')?.contains(target)) return
+      setFooterMoreOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('resize', position)
+      if (panel?.isConnected && panel.hasAttribute('popover')) panel.hidePopover()
+    }
+  }, [footerMoreOpen])
   const [localWsStatus, setLocalWsStatus] = useState<ChatConnectionStatus>(() => getChatConnection())
   const [cliRunningIds, setCliRunningIds] = useState<Set<string>>(() => new Set())
   const [approvalWaitIds, setApprovalWaitIds] = useState<Set<string>>(() => new Set())
   const agentTurns = useAgentTurns()
   const toast = useOptionalToast()
 
-  // REQ-912 (#511): Plugins and Calendar only work for swarm-run seats. The
-  // selected seat is published by ChatPage (see lib/currentAgent.ts); the
-  // signal is reactive so switching seats re-evaluates the gate without a
-  // remount. Unknown/unresolved selection stays ENABLED (issue §6) so a
-  // transient load state cannot lock the operator out. Teams is not gated.
+  // The workspace menu is global. Agent composer plugin access remains
+  // separately capability gated and must never grant tools to native seats.
   const currentAgent = useCurrentAgent()
-  const pluginsCalendarSupported = currentAgent === null || isSwarmOwnedSeat(currentAgent)
-  const openPlugins = useCallback(() => {
-    if (!pluginsCalendarSupported) return
+  const agentPluginsSupported = currentAgent === null || isSwarmOwnedSeat(currentAgent)
+  const openPlugins = useCallback((global=false) => {
+    if (!global && !agentPluginsSupported) return
+    setPluginsGlobal(global)
+    setCalendarOpen(false)
     setPluginsOpen(true)
-  }, [pluginsCalendarSupported])
+  }, [agentPluginsSupported])
   const openCalendar = useCallback(() => {
-    if (!pluginsCalendarSupported) return
+    setPluginsOpen(false)
     setCalendarOpen(true)
-  }, [pluginsCalendarSupported])
+  }, [])
 
   useEffect(() => {
     const onOpenCalendar = () => openCalendar()
@@ -494,7 +660,7 @@ export default function AgentSidebar({
   }, [])
 
   useEffect(() => {
-    const onOpenPlugins = () => openPlugins()
+    const onOpenPlugins = (event:Event) => openPlugins((event as CustomEvent<{scope?:string}>).detail?.scope==='global')
     window.addEventListener(OPEN_PLUGINS_EVENT, onOpenPlugins)
     return () => window.removeEventListener(OPEN_PLUGINS_EVENT, onOpenPlugins)
   }, [openPlugins])
@@ -507,6 +673,8 @@ export default function AgentSidebar({
   const [sectionState, setSectionState] = useState<RailSectionsState>(() => loadRailSections())
   const [editingSectionId, setEditingSectionId] = useState<string | null>(null)
   const [editingSectionName, setEditingSectionName] = useState('')
+  // #2364: which section the working-Folder dialog is editing (null = closed).
+  const [sectionFolderSectionId, setSectionFolderSectionId] = useState<string | null>(null)
   const [sectionDropId, setSectionDropId] = useState<string | null>(null)
   const [settingsTick, setSettingsTick] = useState(0)
   const [dropActive, setDropActive] = useState(false)
@@ -617,7 +785,7 @@ export default function AgentSidebar({
     expandSidebar,
     handleResizeStart,
     handleResizeKeyDown,
-  } = useRailResize({ narrow, onClose, pinnedCount: pins.length })
+  } = useRailResize({ narrow, onClose, pinnedCount: pins.length, minimumLabelledColumns: 2 })
   useEffect(() => {
     // #1726: the chat-row store announces its own writes (it is written from
     // two surfaces — the row menu's "New session" and "+ Add bot"), so the
@@ -686,6 +854,10 @@ export default function AgentSidebar({
   const blueprintsQuery = useQuery({
     queryKey: ['blueprints'],
     queryFn: fetchBlueprints,
+    // #1867: the rail is the mount that remounts most, so this window is what
+    // decides the steady-state GET rate for the whole SPA. See
+    // `lib/blueprintsCatalog` for the value and the reasoning.
+    staleTime: BLUEPRINTS_STALE_TIME_MS,
     retry: 1,
   })
   const teamsQuery = useQuery({
@@ -713,6 +885,30 @@ export default function AgentSidebar({
     () => configuredRemotes(fullRemotesQuery.data),
     [fullRemotesQuery.data],
   )
+  // Bind observations from the existing rail/Fleet poll to the successful
+  // complete catalog. Never clear on a loading or failed read.
+  useEffect(()=>{
+    if(fullRemotesQuery.isSuccess&&!fullRemotesQuery.isError)syncRemoteHealthConfigurations(configuredRemotesList)
+  },[configuredRemotesList,fullRemotesQuery.isSuccess,fullRemotesQuery.isError])
+  // The footer is a new owner-bound navigation surface. Do not reuse the
+  // unscoped legacy rail catalog or its request coalescer (both may contain
+  // data from a previous named owner in this document).
+  const ownerRemoteCatalog=useQuery({
+    queryKey:['remotes-list','owner-footer',remoteCatalogOwner,remoteCatalogRevision],
+    enabled:Boolean(remoteCatalogOwner),
+    retry:false,gcTime:0,staleTime:0,
+    queryFn:async({signal})=>{
+      if(!remoteCatalogOwner||!ownsRailPreview(remoteCatalogOwner))throw new Error('Unverified account')
+      const response=await fetchAsOwner('/v1/remotes/',{cache:'no-store',signal})
+      const data=await readApiJson<RemotesListResponse>('/v1/remotes/',response)
+      if(data.rail_cache_scope!==remoteCatalogOwner||!ownsRailPreview(remoteCatalogOwner))throw new Error('Remote catalog account changed')
+      return data
+    },
+  })
+  const ownerCatalogVerified=Boolean(remoteCatalogOwner&&ownsRailPreview(remoteCatalogOwner)&&
+    ownerRemoteCatalog.isSuccess&&!ownerRemoteCatalog.isError&&!ownerRemoteCatalog.isFetching&&ownerRemoteCatalog.data?.rail_cache_scope===remoteCatalogOwner)
+  const ownerRemotes=useMemo(()=>ownerCatalogVerified?configuredRemotes(ownerRemoteCatalog.data):[],[ownerCatalogVerified,ownerRemoteCatalog.data])
+  const ownerCatalogState=!remoteCatalogOwner||ownerRemoteCatalog.isError?'error':ownerCatalogVerified?'ready':'loading'
   const cliQuery = useQuery({
     queryKey: ['cli-agents'],
     queryFn: fetchCliAgents,
@@ -727,6 +923,15 @@ export default function AgentSidebar({
     retry: 1,
     staleTime: 60 * 1000,
   })
+  // Same key and options as RoomRail, so this observer shares that request.
+  // Success, including an empty list, is the only state that may offer create.
+  const roomsQuery = useQuery({
+    queryKey: ROOMS_QUERY_KEY,
+    queryFn: listRooms,
+    staleTime: 30_000,
+    retry: false,
+  })
+  const canCreateRoom = roomsQuery.isSuccess
   const designedAgents = useMemo<SidebarAgent[]>(
     () =>
       (designsQuery.data?.data ?? [])
@@ -785,7 +990,10 @@ export default function AgentSidebar({
         })
       }
     }
-    const herdr = (herdrQuery.data?.data ?? []).map(toSidebarHerdr)
+    // Saved pane IDs are not seats. Keep a single historical entry for
+    // existing links until the configured provider supplies its own row.
+    const herdr = configuredRemotesList.some(row => row.kind === 'herdr') ? [] :
+      (herdrQuery.data?.data ?? []).slice(0, 1).map(toSidebarHerdr)
     const named = (cliQuery.data?.rail ?? []).map(toSidebarCli)
     // One row per discovered/configured CLI the wire rail does not already
     // name. The generic `cli_agent`/`api_agent` rows are skipped as coverage
@@ -810,13 +1018,11 @@ export default function AgentSidebar({
     const fromBlueprintsNoCli = fromBlueprints.filter((a) => !namedIds.has(a.id) && a.id !== 'api_agent')
     // Designed (router) agents join the rail; skip ids a live row already owns.
     const designed = designedAgents.filter((a) => !seen.has(a.id) && !namedIds.has(a.id))
-    const dynamicSidebar = dynamicSubagents.map(toSidebarDynamic)
     const list = [
       ...fromRosters,
       ...fromBlueprintsNoCli,
       ...herdr,
       ...designed,
-      ...dynamicSidebar.filter((a) => !seen.has(a.id) && !namedIds.has(a.id)),
     ]
     const support = list.filter((a) => isSupportAgent(a))
     // Named api_agent comes from /v1/cli-agents/. Add-agent API customs stay
@@ -836,48 +1042,12 @@ export default function AgentSidebar({
       return 4
     }
     return merged.sort((a, b) => railRank(a) - railRank(b))
-  }, [catalog, cliQuery.data, herdrQuery.data, teams, designedAgents, dynamicSubagents])
-  const cliAgentsForActivity = useMemo(
-    () =>
-      agents
-        .filter((a) => a.kind === 'cli' && typeof a.cli === 'string' && a.cli.length > 0)
-        .map((a) => ({ id: a.id, cli: a.cli as string })),
-    [agents],
-  )
-  const cliActivityQuery = useQuery({
-    queryKey: [
-      'cli-rail-activity',
-      cliAgentsForActivity.map((a) => `${a.id}:${a.cli}`).join('|'),
-    ],
-    queryFn: async () => {
-      const out: Record<string, number> = {}
-      // #1784: read the seats two at a time instead of all at once, writing into
-      // the same `out` record. The per-seat try/catch is unchanged, so a failure
-      // is still an honest gap (the row shows no timestamp) rather than a
-      // rejection that loses the whole map. Deliberately no `delay()` between
-      // windows: that would only trade the burst for a slow rail.
-      for (let i = 0; i < cliAgentsForActivity.length; i += CLI_ACTIVITY_READ_WIDTH) {
-        const window = cliAgentsForActivity.slice(i, i + CLI_ACTIVITY_READ_WIDTH)
-        await Promise.all(
-          window.map(async ({ id, cli }) => {
-            try {
-              const ms = latestCliActivityMs(await fetchCliSessions(id, cli))
-              if (ms != null) out[id] = ms
-            } catch {
-              /* honest gap: row simply shows no timestamp */
-            }
-          }),
-        )
-      }
-      return out
-    },
-    enabled: cliAgentsForActivity.length > 0,
-    staleTime: 5 * 60 * 1000,
-  })
-  const cliActivityByAgent = useMemo(
-    () => cliActivityQuery.data ?? emptyObject<Record<string, number>>(),
-    [cliActivityQuery.data],
-  )
+  }, [catalog, cliQuery.data, herdrQuery.data, teams, designedAgents, configuredRemotesList])
+  const activeProvider = searchParams.get('cli') ||
+    agents.find(row => row.id === selectedId && row.kind === 'cli')?.cli || ''
+  const sessionSubtitle = useSessionLabel(selectedRemoteId
+    ? remoteKey(selectedRemoteId, activeSessionId)
+    : cliKey(selectedId, activeProvider, activeSessionId))
   const rosterById = useMemo(() => new Map(teams.map((r) => [r.id, r])), [teams])
   const childTeamIds = useMemo(() => {
     const ids = new Set<string>()
@@ -953,6 +1123,13 @@ export default function AgentSidebar({
     EMPTY_RAIL_SELECTION,
   )
   const railRootRef = useRef<HTMLElement | null>(null)
+  const railBackdropRef = useRef<HTMLButtonElement | null>(null)
+  useRailDrawerFocusReturn({
+    overlayOpen: narrow && open && !tabletDocked,
+    drawerHidden,
+    drawerRef: railRootRef,
+    backdropRef: railBackdropRef,
+  })
   const railSelectableOrder = useCallback(() => {
     const root = railRootRef.current
     if (!root) return [] as string[]
@@ -1130,7 +1307,10 @@ export default function AgentSidebar({
     // #1196: remote health is a shared store now — a probe finishing re-renders
     // the rows so offline dots appear/disappear without a poll of their own.
     window.addEventListener(REMOTE_HEALTH_CHANGED_EVENT, onSettings)
-    return () => window.removeEventListener(REMOTE_HEALTH_CHANGED_EVENT, onSettings)
+    return () => {
+      window.removeEventListener(AGENT_SETTINGS_CHANGED_EVENT, onSettings)
+      window.removeEventListener(REMOTE_HEALTH_CHANGED_EVENT, onSettings)
+    }
   }, [])
 
   // #1196: the sidebar starts the shared health poll once remotes are known.
@@ -1159,9 +1339,9 @@ export default function AgentSidebar({
       agents.filter(
         (agent) =>
           !isRailIdDeleted(agent.id, deletedIds) &&
-          !resolvedHiddenIds.includes(agent.id),
+          (agent.id === fleetRevealId || agent.id === activityRevealId || !resolvedHiddenIds.includes(agent.id)),
       ),
-    [agents, resolvedHiddenIds, deletedIds],
+    [agents, resolvedHiddenIds, deletedIds, fleetRevealId, activityRevealId],
   )
   const hiddenAgents = useMemo(
     () =>
@@ -1203,10 +1383,31 @@ export default function AgentSidebar({
   // The interval must not outlive the rail: nothing else calls
   // `stopTrackingSeatHealth`, so without this a closed sidebar keeps polling.
   useEffect(() => () => stopTrackingSeatHealth(), [])
+  const [showGroupChats, setShowGroupChats] = useState(
+    () => isExperimentalFeatureEnabled('group_chats_in_rail'),
+  )
+  useEffect(() => {
+    const sync = () => setShowGroupChats(isExperimentalFeatureEnabled('group_chats_in_rail'))
+    const onStorage = (event: StorageEvent) => {
+      if (!event.key || event.key === experimentalStorageKey('group_chats_in_rail')) sync()
+    }
+    window.addEventListener(GROUP_CHATS_IN_RAIL_CHANGED, sync)
+    window.addEventListener('storage', onStorage)
+    void hydrateExperimentalFlags()
+    return () => {
+      window.removeEventListener(GROUP_CHATS_IN_RAIL_CHANGED, sync)
+      window.removeEventListener('storage', onStorage)
+    }
+  }, [])
+  const showRoster = useCallback(
+    (team: TeamRoster) => showGroupChats || relationForRoster(team) !== 'concurrent',
+    [showGroupChats],
+  )
   const visibleTeams = useMemo(
     () =>
       teams.filter(
         (team) =>
+          showRoster(team) &&
           // #687: team rows answer ONLY to their namespaced rail id
           // (team:<id>). A bare-id delete belongs to an agent seat — honoring
           // it here too is how deleting one agent made a same-id team
@@ -1214,44 +1415,58 @@ export default function AgentSidebar({
           !isRailIdDeleted(teamHideId(team.id), deletedIds) &&
           !resolvedHiddenIds.includes(teamHideId(team.id)),
       ),
-    [teams, resolvedHiddenIds, deletedIds],
+    [teams, resolvedHiddenIds, deletedIds, showRoster],
   )
   const visibleRootTeams = useMemo(
     () =>
       rootTeams.filter(
         (team) =>
+          showRoster(team) &&
           // #687: namespaced rail id only — see visibleTeams.
           !isRailIdDeleted(teamHideId(team.id), deletedIds) &&
           !resolvedHiddenIds.includes(teamHideId(team.id)),
       ),
-    [rootTeams, resolvedHiddenIds, deletedIds],
+    [rootTeams, resolvedHiddenIds, deletedIds, showRoster],
   )
   const hiddenTeams = useMemo(
     () =>
       teams.filter(
         (team) =>
+          showRoster(team) &&
           // #687: namespaced rail id only — see visibleTeams.
           !isRailIdDeleted(teamHideId(team.id), deletedIds) &&
           resolvedHiddenIds.includes(teamHideId(team.id)),
       ),
-    [teams, resolvedHiddenIds, deletedIds],
+    [teams, resolvedHiddenIds, deletedIds, showRoster],
   )
-  const visibleRemotes = useMemo(
-    () =>
-      remotes.filter(
-        (remote) =>
-          // #687: remote rows answer ONLY to remote:<id>. This bare-id check
-          // is the showstopper: deleting the Hermes *agent* seat marked the
-          // bare id and the Hermes *remote* vanished with it.
-          !isRailIdDeleted(remoteHideId(remote.id), deletedIds) &&
-          !resolvedHiddenIds.includes(remoteHideId(remote.id)),
-      ),
-    [remotes, resolvedHiddenIds, deletedIds],
-  )
+  const visibleRemoteMembers = useMemo(() => remotes.filter(remote =>
+    isRemoteOpenEligible(remote) &&
+    !isRailIdDeleted(remoteHideId(remote.id), deletedIds) &&
+    !resolvedHiddenIds.includes(remoteHideId(remote.id))
+  ), [remotes, resolvedHiddenIds, deletedIds])
+  // One server row; retain actual pin and profile IDs (never rewrite stored
+  // favorites). A pin is an identity shortcut, but opening the connection
+  // restores the last explicitly chosen member.
+  const visibleRemotes = useMemo(() => projectHermesConnections(visibleRemoteMembers, group =>
+    group.members.find(row=>pins.some(pin=>pin.id===remoteHideId(row.id)))?.id || group.anchor
+  ).map(remote=>{
+    const group=hermesProfileConnection(visibleRemoteMembers,remote.id)
+    const all=hermesProfileConnection(remotes,remote.id)
+    return group && all ? {...remote,profileIds:group.members.map(x=>x.id),
+      routeProfileId:preferredHermesProfile(group,selectedRemoteId,readNativeBotPreference(getRailPreviewScope(),all.anchor)?.id||'')} : remote
+  }), [visibleRemoteMembers,remotes,pins,selectedRemoteId])
+  const instances = ownerRemotes.filter(isSwarmInstance)
+  const instance = instances.find(remote => remote.id === selectedRemoteId)
+  const instanceTitle = instance?.title || (selectedRemoteId&&!ownerCatalogVerified?'Instance unverified':hostname||defaultHostname())
+  // An IP is an endpoint, not a readable workspace name. Keep it intact in
+  // the native picker and tooltip without spending the rail on a partial IP.
+  const compactTitle = /^(?:\d+\.){3}\d+$/.test(instanceTitle) || instanceTitle.includes(':')
+    ? 'Swarm' : instanceTitle.split('.')[0]
   const hiddenRemotes = useMemo(
     () =>
       remotes.filter(
         (remote) =>
+          isRemoteOpenEligible(remote) &&
           // #687: namespaced rail id only — see visibleRemotes.
           !isRailIdDeleted(remoteHideId(remote.id), deletedIds) &&
           resolvedHiddenIds.includes(remoteHideId(remote.id)),
@@ -1288,8 +1503,8 @@ export default function AgentSidebar({
         id: agent.id,
         name: agentLabel(agent),
         description: agent.description || 'Agent hidden from the rail',
-        href: agentChatHref(agent.id),
-        avatarPath: agent.avatar_path ?? null,
+        href: railSeatChatHref(agent.id),
+        avatarPath: seatAvatarSrc(agent),
         tab: 'Agents',
       })
     }
@@ -1356,7 +1571,7 @@ export default function AgentSidebar({
     for (const chat of chatRows) {
       const seat = seatById.get(chat.agentId)
       if (!seat) continue
-      if (resolvedHiddenIds.includes(chat.agentId)) continue
+      if (resolvedHiddenIds.includes(chat.agentId)&&(chat.agentId!==activityRevealId||chat.sessionId!==activeSessionId)) continue
       /* The chat rides ON ITS OWN ROW, tagged via `railChat` on the row's agent
        * object. It is NOT a seat-keyed lookup: a lookup would also hand the
        * chat to the seat's own row, and one of the two would then be wearing
@@ -1364,7 +1579,23 @@ export default function AgentSidebar({
        * deleted the seat row. #1709's "one row per seat" stays literally true:
        * the seat row is still there, still carries the stacked session faces,
        * and still owns the active state; the chat is a second row beside it. */
-      const chatAgent = { ...seat, railChat: chat } as typeof seat
+      /* The chat's NAME comes from Django, not from this cache. `railChatRows` is
+       documented as a best-effort local cache, and it is written once — at the
+       moment the chat is created, when the session has no title yet. The
+       retitle that names a chat after its first exchange therefore never
+       arrives, and the row would read "New chat" for the life of the thread.
+       So the canonical session's title wins where there is one, and the cached
+       title stays as the fallback for a seat the session list has not caught
+       up with — a stale cache must not blank a row, only ever fail to improve
+       it. Nothing is written back here: the cache is refreshed by the surface
+       that owns it, not by a reader. */
+      const canonicalTitle = sessionsByAgent[chat.agentId]?.find(
+        (session) => session.id === chat.sessionId,
+      )?.title
+      const chatAgent = {
+        ...seat,
+        railChat: canonicalTitle ? { ...chat, title: canonicalTitle } : chat,
+      } as typeof seat
       const row: RailRow = { kind: 'agent', id: chat.id, agent: chatAgent }
       const bucket = chatsBySeat.get(chat.agentId)
       if (bucket) bucket.push(row)
@@ -1385,7 +1616,7 @@ export default function AgentSidebar({
     }
     return excludePinnedFromList(
       withChats,
-      pins,
+      pins.filter(pin=>!(pin.id===activityRevealId&&resolvedHiddenIds.includes(pin.id))),
     )
   }, [
     supportAgents,
@@ -1397,6 +1628,7 @@ export default function AgentSidebar({
     pins,
     chatRows,
     resolvedHiddenIds,
+    sessionsByAgent,activityRevealId,activeSessionId,
   ])
   const orderedRows = useMemo(
     () => applyRailOrder(catalogRows, railOrder),
@@ -1437,12 +1669,13 @@ export default function AgentSidebar({
 
   const sectionBlocks = useMemo(() => {
     const baseBlocks = partitionRowsBySection(orderedRows, sectionState)
-    const dynamicIds = new Set(dynamicSubagents.map((s) => s.id))
+    // #2558: spawned helpers never occupy the rail, so the dynamic-id set
+    // stays empty and no Subagents section is synthesised.
+    const dynamicIds = new Set<string>()
     const osRows: RailRow[] = []
     const remoteRows: RailRow[] = []
     const cliRows: RailRow[] = []
     const apiRows: RailRow[] = []
-    const subagentRows: RailRow[] = []
 
     const updatedBlocks = baseBlocks.map((block) => {
       if (block.id !== UNASSIGNED_SECTION_ID) return block
@@ -1453,14 +1686,13 @@ export default function AgentSidebar({
         else if (bucket === 'remote') remoteRows.push(row)
         else if (bucket === 'cli') cliRows.push(row)
         else if (bucket === 'api') apiRows.push(row)
-        else if (dynamicIds.has(row.id)) subagentRows.push(row)
         else standardRows.push(row)
       }
       return { ...block, rows: standardRows }
     })
 
-    // OS / Remote / CLI / API lead the list; existing sections (custom +
-    // Subagents) and Unassigned keep their relative order underneath.
+    // OS / Remote / CLI / API lead the list; existing sections and Unassigned
+    // keep their relative order underneath.
     const kindBlocks = (
       [
         { id: 'os', name: 'OS', collapsed: osCollapsed, rows: osRows },
@@ -1478,29 +1710,11 @@ export default function AgentSidebar({
       .map((block) => ({ ...block, custom: false }))
     updatedBlocks.splice(0, 0, ...kindBlocks)
 
-    if (subagentRows.length > 0) {
-      const subagentsBlock = {
-        id: 'subagents',
-        name: 'Subagents',
-        collapsed: subagentsCollapsed,
-        rows: subagentRows,
-        custom: false,
-      }
-      const unassignedIdx = updatedBlocks.findIndex((b) => b.id === UNASSIGNED_SECTION_ID)
-      if (unassignedIdx >= 0) {
-        updatedBlocks.splice(unassignedIdx, 0, subagentsBlock)
-      } else {
-        updatedBlocks.push(subagentsBlock)
-      }
-    }
-
     return updatedBlocks
   }, [
     orderedRows,
     sectionState,
-    dynamicSubagents,
     autoSectionOfRow,
-    subagentsCollapsed,
     cliCollapsed,
     remoteCollapsed,
     apiCollapsed,
@@ -1524,24 +1738,132 @@ export default function AgentSidebar({
   const knownRailIds = useMemo(() => new Set(agents.map((agent) => agent.id)), [agents])
   const catalogById = useMemo(() => new Map(catalog.map((row) => [row.id, row])), [catalog])
   const catalogReady = Boolean(propBlueprints) || !blueprintsQuery.isPending
+  // A saved pin is a shortcut, never permission to bypass a read-only
+  // connection. Keep it stored in case the operator later enables sending.
+  const readOnlyPins = useMemo(
+    () => new Set([...remotes, ...configuredRemotesList]
+      .filter(remote => !isRemoteOpenEligible(remote))
+      .map(remote => remoteHideId(remote.id))),
+    [remotes, configuredRemotesList],
+  )
   const visiblePins = useMemo(
     () =>
       pins.filter((pin) => {
+        if (!showGroupChats && pin.id.startsWith('team:')) {
+          const team = rosterById.get(pin.id.slice('team:'.length))
+          if (!team || !showRoster(team)) return false
+        }
         if (resolvedHiddenIds.includes(pin.id) || isRailIdDeleted(pin.id, deletedIds)) {
           return false
         }
+        if (pin.id.startsWith('remote:') && (
+          readOnlyPins.has(pin.id) || !isRemoteOpenEligible({ id: pin.id.slice('remote:'.length) })
+        )) return false
         if (knownRailIds.has(pin.id) || isNonCatalogRailPinId(pin.id)) return true
         if (!catalogReady) return true
         const catalogRow = catalogById.get(pin.id)
         if (catalogRow && catalogRow.rail !== true) return false
         return true
+      }).flatMap(pin=>{
+        const group=visibleRemotes.find(remote=>remote.profileIds?.includes(pin.id.slice(7)) && pin.id.startsWith('remote:'))
+        if(!group)return [pin]
+        if(pin.id!==remoteHideId(group.id))return []
+        return [{...pin,name:group.title,profileIds:group.profileIds,routeProfileId:group.routeProfileId}]
       }),
-    [pins, resolvedHiddenIds, deletedIds, knownRailIds, catalogReady, catalogById],
+    [visibleRemotes,pins, resolvedHiddenIds, deletedIds, knownRailIds, catalogReady, catalogById, showGroupChats, showRoster, rosterById, readOnlyPins],
+  )
+  // Alt+Down must walk the rail in the order the rail SHOWS. `orderedRows`
+  // is the flat, pre-section catalog order; the rail renders `sectionBlocks`,
+  // which splices the derived OS / Remote / CLI / API blocks ahead of the stored
+  // sections and Unassigned. Feeding the flat list made the first stop after the
+  // pin grid a CLI row while the operator was looking at Remote. A collapsed
+  // block contributes no rows, so its agents stop being invisible nav stops.
+  const navRows = useMemo(
+    () => sectionBlocks.filter((block) => !block.collapsed).flatMap((block) => block.rows),
+    [sectionBlocks],
   )
   const hotkeyTargets = useMemo(
-    () => computeRailNavSequence({ visiblePins, orderedRows }),
-    [visiblePins, orderedRows],
+    () => computeRailNavSequence({ visiblePins, orderedRows: navRows }),
+    [visiblePins, navRows],
   )
+
+  const verifiedRemoteConversations = useRef(new Map<string, string>())
+  useEffect(() => {
+    const rememberRemoteConversation = (event: Event) => {
+      const detail = (event as CustomEvent<{ remote: string; session: string; missing?: boolean }>).detail
+      if (!detail?.remote || !detail.session) return
+      const remembered = verifiedRemoteConversations.current
+      if (detail.missing) {
+        if (remembered.get(detail.remote) === detail.session) remembered.delete(detail.remote)
+      } else {
+        remembered.set(detail.remote, detail.session)
+      }
+    }
+    window.addEventListener(VERIFIED_REMOTE_CONVERSATION_EVENT, rememberRemoteConversation)
+    return () => window.removeEventListener(VERIFIED_REMOTE_CONVERSATION_EVENT, rememberRemoteConversation)
+  }, [])
+
+  useEffect(() => {
+    const openBots = () => {
+      const persistentIds = new Set([
+        SUPPORT_AGENT_ID,
+        ...catalog.filter(row => row.rail === true).map(row => row.id),
+        ...(cliQuery.data?.rail ?? []).map(row => row.id),
+        ...designedAgents.map(row => row.id),
+      ])
+      const byId = new Map<string, BotPickerRow>()
+      const pinnedRows: RailRow[] = []
+      for (const pin of visiblePins) {
+        const agent = visibleAgents.find(row => row.id === pin.id)
+        const remote = visibleRemotes.find(row => remoteHideId(row.id) === pin.id)
+        if (agent) pinnedRows.push({ kind: 'agent', id: agent.id, agent })
+        else if (remote) pinnedRows.push({ kind: 'remote', id: pin.id, remote })
+      }
+      for (const row of [...pinnedRows, ...orderedRows]) {
+        if (byId.has(row.id)) continue
+        if (row.kind === 'remote') {
+          const id = row.remote.routeProfileId || row.remote.id
+          const session = verifiedRemoteConversations.current.get(id) ?? ''
+          const params = new URLSearchParams({ remote: id })
+          if(row.remote.profileIds){params.set('seatView','browse');params.set('hermesConnection','1')}
+          else if (session) params.set('session', session)
+          else params.set('seatView', 'browse')
+          byId.set(row.id, {
+            id: row.id,
+            name: remoteDisplayName(row.remote),
+            avatarPath: seatAvatarSrc(row.remote),
+            href: '/chat?' + params,
+          })
+        } else if (row.kind === 'agent' && persistentIds.has(row.id)) {
+          const agent = row.agent
+          const params = new URL(sidebarHref(agent), window.location.origin).searchParams
+          const cli = params.get('cli') || ''
+          const seat = params.get('blueprint') === 'cli_agent' && cli ? cli + '_agent' : agent.id
+          const session = peekConversationIdForAgent(seat)
+          if (session && agent.installed !== false && !params.has('remote')) params.set('session', session)
+          else {
+            params.delete('session')
+            params.set('seatView', 'browse')
+          }
+          byId.set(row.id, {
+            id: row.id,
+            name: agentLabel(agent),
+            avatarPath: seatAvatarSrc(agent),
+            href: '/chat?' + params,
+          })
+        }
+      }
+      const pinned = visiblePins.flatMap(pin => {
+        const row = byId.get(pin.id)
+        if (!row) return []
+        byId.delete(pin.id)
+        return [row]
+      })
+      openSearchPalette({ botRows: [...pinned, ...byId.values()] })
+    }
+    window.addEventListener(OPEN_BOT_PICKER_EVENT, openBots)
+    return () => window.removeEventListener(OPEN_BOT_PICKER_EVENT, openBots)
+  }, [catalog, cliQuery.data, designedAgents, orderedRows, visibleAgents, visiblePins, visibleRemotes])
 
   const navScrollRef = useRef<HTMLElement | null>(null)
   const [canScroll, setCanScroll] = useState(false)
@@ -1569,7 +1891,24 @@ export default function AgentSidebar({
       ro.observe(el)
       // #1247: rows/sections collapse changes scrollHeight without a scroll
       // event, so re-derive the chevron flags from the container's box too.
-      if (el.firstElementChild) ro.observe(el.firstElementChild)
+      //
+      // The list is named, not `el.firstElementChild`. That positional read was
+      // only ever correct while the pinned grid was a SIBLING above the scroller
+      // and the list was therefore always first; the mobile tier's declared
+      // `scroller` placement makes the pinned grid that first child instead, so
+      // the subscription silently moved onto a box that does not change when a
+      // section is collapsed — and the fade/chevron flags then survive a height
+      // change that is neither a row-count nor a pin-count change, so nothing
+      // re-runs this effect to correct them. `rail-scroll-fade` renders on every
+      // tier, so a stale flag is a lit fade over a list with nothing to scroll,
+      // or a dark one over content below the fold.
+      //
+      // `.os-agent-list` is the element whose own height tracks its rows on both
+      // placements, so naming it makes the subscription mean the same thing
+      // before and after the grid moved. No new observer and no new store: this
+      // is the observer that was already here, pointed at the right box.
+      const list = el.querySelector('.os-agent-list')
+      if (list) ro.observe(list)
       return () => ro.disconnect()
     }
     return undefined
@@ -1626,9 +1965,15 @@ export default function AgentSidebar({
     setPins,
     setNotifyIds,
     setNotifyHint,
+    sectionFolderSectionId,
+    setSectionFolderSectionId,
   })
   const {
+    folderPicker,
+    closeFolderPicker,
+    commitFolderPicker,
     closeMenu,
+    applySectionFolder,
     commitSectionRename,
     cancelSectionRename,
     handleMoveTo,
@@ -1982,16 +2327,15 @@ export default function AgentSidebar({
     [agents, pins, remotes, teams],
   )
 
-  // #1674: the Add-bot menu lists the SAME `agents` the rail renders — no
-  // second registry. Display names go through `rowDisplayName` so a pin rename
-  // reads identically in the menu and in the rail.
+  // The Add-bot menu lists the SAME `agents` the rail renders — no second
+  // registry. Display names go through `rowDisplayName` so a pin rename reads
+  // identically in the menu and in the rail.
   const addBotMenuAgents = useMemo(
     () =>
       agents.map((agent) => ({
         id: agent.id,
         label: rowDisplayName(agent.id, agent.name) || agent.id,
-        avatarSrc: agent.avatar_path ?? null,
-        remoteKind: typeof agent.kind === 'string' ? agent.kind : null,
+        avatarSrc: seatAvatarSrc(agent),
       })),
     [agents, rowDisplayName],
   )
@@ -2348,9 +2692,42 @@ export default function AgentSidebar({
       isCli: Boolean(menu.isCli),
     }
   }, [menu, agents])
+  /* The new-chat action names its SEAT, on both rows. A chat row's menu label
+   * is the chat's own title, which would render "Thread 3 chat" and read as a
+   * seat called Thread 3 — while the action actually starts another chat with
+   * the seat underneath. So the name is unwrapped back to the seat. */
+  const menuSeatName = useMemo(() => {
+    if (!menu) return ''
+    const chat = parseRailChatRowId(menu.agentId)
+    if (!chat) return menu.agentName
+    const seat = agents.find((agent) => agent.id === chat.agentId)
+    // `agentLabel` rather than `.name`: the rail's rows are labelled through it
+    // (pin renames and the support seat), so a menu that read `.name` directly
+    // would name a different thing from the row it belongs to.
+    return seat ? agentLabel(seat) : menu.agentName
+  }, [menu, agents])
+  /**
+   * Which level the open menu is talking about.
+   *
+   * A chat row is a session, so its submenu describes the session's own choice
+   * and names the seat's choice as what it falls back to; a seat row describes
+   * the seat and falls back to the global default. The row's own id decides it,
+   * so the check mark and the write always land on the same level.
+   */
+  const bubbleThemeTarget = useMemo<BubbleThemeTarget>(() => {
+    if (!menu) return {}
+    const chat = parseRailChatRowId(menu.agentId)
+    // `railChatRowId` is how the rail itself names a chat, so the theme map
+    // keys on the same id rather than a bare session id two seats could share.
+    return chat
+      ? { sessionId: railChatRowId(chat.agentId, chat.sessionId), agentId: chat.agentId }
+      : { agentId: menu.agentId }
+  }, [menu])
+  const bubbleThemeMenu = bubbleThemeLayers(bubbleThemeTarget)
   const menuItems = menu
     ? railMenuItems({
         kind: menu.kind,
+        seatName: menuSeatName,
         pinned: menu.pinned,
         hidden: menu.hidden,
         unread: unreadIds.includes(menu.agentId),
@@ -2387,10 +2764,14 @@ export default function AgentSidebar({
               : null,
           }),
         },
-        // #724: per-agent bubble theme override picker (agent-presentation
-        // setting belongs on the agent row's menu, not the message's).
-        bubbleTheme: agentBubbleThemeOverrides()[menu.agentId],
-        bubbleThemeDefault: loadBubbleTheme(),
+        // #724: the bubble-theme picker (chat presentation belongs on the
+        // row's own menu, not the message's). `own` is the level this row
+        // writes — a chat row's session, a seat row's seat — and `inherited`
+        // is what the `Default (x)` row offers, read from the same resolver
+        // the transcript renders through, so the mark cannot claim a level
+        // that is not the one in effect.
+        bubbleTheme: bubbleThemeMenu.own,
+        bubbleThemeDefault: bubbleThemeMenu.inherited,
       })
     : []
 
@@ -2405,12 +2786,15 @@ export default function AgentSidebar({
           sectionState.sections.find((section) => section.id === sectionMenu.sectionId)
             ?.internalOnly,
         ),
+        folder: sectionState.sections.find((section) => section.id === sectionMenu.sectionId)?.folder,
+        hasFolder: sectionHasFolder(sectionState, sectionMenu.sectionId),
       })
     : []
 
   // #856 slice G: row renderers moved verbatim to sidebar/rowsRender.tsx.
 
   const { renderAgentRow, renderRemoteRow, renderTeamRow } = createRowRenderers({
+    decisionAgentIds,
     AgentAvatar,
     agentTurns,
     Link,
@@ -2423,6 +2807,7 @@ export default function AgentSidebar({
     activeHerdrRow,
     activeCliRail,
     activeRail,
+    sessionSubtitle,
     activeSessionId, // #1726
     railKeyboardReorder, // #1740
     activeTaskSessionCount,
@@ -2432,7 +2817,12 @@ export default function AgentSidebar({
     approvalWaitIds,
     beginRowDrag,
     catalog,
-    cliActivityByAgent,
+    // #2047: the rail's chat rows, already in hand here (they built
+    // `catalogRows`) and already live on the store's own event. The row
+    // renderers ask `seatInstancePlan` which discussion a chat row is, so the
+    // number is a function of the same array the rows themselves came from
+    // rather than of a second read that could disagree.
+    chatRows,
     cliRunningIds,
     declaredRosterForTeam,
     defaultSessionForRemote,
@@ -2443,7 +2833,6 @@ export default function AgentSidebar({
     dropTargetId,
     finishDrag,
     formatRailTimestamp,
-    getRowLastMessage,
     isAvatarOnly,
     isCliRailAgent,
     isHerdrAgent,
@@ -2466,11 +2855,11 @@ export default function AgentSidebar({
     pickOrClose,
     railTeamStackLayout,
     remoteHideId,
-    remoteThemeFace,
     resolvedHiddenIds,
     roleBadgeLabel,
     roleCssClass,
     rosterById,
+    showRoster,
     rowMenuHandlers,
     selectRailRowRange,
     sessionsByAgent,
@@ -2500,8 +2889,9 @@ export default function AgentSidebar({
     RailSectionEmpty,
     RailSectionHeader,
     UNASSIGNED_SECTION_ID,
+    activeCliRail,
     activeRail,
-    agentChatHref,
+    agentChatHref: railSeatChatHref,
     agentLabel,
     agentRole,
     agents,
@@ -2579,33 +2969,52 @@ export default function AgentSidebar({
     __ctx: null as unknown,
   }
 
+  const footerLinks = (
+    <div className="os-rail-footer-compact-row" data-testid="sidebar-footer-compact-row">
+      <RailFeedbackItem />
+    </div>
+  )
+  const openRemoteSessions=(trigger:HTMLElement)=>{
+    remotesAnchorRef.current=trigger
+    setFooterMoreOpen(false)
+    if(!remotesPopupOpen){
+      // Drop the old revision before paint and reverify the named document
+      // owner on every open. A denied read or changed cookie clears identities.
+      setRemoteCatalogRevision(n=>n+1)
+      void refreshRailPreviewScope()
+    }
+    setRemotesPopupOpen(open=>!open)
+  }
+
   return (
     <>
-      {/* #1073: a docked tablet rail is in-flow chrome — no overlay backdrop. */}
+      {/* A docked tablet rail is in-flow chrome — no overlay backdrop. */}
       {!tabletDocked && (
         <button
           type="button"
           className={`fixed inset-0 z-30 bg-black/50 lg:hidden ${open ? '' : 'hidden'}`}
+          ref={railBackdropRef}
           hidden={!open}
           aria-label="Close agents sidebar"
           onClick={onClose}
         />
       )}
 
+      {/* Width changes jump between detents so labelled rows stay out of the skipped tier. */}
       <aside
+        id={AGENTS_SIDEBAR_ID}
         ref={railRootRef}
         className={`os-agent-sidebar os-agent-sidebar--${railSide} fixed inset-y-0 ${
           railSide === 'right' ? 'right-0' : 'left-0'
-        } z-40 flex shrink-0 flex-col transition-transform duration-200 lg:relative lg:z-30 lg:translate-x-0 ${
+        } z-40 flex min-h-0 shrink-0 flex-col transition-transform duration-200 lg:relative lg:z-30 lg:translate-x-0 ${
           open
             ? 'translate-x-0'
             : railSide === 'right'
               ? 'translate-x-full'
-              : '-translate-x-full'            } ${isAvatarOnly ? 'os-agent-sidebar--avatar-only' : ''} ${
+              : '-translate-x-full'
+        } ${isAvatarOnly ? 'os-agent-sidebar--avatar-only' : ''} ${
           isCollapsed ? 'os-agent-sidebar--collapsed' : ''
-        } ${tabletDocked ? 'os-agent-sidebar--tablet-docked' : ''} ${
-          !narrow ? 'os-agent-sidebar--animated' : ''
-        }`}
+        } ${tabletDocked ? 'os-agent-sidebar--tablet-docked' : ''}`}
         style={
           !narrow
             ? isCollapsed
@@ -2616,15 +3025,16 @@ export default function AgentSidebar({
         aria-label="Agents"
         data-testid="os-agent-rail"
         data-rail-open={open ? 'true' : 'false'}
+        data-rail-side={railSide}
         data-avatar-only={isAvatarOnly ? 'true' : 'false'}
         data-collapsed={isCollapsed ? 'true' : 'false'}
         aria-hidden={drawerHidden || undefined}
         {...(drawerHidden ? { inert: '' } : {})}
       >
-        {/* #1246: the expansion affordance for the fully-collapsed (0px)
-            pane. It rides the top of the divider spine — immediately left of
-            the chat header's agent avatar — instead of the retired mid-pane
-            pill. Visible without hover: it is the only way back. */}
+        {/* The expansion affordance for the fully-collapsed (0px) pane. It
+            rides the top of the divider spine — immediately left of the chat
+            header's agent avatar — instead of the retired mid-pane pill. Visible
+            without hover: it is the only way back. */}
         {isCollapsed && !narrow ? (
           <span className="os-rail-collapsed-expand">
             <SidebarExpandButton onClick={expandSidebar} />
@@ -2647,7 +3057,7 @@ export default function AgentSidebar({
             onKeyDown={handleResizeKeyDown}
           />
         ) : null}
-        {/* #1349: in ultra-compact (avatar-only) mode the expand control is the
+        {/* In ultra-compact (avatar-only) mode the expand control is the
             top-most element of the pane, above the search row. The search row
             stacks vertically here and used to push the control to the bottom;
             hoisting it to the pane top keeps recovery reachable, and it is
@@ -2661,13 +3071,20 @@ export default function AgentSidebar({
             <SidebarExpandButton onClick={expandSidebar} />
           </div>
         ) : null}
-        {/* #555: the top of the pane is content now (search, sections, rows).
-            Only the narrow-overlay drawer keeps a header, and only for its
-            dismiss affordance. */}
-        {/* #1073: drawer header — X on the LEFT; the tablet pin toggle sits
-            on the RIGHT (hidden on mobile: no room to dock). Desktop hides
-            the whole header; collapse lives in the search row (#1246). */}
-        <div className="flex items-center justify-between gap-2 px-3 pt-3 lg:hidden">
+        {/* The top of the pane is content now (search, sections, rows). Only
+            the narrow-overlay drawer keeps a header, and only for its dismiss
+            affordance. */}
+        {/* Drawer header — the X sits on the LEADING edge, so it flips to the
+            right when the rail is docked there; the tablet pin toggle takes the
+            opposite slot (hidden on mobile: no room to dock). Desktop hides the
+            whole header; collapse lives in the search row. */}
+        <div
+          className={`flex items-center justify-between gap-2 px-3 pt-3 lg:hidden ${
+            railSide === 'right' ? 'flex-row-reverse' : ''
+          }`}
+          data-testid="rail-drawer-header"
+          data-rail-side={railSide}
+        >
           <button
             type="button"
             className="btn btn-ghost btn-xs btn-circle lg:hidden"
@@ -2697,6 +3114,7 @@ export default function AgentSidebar({
             className="os-rail-search min-w-0 flex-1 cursor-pointer"
             data-testid="rail-search-trigger"
             aria-label="Search"
+            aria-keyshortcuts="Meta+K Control+K"
             onClick={openPalette}
             onKeyDown={(event) => {
               if (event.key === 'Enter' || event.key === ' ') {
@@ -2711,7 +3129,12 @@ export default function AgentSidebar({
               data-testid="rail-search-icon"
             />
             <span className="os-rail-search__input os-rail-search__placeholder">Search</span>
-            <kbd className="os-rail-search__kbd kbd kbd-xs">{searchShortcut}</kbd>
+            <kbd
+              className="os-rail-search__kbd kbd kbd-xs"
+              data-search-hint={isMacPlatform() ? 'meta' : 'ctrl'}
+            >
+              {searchShortcut}
+            </kbd>
           </button>
           {/* #1674: `+` is now a menu, not a detour. It offers the two create
               actions plus the rail's own agent list, and picking an agent
@@ -2721,32 +3144,39 @@ export default function AgentSidebar({
           <AddBotMenu
             triggerLabel="Add agent"
             className="os-rail-add-menu"
+            align={sideAwarePopupAlign(railSide)}
             activeAgentId={selectedId}
             agents={addBotMenuAgents}
             onCreateBot={() => setAddWizardOpen(true)}
             onCreateGroupChat={() =>
               window.dispatchEvent(new CustomEvent(OPEN_TEAM_COMPOSER_EVENT))
             }
+            onCreateRoom={
+              canCreateRoom
+                ? () => window.dispatchEvent(new CustomEvent(OPEN_CREATE_ROOM_EVENT))
+                : undefined
+            }
             onStartChat={(agentId) => {
               void startNewAgentSession(agentId)
             }}
           />
-          {/* #1246: pane collapse lives top-right of the search row; #1349:
-              ultra-compact uses the top-of-pane expand control instead. */}
+          {/* Pane collapse lives top-right of the search row; ultra-compact uses the
+              top-of-pane expand control instead. */}
           {!narrow && !isAvatarOnly ? (
             <SidebarConcealButton onClick={concealSidebar} />
           ) : null}
         </div>
 
+          <RoomRail agents={agents} compact={isAvatarOnly} onPick={narrow ? onClose : undefined} />
+
           <RailSections {...railSectionsProps} />
 
-        <div
-          className={`os-hidden-bots ${hiddenCount === 0 ? 'os-hidden-bots--empty' : 'os-hide-drop--has-hidden'} ${
-            hideDropActive ? 'os-hidden-bots--active' : ''
-          } ${hiddenCount === 0 && !draggingId ? 'os-hidden-bots--collapsed' : ''}`}
+        <div className="os-rail-bottom" data-testid="os-rail-bottom">
+        {/* Preserve drag-to-hide without reserving a permanent footer row. */}
+        {draggingId && <div
+          className={`os-hidden-bots ${hideDropActive ? 'os-hidden-bots--active' : ''}`}
           data-testid="hidden-bots-row"
           data-empty={hiddenCount === 0 ? 'true' : 'false'}
-          data-collapsed={hiddenCount === 0 && !draggingId ? 'true' : 'false'}
           data-drag-over={hideDropActive ? 'true' : undefined}
           role="region"
           aria-label="Hidden Agents"
@@ -2773,77 +3203,35 @@ export default function AgentSidebar({
           }}
           onDrop={dropHide}
         >
-          {hiddenCount > 0 ? (
-            <button
-              type="button"
-              className="os-hide-drop__action os-hidden-bots-row group"
-              aria-haspopup="dialog"
-              aria-label={`Hidden Agents ${hiddenCount} (${hiddenCount} hidden)`}
-              title={`Hidden Agents (${hiddenCount})`}
-              data-testid="os-hidden-bots-button"
-              onClick={() =>
-                openSearchPalette({
-                  filterHidden: true,
-                  hiddenIds: resolvedHiddenIds,
-                  hiddenRows: hiddenRailRows,
-                })
-              }
-              onMouseEnter={() => setHoveringHidden(true)}
-              onMouseLeave={() => setHoveringHidden(false)}
-            >
-              <span className="os-hidden-bots-lead flex items-center gap-1.5 min-w-0">
-                <EyeOff
-                  className="os-hidden-bots-icon h-3.5 w-3.5 shrink-0"
-                  aria-hidden="true"
-                  data-testid="os-hidden-bots-icon"
-                />
-                <span className="os-hidden-bots-label font-medium truncate">Hidden Agents</span>
-              </span>
-              <span className="os-hidden-bots-tail font-mono text-xs" data-testid="os-hidden-bots-tail">
-                <span
-                  className={`os-hidden-bots-count ${hoveringHidden ? 'hidden' : 'inline group-hover:hidden'}`}
-                  data-testid="os-hidden-bots-count"
-                >
-                  {hiddenCount}
-                </span>
-                {/* #557: this row opens the Hidden Agents **dialog**
-                    (`aria-haspopup="dialog"` → `openSearchPalette({ filterHidden })`),
-                    so it is a navigation affordance and a right chevron is correct —
-                    deliberately NOT a `DisclosureChevron`, which would imply an inline
-                    expand. Only the glyph changes: a lucide icon instead of the literal
-                    `>` character, so weight/size match the rest of the set. */}
-                <span
-                  className={`os-hidden-bots-chevron ${hoveringHidden ? 'inline' : 'hidden group-hover:inline'}`}
-                  data-testid="os-hidden-bots-chevron"
-                >
-                  <ChevronRight className="h-3 w-3" aria-hidden="true" />
-                </span>
-              </span>
-            </button>
-          ) : (
-            /* #1076: an empty Hidden Agents slot collapses away while idle —
-               but a drag in flight needs a reliable target, so the drop zone
-               (label + icon, fixed min-height) reveals while draggingId is
-               set. The container keeps its drag handlers either way. */
-            draggingId ? (
-              <div
-                className="flex min-h-9 items-center justify-center gap-1.5 rounded-md border border-dashed border-base-content/25 px-2 py-1 text-xs text-base-content/55"
-                data-testid="hidden-drop-zone"
-              >
-                <EyeOff className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span className="os-hidden-drop-label">Drop here to hide</span>
-              </div>
-            ) : null
-          )}
-        </div>
+          <div className="flex min-h-9 items-center justify-center gap-1.5 rounded-md border border-dashed border-base-content/25 px-2 py-1 text-xs text-base-content/55"
+            data-testid="hidden-drop-zone">
+            <EyeOff className="h-3.5 w-3.5 shrink-0" aria-hidden="true"/>
+            <span className="os-hidden-drop-label">Drop here to hide</span>
+          </div>
+        </div>}
 
-        <div className="border-t border-base-300/70 px-3 py-3" data-testid="sidebar-footer-container">
+        <div
+          ref={footerRef}
+          className="os-instance-footer border-t border-base-300/70 px-2 py-1"
+          data-testid="sidebar-footer-container"
+          data-footer-compact={compactFooter ? 'true' : 'false'}
+          data-side-pane-bottom={bottomLayout}
+          /* Which presentation the footer is in, so the stylesheet can size
+             the popout without a second class per row. `rail` is the footer's own
+             flow at its own size; `popout` is the collapsed tier, where the
+             trigger and the revealed rows are both LARGE and the rows sit inside a
+             curved surface. */
+          data-rail-footer-mode={railFooterMode}
+        >
           {/* #1705: the bulk-action bar. It lives at the TOP of the footer
               (which is the pane's last flex child) so showing it shrinks the
               scroller instead of shifting the rows above it, and it renders
               itself only at two or more selected seats. A drag in flight hides
               it: the recycle bin reserves the exact height of the cluster it
-              replaces (#783), and the bar would break that reservation. */}
+              replaces (#783), and the bar would break that reservation. It also
+              stays OUTSIDE the More disclosure below, because a selection the
+              operator has already made is not a "more action" — it is the thing
+              they are about to act on. */}
           {draggingId ? null : (
             <RailBulkBar
               selectedIds={multiSelection.ids}
@@ -2868,11 +3256,83 @@ export default function AgentSidebar({
           >
             {reorderAnnouncement}
           </div>
+          {/* Mobile rail overflow — the mobile More disclosure.
+              *
+              * Six 2rem rows of icon chrome compete with the seat list for the
+              * same fixed drawer height, and on a phone they win often enough
+              * that the list is the part that gets squeezed. This collapses them
+              * behind ONE control that is always visible.
+              *
+              * Making the control and what it reveals LARGE, because 2rem
+              * (32px) is a target a thumb struggles with even when the menu is
+              * open: collapsing the menu fixed the height and left the reach.
+              * The size is CSS, keyed off the footer's own `data-rail-footer-mode`,
+              * so the SAME buttons below are the large ones — a second set of
+              * large buttons would be a second place for a row's handler to drift
+              * out of sync with its mini twin, which is the whole risk of "each
+              * large icon does the same thing its mini icon did".
+              *
+              * What it deliberately is NOT:
+              *  - not a hover reveal. There is no hover on the tier that gets
+              *    it, and discovery by hover is exactly what made the old footer
+              *    icons unusable on touch; the trigger paints unconditionally.
+              *  - not a CSS-hiding wrapper. The rows below are unmounted while
+              *    it is closed, so "nothing hidden is still tabbable" is true of
+              *    the DOM rather than of a `display: none` an engine may or may
+              *    not honour.
+              *  - not `aria-controls`. The rows it reveals are a RUN of
+              *    siblings, not one element, and naming a container that does
+              *    not exist — or, worse, the whole footer — would make the
+              *    relationship a claim rather than a fact. `aria-expanded` plus
+              *    a written label is the honest pair for a disclosure of this
+              *    shape.
+              *
+              * It is NOT rendered at all where the footer is not competing for
+              * height: desktop and tablet keep every row mounted exactly as
+              * before, and this control is not in their tree to be pressed —
+              * unless the operator has overridden the tier in Aesthetics, which is
+              * the one way a wider tier can end up with this control. */}
+          <button type="button" className="os-instance-picker os-rail-footer-btn"
+            data-testid="os-instance-picker" title={instanceTitle} aria-label={'Operating Swarm instance: '+instanceTitle}
+            aria-expanded={remotesPopupOpen} aria-haspopup="menu" aria-controls={remotesPopupOpen?'os-remote-sessions-popup':undefined}
+            onClick={event=>openRemoteSessions(event.currentTarget)}>
+            <span>{compactTitle}</span><ChevronRight size={14} aria-hidden/>
+          </button>
+          <div className="relative os-rail-hostname-row">
+            <button type="button"
+              className="os-rail-footer-btn os-rail-hostname-icon os-rail-icon-badge inline-flex items-center justify-center rounded-md p-1.5 text-sm text-base-content/60 hover:bg-base-300/30 hover:text-base-content relative"
+              title="Remote sessions" aria-label={hostname ? `Remote sessions (${hostname})` : 'Remote sessions'}
+              aria-expanded={remotesPopupOpen} aria-haspopup="menu" aria-controls={remotesPopupOpen?'os-remote-sessions-popup':undefined}
+              data-testid="rail-server-icon" onClick={event=>openRemoteSessions(event.currentTarget)}>
+              <MessagesSquare className="h-4 w-4 shrink-0" aria-hidden="true"/>
+              {localWsDown&&<span data-testid="local-server-status-dot" className="absolute top-0.5 right-0.5 h-1.5 w-1.5 rounded-full bg-error ring-1 ring-base-100"/>}
+            </button>
+            {!isAvatarOnly ? <UpdateChrome /> : null}
+          </div>
+          <RailSettingsButton onOpen={narrow ? onClose : undefined} />
+            <button
+              type="button"
+              ref={footerMoreRef}
+              className="os-rail-footer-btn os-rail-icon-badge os-rail-footer-more flex w-full items-center gap-2 rounded-md px-1 py-1.5 text-sm text-base-content/60 hover:bg-base-300/30 hover:text-base-content"
+              aria-expanded={footerMoreOpen}
+              aria-controls={footerMoreOpen ? 'swarm-more-actions' : undefined}
+              aria-label={footerMoreOpen ? 'More rail actions, shown' : 'More rail actions'}
+              title={footerMoreOpen ? 'Hide rail actions' : 'More rail actions'}
+              data-testid="os-rail-footer-more"
+              onClick={() => { setRemotesPopupOpen(false); setFooterMoreOpen((openNow) => !openNow) }}
+            >
+              <Menu className="os-rail-popout-icon h-4 w-4 shrink-0" aria-hidden="true" />
+              <span className="os-rail-footer-more-label">More</span>
+              {/* The rail's one disclosure chevron (#557), so "this opens" reads
+                  with the same glyph the rest of the rail already uses. */}
+              <DisclosureChevron
+                expanded={footerMoreOpen}
+                className="os-rail-footer-more-chevron os-rail-popout-icon h-3 w-3 shrink-0"
+              />
+            </button>
           {draggingId ? (
+            <div className="os-rail-footer-cluster">
             <div
-              /* #783: the bin reserves the exact height of the menu cluster it
-                 conceals (see --os-footer-cluster-h below), so engaging the
-                 drag never jolts the rail. */
               style={{ ['--os-footer-cluster-h' as string]: '10rem' }}
               className={`os-recycle-bin flex w-full flex-col items-center justify-center gap-1.5 rounded-lg border-2 border-dashed py-3 px-2 transition-all cursor-pointer ${
                 binDragOver
@@ -2906,140 +3366,102 @@ export default function AgentSidebar({
               <Trash2 className="h-5 w-5 shrink-0" aria-hidden="true" />
               <span className="os-bin-label text-xs font-semibold uppercase tracking-wider">Delete</span>
             </div>
+              {footerLinks}
+            </div>
           ) : (
             <>
-              {/* #182: Group-chat entry lives in the rail footer, directly above Plugins. */}
-              <button
-                type="button"
-                className="os-rail-footer-btn os-rail-icon-badge flex w-full items-center gap-2 rounded-md px-1 py-1.5 text-sm text-base-content/60 hover:bg-base-300/30 hover:text-base-content"
-                onClick={() => window.dispatchEvent(new CustomEvent(OPEN_TEAM_COMPOSER_EVENT))}
-                title="Group chats"
-                aria-label="Group chats"
-                aria-haspopup="dialog"
-                data-testid="os-teams-button"
-              >
-                <Users className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span className="os-teams-label">Group chats</span>
-              </button>
-              <button
-                type="button"
-                className="os-rail-footer-btn os-rail-icon-badge flex w-full items-center gap-2 rounded-md px-1 py-1.5 text-sm text-base-content/60 hover:bg-base-300/30 hover:text-base-content"
-                onClick={openPlugins}
-                title={pluginsCalendarSupported ? 'Plugins' : API_ONLY_REASON}
-                aria-label={pluginsCalendarSupported ? 'Plugins' : `Plugins: ${API_ONLY_REASON}`}
-                aria-disabled={pluginsCalendarSupported ? undefined : 'true'}
-                aria-describedby={pluginsCalendarSupported ? undefined : 'os-plugins-gate-reason'}
-                data-testid="os-plugins-button"
-                data-disabled={pluginsCalendarSupported ? undefined : 'true'}
-              >
-                <Plug className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span className="os-plugins-label">Plugins</span>
-              </button>
-              {/* #511: the reason is a real element so the explanation is
-                  reachable by keyboard and screen reader even in avatar-only
-                  mode, where the label spans are hidden. */}
-              <span id="os-plugins-gate-reason" hidden>
-                {API_ONLY_REASON}
-              </span>
-              <button
-                type="button"
-                className="os-rail-footer-btn os-rail-icon-badge flex w-full items-center gap-2 rounded-md px-1 py-1.5 text-sm text-base-content/60 hover:bg-base-300/30 hover:text-base-content"
-                onClick={openCalendar}
-                title={pluginsCalendarSupported ? 'Routines' : API_ONLY_REASON}
-                aria-label={pluginsCalendarSupported ? 'Routines' : `Routines: ${API_ONLY_REASON}`}
-                aria-disabled={pluginsCalendarSupported ? undefined : 'true'}
-                aria-describedby={pluginsCalendarSupported ? undefined : 'os-calendar-gate-reason'}
-                data-testid="os-calendar-button"
-                data-disabled={pluginsCalendarSupported ? undefined : 'true'}
-              >
-                <Calendar className="h-4 w-4 shrink-0" aria-hidden="true" />
-                {/* REQ-913 / #512: the entry reads Routines. The class stays
-                    `os-calendar-label` — index.css's avatar-only rule hides it
-                    in slim mode, and renaming the class without moving that
-                    rule would re-expose the label in the slim rail. */}
-                <span className="os-calendar-label">Routines</span>
-              </button>
-              <span id="os-calendar-gate-reason" hidden>
-                {API_ONLY_REASON}
-              </span>
-              <div className="relative os-rail-hostname-row">
-                <button
-                  type="button"
-                  className="os-rail-hostname-icon os-rail-icon-badge btn btn-ghost btn-xs btn-square h-4 w-4 min-h-0 text-base-content/60 hover:text-base-content relative"
-                  aria-label="Remote sessions"
-                  aria-expanded={remotesPopupOpen}
-                  aria-haspopup="menu"
-                  data-testid="rail-server-icon"
-                  onClick={() => setRemotesPopupOpen((open) => !open)}
-                >
-                  <Server className="h-4 w-4" aria-hidden="true" />
-                  {localWsDown && (
-                    <span
-                      data-testid="local-server-status-dot"
-                      className="absolute top-0.5 right-0.5 h-1.5 w-1.5 rounded-full bg-error ring-1 ring-base-100"
-                    />
-                  )}
-                </button>
-                {!isAvatarOnly ? (
-                  <>
-                <label className="sr-only" htmlFor="os-rail-hostname">
-                  Hostname
-                </label>
-                <input
-                  id="os-rail-hostname"
-                  type="text"
-                  className="os-rail-hostname"
-                  value={hostname}
-                  spellCheck={false}
-                  onChange={(event) => setHostname(event.target.value)}
-                  onBlur={() => {
-                    const next = saveHostname(hostname)
-                    setHostname(next)
-                    const override = next === defaultHostname() ? '' : next
-                    saveHostnameOverride(override)
-                    dispatchHostnameChanged(override)
-                    void saveUserPrefs({ hostname_override: override })
-                  }}
-                  onKeyDown={(event) => {
-                    if (event.key === 'Enter') {
-                      event.currentTarget.blur()
-                    }
-                    if (event.key === 'Escape') {
-                      setHostname(loadHostname() || defaultHostname())
-                      event.currentTarget.blur()
-                    }
-                  }}
-                />
-                <UpdateChrome />
-                  </>
-                ) : null}
-                {remotesPopupOpen && (
-                  <RemoteSessionsPopup
-                    isOpen={remotesPopupOpen}
-                    onClose={() => setRemotesPopupOpen(false)}
-                    remotes={configuredRemotesList}
-                    align={sideAwarePopupAlign(railSide)}
-                    onOpenSettingsRemotes={() => {
-                      setRemotesPopupOpen(false)
-                      openSettingsSheet({ section: 'remotes' })
-                    }}
-                  />
-                )}
-              </div>
+              {!compactFooter && <div className="os-rail-footer-cluster">{footerLinks}</div>}
+              {footerMoreOpen && (
+                <div className="os-rail-footer-popout" id="swarm-more-actions" role="group" aria-label="Rail actions"
+                  onKeyDown={event => {
+                    if (!['ArrowDown','ArrowUp','Home','End'].includes(event.key)) return
+                    const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>('button:not(:disabled),a[href]'))
+                    if (!items.length) return
+                    const index = items.indexOf(document.activeElement as HTMLElement)
+                    event.preventDefault()
+                    const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 :
+                      (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
+                    items[next]?.focus()
+                  }}>
+                  <button type="button" className="os-rail-footer-btn os-rail-hidden-agents rounded-md px-2 py-1.5 hover:bg-base-300/30"
+                    aria-haspopup="dialog"
+                    aria-label={`Hidden Agents ${hiddenCount} (${hiddenCount} hidden)`}
+                    title={`Hidden Agents (${hiddenCount})`}
+                    data-testid="os-hidden-bots-button"
+                    onClick={() => {
+                      // The palette outlives this menu row. Return focus to the
+                      // persistent trigger before opening the existing dialog.
+                      footerMoreRef.current?.focus({ preventScroll: true })
+                      setFooterMoreOpen(false)
+                      openSearchPalette({filterHidden:true, hiddenIds:resolvedHiddenIds, hiddenRows:hiddenRailRows})
+                    }}>
+                    <EyeOff className="h-4 w-4 shrink-0" aria-hidden="true" data-testid="os-hidden-bots-icon"/>
+                    <span className="os-menu-label">Hidden Agents</span>
+                    <span className="os-rail-hidden-count text-xs font-mono" data-testid="os-hidden-bots-count">{hiddenCount}</span>
+                  </button>
+                  <button type="button" className="os-rail-footer-btn os-rail-stats rounded-md px-2 py-1.5 hover:bg-base-300/30"
+                    data-testid="os-rail-stats" title="Stats" aria-label="Stats"
+                    onClick={() => { setFooterMoreOpen(false); openSettingsSheet({ section: 'usage-quotas' }); if (narrow) onClose?.() }}>
+                    <ChartColumn className="h-4 w-4 shrink-0" aria-hidden="true" /><span className="os-menu-label">Stats</span>
+                  </button>
+                  {([
+                    { label: 'Plugins', id: 'os-plugins-button', icon: Plug, event: OPEN_PLUGINS_EVENT },
+                    { label: 'Routines', id: 'os-calendar-button', icon: Calendar, event: OPEN_CALENDAR_EVENT },
+                    { label: 'Groups', id: 'os-teams-button', icon: Users, event: OPEN_TEAM_COMPOSER_EVENT },
+                  ] as const).map(({ label, id, icon: Icon, event }) =>
+                    <button type="button" key={id} data-testid={id}
+                      className="os-rail-footer-btn rounded-md px-2 py-1.5 hover:bg-base-300/30"
+                      title={label} aria-label={label} aria-haspopup="dialog"
+                      onClick={() => { setFooterMoreOpen(false); window.dispatchEvent(new CustomEvent(event,{detail:{scope:'global'}})) }}>
+                      <Icon className="h-4 w-4 shrink-0" aria-hidden="true" /><span className="os-menu-label">{label}</span>
+                    </button>)}
+                  {compactFooter && footerLinks}
+                </div>
+              )}
             </>
           )}
+
+        </div>
         </div>
       </aside>
 
+      {remotesPopupOpen && (
+        <RemoteSessionsPopup
+          isOpen={true}
+          anchorRef={remotesAnchorRef}
+          onClose={() => setRemotesPopupOpen(false)}
+          remotes={ownerRemotes}
+          localInstanceTitle={hostname||defaultHostname()}
+          selectedInstanceId={instance?.id??(!ownerCatalogVerified&&selectedRemoteId?'unverified':'')}
+          catalogState={ownerCatalogState}
+          onSwitchInstance={async id=>{
+            if(id){
+              const owner=remoteCatalogOwner
+              if(!owner||!ownerCatalogVerified||!ownsRailPreview(owner)||!instances.some(row=>row.id===id&&row.configured!==false&&row.base_url_placeholder!==true&&row.usable!==false&&isRemoteOpenEligible(row)))return
+              await refreshRailPreviewScope()
+              if(!ownsRailPreview(owner))return
+            }
+            navigate(id?'/chat?remote='+encodeURIComponent(id):'/chat')
+            if(narrow)onClose?.()
+          }}
+          align={sideAwarePopupAlign(railSide)}
+          onOpenSettingsRemotes={() => {
+            setRemotesPopupOpen(false)
+            openSettingsSheet({ section: 'remotes' })
+            if (narrow) onClose?.()
+          }}
+        />
+      )}
       {pluginsOpen ? (
         <Suspense fallback={null}>
-          <PluginsPopup open={pluginsOpen} onClose={() => setPluginsOpen(false)} />
+          <PluginsPopup globalView={pluginsGlobal} open={pluginsOpen} onClose={() => setPluginsOpen(false)} />
         </Suspense>
       ) : null}
       {calendarOpen ? (
         <Suspense fallback={null}>
           <AgentCalendarView
             open={calendarOpen}
+            globalView
             onClose={() => setCalendarOpen(false)}
             agents={agents}
           />
@@ -3052,6 +3474,12 @@ export default function AgentSidebar({
             open
             title={picker.title ?? ''}
             sessions={picker.sessions ?? []}
+            /* The group picker is filled synchronously from the rail's own
+               already-loaded rows, so there is no fetch and no error to
+               report — but the state is still resolved through the one owner
+               rather than asserted inline, so the seat picker and the group
+               picker cannot drift. */
+            listState={osSessionListState({ rows: picker.sessions ?? [] })}
             onClose={closePicker}
             onSelect={selectSession}
           />
@@ -3064,6 +3492,7 @@ export default function AgentSidebar({
             open
             agentName={sessionPicker.agentName ?? ''}
             sessions={sessionPicker.sessions ?? []}
+            listState={sessionPicker.listState}
             onClose={() => setSessionPicker(null)}
             onNewSession={() => {
               const agentId = sessionPicker.agentId
@@ -3071,7 +3500,6 @@ export default function AgentSidebar({
             }}
             onSelect={(session) => {
               const agentId = sessionPicker.agentId || session.agentId
-              setConversationIdForAgent(agentId, session.id)
               navigate(sessionHref(agentId, session.id))
               onClose?.()
             }}
@@ -3086,9 +3514,8 @@ export default function AgentSidebar({
         agentName={cliPicker?.agentName ?? ''}
         cli={cliPicker?.cli ?? ''}
         sessions={cliPicker?.sessions ?? []}
-        canList={cliPicker?.canList ?? false}
-        emptyReason={cliPicker?.emptyReason}
-        loading={cliPicker?.loading}
+        selectedFolder={cliPicker ? folderRequestValue(cliPicker.agentId) : undefined}
+        listState={cliPicker?.listState ?? osSessionListState({ loading: true })}
         continueTargets={hopContinueTargets(
           cliPicker?.cli ?? '',
           cliQuery.data?.clis?.length ? cliQuery.data.clis : FALLBACK_CLIS,
@@ -3147,6 +3574,22 @@ export default function AgentSidebar({
           onSelect={handleSectionMenuSelect}
         />
       )}
+      {/* #2364 — the Section working-Folder dialog. It is rendered from the
+          section that is being edited, and saving writes the same section
+          state the preferences sync already PATCHes, so this is a form over
+          existing state rather than a new resource. */}
+      <SectionFolderDialog
+        open={Boolean(sectionFolderSectionId)}
+        sectionName={
+          sectionState.sections.find((section) => section.id === sectionFolderSectionId)
+            ?.name ?? ''
+        }
+        value={sectionFolderSectionId ? sectionFolder(sectionState, sectionFolderSectionId) : ''}
+        onClose={() => setSectionFolderSectionId(null)}
+        onSubmit={(folder) => {
+          if (sectionFolderSectionId) applySectionFolder(sectionFolderSectionId, folder)
+        }}
+      />
       <RailOverlays
         paneMenu={paneMenu}
         paneMenuItems={paneMenuItems}
@@ -3163,6 +3606,14 @@ export default function AgentSidebar({
         onAddWizardSelect={handleAgentSelected}
         menuRef={menuRef}
       />
+      {folderPicker ? (
+        <DirectoryPickerModal
+          open
+          onClose={closeFolderPicker}
+          initialPath={folderPicker.initialPath}
+          onSelect={commitFolderPicker}
+        />
+      ) : null}
     </>
   )
 }

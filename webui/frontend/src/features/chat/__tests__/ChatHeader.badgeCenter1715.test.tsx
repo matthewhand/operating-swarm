@@ -89,6 +89,7 @@ function baseProps(over: Record<string, unknown> = {}) {
     workspaceFolderEditable: true,
     workspaceSubtitle: '',
     workspaceSubtitleDisplay: '',
+    workspaceSubtitleAccessible: '',
     ...over,
   }
 }
@@ -122,19 +123,18 @@ describe('#1715 — unset single label is vertically centred', () => {
     expect(label.className.split(/\s+/)).toContain('w-full')
   })
 
-  it('keeps the #1706 two-row matrix when a folder IS bound', () => {
+  it('keeps one identity row when a folder is bound', () => {
     render(
       <ChatHeader
         {...(baseProps({
           workspaceSubtitle: '/srv/work - branch: main',
           workspaceSubtitleDisplay: '.../work - branch: main',
+          workspaceSubtitleAccessible: '.../work - branch: main',
         }) as React.ComponentProps<typeof ChatHeader>)}
       />,
     )
     const column = document.querySelector('.os-navbar-identity-text') as HTMLElement
-    expect(column.children.length).toBe(2)
-    expect(screen.getByTestId('os-navbar-workspace-subtitle')).toHaveTextContent(
-      '.../work - branch: main',
-    )
+    expect(column.children.length).toBe(1)
+    expect(screen.queryByTestId('os-navbar-workspace-subtitle')).toBeNull()
   })
 })

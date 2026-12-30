@@ -36,6 +36,13 @@ class _Router(BaseHTTPRequestHandler):
     served: list[tuple[str, str]] = []
 
     def _handle(self, method: str) -> None:
+        if method == "POST":
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            if length > 0:
+                self.rfile.read(length)
         path = self.path.split("?", 1)[0]
         type(self).served.append((method, path))
         key = (method, path)
@@ -86,7 +93,7 @@ def test_send_without_session_auto_picks_first_workspace(http_router):
     host, port, router = http_router
     router.routes = {
         ("GET", "/api/v1/workspaces"): (200, _WORKSPACES),
-        ("POST", "/api/v1/workspace/teamstinky/stream-chat"): (
+        ("POST", "/api/v1/workspace/demo-bastion/stream-chat"): (
             200,
             "data: " + json.dumps({"textResponse": "PING-OK"}) + "\ndata: [DONE]\n",
         ),
@@ -95,10 +102,10 @@ def test_send_without_session_auto_picks_first_workspace(http_router):
         "anythingllm", "send", prompt="hi", config=_cfg(host, port)
     )
     assert result.ok is True, result.detail
-    assert "TeamStinky" in result.detail
+    assert "demo-bastion" in result.detail
     assert result.data.get("response") == "PING-OK"
     # The chat landed in the workspace the list exposes — nothing minted.
-    assert ("POST", "/api/v1/workspace/teamstinky/stream-chat") in router.routes
+    assert ("POST", "/api/v1/workspace/demo-bastion/stream-chat") in router.routes
 
     # --- "nothing minted", asserted against what the impl actually sent ---
     #
@@ -123,7 +130,7 @@ def test_send_without_session_auto_picks_first_workspace(http_router):
     # 2. The only mutating call is the stream-chat into the listed workspace.
     #    Anything else — a thread create, a session write — is a mint.
     writes = [(m, p) for (m, p) in served if m in ("POST", "PUT", "PATCH", "DELETE")]
-    assert writes == [("POST", "/api/v1/workspace/teamstinky/stream-chat")], (
+    assert writes == [("POST", "/api/v1/workspace/demo-bastion/stream-chat")], (
         f"unexpected mutating calls while resolving a session: {writes}"
     )
 
@@ -168,7 +175,7 @@ def test_send_wired_agent_thread_form(http_router):
     """A wired agent may be workspace:thread — the thread form is honored."""
     host, port, router = http_router
     router.routes = {
-        ("POST", "/api/v1/workspace/teamstinky/thread/onboarding/stream-chat"): (
+        ("POST", "/api/v1/workspace/demo-bastion/thread/onboarding/stream-chat"): (
             200,
             "data: " + json.dumps({"textResponse": "THREAD-OK"}) + "\ndata: [DONE]\n",
         ),
@@ -177,7 +184,7 @@ def test_send_wired_agent_thread_form(http_router):
         "anythingllm",
         "send",
         prompt="hi",
-        config=_cfg(host, port, agent="teamstinky:onboarding"),
+        config=_cfg(host, port, agent="demo-bastion:onboarding"),
     )
     assert result.ok is True, result.detail
     assert result.data.get("response") == "THREAD-OK"

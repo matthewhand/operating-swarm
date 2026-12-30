@@ -32,24 +32,24 @@ from urllib.parse import urlparse
 FRAMEWORKS: dict[str, dict[str, Any]] = {
     "hermes": {
         "name": "Hermes",
-        "specialty": "Remote Hermes agent team",
-        "description": "Nous Hermes / local Hermes gateway — OpenAI-compatible remote team.",
+        "specialty": "Remote host",
+        "description": "Nous Hermes / local Hermes gateway — an OpenAI-compatible host for one seat.",
         "color": "#22d3ee",
         "icon": "🛰️",
         "server_managed_context": False,
     },
     "openmausbot": {
         "name": "OpenMausBot",
-        "specialty": "Remote OpenMausBot team",
-        "description": "OpenMausBot multi-agent workspace, addressed as one remote team.",
+        "specialty": "Remote host",
+        "description": "OpenMausBot multi-agent workspace, addressed as one host.",
         "color": "#a78bfa",
         "icon": "🐭",
         "server_managed_context": False,
     },
     "rakazo": {
         "name": "Rakazo",
-        "specialty": "Remote Rakazo agent team",
-        "description": "Rakazo agent service, addressed as one remote team.",
+        "specialty": "Remote host",
+        "description": "Rakazo agent service, addressed as one host.",
         "color": "#fb7185",
         "icon": "⚡",
         "server_managed_context": False,
@@ -304,7 +304,7 @@ def listed_remote_specs(
             "kind": "remote",
             "agent_type": "remote",
             "framework": fid,
-            "specialty": "Remote agentic team",
+            "specialty": "Remote host",
             "description": "",
             "color": "#6366f1",
             "icon": "🛰️",
@@ -481,7 +481,8 @@ _DISCOVERY_CAP = 32
 
 # Origin-relative paths, first hit with members wins.
 _DISCOVERY_PATHS: dict[str, tuple[str, ...]] = {
-    "hermes": ("/v1/models", "/v1/agents/", "/api/sessions"),
+    # Hermes sessions are conversation history. Only model IDs belong in the roster.
+    "hermes": ("/v1/models",),
     "rakazo": ("/api/bots", "/api/agents", "/v1/agents/", "/v1/models"),
     "openmousbot": ("/api/bots?messages=0", "/v1/agents/", "/v1/models"),
     "omb": ("/api/bots?messages=0", "/v1/agents/", "/v1/models"),
@@ -706,7 +707,14 @@ def expand_remote_members(parents: list[dict[str, Any]]) -> list[dict[str, Any]]
 
 
 def herdr_bin() -> str | None:
-    return shutil.which("herdr")
+    """Runnable ``herdr`` on the widened host PATH, or ``None``.
+
+    Same resolver :class:`swarm.herdr.client.HerdrClient` uses for its own
+    argv, so this gate cannot reject a binary the client would run.
+    """
+    from swarm.herdr.client import resolve_herdr_executable
+
+    return resolve_herdr_executable()
 
 
 def _adapt_herdr_runner(runner):
@@ -825,7 +833,7 @@ def chat_herdr(
     Uses ``check_blocked=True`` and the stopped-state wait set
     (``idle`` | ``done`` | ``blocked``). An earlier single ``--until idle`` never
     matched a turn that settles in ``done``, so every herdr handoff could only
-    expire (#470). Sidebar and Settings share this client.
+    expire. Sidebar and Settings share this client.
     """
     from swarm.herdr.client import WAIT_UNTIL_STOPPED, HerdrBlockedError, HerdrCLIError
 
@@ -907,6 +915,8 @@ def dsh_reachable() -> bool:
 
 
 def _spawn_detached(cmd: list[str]) -> None:
+    from swarm.core.proc import spawn_kwargs
+
     log = Path(tempfile.gettempdir()) / "swarm-dsh-launch.log"
     with open(log, "ab") as fh:
         subprocess.Popen(
@@ -914,7 +924,7 @@ def _spawn_detached(cmd: list[str]) -> None:
             stdout=fh,
             stderr=fh,
             stdin=subprocess.DEVNULL,
-            start_new_session=True,
+            **spawn_kwargs(),
         )
 
 

@@ -1,4 +1,4 @@
-"""#215: per-seat model-context usage (read-only introspection).
+"""per-seat model-context usage (read-only introspection).
 
 Counts tokens the seat would send: spliced summaries + uncovered messages +
 system/instructions + tool-schema overhead, against the declared context
@@ -203,6 +203,8 @@ def usage_snapshot(
     blueprint: Any = None,
 ) -> dict[str, Any]:
     """Read-only usage payload for the HTTP endpoint and WS ``context_usage`` event."""
+    from swarm.core.chat_cache_usage import cache_history
+
     if blueprint is not None and (not instructions or tool_schemas is None):
         bp_instructions, bp_schemas = overhead_from_blueprint(blueprint)
         if not instructions:
@@ -222,7 +224,7 @@ def usage_snapshot(
         tool_schemas=tool_schemas,
     )
     total = int(sum(parts.values()))
-    # #773: tokens of the final assistant turn — the meter's "last output".
+    # tokens of the final assistant turn — the meter's "last output".
     last_output = 0
     for row in reversed(context):
         if not isinstance(row, dict):
@@ -247,5 +249,6 @@ def usage_snapshot(
         "pct": pct,
         "estimate": True,
         "last_output": last_output,
+        "cache_history": cache_history(turns, conversation_id),
         "breakdown": parts,
     }

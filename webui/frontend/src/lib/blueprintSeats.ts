@@ -24,7 +24,7 @@
  * its reason and a repair link (#1700).
  */
 
-import type { Blueprint, SeatKindName, SeatManageLink } from './api'
+import { SEAT_KIND_NAMES, type Blueprint, type SeatKindName, type SeatManageLink } from './api'
 
 export interface SeatOfferView {
   id: string
@@ -40,13 +40,13 @@ export interface SeatOfferView {
   manageLinks: SeatManageLink[]
 }
 
-const SEAT_KINDS: ReadonlySet<string> = new Set<SeatKindName>([
-  'api',
-  'cli',
-  'remote',
-  'team',
-  'blueprint',
-])
+/**
+ * The accepted `seat_kind` values, taken from the one vocabulary rather than
+ * restated. A literal list here was a *fourth* copy, and the copy that drifted
+ * is how `team` went missing from the health store: nothing in a catalog
+ * reader would have complained.
+ */
+const SEAT_KIND_SET: ReadonlySet<string> = new Set<string>(SEAT_KIND_NAMES)
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -82,7 +82,7 @@ export function parseSeatOffer(row: Pick<Blueprint, 'id'>): SeatOfferView {
   const ready = raw.chat_ready !== false
   return {
     id: String(row.id ?? '').trim(),
-    kind: (SEAT_KINDS.has(rawKind) ? rawKind : 'other') as SeatOfferView['kind'],
+    kind: (SEAT_KIND_SET.has(rawKind) ? rawKind : 'other') as SeatOfferView['kind'],
     source: (rawSource === 'user' || rawSource === 'discovery'
       ? rawSource
       : 'other') as SeatOfferView['source'],

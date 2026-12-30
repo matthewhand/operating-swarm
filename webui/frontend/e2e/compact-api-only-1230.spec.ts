@@ -93,7 +93,7 @@ async function stubChatApis(page: import('@playwright/test').Page) {
       body: JSON.stringify({ default_llm_ready: true }),
     })
   })
-  await page.route('**/health**', async (route) => {
+  await page.route(/\/health(?:\/|\?|$)/, async (route) => {
     await route.fulfill({
       status: 200,
       contentType: 'application/json',

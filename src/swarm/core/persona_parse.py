@@ -1,7 +1,7 @@
 """Static parse of openai-agents persona definitions.
 
 Never executes blueprint source. Used by the blueprints API and team visual
-roster (REQ-81 / #433) so the UI can show how many agents a team recipe
+roster (REQ-81) so the UI can show how many agents a team recipe
 declares.
 """
 

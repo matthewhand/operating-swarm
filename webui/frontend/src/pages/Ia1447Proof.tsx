@@ -72,7 +72,7 @@ function installProofFetch(): () => void {
       return jsonResponse({ object: 'routine_list', agent_id: 'codey', routines: [] })
     }
     if (url.includes('/sandbox-display')) {
-      return jsonResponse({ provider: 'none', display: null, reason: 'provider_not_daytona', available: false })
+      return jsonResponse({ provider: 'none', display: null, reason: 'no_sandbox_configured', available: false })
     }
     if (url.includes('/llm-profiles')) {
       return jsonResponse({
@@ -144,6 +144,7 @@ function LiveChatHeader({ surface }: { surface: Proof1447Surface }) {
   return (
     <div data-testid={surface === 'computer' ? 'proof-1447-computer' : 'proof-1447-config'}>
       <ChatHeader
+        preferenceHost={surface === 'computer' ? document.body : null}
         AgentAvatar={AgentAvatar}
         GroupAvatar={GroupAvatar}
         AuxActivityIndicator={AuxActivityIndicator}
@@ -168,6 +169,8 @@ function LiveChatHeader({ surface }: { surface: Proof1447Surface }) {
           model: 'gpt-x',
         }}
         agentKind="api"
+        isApiAgent
+        computerControlSupported
         showHeaderRole
         headerRole="engineer"
         headerRoleLabel="Engineer"
@@ -220,14 +223,14 @@ export function Ia1447Proof() {
   return (
     <QueryClientProvider client={client}>
       <div
-        className="min-h-screen bg-base-100 text-base-content"
+        className="os-app-viewport-min bg-base-100 text-base-content"
         data-testid="ia-1447-proof"
         data-proof-surface={surface}
       >
         <ProofAddressBar href={href} />
         <p className="px-3 py-2 text-sm" data-testid="proof-caption-1447">
           {surface === 'computer'
-            ? 'Computer Control · Routines + Test schedule only — no Agent tab'
+            ? 'Computer Control · Desktop Pool'
             : 'Live ChatHeader avatar opens AgentConfigSidepane — pencil and right-click keep the full editor'}
         </p>
         <LiveChatHeader surface={surface} />

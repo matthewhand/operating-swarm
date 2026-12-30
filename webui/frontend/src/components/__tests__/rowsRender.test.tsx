@@ -18,6 +18,14 @@
 import { describe, expect, it, vi } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import { createRowRenderers } from '../sidebar/rowsRender'
+import GroupAvatar from '../GroupAvatar'
+import {
+  teamSidepaneStack,
+  teamChatFaceStack,
+  orderedFacesByRecency,
+  markStackWorking,
+  railTeamStackLayout,
+} from '../../lib/avatarStack'
 
 // Minimal dep set: the renderers destructure what they need from the
 // factory argument; rows exercised here use a narrow slice of it.
@@ -199,5 +207,80 @@ describe('#1726 the outer row element carries the right tooltip', () => {
       railChat: { id: 'chat:a1:s1', agentId: 'a1', sessionId: 's1', title: '' },
     })
     expect(row).toHaveAttribute('title', 'New chat')
+  })
+})
+
+describe('#2369 sidepane team avatar identifies active worker, not first roster member', () => {
+  it('negative control: identifies claude_cli when grok_cli is first member, and updates on state change', () => {
+    const team: any = {
+      id: 'team-1',
+      name: 'Engineering Team',
+      members: [
+        { id: 'grok_cli', name: 'Grok', startedAt: 200 },
+        { id: 'claude_cli', name: 'Claude', startedAt: 100 },
+      ],
+    }
+
+    const deps = fullDeps() as Record<string, unknown>
+    deps.Link = ({
+      to,
+      children,
+      ...rest
+    }: {
+      to: string
+      children?: React.ReactNode
+    } & Record<string, unknown>) => (
+      <a href={to} {...rest}>
+        {children}
+      </a>
+    )
+    deps.teamHideId = (id: string) => `team:${id}`
+    deps.resolvedHiddenIds = []
+    deps.sessionsForTeam = () => []
+    deps.stackFacesForTeam = () => [
+      { id: 'grok_cli', name: 'Grok', startedAt: 200 },
+      { id: 'claude_cli', name: 'Claude', startedAt: 100 },
+    ]
+    deps.defaultSessionForTeam = () => ({ memberId: 'grok_cli' })
+    deps.declaredRosterForTeam = () => null
+    deps.teamSidepaneStack = teamSidepaneStack
+    deps.teamChatFaceStack = teamChatFaceStack
+    deps.orderedFacesByRecency = orderedFacesByRecency
+    deps.markStackWorking = markStackWorking
+    deps.railTeamStackLayout = railTeamStackLayout
+    deps.GroupAvatar = GroupAvatar
+    deps.AgentAvatar = ({ agentId, status, active }: any) => (
+      <span data-testid="agent-avatar" data-agent-id={agentId} data-status={status} data-active={String(active)} />
+    )
+
+    // Initially claude_cli is running
+    deps.cliRunningIds = new Set(['claude_cli'])
+    const { renderTeamRow } = createRowRenderers(deps as never)
+    const { container, rerender } = render(<>{renderTeamRow(team, false)}</>)
+
+    const teamFace = container.querySelector('[data-testid="team-chat-face"]')
+    expect(teamFace).not.toBeNull()
+    // The active worker MUST be claude_cli, NOT grok_cli
+    expect(teamFace).toHaveAttribute('data-active-worker-id', 'claude_cli')
+
+    const faces = container.querySelectorAll('[data-testid="os-group-avatar-face"]')
+    expect(faces.length).toBe(2)
+    // First face in the group avatar must be the working agent claude_cli
+    expect(faces[0]).toHaveAttribute('data-agent-id', 'claude_cli')
+    expect(faces[0]).toHaveAttribute('data-working', 'true')
+    // Second face is grok_cli (idle)
+    expect(faces[1]).toHaveAttribute('data-agent-id', 'grok_cli')
+    expect(faces[1]).toHaveAttribute('data-working', 'false')
+
+    // Now turn completes (idle)
+    deps.cliRunningIds = new Set()
+    const idleRenderers = createRowRenderers(deps as never)
+    rerender(<>{idleRenderers.renderTeamRow(team, false)}</>)
+
+    const idleFaces = container.querySelectorAll('[data-testid="os-group-avatar-face"]')
+    expect(idleFaces[0]).toHaveAttribute('data-agent-id', 'grok_cli')
+    expect(idleFaces[0]).toHaveAttribute('data-working', 'false')
+    expect(idleFaces[1]).toHaveAttribute('data-agent-id', 'claude_cli')
+    expect(idleFaces[1]).toHaveAttribute('data-working', 'false')
   })
 })

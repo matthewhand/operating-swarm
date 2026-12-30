@@ -12,7 +12,7 @@ function renderSheet() {
   const view = render(
     <QueryClientProvider client={client}>
       <ToastProvider>
-        <SettingsSheet isOpen={true} onClose={onClose} />
+        <SettingsSheet isOpen={true} onClose={onClose} initialSurface="operator" />
       </ToastProvider>
     </QueryClientProvider>,
   )
@@ -42,7 +42,7 @@ describe('REQ-188A-4: Remotes distinct loading, error, and empty states', () => 
     )
 
     renderSheet()
-    fireEvent.click(screen.getByRole('button', { name: 'Remotes' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Remote agents' }))
 
     expect(screen.getByTestId('remotes-loading')).toHaveTextContent('Loading remotes…')
     expect(screen.queryByText('No remotes configured yet.')).not.toBeInTheDocument()
@@ -85,7 +85,7 @@ describe('REQ-188A-4: Remotes distinct loading, error, and empty states', () => 
     )
 
     renderSheet()
-    fireEvent.click(screen.getByRole('button', { name: 'Remotes' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Remote agents' }))
 
     const errorContainer = await screen.findByTestId('remotes-error', undefined, { timeout: 4000 })
     expect(errorContainer).toHaveTextContent('Failed to load remotes catalog.')
@@ -128,7 +128,7 @@ describe('REQ-188A-4: Remotes distinct loading, error, and empty states', () => 
     )
 
     renderSheet()
-    fireEvent.click(screen.getByRole('button', { name: 'Remotes' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Remote agents' }))
 
     expect(await screen.findByText('No remotes configured yet.')).toBeInTheDocument()
     expect(screen.queryByTestId('remotes-loading')).not.toBeInTheDocument()

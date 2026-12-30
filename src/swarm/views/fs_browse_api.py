@@ -1,4 +1,4 @@
-"""Issue #1256 — ``GET /v1/fs/directories/`` server directory picker.
+"""``GET /v1/fs/directories/`` server directory picker.
 
 Authenticated, read-only listing of child directories under a confined root
 (home + workspaces; see :mod:`swarm.core.fs_browse`). Powers the "Browse…"
@@ -55,6 +55,14 @@ class FsDirectoriesView(APIView):
         },
     )
     def get(self, request, *_args, **_kwargs):
+        expected_host = request.query_params.get("host")
+        if expected_host:
+            from swarm.core.quick_workspace import host_workspace_key
+            from swarm.views.cli_sessions_api import _is_operator
+            if not _is_operator(request):
+                return Response({"error": "Not permitted to browse this execution host."}, status=403)
+            if expected_host != host_workspace_key():
+                return Response({"error": "The execution host changed."}, status=409)
         raw = request.query_params.get("path")
         try:
             payload = browse_directory(raw)
