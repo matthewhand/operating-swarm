@@ -265,3 +265,17 @@ def test_normal_password_account_switch_without_opt_in_clears_previous_browser(
     assert not RememberedOwnerBrowser.objects.exists()
     assert c.post("/accounts/logout/",secure=True).status_code == 302
     assert c.post("/login/",{"remembered_owner":"1"},secure=True).status_code == 403
+
+
+def test_reserved_account_collision_does_not_break_normal_sign_in(django_user_model):
+    preview = django_user_model.objects.get(username=PREVIEW_USERNAME)
+    preview.set_password("synthetic-fixture-password")
+    preview.save(update_fields=["password"])
+    original = preview.password
+    client = Client(REMOTE_ADDR=PEER)
+    page = client.get("/login/")
+    assert page.status_code == 200
+    assert b"Shared preview" not in page.content
+    assert client.post("/login/", CHOICE).status_code == 403
+    preview.refresh_from_db()
+    assert preview.password == original

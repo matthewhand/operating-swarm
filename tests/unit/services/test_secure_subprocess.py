@@ -89,3 +89,32 @@ def test_secure_executor_rejects_unsafe_without_shell_fallback():
             executor.execute(["rm", "-rf", "/"])
         mock_run.assert_not_called()
         assert executor.did_use_fallback() is False
+
+
+def test_command_wrappers_share_structural_validation():
+    invalid = [[], [" "], ["echo", None], "   "]
+    with patch("src.swarm.services.secure_subprocess.subprocess.run") as run:
+        for command in invalid:
+            assert not validate_command_safety(command)
+            with pytest.raises(ValueError):
+                execute_command_safe(command)
+            with pytest.raises(ValueError):
+                execute_command_with_fallback(command)
+        run.assert_not_called()
+
+
+def test_structured_argv_retains_literal_text_but_free_form_policy_is_strict():
+    # A normal sentence with punctuation is data in a preconstructed argv.
+    # The stricter free-form policy still protects the public command wrapper.
+    with patch("src.swarm.services.secure_subprocess.subprocess.run") as run:
+        run.return_value = subprocess.CompletedProcess(["echo"], 0)
+        literal = ["echo", "First; second"]
+        execute_command_safe(literal)
+        assert run.call_args.args[0] == literal
+        assert run.call_args.kwargs["shell"] is False
+        run.reset_mock()
+        with pytest.raises(ValueError, match="Unsafe command"):
+            execute_command_safe('echo "First; second"')
+        with pytest.raises(ValueError, match="Unsafe command"):
+            execute_command_with_fallback(literal)
+        run.assert_not_called()

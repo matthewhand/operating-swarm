@@ -8,6 +8,7 @@ import time
 
 from asgiref.sync import sync_to_async
 from django.conf import settings
+from django.core.exceptions import PermissionDenied
 from django.http import JsonResponse
 from django.utils.decorators import sync_and_async_middleware
 from django.utils.functional import SimpleLazyObject
@@ -238,16 +239,25 @@ def is_shared_preview_user(user) -> bool:
 
 def get_or_create_preview_user():
     from django.contrib.auth import get_user_model
+    from django.contrib.auth.hashers import make_password
+
     User = get_user_model()
-    user, created = User.objects.get_or_create(
+    # Create the reserved principal with an unusable password in the same
+    # database operation. Never reset or repurpose a colliding existing account.
+    user, _ = User.objects.get_or_create(
         username=PREVIEW_USERNAME,
-        defaults={"email": "anon-preview@localhost"},
+        defaults={"email": "anon-preview@localhost", "password": make_password(None)},
     )
-    # Only a newly minted preview account is passwordless. Clearing a password
-    # that already exists would turn a visit to the login form into a reset.
-    if created:
-        user.set_unusable_password()
-        user.save(update_fields=["password"])
+    if (
+        user.has_usable_password()
+        or not user.is_active
+        or user.is_staff
+        or user.is_superuser
+        or user.groups.exists()
+        or user.user_permissions.exists()
+        or (hasattr(user, "social_auth") and user.social_auth.exists())
+    ):
+        raise PermissionDenied("Shared preview account is unavailable.")
     return user
 
 

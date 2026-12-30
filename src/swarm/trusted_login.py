@@ -6,6 +6,7 @@ from functools import lru_cache
 
 from channels.db import database_sync_to_async
 from django.contrib.auth import get_user_model, login
+from django.core.exceptions import PermissionDenied
 from django.http import HttpResponseForbidden
 from django.shortcuts import redirect
 
@@ -76,7 +77,11 @@ def choices(request):
     if PREVIEW_USERNAME in allowed:
         from swarm.consumers import get_or_create_preview_user
 
-        get_or_create_preview_user()
+        try:
+            get_or_create_preview_user()
+        except PermissionDenied:
+            # A reserved-name collision must not prevent ordinary sign-in.
+            allowed.discard(PREVIEW_USERNAME)
     users = (
         get_user_model()
         .objects.filter(username__in=allowed)
