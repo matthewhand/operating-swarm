@@ -9,31 +9,33 @@ from pathlib import Path
 from typing import Any
 
 from .base import SandboxBackend, SandboxConfig, SandboxExecutionResult
-from .daytona_sandbox import DaytonaSandbox
-from .disabled_sandbox import DisabledSandbox
-from .docker_sandbox import DockerSandbox
-from .e2b_sandbox import E2BSandbox
+from .disabled_sandbox import DisabledSandbox, UnavailableSandbox, unavailable_provider_status
 from .langchain_sandbox import LangChainSandboxHarness
 from .local_sandbox import LocalSubprocessSandbox
 from .mock_sandbox import MockSandbox
 
 logger = logging.getLogger(__name__)
 
-# REQ-860 / #227: Settings-facing provider names map to backend types.
+# REQ-860: Settings-facing provider names map to backend types.
 # "none" is the default (no execution tools), "bare_metal" is the honest
 # name for direct host execution (dangerous).
 SANDBOX_PROVIDER_ALIASES: dict[str, str] = {
     "none": "none",
     "bare_metal": "local",
     "local": "local",
-    "daytona": "daytona",
-    "docker": "docker",
-    "e2b": "e2b",
     "mock": "mock",
 }
 
-# Fresh installs attach no execution tools (REQ-863 / #253).
+# Fresh installs attach no execution tools (REQ-863).
 DEFAULT_SANDBOX_PROVIDER = "none"
+
+# Every provider / backend name this build can construct. Anything else is
+# treated as ``none`` (see ``from_config``).
+_KNOWN_BACKEND_TYPES = frozenset(SANDBOX_PROVIDER_ALIASES) | {
+    "langchain_repl",
+    "docker",
+    "e2b",
+}
 
 _DEFAULT_MANAGER: SandboxManager | None = None
 
@@ -51,7 +53,7 @@ def _command_allowlist_denial(command: str) -> str | None:
     """Return an audit-friendly denial string when *command* is not allowed.
 
     Uses the active safety session's agent id. Never raises: storage/runtime
-    problems degrade to the pre-#1312 behaviour (no policy → allow).
+    problems degrade to the pre- behaviour (no policy → allow).
     """
     try:
         from swarm.core import command_allowlist
@@ -68,7 +70,7 @@ def _command_allowlist_denial(command: str) -> str | None:
 
 
 def _resolve_sandbox_work_dir(raw_config: dict[str, Any], raw_name: str, backend_type: str) -> str:
-    """Resolve the local work dir, preferring a persistent per-bot VM (#1329).
+    """Resolve the local work dir, preferring a persistent per-bot VM.
 
     An explicit ``work_dir``/``workspace`` always wins. Otherwise a
     ``local``/``bare_metal`` backend gets the stable per-bot VM dir when the
@@ -116,6 +118,15 @@ class SandboxManager:
 
         raw_name = _raw_provider_name(raw_config)
         # Empty explicit config → legacy local. Settings path always passes provider.
+        if raw_name and raw_name not in _KNOWN_BACKEND_TYPES:
+            # A retired or unknown provider (e.g. a persisted selection of a
+            # provider this build no longer ships) must never silently become
+            # host execution: degrade to the disabled ``none`` backend.
+            logger.warning(
+                "Unknown sandbox provider %r; treating it as 'none' (no execution tools)",
+                raw_name,
+            )
+            raw_name = "none"
         b_type = SANDBOX_PROVIDER_ALIASES.get(raw_name, raw_name) if raw_name else "local"
         is_bare_metal = raw_name == "bare_metal" or bool(
             raw_config.get("unrestricted_host") or raw_config.get("dangerous_confirmed")
@@ -136,15 +147,6 @@ class SandboxManager:
             extra["bare_metal"] = True
             extra["dangerous_confirmed"] = True
 
-        auto_stop = raw_config.get("auto_stop_interval", extra.get("auto_stop_interval", 15))
-        try:
-            auto_stop_interval = max(0, int(auto_stop))
-        except (TypeError, ValueError):
-            auto_stop_interval = 15
-        extra["auto_stop_interval"] = auto_stop_interval
-        sync_workspace = bool(raw_config.get("sync_workspace", extra.get("sync_workspace", False)))
-        extra["sync_workspace"] = sync_workspace
-
         cfg = SandboxConfig(
             backend_type=b_type,
             timeout_seconds=int(timeout),
@@ -158,15 +160,21 @@ class SandboxManager:
             e2b_api_key=raw_config.get("e2b_api_key"),
             extra_options=extra,
             unrestricted_host=is_bare_metal,
-            auto_stop_interval=auto_stop_interval,
-            sync_workspace=sync_workspace,
         )
-        # Daytona settings (REQ-860): env-var *name* + optional API URL.
-        if raw_config.get("daytona_api_key_env"):
-            cfg.extra_options["daytona_api_key_env"] = str(raw_config["daytona_api_key_env"])
-        if raw_config.get("daytona_api_url"):
-            cfg.extra_options["daytona_api_url"] = str(raw_config["daytona_api_url"])
         return cls(config=cfg)
+
+    @classmethod
+    def from_option(cls, option: Any) -> SandboxManager:
+        """One blueprint/child adapter; only legacy boolean True means local."""
+        if isinstance(option, cls):
+            return option
+        if isinstance(option, dict):
+            return cls.from_config(option) if option else cls.from_config({"provider": "none"})
+        if option is True:
+            return cls.from_config({"backend_type": "local"})
+        if isinstance(option, str) and option.strip():
+            return cls.from_config({"provider": option})
+        return cls.from_config({"provider": "none"})
 
     @classmethod
     def from_settings(cls, config: dict[str, Any] | None = None) -> SandboxManager:
@@ -184,8 +192,12 @@ class SandboxManager:
             settings = cfg.get("settings") if isinstance(cfg.get("settings"), dict) else {}
             block = settings.get("sandbox") if isinstance(settings.get("sandbox"), dict) else {}
             raw = dict(block) if isinstance(block, dict) else {}
-        provider = str(raw.get("provider") or DEFAULT_SANDBOX_PROVIDER).strip().lower()
-        raw["provider"] = provider if provider else DEFAULT_SANDBOX_PROVIDER
+        provider = _raw_provider_name(raw) or DEFAULT_SANDBOX_PROVIDER
+        from .opt_in import ALLOWED_PROVIDERS
+
+        # Legacy backend aliases are for explicit callers, never persisted settings.
+        raw["provider"] = (provider if provider in ALLOWED_PROVIDERS or unavailable_provider_status(provider)
+                           else DEFAULT_SANDBOX_PROVIDER)
         return cls.from_config(raw)
 
     def _init_backend(self, cfg: SandboxConfig) -> SandboxBackend:
@@ -196,14 +208,12 @@ class SandboxManager:
             return MockSandbox(cfg)
         elif cfg.backend_type == "langchain_repl":
             return LangChainSandboxHarness(cfg)
-        elif cfg.backend_type == "daytona":
-            return DaytonaSandbox(cfg)
-        elif cfg.backend_type == "docker":
-            return DockerSandbox(cfg)
-        elif cfg.backend_type == "e2b":
-            return E2BSandbox(cfg)
-        else:
+        elif unavailable_provider_status(cfg.backend_type):
+            logger.warning("Requested isolated sandbox provider %r is unavailable; refusing execution", cfg.backend_type)
+            return UnavailableSandbox(cfg)
+        if cfg.backend_type in ("local", "bare_metal"):
             return LocalSubprocessSandbox(cfg)
+        return DisabledSandbox(cfg)
 
     @property
     def backend(self) -> SandboxBackend:
@@ -218,7 +228,9 @@ class SandboxManager:
             return result
 
     def execute_bash(self, command: str, timeout: int | None = None) -> SandboxExecutionResult:
-        # #1312: last line of defence — an active per-bot command allowlist is
+        if isinstance(self._backend, UnavailableSandbox):
+            return self._backend.execute_bash(command, timeout=timeout)
+        # last line of defence — an active per-bot command allowlist is
         # enforced here, at the actual OS execution point, even if a caller
         # bypassed the generic tool dispatcher.
         denial = _command_allowlist_denial(command)
@@ -238,7 +250,7 @@ class SandboxManager:
             return result
 
     def _not_configured_result(self) -> SandboxExecutionResult:
-        """#719: the honest degrade — an explicit message, never a raise."""
+        """the honest degrade — an explicit message, never a raise."""
         return SandboxExecutionResult(
             stdout="",
             stderr="",
@@ -246,7 +258,7 @@ class SandboxManager:
             success=False,
             error=(
                 "Sandbox not configured — select a sandbox provider in Settings "
-                "(or set this agent's sandbox opt-in) and supply DAYTONA_API_KEY."
+                "(or set this agent's sandbox opt-in) and check the provider configuration."
             ),
         )
 
@@ -286,7 +298,7 @@ class SandboxManager:
         return self._backend.write_file(path, content)
 
     def _attach_file_to_chat(self, path: str, name: str | None = None, ctx: Any = None) -> str:
-        """#1329: register a sandbox file with the chat attachment store.
+        """register a sandbox file with the chat attachment store.
 
         Confined to the sandbox workspace (never a traversal, even in
         unrestricted bare-metal mode), size-limited to
@@ -379,7 +391,7 @@ class SandboxManager:
                 return f"[Write Error: {e}]"
 
         def sandbox_upload_file(path: str, content_b64: str) -> str:
-            """Upload base64-encoded bytes to a path in the sandbox (#719)."""
+            """Upload base64-encoded bytes to a path in the sandbox."""
             try:
                 import base64
 
@@ -387,12 +399,12 @@ class SandboxManager:
             except Exception as e:
                 return f"[Upload Error: invalid base64: {e}]"
             if not self._backend_available():
-                return "[Upload Error: sandbox not configured — DAYTONA_API_KEY missing or SDK absent]"
+                return "[Upload Error: sandbox not configured or backend unavailable]"
             ok = self._backend_upload(path, data)
             return f"Uploaded {len(data)} bytes to {path}" if ok else "[Upload Failed]"
 
         def sandbox_download_file(path: str) -> str:
-            """Download a file from the sandbox as base64 text (#719)."""
+            """Download a file from the sandbox as base64 text."""
             result = self._backend_download(path)
             if isinstance(result, bytes):
                 import base64
@@ -418,18 +430,18 @@ class SandboxManager:
             "sandbox_download_file": sandbox_download_file,
             "sandbox_attach_file": sandbox_attach_file,
         }
-        # #1200: attach browser/computer-control tools for capable backends.
+        # attach browser/computer-control tools for capable backends.
         tools.update(self._browser_tools())
         return tools
 
     def _browser_tools(self) -> dict[str, Callable[..., Any]]:
-        """#1200: browser/computer-control tools, only for capable backends."""
+        """browser/computer-control tools, only for capable backends."""
         from .browser import browser_tools
 
         return browser_tools(self._backend)
 
     def _attach_async_tool(self, raw_fn: Callable[..., Any]) -> Callable[..., Any]:
-        """Async wrapper for the attach tool (#1329).
+        """Async wrapper for the attach tool.
 
         The raw tool stays synchronous so direct callers/tests keep working.
         openai-agents runs sync tools inside the event loop, where the Django
@@ -461,8 +473,10 @@ class SandboxManager:
         message looping, and tool selection, while delegating tool execution
         safely into this sandbox harness.
         """
+        if not self.tools_enabled():
+            return []
         raw_tools = self.get_raw_tools()
-        # #1329: the attach tool touches the DB, which is unsafe inline in the
+        # the attach tool touches the DB, which is unsafe inline in the
         # event loop — expose it as an async tool that offloads the write.
         prepared = [
             self._attach_async_tool(fn) if name == "sandbox_attach_file" else fn

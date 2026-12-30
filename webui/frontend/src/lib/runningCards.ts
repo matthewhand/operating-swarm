@@ -7,6 +7,7 @@
  */
 
 import { agentChatHref, agentIdFromBlueprint } from './agentChat'
+import { openAgentId } from './agentIdKeys'
 import { runningTurns, type TurnSnapshot } from './agentTurns'
 
 export const RUNNING_CARD_STOP_CLASS =
@@ -24,14 +25,7 @@ export interface RunningCardModel {
 
 /** Strip a team-member lock key (`team#member`) down to the openable seat. */
 export function openIdForRunningAgent(agentId: string): string {
-  const raw = String(agentId || '').trim()
-  if (!raw) return ''
-  const hash = raw.lastIndexOf('#')
-  if (hash >= 0) {
-    const member = raw.slice(hash + 1).trim()
-    if (member && member !== 'all') return member
-  }
-  return raw.replace(/^(team|remote|agent|blueprint):/, '')
+  return openAgentId(agentId)
 }
 
 export function hrefForRunningAgent(agentId: string): string {

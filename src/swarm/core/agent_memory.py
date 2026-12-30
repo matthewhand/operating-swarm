@@ -1,4 +1,4 @@
-"""Per-agent memory store (#1390).
+"""Per-agent memory store.
 
 File-backed JSON so the memories API, pack export, and pack import share
 one source of truth. Kinds ``profile`` and ``log`` travel in a template
@@ -26,7 +26,7 @@ Layout::
       }
     }
 
-The routine Memories tool (#1404) stores its durable context in one
+The routine Memories tool stores its durable context in one
 markdown document next to that store::
 
     <user-config>/routine_memories/<scope>/<filename>   (MEMORIES.md)
@@ -41,6 +41,7 @@ through ``FilesystemToolset`` — the one allow-listed path mechanism
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -112,25 +113,49 @@ _TIER_ALIASES = {
     "private": TIER_LOCAL,
 }
 
-_cache: dict[str, Any] | None = None
-_cache_stamp: tuple[int, int] | None = None
+_cache: tuple[Path, tuple[int, int] | None, dict[str, Any]] | None = None
 _LOCK_TIMEOUT_SECONDS = 10
 
 
-def memories_path() -> Path:
-    """Path of the agent-memories JSON file."""
+def memories_path(owner: str = "") -> Path:
+    """An authenticated browser/API owner has a separate store for every agent."""
     env = (os.environ.get(ENV_MEMORIES_PATH) or "").strip()
     if env:
-        return Path(env)
-    ensure_swarm_directories_exist()
-    return get_user_config_dir_for_swarm() / STORE_NAME
+        path = Path(env)
+    else:
+        ensure_swarm_directories_exist()
+        path = get_user_config_dir_for_swarm() / STORE_NAME
+    if not owner:
+        return path
+    key = hashlib.sha256(owner.encode("utf-8")).hexdigest()
+    return path.with_name(f"{path.stem}.accounts") / key / path.name
+
+
+def convention_owner(request) -> str:
+    """Keep legacy host records local and namespace authenticated requests."""
+    from django.conf import settings
+    from rest_framework.exceptions import PermissionDenied
+
+    from swarm.auth import request_principal
+    from swarm.middleware import is_shared_preview_user
+
+    user = getattr(request, "user", None)
+    if is_shared_preview_user(user):
+        raise PermissionDenied("Sign in with your own account to manage agent conventions.")
+    if getattr(user, "is_authenticated", False):
+        return f"account:{user.pk}"
+    principal = request_principal(request)
+    if principal:
+        return principal
+    if settings.ENABLE_API_AUTH:
+        raise PermissionDenied("Sign in to manage agent conventions.")
+    return ""
 
 
 def reset_memories_cache() -> None:
     """Drop the in-process cache (tests)."""
-    global _cache, _cache_stamp
+    global _cache
     _cache = None
-    _cache_stamp = None
 
 
 def kind_tier(kind: str) -> str:
@@ -183,21 +208,19 @@ def _file_stamp(path: Path) -> tuple[int, int] | None:
     return (info.st_mtime_ns, info.st_size)
 
 
-def _publish(store: dict[str, Any], stamp: tuple[int, int] | None) -> dict[str, Any]:
-    global _cache, _cache_stamp
-    _cache = store
-    _cache_stamp = stamp
+def _publish(store: dict[str, Any], path: Path, stamp: tuple[int, int] | None) -> dict[str, Any]:
+    global _cache
+    _cache = (path, stamp, store)
     return store
 
 
 def _remember(store: dict[str, Any], path: Path) -> dict[str, Any]:
     """Publish *store* after this process replaced the file."""
-    return _publish(store, _file_stamp(path))
+    return _publish(store, path, _file_stamp(path))
 
 
-def _load_store() -> dict[str, Any]:
+def _load_store(path: Path) -> dict[str, Any]:
     """Read the JSON file. An unreadable file is an error, not an empty store."""
-    path = memories_path()
     if not path.is_file():
         return _empty_store()
     try:
@@ -213,23 +236,22 @@ def _load_store() -> dict[str, Any]:
     return {"schema": SCHEMA, "agents": dict(agents)}
 
 
-def _read_store() -> dict[str, Any]:
-    path = memories_path()
+def _read_store(owner: str) -> dict[str, Any]:
+    path = memories_path(owner)
     stamp = _file_stamp(path)
-    if _cache is not None and _cache_stamp == stamp:
-        return _cache
-    store = _load_store()
+    cached = _cache
+    if cached is not None and cached[:2] == (path, stamp):
+        return cached[2]
+    store = _load_store(path)
     if _file_stamp(path) != stamp:
         # The file changed while we were reading. Don't pin these bytes
         # under either stamp: the pre-read stamp is already stale, and the
         # post-read stamp belongs to bytes we did not load.
         return store
-    return _publish(store, stamp)
+    return _publish(store, path, stamp)
 
 
-def _write_store(store: dict[str, Any]) -> None:
-    path = memories_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _write_store(store: dict[str, Any], path: Path) -> None:
     payload = {"schema": SCHEMA, "agents": store.get("agents") or {}}
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
     os.close(fd)
@@ -245,21 +267,21 @@ def _write_store(store: dict[str, Any]) -> None:
     _remember(payload, path)
 
 
-def _mutate_store(mutator):
+def _mutate_store(mutator, owner: str):
     """Reload from disk under a file lock, then persist if *mutator* dirties it.
 
     The in-process cache is not the source of truth for writes. Another
     worker can hold a stale cache; applying that cache would drop rows.
     """
-    path = memories_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
+    path = memories_path(owner)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock = FileLock(f"{path}.lock", timeout=_LOCK_TIMEOUT_SECONDS)
     try:
         with lock:
-            store = _load_store()
+            store = _load_store(path)
             result, dirty = mutator(store)
             if dirty:
-                _write_store(store)
+                _write_store(store, path)
             else:
                 _remember(store, path)
             return result
@@ -349,11 +371,12 @@ def list_memories(
     *,
     kind: Any = None,
     tier: Any = None,
+    owner: str = "",
 ) -> list[dict[str, Any]]:
     agent = normalize_agent_id(agent_id)
     allowed = resolve_kind_filter(kind=kind, tier=tier)
     rows: list[dict[str, Any]] = []
-    for item in _read_store()["agents"].get(agent) or []:
+    for item in _read_store(owner)["agents"].get(agent) or []:
         if not isinstance(item, dict):
             continue
         try:
@@ -389,7 +412,7 @@ def _append_rows(
     store["agents"] = agents
 
 
-def create_memory(agent_id: str, incoming: dict[str, Any] | None) -> dict[str, Any]:
+def create_memory(agent_id: str, incoming: dict[str, Any] | None, *, owner: str = "") -> dict[str, Any]:
     agent = normalize_agent_id(agent_id)
     payload = dict(incoming) if isinstance(incoming, dict) else {}
     payload.pop("id", None)
@@ -400,10 +423,10 @@ def create_memory(agent_id: str, incoming: dict[str, Any] | None) -> dict[str, A
         _append_rows(store, agent, [memory])
         return memory, True
 
-    return _mutate_store(mutator)
+    return _mutate_store(mutator, owner)
 
 
-def delete_memory(agent_id: str, memory_id: str) -> bool:
+def delete_memory(agent_id: str, memory_id: str, *, owner: str = "") -> bool:
     agent = normalize_agent_id(agent_id)
     needle = str(memory_id or "").strip()
     if not needle:
@@ -422,7 +445,7 @@ def delete_memory(agent_id: str, memory_id: str) -> bool:
         store["agents"] = agents
         return True, True
 
-    return _mutate_store(mutator)
+    return _mutate_store(mutator, owner)
 
 
 def _pack_row(memory: dict[str, Any]) -> dict[str, Any] | None:
@@ -435,10 +458,10 @@ def _pack_row(memory: dict[str, Any]) -> dict[str, Any] | None:
     return {"kind": memory["kind"], "title": title, "body": body}
 
 
-def export_pack_fragment(agent_id: str) -> dict[str, Any]:
+def export_pack_fragment(agent_id: str, *, owner: str = "") -> dict[str, Any]:
     """Shareable template fragment: profile + log only, scrubbed."""
     memories = []
-    for row in list_memories(agent_id, tier=TIER_PACK):
+    for row in list_memories(agent_id, tier=TIER_PACK, owner=owner):
         packed = _pack_row(row)
         if packed:
             memories.append(packed)
@@ -491,6 +514,8 @@ def _prepare_pack_row(item: dict[str, Any]) -> dict[str, Any] | None:
 def import_pack_fragment(
     agent_id: str,
     raw: Any,
+    *,
+    owner: str = "",
 ) -> list[dict[str, Any]]:
     """Write scrubbed pack memories onto *agent_id* in one store update.
 
@@ -511,7 +536,7 @@ def import_pack_fragment(
         _append_rows(store, agent, memories)
         return memories, True
 
-    return _mutate_store(mutator)
+    return _mutate_store(mutator, owner)
 
 
 def _stored_row_is_pack(item: dict[str, Any]) -> bool:
@@ -525,6 +550,8 @@ def _stored_row_is_pack(item: dict[str, Any]) -> bool:
 def replace_pack_fragment(
     agent_id: str,
     raw: Any,
+    *,
+    owner: str = "",
 ) -> list[dict[str, Any]]:
     """Replace pack-tier rows in one locked write. Episode and note rows stay.
 
@@ -554,10 +581,10 @@ def replace_pack_fragment(
         store["agents"] = agents
         return memories, True
 
-    return _mutate_store(mutator)
+    return _mutate_store(mutator, owner)
 
 
-# --- routine memories document (#1404) ----------------------------------
+# --- routine memories document ------------------------------------------
 #
 # The Memories tool in the routine builder points at ONE markdown file that
 # carries durable context between runs. Two rules keep it boring:

@@ -82,7 +82,7 @@ def test_no_coverage_floor_is_smuggled_in_through_pytest_addopts(
         f"the run applies --cov-fail-under={fail_under!r}. A per-run floor takes "
         f"precedence over the config file's and would override "
         f"scripts/coverage_ratchet.py, which is the ONE authoritative gate. "
-        f"pytest tests/utils measures ~5% on purpose (it is not the whole suite) "
+        f"A partial run measures ~5% on purpose (it is not the whole suite) "
         f"and must not fail on that number."
     )
 

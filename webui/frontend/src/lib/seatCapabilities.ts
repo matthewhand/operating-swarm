@@ -10,8 +10,9 @@
  *
  * Note the deliberate *absence* of `preferredChatCli`-style fallbacks: gating
  * an affordance on a value that may be **fabricated** for a seat that declares
- * none (see #566) is not a safe predicate.
+ * none is not a safe predicate.
  */
+import type { SeatKind } from './api/types'
 
 /** Seat kinds that own swarm-side sessions today. */
 const SESSION_CAPABLE_KINDS = new Set(['api', 'cli'])
@@ -41,11 +42,68 @@ export function parallelFanOutKindFor(input: {
   isCli?: boolean
   isRemote?: boolean
   isRemoteBackedTeam?: boolean
-}): 'team' | 'cli' | 'remote' | 'api' {
+}): SeatKind {
   if (input.teamId) return input.isRemoteBackedTeam ? 'remote' : 'team'
   if (input.isCli) return 'cli'
   if (input.isRemote || input.isRemoteBackedTeam) return 'remote'
   return 'api'
+}
+
+/** #2169 — may the operator stop this turn? Declared per kind (ADR-016). */
+export const INTERRUPT = 'interrupt' as const
+
+export interface InterruptCapability {
+  enabled: boolean
+  /**
+   * What a stop actually does on this kind, published by the backend from
+   * `kind_bases.INTERRUPT_*_EFFECT`. It is empty only when the backend has not
+   * declared the axis, and `interruptControlTitle` substitutes the fallback.
+   */
+  reason: string
+}
+
+/**
+ * The pre-#2169 description: true, and vaguer than it needed to be. It stays
+ * as the fallback so a frontend deployed against an older backend renders
+ * exactly what it rendered before.
+ */
+export const INTERRUPT_FALLBACK_REASON =
+  "Stop this agent's generation (other turns keep running)"
+
+/**
+ * #2169 — what the Stop control is allowed to claim on this seat.
+ *
+ * The control has been on every streaming row since #1371, and the backend
+ * declares what a stop does per kind: cooperative, and *different* per kind
+ * (an API seat stops streaming, a CLI seat stops OS's reading, a remote seat
+ * stops OS's polling). The published `reason` becomes the control's
+ * accessible description, so the operator reads what stop really does instead
+ * of a hard-interrupt fiction no code backs.
+ *
+ * The `enabled` default is deliberately `true`, unlike
+ * {@link seatOffersParallelFanOut}. That axis gates a control that did not
+ * exist, so "undeclared" must mean off; this one gates a control that already
+ * works, and an older backend publishing nothing must never take it away. A
+ * backend that *does* declare `enabled: false` is obeyed — that is a seat
+ * author saying its turn cannot be stopped.
+ */
+export function seatOffersInterrupt(input: {
+  kind?: string | null
+  declared?: Record<string, { enabled?: boolean; reason?: string } | undefined> | null
+}): InterruptCapability {
+  const entry = input.declared?.[INTERRUPT]
+  if (entry && typeof entry.enabled === 'boolean') {
+    return { enabled: entry.enabled, reason: String(entry.reason || '') }
+  }
+  return { enabled: true, reason: INTERRUPT_FALLBACK_REASON }
+}
+
+/** The Stop control's accessible description for a resolved capability. */
+export function interruptControlTitle(
+  capability: InterruptCapability | null | undefined,
+): string {
+  const reason = String(capability?.reason || '').trim()
+  return reason || INTERRUPT_FALLBACK_REASON
 }
 
 export function seatOffersParallelFanOut(input: {
@@ -62,6 +120,42 @@ export function seatOffersParallelFanOut(input: {
     reason: kind
       ? `Parallel fan-out is not declared for ${kind} seats`
       : 'Parallel fan-out is not declared for this seat kind',
+  }
+}
+
+/** Server-owned durable turn ("Run in background"). */
+export const BACKGROUND = 'background' as const
+
+export interface BackgroundCapability {
+  enabled: boolean
+  reason: string
+}
+
+/**
+ * May this seat run durable work the server owns?
+ *
+ * Reads the published `seat_capabilities[kind].background` row (ADR-016), the
+ * same declaration every surface consumes. It deliberately does **not** derive
+ * the answer from a kind string in this file, and it does not infer it from the
+ * absence of an error: a control that is merely hidden until the server refuses
+ * teaches the operator that the seat works in the background when it does not.
+ * An absent row stays off with the declared-default wording, so an older backend
+ * cannot turn the control on by being silent.
+ */
+export function seatOffersBackground(input: {
+  kind?: string | null
+  declared?: Record<string, { enabled?: boolean; reason?: string } | undefined> | null
+}): BackgroundCapability {
+  const entry = input.declared?.[BACKGROUND]
+  if (entry && typeof entry.enabled === 'boolean') {
+    return { enabled: entry.enabled, reason: String(entry.reason || '') }
+  }
+  const kind = String(input.kind || '').trim().toLowerCase()
+  return {
+    enabled: false,
+    reason: kind
+      ? `Background work is not declared for ${kind} seats`
+      : 'Background work is not declared for this seat kind',
   }
 }
 
@@ -109,6 +203,13 @@ export interface NavbarSeatCapabilityInput {
   isCli?: boolean
   /** `RemoteConnection.capabilities.sessions` — declared by the remote row. */
   remoteSessions?: boolean | null
+  /**
+   * `RemoteConnection.capabilities.tasks` — the remote row's declared unit of
+   * delegated work. Read only to make the *reason* precise: a task harness is
+   * not stateless (its tasks have ids and statuses), so reusing the stateless
+   * wording would misdescribe why there is no session to pick.
+   */
+  remoteTasks?: boolean | null
   /**
    * The published `seat_capabilities[kind]` payload. A future backend that
    * declares an `agents` / `sessions` axis outranks the matrix below
@@ -165,10 +266,15 @@ export function navbarSeatCapabilities(
     sessions =
       input.remoteSessions === true
         ? { enabled: true, reason: '' }
-        : {
-            enabled: false,
-            reason: `${provider} is stateless and does not support persistent sessions`,
-          }
+        : input.remoteTasks === true
+          ? {
+              enabled: false,
+              reason: `${provider} delegates tasks, not chats. Its tasks carry their own ids and status; there is no native session transcript to return to.`,
+            }
+          : {
+              enabled: false,
+              reason: `${provider} is stateless and does not support persistent sessions`,
+            }
   } else if (isApi || isTeam || isCli) {
     sessions = { enabled: true, reason: '' }
   } else {

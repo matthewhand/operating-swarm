@@ -1,7 +1,7 @@
 """example_cli_provider_omp — the omp seat as the worked provider example.
 
 Read this file top-to-bottom; it teaches the *provider surface* axis
-(REQ-920 / #539; SDK docs: REQ-921 / #540): the provider-specific extras a
+(REQ-920; SDK docs: REQ-921): the provider-specific extras a
 real CLI seat can declare beyond the minimal binding.
 
 Base: CliKindBase. omp is the worked instance because it exercises the
@@ -13,14 +13,14 @@ declares surface the provider lacks is worse than no example).
 Provider surface taught here:
     1. session policy     — omp sessions persist provider-side; the seat
        resumes rather than restarting (the "started a new session" bug
-       class, #640's lesson). Session handling is the kind base's job;
+       class, lesson). Session handling is the kind base's job;
        a provider recipe only declares policy flags it needs.
     2. status line        — REQ-843: the composer can render an
        omp-inspired status line; the provider recipe opts in via params
        (status_line_preset), it does not reimplement rendering.
     3. slash commands     — declared via CliSlashCommand on
        cli_slash_commands, each with `available` reflecting what
-       print-mode actually supports (REQ-910 / #641). The webui derives
+       print-mode actually supports (REQ-910). The webui derives
        its slash popup from the published catalog — never hardcoded.
 
 What this example deliberately does NOT do:
@@ -73,7 +73,7 @@ class ExampleCliProviderOmpBlueprint(CliKindBase):
     #: webui renders it from params — this file contains no ANSI art.
     STATUS_LINE_PRESET: ClassVar[str] = "ascii"
 
-    #: Slash commands, declared honestly (REQ-910 / #641). The shape is the
+    #: Slash commands, declared honestly (REQ-910). The shape is the
     #: lesson: name + description + `available` per command. An unavailable
     #: command still declares itself so the popup can explain WHY it is
     #: greyed out instead of hiding it.

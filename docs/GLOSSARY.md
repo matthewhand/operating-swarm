@@ -4,41 +4,39 @@ Short definitions that match the code and APIs. Prefer these names in docs and U
 
 Related: [ADR-001 — Primary UI is Django; SPA Chat only](./ADR-001-primary-ui.md), [ADR-006 — API vs Blueprint kinds](./adr/006-api-vs-blueprint-kinds.md) (REQ-193).
 
-## Harness kind (CLI / API / Blueprint / Remote)
+## Harness kind (`api` / `cli` / `remote` / `team`)
 
-**Today (`main`):** user-facing kinds are **API | CLI | Remote**. Stored `api` is the leftover bucket — coded blueprints, personality/swarm designs, and the Add-agent “API” form (which writes a custom `BlueprintBase`) all classify as API. There is no first-class “wire this OpenAI-compat endpoint” seat.
+`KindBase` in `src/swarm/core/kind_bases.py` has four subclasses. Those `kind` strings are the runtime kinds. Do not rename them to match older prose.
 
-**Target (ADR-006):** four kinds.
+| Kind base | `kind` | Meaning |
+|------|------|---------|
+| `ApiKindBase` | `api` | Chat completions. Openai-agents graphs live on this base. Stored `api` is still the leftover bucket for coded recipes until an inference-only split lands. |
+| `CliKindBase` | `cli` | Host executable session. The framework is not injected. |
+| `RemoteKindBase` | `remote` | Abstract harness ([ADR-011](./adr/011-remote-harness.md)). Hermes, OpenMousBot, Rakazo, Herdr, and nested swarm are implementations, not extra kinds. |
+| `TeamKindBase` | `team` | Coordination over a roster (strategy, chief of staff). A kind base, not a Blueprint subtype. |
 
-| Kind | Meaning |
-|------|---------|
-| **CLI** | Host executable (grok, agy, …). |
-| **API** | Inference seat: OpenAI-compat base URL / model / key env. Chat completions. Not a graph. |
-| **Blueprint** | Programmatic recipe (`BlueprintBase`: openai-agents handoffs, MoA, custom Python, …). |
-| **Remote** | Abstract harness ([ADR-011](./adr/011-remote-harness.md)). Implementations: Hermes, OpenMousBot, Rakazo, Herdr, nested swarm — not extra kinds. |
+The TUI rail still shows CLI / API / Blueprint / Remote and files `team` under Blueprint (`src/swarm/tui/client.py`). That label is not a fifth class.
 
-Until Phase 1/2 land, UI copy and classifiers still say “API” for recipes. Prefer the target names in **new** docs.
+[ADR-006](./adr/006-api-vs-blueprint-kinds.md) discusses splitting a true inference seat from programmatic recipes and a target name `BlueprintKindBase`. It does not replace the four classes above. Until that split lands, classifiers may still say “API” for recipes.
 Related: [ADR-001 — Primary UI is Django; SPA Chat only](./ADR-001-primary-ui.md);
 [ADR-003 — Desktop packaging](./adr/003-desktop-packaging.md) (planned Windows pane of glass).
 Chat list windowing: [ADR-004](./adr/004-virtualized-chat-history.md) (REQ-163).
 
-## Harness type (API / CLI / remote)
+## Harness type (API / CLI / remote / team)
 
-Three ways an agent runs. **API** (OpenAI-compatible / blueprints) is the only
-type that can execute an openai-agents **handoff / as-tool graph**. **CLI**
-(`grok` / `agy` / …) and **Remote** (one interface; Hermes / OpenMousBot / Herdr / … implement it) stay
-native sessions — the framework is not injected into those harnesses. A
-**cross-type team** may still mix all three for coordination; only API
-members own the programmatic topology. See
-[openai-agents-handoff-graphs](./examples/openai-agents-handoff-graphs/README.md)
+**API** seats (`ApiKindBase`) are where an openai-agents **handoff / as-tool graph** runs. **CLI** and **Remote** stay native sessions — the framework is not injected into those harnesses. **`TeamKindBase`** coordinates a roster; it is not a Blueprint subtype. A roster may still mix API, CLI, and remote members; only API members own the programmatic graph. See
+internal reference omitted from source export
 (REQ-156). Kind-base templates: [ADR-005](./adr/005-kind-bases.md) (REQ-159).
 
-## Kind base (`ApiKindBase` / `CliKindBase` / `RemoteKindBase`)
+## Kind base (`ApiKindBase` / `CliKindBase` / `RemoteKindBase` / `TeamKindBase`)
 
 Documented subclass templates over `BlueprintBase` (`swarm.core.kind_bases`).
-Support and NL builders **prefer these** instead of inventing a fourth
-harness from the raw base. Only `ApiKindBase` fully hosts openai-agents
-graphs. See [ADR-005](./adr/005-kind-bases.md).
+`base_class_for_kind` maps `api`, `cli`, `remote`, and `team` onto those four
+classes. Unknown kinds fall back to `BlueprintBase`. Support and NL builders
+should use the matching kind base instead of inventing another harness.
+Only `ApiKindBase` fully hosts openai-agents graphs. See
+[ADR-005](./adr/005-kind-bases.md). ADR-005's title still says three bases;
+`TeamKindBase` is the fourth class in the file.
 
 ## Handoff graph
 
@@ -54,7 +52,7 @@ A directory under `<project>/skills` with a `SKILL.md` (Anthropic Agent Skills f
 
 ## Blueprint
 
-A discoverable `BlueprintBase` subclass (`swarm.core.blueprint_base`) that defines a runnable agent workflow: agents, tools/MCP requirements, coordination, and optional config. Selected by OpenAI-compatible `model` id on `/v1/chat/completions` and `/v1/responses`, or launched with `swarm-cli`. Blueprints are **CLI/API only** — they do not ship a webpage; the Grok-like WebUI is product chrome. Live discovery lives in `swarm.core.blueprint_discovery` (the old `swarm.extensions.blueprint` path was removed). New recipes should subclass a [kind base](#kind-base-apikindbase--clikindbase--remotekindbase) (ADR-005). Do not add `kind=webui`.
+A discoverable `BlueprintBase` subclass (`swarm.core.blueprint_base`) that defines a runnable agent workflow: agents, tools/MCP requirements, coordination, and optional config. Selected by OpenAI-compatible `model` id on `/v1/chat/completions` and `/v1/responses`, or launched with `os-cli`. Blueprints are **CLI/API only** — they do not ship a webpage; the Grok-like WebUI is product chrome. Live discovery lives in `swarm.core.blueprint_discovery` (the old `swarm.extensions.blueprint` path was removed). New recipes should subclass a [kind base](#kind-base-apikindbase--clikindbase--remotekindbase--teamkindbase) (ADR-005). Do not add `kind=webui`.
 
 A Blueprint **catalog** row is a template. A Blueprint **agent** (ADR-006) is a seat that runs a chosen recipe. The AGENTS rail and Search Bots list only recipes with `metadata.rail: true` (default deny). Catalog stays on `GET /v1/blueprints/`, Settings, and Add-agent ([#595](https://github.com/matthewhand/open-swarm/issues/595) / REQ-170). Add-agent CLI/API creates are merged into that list with `rail: true` so the same filter can show them ([#607](https://github.com/matthewhand/open-swarm/issues/607) / REQ-171B).
 
@@ -62,13 +60,51 @@ A Blueprint **catalog** row is a template. A Blueprint **agent** (ADR-006) is a 
 
 ## Team (handoff members — REQ-11)
 
-A **Team** wires **API** (inference), **CLI**, **Blueprint** (programmatic), and **remote** agents (Hermes, OpenMausBot, Rakazo, OS-peer) so they can **see and talk** to each other via openai-agents **handoff / as_tool**. On `main` today, “API agents” in this sentence still means the conflated recipe bucket — see [ADR-006](./adr/006-api-vs-blueprint-kinds.md). Remotes are Team *members* (`consult_hermes`, `consult_omb`, `consult_rakazo`, `consult_swarm`). Place or unplace them with `swarm-cli remotes place|unplace` / `PATCH /v1/agent-team/` (`agent_team.members` in `swarm_config.json`). Blueprint: `remote_harness`. An **OS-peer** is another Operating Swarm process over HTTP (own DB); do not auto-add this instance as its own remote. Named instances (`swarm-2`, `swarm_gpu`) share the `swarm` impl.
+`TeamKindBase` (`kind=team`) is the roster coordination base. It is not a Blueprint subtype, and it is not the name of every multi-seat behaviour. Operator-facing copy uses **Grouping names**: a **Sequential group** when `sequential` is on and a **Concurrent group** when it is off.
+
+A handoff roster can still include API, CLI, and remote members (Hermes, OpenMausBot, Rakazo, nested open-swarm) so they can **see and talk** via openai-agents **handoff / as_tool** where the runtime allows it. On `main` today, stored `api` members may still be the conflated recipe bucket — see [ADR-006](./adr/006-api-vs-blueprint-kinds.md). Remotes are members (`consult_hermes`, `consult_omb`, `consult_rakazo`, `consult_swarm`). Place or unplace them with `os-cli remotes place|unplace` / `PATCH /v1/agent-team/` (`agent_team.members` in `swarm_config.json`). Blueprint: `remote_harness`. Nested swarm is a network remote (own process, own DB); do not auto-add this instance as its own remote.
 
 This is **not** the Django `/teams/` + `/v1/teams/` JSON registry.
 
+## Grouping names (the taxonomy — read this before naming a group)
+
+`src/swarm/core/grouping.py` declares, once, every grouping behaviour this
+codebase implements: the **relation between members**, the **name**, and the
+**existing name that name takes over**. It is keyed on the relation, because the
+relation is what decides behaviour.
+
+| name | members relate by | takes over |
+|---|---|---|
+| **Section** | nothing — siblings in a bucket, a view over seats | the Section surface (`cos_topology`, rail sections) |
+| **Concurrent group** | simultaneity — every member answers at once, one transcript | "Group chat"; a roster stored with `sequential` off |
+| **Sequential group** | direction and order — one hands off, each reply is carried forward | the glossary's "Team (handoff members)"; a roster stored with `sequential` on |
+| **Nested group** | containment — a member that is itself a group | teams-of-teams: `kind=team` + `team_id` |
+| **Remote host** | *not a grouping* — where one seat runs | `remote_teams`' "Remote {framework} agent team" copy |
+| **Profile** | *not a grouping* — one seat's model profile under a second name | the `/teams/` + `/v1/teams/` alias registry's UI label |
+| **Member palette** | *not a grouping* — seats that *could* join a group | `team_agents.list_team_agents`, `/v1/team-agents/` |
+| **Delegated task** | *not a grouping* — one unit of work handed to one seat | `teammate_task` |
+| **Delegation brief** | *not a grouping* — guidance scoped to one group, for one member | the team-scoped CoS brief (`team_cos`) |
+| **Cross-group consult** | *not a grouping* — addressing another group as one respondent | "cross-team consult" (`team_consult`) |
+
+Two families, three relations. A group chat is **not** a third rig family: it is
+a stored roster with `sequential` off, because `execute_roster` gathers and
+`respond_with_roster_run` records one combined turn. The last four rows are the
+finding: **"Group" was one exported constant doing three jobs** — the alias
+registry's label and both roster relations — so an operator could not tell from
+the screen whether a "Group" was something that answers in a thread or a named
+model profile. `lib/rigLabels.ts` no longer exports that shared word; the
+registry sheet reads **Profiles** and the three groupings each carry their own
+name.
+
+Do not reuse `team` or `Group` for a behaviour the taxonomy already named, and do
+not collapse two rows into one name. Internal identifiers, API routes,
+persisted keys and the ~255 frontend files that contain `team` are **not** part
+of this: only the concept, the exported symbol and the operator-facing copy were
+renamed.
+
 ## Profiles (`/teams/` — name collision)
 
-`/v1/teams/` and the Django `/teams/` admin store **LLM-profile aliases** (`id`, `description`, `llm_profile`) in `teams.json`. They run through `DynamicTeamBlueprint` — a thin chat proxy to a profile. Prefer calling that surface **Profiles** in new copy. Do not call those aliases a Team.
+`/v1/teams/` and the Django `/teams/` admin store **LLM-profile aliases** (`id`, `description`, `llm_profile`) in `teams.json`. They run through `DynamicTeamBlueprint` — a thin chat proxy to a profile. Prefer calling that surface **Profiles** in new copy. Do not call those aliases a Team. An alias has exactly one seat behind it, so it groups nothing — see **Remote host**'s row neighbours in the taxonomy above for why that matters.
 
 ## Team roster (composition) / Chief of Staff
 
@@ -94,7 +130,7 @@ Two primary multi-agent styles ([SWARM_WORKFLOWS.md](./SWARM_WORKFLOWS.md)):
 
 | Name | Meaning |
 |------|---------|
-| **MoA** (Mixture of Agents) | Read-only participant seats → orchestrator determination → optional act / scripted `--team` specialists (`swarm.core.moa`, `swarm-cli moa`). |
+| **MoA** (Mixture of Agents) | Read-only participant seats → orchestrator determination → optional act / scripted `--team` specialists (`swarm.core.moa`, `os-cli moa`). |
 | **Persona** (agent-as-tool swarm) | A coordinator switches specialists via the `openai-agents` SDK (handoffs / `as_tool()`). Includes blueprints such as `persona_council` (diverse-lens consensus). |
 
 Do not call `/v1/teams` aliases “MoA teams” or “persona teams.”
@@ -112,7 +148,7 @@ First-class field on an agent spec (`AgentConfig.role`, team `AGENT_SPECS`, `/v1
 
 A blueprint `metadata.role` is applied on create / re-pick unless the operator has explicitly changed Role. Optional `metadata.workflow` is `handoff` or `as_tool` (hint only).
 
-**Invocation (REQ-191):** Mode A = human chat configures/discusses the role (full thread). Mode B = as-tool / handoff uses the caller’s context and the latest message, not the role agent’s configure thread. See [ADR-010](./adr/010-role-agent-invocation-modes.md). Distinct from showoff “Mode A/B” **names** in [SHOWOFF_DEMO_AGENTS.md](./SHOWOFF_DEMO_AGENTS.md).
+**Invocation (REQ-191):** Mode A = human chat configures/discusses the role (full thread). Mode B = as-tool / handoff uses the caller’s context and the latest message, not the role agent’s configure thread. See [ADR-010](./adr/010-role-agent-invocation-modes.md). Distinct from showoff “Mode A/B” **names** in internal reference omitted from source export.
 
 See [AGENT_ROLES.md](./AGENT_ROLES.md).
 
@@ -131,9 +167,9 @@ An id **owned by an agentic CLI** (`--resume` / `--session` / `exec resume` / id
 
 ## Herdr member (`kind=herdr`)
 
-A persisted connection to a [Herdr](https://herdr.dev/) pane/agent that Operating Swarm drives via the official `herdr` CLI (not a socket protocol). Empty `remote` means localhost (unix sockets, typically `~/.config/herdr/`). **Remote implementation** (REQ-203 / ADR-011): `herdr` is the impl id under user-facing kind **Remote**, not a fifth harness. Add `herdr` in Settings. **Local Herdr** talks to Herdr on this host (no SSH). **Remote Herdr is SSH-shaped** — SSH to the Herdr host, then Herdr’s CLIs there — **not** an HTTP remote like OpenMousBot / Hermes / Rakazo. Missing SSH config is an error, not a silent other-host. Classifiers map `herdr` / `herdr:…` → `remote`. Docs: [HERDR.md](./HERDR.md).
+A persisted connection to a [Herdr](https://herdr.dev/) pane/agent that Operating Swarm drives via the official `herdr` CLI (not a socket protocol). Empty `remote` means this host (unix sockets, typically `~/.config/herdr/`). **Remote implementation** (REQ-203 / ADR-011): `herdr` is the impl id under user-facing kind **Remote**, not a fifth harness. Add `herdr` in Settings. **Local Herdr** talks to Herdr on this host (no SSH). **Remote Herdr is SSH-shaped** — SSH to the Herdr host, then Herdr’s CLIs there — **not** an HTTP remote like OpenMousBot / Hermes / Rakazo. Missing SSH config is an error, not a silent other-host. Classifiers map `herdr` / `herdr:…` → `remote`. Docs: [HERDR.md](./HERDR.md).
 
-## swarm-cli TUI (REQ-111)
+## os-cli TUI (REQ-111)
 
 Operating Swarm’s own terminal client of the **same HTTP API** as the WebUI: left
 agent rail + chat pane ([ADR-012](./adr/012-swarm-cli-tui.md) /
@@ -141,7 +177,7 @@ agent rail + chat pane ([ADR-012](./adr/012-swarm-cli-tui.md) /
 a TTY (rail sections, hydrate via `GET /chat/thread/`, REST SSE send + stream,
 `n`/`s` sessions); `--once` keeps an ASCII dump for CI. No WS cookie jar in
 v1 (Wave 3b decided-skip). Distinct from **remote Herdr** (SSH-shaped
-`herdr` CLI) and from `swarm-cli launch` (in-process blueprint run).
+`herdr` CLI) and from `os-cli launch` (in-process blueprint run).
 
 ## Operator UI vs SPA Chat
 

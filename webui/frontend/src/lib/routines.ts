@@ -1,4 +1,4 @@
-import { apiDelete, apiGet, apiPatch, apiPost, buildHeaders, throwApiError } from './api'
+import { apiDelete, apiGet, apiPatch, apiPost, buildHeaders, readApiJson } from './api'
 import { agentIdFromBlueprint } from './agentChat'
 import { parseCreatedAtMs, sydneyDayKey } from './chatTime'
 
@@ -75,6 +75,7 @@ export interface IntervalTrigger {
 export interface CronTrigger {
   kind: typeof ROUTINE_TRIGGER_CRON
   expression: string
+  timezone?: string
 }
 
 export interface OneShotTrigger {
@@ -135,10 +136,13 @@ export interface Routine {
   tools?: string[]
   /** True when the operator/API set tools; false means defaults follow the trigger. */
   tools_explicit?: boolean
+  /** The operator-editable memory document the Memories tool reads during a run. */
+  memories?: RoutineMemoriesAttachment | null
   history: RoutineHistoryRow[]
   when_to_run?: string
   schedule?: string
   cron?: string
+  timezone?: string
   next_run?: string | null
   agent_name?: string
   agent_kind?: string
@@ -164,6 +168,20 @@ export interface RoutineDryRunPreview {
   would_run_if_triggered: boolean
 }
 
+/**
+ * The Memories tool's attachment, as the routines store returns it.
+ *
+ * `object`/`present`/`scope` come from the server; the editor only sends
+ * `filename` and `content` back, and the server re-validates both.
+ */
+export interface RoutineMemoriesAttachment {
+  object?: string
+  filename: string
+  content: string
+  present?: boolean
+  scope?: string
+}
+
 export interface RoutineList {
   object: string
   agent_id: string
@@ -175,10 +193,16 @@ export interface RoutineWrite {
   instruction?: string
   active?: boolean
   model?: string
-  /** Opt in to a deliberate copy of an existing routine (#1316). */
+  /** Opt in to a deliberate copy of an existing routine. */
   allow_duplicate?: boolean
-  /** Explicit tools list. Empty array persists removal of defaults (#1403). */
+  /** Explicit tools list. An empty array persists removal of the defaults. */
   tools?: string[]
+  /**
+   * The memory document the Memories tool reads. Omitted leaves it untouched;
+   * `null` clears it. The read shape is a superset of what the server needs, so
+   * a round-tripped attachment is a valid write.
+   */
+  memories?: RoutineMemoriesAttachment | null
   trigger?: Partial<RoutineTrigger> & {
     owner?: string
     repo?: string
@@ -187,6 +211,7 @@ export interface RoutineWrite {
     every?: string
     expression?: string
     cron?: string
+    timezone?: string
     run_at?: string
     sender?: string
     pattern?: string
@@ -248,6 +273,72 @@ export function removeRoutineTool(tools: string[] | undefined | null, toolId: st
   return (tools || []).filter((id) => id !== toolId)
 }
 
+export function browserTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
+  } catch {
+    return 'UTC'
+  }
+}
+
+export function listTimeZones(): string[] {
+  const supported =
+    typeof Intl.supportedValuesOf === 'function' ? Intl.supportedValuesOf('timeZone') : []
+  const extras = ['UTC', 'Australia/Sydney', browserTimeZone()]
+  return [...new Set([...extras, ...supported].filter(Boolean))].sort((left, right) => {
+    if (left === 'UTC') return -1
+    if (right === 'UTC') return 1
+    return left.localeCompare(right)
+  })
+}
+
+export function cronTimezone(
+  trigger: Pick<CronTrigger, 'timezone'> | RoutineTrigger | undefined | null,
+): string {
+  if (trigger && 'timezone' in trigger && trigger.timezone) return trigger.timezone
+  return 'UTC'
+}
+
+const SCHEDULED_INSTANT_RE =
+  /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::\d{2}(?:\.\d+)?)?(Z|[+-]\d{2}:\d{2})?$/
+
+/**
+ * Civil clock already stored on a next_run instant.
+ *
+ * The offset on the string is the schedule that produced it. Formatting that
+ * same instant in a zone the operator has only picked, and not saved, shows
+ * a different clock (09:00+11 becomes 22:00 UTC) until the server recomputes.
+ */
+export function formatScheduledNextRun(iso: string | null | undefined): string {
+  if (!iso) return ''
+  const match = SCHEDULED_INSTANT_RE.exec(iso.trim())
+  if (!match) return iso
+  const offset = !match[3] || match[3] === 'Z' ? '+00:00' : match[3]
+  return `${match[1]} ${match[2]} GMT${offset}`
+}
+
+export function formatNextRunInZone(
+  iso: string | null | undefined,
+  timeZone: string,
+): string {
+  if (!iso) return ''
+  const date = new Date(iso)
+  if (Number.isNaN(date.getTime())) return iso
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: timeZone || 'UTC',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+    timeZoneName: 'shortOffset',
+  }).formatToParts(date)
+  const get = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((part) => part.type === type)?.value || ''
+  return `${get('year')}-${get('month')}-${get('day')} ${get('hour')}:${get('minute')} ${get('timeZoneName')}`
+}
+
 export function emptyTrigger(kind: RoutineTriggerKind): RoutineTrigger {
   switch (kind) {
     case ROUTINE_TRIGGER_GITHUB_EVENT:
@@ -255,7 +346,7 @@ export function emptyTrigger(kind: RoutineTriggerKind): RoutineTrigger {
     case ROUTINE_TRIGGER_INTERVAL:
       return { kind, seconds: 3600 }
     case ROUTINE_TRIGGER_CRON:
-      return { kind, expression: '0 3 * * *' }
+      return { kind, expression: '0 3 * * *', timezone: browserTimeZone() }
     case ROUTINE_TRIGGER_ONE_SHOT:
       return { kind, run_at: '' }
     case ROUTINE_TRIGGER_MAILBOX_MESSAGE:
@@ -305,6 +396,74 @@ export function triggerSummary(trigger: RoutineTrigger | undefined | null): stri
   }
   const repo = 'owner_repo' in trigger ? trigger.owner_repo?.trim() : ''
   return `When a PR merges in ${repo || 'a GitHub repo'}…`
+}
+
+/**
+ * The seat id a routine falls back to when nothing else names one.
+ *
+ * It used to be an inline `'api_agent'` literal at the create call and at the
+ * draft's `agent_id`, so a routine created from a header button with no seat in
+ * context was saved under a name the operator never saw. It is exported so the
+ * editor can *name* the fallback instead of applying it silently.
+ */
+export const ROUTINE_FALLBACK_SEAT_ID = 'api_agent'
+
+/**
+ * A seat row the routines UI can name.
+ *
+ * Structural on purpose: `AgentCalendarView` already declares the same shape
+ * for its rail catalog, and naming it here must not force either side to
+ * re-export the other's type.
+ */
+export interface RoutineSeatRow {
+  id: string
+  name?: string | null
+  kind?: string | null
+}
+
+/**
+ * How each trigger kind actually gets fired, in the operator's words.
+ *
+ * A trigger row is a configuration, not a subscription. Three of the six kinds
+ * only run when something *delivers* an event, and the operator owns that
+ * delivery — so a saved GitHub-trigger routine that looks armed and never runs
+ * is a fake feature unless the editor says what it is waiting for.
+ *
+ * Every sentence below is a measured property of the server, not a promise:
+ *
+ * - `interval` / `cron` / `one_shot` — `tick_due_routines`
+ *   (`src/swarm/core/routines.py`) walks exactly `TIME_TRIGGER_KINDS`
+ *   (`src/swarm/core/schedule_triggers.py`). The loop that calls it ticks every
+ *   `DEFAULT_INTERVAL_SECONDS` (30) in **one** serving process, with no
+ *   distributed claims, and is skipped under `SWARM_TEST_MODE`, for a
+ *   non-serving process role, or when `SWARM_DISABLE_SCHEDULE_ENGINE` is set
+ *   (`src/swarm/core/schedule_engine.py`, `src/swarm/apps.py`).
+ * - `github_pr_merged` / `github_event` — delivered to
+ *   `deliver_github_pr_merged` / `deliver_github_event`, i.e. the merge-delivery
+ *   endpoint or a signed GitHub webhook. That webhook endpoint answers 503
+ *   until a webhook secret is configured (`src/swarm/views/routines_api.py`).
+ * - `mailbox_message` — delivered by `deliver_mailbox_message` through the
+ *   mailbox-message endpoint. Nothing polls a mailbox on its behalf.
+ */
+export const ROUTINE_TRIGGER_DELIVERY: Record<RoutineTriggerKind, string> = {
+  [ROUTINE_TRIGGER_INTERVAL]:
+    "Fires on the server's own clock: one serving process checks every routine about every 30 seconds. No other process fires it.",
+  [ROUTINE_TRIGGER_CRON]:
+    "Fires on the server's own clock: one serving process checks every routine about every 30 seconds, then matches this expression.",
+  [ROUTINE_TRIGGER_ONE_SHOT]:
+    "Fires once on the server's own clock, about every 30 seconds after the time you set. It stays inactive afterwards.",
+  [ROUTINE_TRIGGER_GITHUB_PR_MERGED]:
+    'Fires only when a merge event is delivered to this service — a GitHub webhook, or the merge-delivery endpoint. Until one of those is wired, this routine stays quiet.',
+  [ROUTINE_TRIGGER_GITHUB_EVENT]:
+    'Fires only when a matching GitHub webhook is delivered to this service. The webhook endpoint answers 503 until a webhook secret is configured.',
+  [ROUTINE_TRIGGER_MAILBOX_MESSAGE]:
+    'Fires only when a matching mailbox message is delivered to this service. Nothing polls a mailbox for it.',
+}
+
+/** The delivery sentence for a trigger kind, or '' for one this build does not know. */
+export function routineTriggerDelivery(kind: RoutineTriggerKind | undefined | null): string {
+  if (!kind) return ''
+  return ROUTINE_TRIGGER_DELIVERY[kind] || ''
 }
 
 function partMap(
@@ -449,10 +608,7 @@ export async function createRoutine(agentId: string, body: RoutineWrite = {}): P
     }
     throw new DuplicateRoutineError(message, existing)
   }
-  if (!response.ok) {
-    await throwApiError(path, response)
-  }
-  return (await response.json()) as Routine
+  return readApiJson<Routine>(path, response)
 }
 
 export async function updateRoutine(

@@ -29,6 +29,7 @@ function renderSheet(section = 'seat-doctor') {
           isOpen
           onClose={() => {}}
           initialSection={settingsDetailFromQuery(section)?.section ?? null}
+          initialSurface="operator"
         />
       </ToastProvider>
     </QueryClientProvider>,

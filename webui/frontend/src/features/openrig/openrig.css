@@ -1,0 +1,66 @@
+.os-openrig-board {
+  display: flex;
+  flex-direction: column;
+  gap: 1.1rem;
+  padding: clamp(0.75rem, 2.5vw, 2rem);
+  width: 100%;
+  max-width: 56rem;
+  min-width: 0;
+  margin-inline: auto;
+  overflow-wrap: anywhere;
+}
+.os-openrig-header, .os-openrig-form-title, .os-openrig-card-heading {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: .7rem;
+}
+.os-openrig-kicker, .os-openrig-meta, .os-openrig-actions, .os-openrig-badge {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .45rem;
+}
+.os-openrig-kicker { font-size: .78rem; color: color-mix(in srgb, currentColor 72%, transparent); }
+.os-openrig-header h1 { font-size: clamp(1.3rem, 3vw, 1.8rem); font-weight: 700; }
+.os-openrig-muted { font-size: .83rem; color: color-mix(in srgb, currentColor 72%, transparent); }
+.os-openrig-submit, .os-openrig-card, .os-openrig-seat-details {
+  border: 1px solid color-mix(in srgb, currentColor 17%, transparent);
+  border-radius: .85rem;
+  padding: .9rem;
+  min-width: 0;
+}
+.os-openrig-submit { display: grid; gap: .6rem; background: color-mix(in srgb, currentColor 3%, transparent); }
+.os-openrig-submit h2, .os-openrig-group h2 { font-weight: 650; font-size: 1rem; }
+.os-openrig-submit label { font-size: .85rem; font-weight: 550; }
+.os-openrig-submit select, .os-openrig-submit textarea { width: 100%; min-width: 0; }
+.os-openrig-submit textarea { resize: vertical; }
+.os-openrig-seat-details { padding: .65rem; font-size: .85rem; }
+.os-openrig-meta { font-size: .8rem; opacity: .88; }
+.os-openrig-meta span { border: 1px solid color-mix(in srgb, currentColor 16%, transparent); border-radius: .35rem; padding: .15rem .4rem; }
+.os-openrig-new { align-self: flex-start; }
+.os-openrig-group { display: grid; gap: .65rem; min-width: 0; }
+.os-openrig-group h2 span { color: color-mix(in srgb, currentColor 70%, transparent); font-size: .85rem; margin-inline-start: .4rem; }
+.os-openrig-card { display: grid; gap: .75rem; background: color-mix(in srgb, currentColor 3%, transparent); }
+.os-openrig-badge { border: 1px solid color-mix(in srgb, currentColor 18%, transparent); padding: .25rem .5rem; border-radius: 999px; font-size: .78rem; font-weight: 600; }
+.os-openrig-badge.good { color: var(--color-success, #28a745); }
+.os-openrig-badge.active { color: var(--color-info, #4797de); }
+.os-openrig-badge.warn, .os-openrig-warn { color: var(--color-warning, #dfa146); }
+.os-openrig-result { border-inline-start: 3px solid var(--color-success, #28a745); background: color-mix(in srgb, currentColor 4%, transparent); border-radius: .3rem; padding: .75rem; white-space: pre-wrap; }
+.os-openrig-preview { white-space: pre-wrap; max-height: 10rem; overflow: auto; }
+.os-openrig-reference { font-size: .75rem; min-width: 0; }
+.os-openrig-reference summary { cursor: pointer; color: color-mix(in srgb, currentColor 75%, transparent); }
+.os-openrig-reference code { display: block; word-break: break-all; margin-top: .25rem; }
+.os-openrig-alert { display: flex; align-items: flex-start; gap: .65rem; flex-wrap: wrap; padding: .8rem; border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: .6rem; }
+.os-openrig-alert span { flex: 1 1 10rem; }
+.os-openrig-alert svg { flex-shrink: 0; }
+.os-openrig-error { color: var(--color-error, #d54444); }
+.os-openrig-notice { color: color-mix(in srgb, currentColor 86%, transparent); }
+
+.os-openrig-native-panel { display: grid; gap: .65rem; border: 1px solid var(--fallback-b3, oklch(var(--b3))); padding: .85rem; border-radius: .8rem; overflow-wrap: anywhere; }
+.os-openrig-native-panel > summary { cursor: pointer; font-weight: 600; }
+.os-openrig-native-panel[open] > :not(summary) { margin-top: .6rem; }
+.os-openrig-pod { display: grid; gap: .4rem; }
+.os-openrig-pod h3 { font-weight: 600; }
+.os-openrig-question-body { white-space: pre-wrap; overflow-wrap: anywhere; }

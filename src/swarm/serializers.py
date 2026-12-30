@@ -105,6 +105,30 @@ class ChatMessageSerializer(serializers.ModelSerializer):
         model = ChatMessage
         fields = '__all__'
 
+    def validate_extra(self, value):
+        from swarm.core.chat_cache_usage import CACHE_USAGE_KEY, cache_observation
+
+        existing = getattr(self.instance, "extra", None)
+        observation = cache_observation(
+            existing.get(CACHE_USAGE_KEY) if isinstance(existing, dict) else None
+        )
+        if not isinstance(value, dict):
+            return {CACHE_USAGE_KEY: observation} if observation is not None else value
+        protected = {key: item for key, item in value.items() if key != CACHE_USAGE_KEY}
+        if observation is not None:
+            protected[CACHE_USAGE_KEY] = observation
+        return protected
+
+    def to_representation(self, instance):
+        from swarm.core.chat_cache_usage import CACHE_USAGE_KEY
+
+        data = super().to_representation(instance)
+        if isinstance(data.get("extra"), dict) and CACHE_USAGE_KEY in data["extra"]:
+            data["extra"] = {
+                key: value for key, value in data["extra"].items() if key != CACHE_USAGE_KEY
+            }
+        return data
+
     def get_fields(self):
         fields = super().get_fields()
         # Immutable after create — blocks IDOR via conversation FK reassignment.

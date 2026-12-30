@@ -1,0 +1,80 @@
+{
+  "synthetic": true,
+  "synthetic_label": "synthetic-demo",
+  "synthetic_notice": "SYNTHETIC DEMO — seeded fixture content. No harness ran to produce these turns.",
+  "seat": "software_dev",
+  "conversation_id": "demo-persona-avatar-accessories",
+  "session_title": "SYNTHETIC DEMO: Persona Avatar Accessories",
+  "turns": [
+    {
+      "role": "user",
+      "content": "[SYNTHETIC DEMO] Please plan and verify the persona avatar accessories implementation for our agent team.",
+      "seq": 0,
+      "ts": "2026-10-03T10:00:00Z"
+    },
+    {
+      "role": "assistant",
+      "content": "[SYNTHETIC DEMO] I have reviewed the technical requirements for the persona avatar accessories feature. I am delegating implementation of the vector accessory pipeline to Engineer, followed by strict constraint verification by Skeptic.",
+      "persona": "Chief of Staff",
+      "accessories": {
+        "hat": "top_hat",
+        "monocle": true
+      },
+      "seq": 1,
+      "ts": "2026-10-03T10:00:05Z",
+      "produced_by": "software_dev",
+      "speaker_agent_id": "software_dev"
+    },
+    {
+      "role": "assistant",
+      "content": "[SYNTHETIC DEMO] Engineer taking over. I have implemented the SVG accessory definitions (top hat, baseball cap, ribbon sunhat, glasses, monocle) bounded within 40x40 coordinates. Now dispatching an as_tool audit to Skeptic to verify layout bounds and accessibility compliance.",
+      "persona": "Engineer",
+      "accessories": {
+        "hat": "baseball_cap"
+      },
+      "seq": 3,
+      "ts": "2026-10-03T10:00:15Z",
+      "produced_by": "software_dev",
+      "speaker_agent_id": "software_dev"
+    },
+    {
+      "role": "assistant",
+      "content": "[SYNTHETIC DEMO] Chief of Staff here again. Skeptic's audit returned zero violations, so control returns to me: the accessory pipeline preserves base seat face identity, supports independent glasses and monocle combinations, and keeps immutable per-message snapshots. Ready for your review.",
+      "persona": "Chief of Staff",
+      "accessories": {
+        "hat": "top_hat",
+        "monocle": true
+      },
+      "seq": 5,
+      "ts": "2026-10-03T10:00:25Z",
+      "produced_by": "software_dev",
+      "speaker_agent_id": "software_dev"
+    }
+  ],
+  "ui_events": [
+    {
+      "role": "status",
+      "content": "[SYNTHETIC DEMO] handoff: Chief of Staff → Engineer",
+      "seq": 2,
+      "ts": "2026-10-03T10:00:08Z"
+    },
+    {
+      "role": "status",
+      "content": "",
+      "seq": 4,
+      "ts": "2026-10-03T10:00:20Z",
+      "as_tool": {
+        "type": "as_tool",
+        "id": "call_audit_accessories_001",
+        "worker_persona": "Skeptic",
+        "status": "done",
+        "input": "[SYNTHETIC DEMO] Audit vector coordinate bounds [0, 40], theme token contrast, aria-labels, and prefers-reduced-motion behaviour across avatar themes.",
+        "result": "[SYNTHETIC DEMO] Verification passed: accessories render inside the 40x40 viewBox without clipping the seat face, theme tokens resolve for both themes, and no motion is declared for the accessory layer. No harness ran to produce this result.",
+        "accessories": {
+          "hat": "sunhat",
+          "glasses": true
+        }
+      }
+    }
+  ]
+}

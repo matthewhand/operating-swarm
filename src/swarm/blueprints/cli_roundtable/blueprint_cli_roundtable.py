@@ -19,7 +19,7 @@ import logging
 from typing import Any, ClassVar
 
 from swarm.blueprints.common import cli_fusion_support as support
-from swarm.blueprints.common.cli_deliberation_base import CliDeliberationBase
+from swarm.core.kind_bases import CliKindBase
 from swarm.core.cli_adapter import CliAdapterRegistry
 from swarm.core.consensus import safe_json
 
@@ -54,7 +54,7 @@ Decide whether the panel has converged enough to conclude. Return ONLY a JSON ob
 """
 
 
-class CliRoundtableBlueprint(CliDeliberationBase):
+class CliRoundtableBlueprint(CliKindBase):
     """Run a bounded multi-CLI debate moderated to a synthesized conclusion."""
 
     metadata: ClassVar[dict[str, Any]] = {
@@ -74,49 +74,63 @@ class CliRoundtableBlueprint(CliDeliberationBase):
 
     def __init__(self, blueprint_id: str = "cli_roundtable", config=None, config_path=None, **kwargs):
         super().__init__(blueprint_id, config=config, config_path=config_path, **kwargs)
+        self._params: dict[str, Any] = {}
+
+    def set_params(self, params: dict[str, Any] | None) -> None:
+        self._params = dict(params or {})
 
     def _resolve(
         self, params: dict[str, Any], registry: CliAdapterRegistry
     ) -> tuple[list[str], str | None]:
         """Resolve (debaters, moderator), falling back to a cli_fusion preset."""
-        rc = self.get_strategy_config("cli_roundtable")
-        preset = self.get_fusion_preset()
-        default_cli = self.get_default_cli()
+        rc = (self._config or {}).get("cli_roundtable") or {}
+        fusion = (self._config or {}).get("cli_fusion") or {}
+        preset = (fusion.get("presets") or {}).get(fusion.get("default_preset")) or {}
 
-        debaters = params.get("debaters") or rc.get("debaters") or preset.get("panel")
-        if not debaters:
+        debaters = params["debaters"] if "debaters" in params else (rc.get("debaters") or preset.get("panel"))
+        if not debaters and "debaters" not in params:
             # Avoid spawning every configured CLI (chat prove / short turns).
             # Prefer an explicit fusion default, else a single available CLI.
-            available = registry.available() or registry.names()
+            default_cli = fusion.get("default_cli")
             if default_cli and default_cli in set(registry.names()):
                 debaters = [default_cli]
-            elif available:
-                debaters = [available[0]]
             else:
                 debaters = []
         moderator = (
-            params.get("moderator")
-            or rc.get("moderator")
+            params.get("moderator") if "moderator" in params else rc.get("moderator")
             or preset.get("judge")
-            or default_cli
+            or fusion.get("default_cli")
         )
 
+        designated = bool(moderator)
         known = set(registry.names())
         debaters = [d for d in (debaters or []) if d in known]
         if moderator and moderator not in known:
             moderator = None
+        if "debaters" not in params:
+            debaters = support.inherited_cli_panel(debaters, registry, self._config)
+        if "moderator" not in params:
+            moderator = support.inherited_cli_choice(moderator, registry, self._config)
+        if designated and not moderator:
+            debaters = []
         return debaters, moderator
 
     def _rounds(self, params: dict[str, Any]) -> int:
-        return self.bounded_int(params, "rounds", default=DEFAULT_ROUNDS, max_val=MAX_ROUNDS)
+        raw = params.get("rounds", ((self._config or {}).get("cli_roundtable") or {}).get("rounds", DEFAULT_ROUNDS))
+        try:
+            return max(1, min(int(raw), MAX_ROUNDS))
+        except (TypeError, ValueError):
+            return DEFAULT_ROUNDS
 
     async def run(self, messages: list[dict[str, Any]], **kwargs) -> Any:
-        question, registry, workdir, err = self.prepare_deliberation(messages)
-        if err:
-            yield err
+        params = dict(self._params)
+
+        question = support.render_prompt(messages)
+        if not question:
+            yield support.message_chunk("No prompt provided.", final=True)
             return
 
-        params = dict(self._params)
+        registry = support.apply_overrides(support.build_registry(self._config), params)
         debaters, moderator = self._resolve(params, registry)
         if not debaters:
             yield support.message_chunk(
@@ -125,6 +139,14 @@ class CliRoundtableBlueprint(CliDeliberationBase):
                 ),
                 final=True,
             )
+            return
+
+        from swarm.core.workdir import WorkdirEscapeError
+
+        try:
+            workdir = support.resolve_workdir(params)
+        except WorkdirEscapeError as e:
+            yield support.message_chunk(str(e), final=True)
             return
         rounds = self._rounds(params)
         sem = asyncio.Semaphore(MAX_CONCURRENCY)

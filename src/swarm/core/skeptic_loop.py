@@ -1,4 +1,4 @@
-"""Skeptic rework loop engine (#199) — bounded adversarial auto-prompting.
+"""Skeptic rework loop engine — bounded adversarial auto-prompting.
 
 ``run_with_skeptic`` (skeptic.py) runs the loop *inside* one agent runtime.
 This module is the transport-agnostic driver for the **live chat path**: the

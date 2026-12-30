@@ -2,9 +2,9 @@
  * #580 — the rail menu and the navbar must agree on which seats offer
  * sessions, from one declared predicate (#551 doctrine).
  *
- * The bug: the rail offered Select/New session on `api || cli || isCli`
- * while the navbar mounted a switcher only for `isCliAgent && currentCli` —
- * an API seat's promise had no header affordance.
+ * The bug: the rail offered Select session / the new-chat action on
+ * `api || cli || isCli` while the navbar mounted a switcher only for
+ * `isCliAgent && currentCli` — an API seat's promise had no header affordance.
  */
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
@@ -62,7 +62,7 @@ describe('rail menu agreement', () => {
     })
   }
 
-  it('api seats get Select session and New session', () => {
+  it('api seats get Select session and the new-chat action', () => {
     const ids = menuFor('api').map((item) => item.id)
     expect(ids).toContain('select-session')
     expect(ids).toContain('new-session')

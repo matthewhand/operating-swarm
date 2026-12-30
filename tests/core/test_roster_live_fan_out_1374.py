@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
+import sys
 import threading
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -48,6 +48,10 @@ def _consumer():
         "url_route": {"kwargs": {"conversation_id": "fanout-1374"}},
     }
     consumer.user = user
+    # These receive-only fixtures do not invoke connect(), which binds the
+    # admitted conversation and seat before the real socket starts a turn.
+    consumer.conversation_id = consumer.scope["url_route"]["kwargs"]["conversation_id"]
+    consumer.default_blueprint = "demo-sdlc-pipeline"
     consumer.messages = []
     consumer.ui_events = []
     consumer.send = AsyncMock()
@@ -243,6 +247,7 @@ def test_get_observes_remote_cancel_without_waiting_out_the_timeout():
     assert elapsed < 2.0, f"GET kept running after cancel ({elapsed:.2f}s)"
 
 
+@pytest.mark.django_db
 async def test_cli_cancel_kills_the_subprocess(monkeypatch):
     """Stopping a CLI leg kills its process group, not just the asyncio task."""
     from swarm.blueprints.common import cli_fusion_support
@@ -251,7 +256,7 @@ async def test_cli_cancel_kills_the_subprocess(monkeypatch):
     adapter = CliAdapter(
         CliAgentConfig(
             name="sleeper",
-            cmd=["sleep", "30"],
+            cmd=[sys.executable, "-c", "import time; time.sleep(30)"],
             prompt_mode="none",
             parse="text",
             timeout=60,
@@ -267,14 +272,15 @@ async def test_cli_cancel_kills_the_subprocess(monkeypatch):
 
     import swarm.core.cli_adapter as cli_adapter_mod
 
-    pids: list[int] = []
+    process: asyncio.subprocess.Process | None = None
+    started = asyncio.Event()
     real_spawn = cli_adapter_mod.asyncio.create_subprocess_exec
 
     async def _spy(*args, **kwargs):
-        proc = await real_spawn(*args, **kwargs)
-        if proc.pid:
-            pids.append(proc.pid)
-        return proc
+        nonlocal process
+        process = await real_spawn(*args, **kwargs)
+        started.set()
+        return process
 
     monkeypatch.setattr(cli_adapter_mod.asyncio, "create_subprocess_exec", _spy)
     roster = {
@@ -294,27 +300,25 @@ async def test_cli_cancel_kills_the_subprocess(monkeypatch):
     cancel = ex.FanOutCancel()
 
     async def stop_once_started():
-        while not pids:
-            await asyncio.sleep(0.01)
+        await asyncio.wait_for(started.wait(), timeout=5)
         assert cancel.cancel("grok-cli") is True
 
     stopper = asyncio.create_task(stop_once_started())
     try:
-        run = await ex.execute_roster("t-cli", "all", "ping", config={}, cancel=cancel)
+        run = await asyncio.wait_for(
+            ex.execute_roster("t-cli", "all", "ping", config={}, cancel=cancel),
+            timeout=15,
+        )
         await stopper
         assert run.results[0].status == "cancelled"
-        pid = pids[0]
-        deadline = time.monotonic() + 2
-        while time.monotonic() < deadline:
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return
-            await asyncio.sleep(0.05)
-        raise AssertionError(f"CLI process {pid} still alive after cancel")
+        assert process is not None
+        await asyncio.wait_for(process.wait(), timeout=2)
     finally:
-        for pid in pids:
+        stopper.cancel()
+        await asyncio.gather(stopper, return_exceptions=True)
+        if process is not None and process.returncode is None:
             try:
-                os.kill(pid, 15)
+                process.kill()
             except ProcessLookupError:
                 pass
+            await asyncio.wait_for(process.wait(), timeout=2)

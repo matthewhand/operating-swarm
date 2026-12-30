@@ -56,4 +56,4 @@ are allow-all same-kind on that graph, then REQ-162 whitelist/blacklist ACL
 applies. A locked rail section (Issue #163) further restricts mailbox talk to
 members of that section; CoS/Support allow-all does not bypass it. See
 [ADR-009](./adr/009-peer-mailbox.md) and
-[ISSUE-163-section-internal-talk.md](./qa/ISSUE-163-section-internal-talk.md).
+internal reference omitted from source export.

@@ -3,6 +3,7 @@ import { useQuery } from '@tanstack/react-query'
 import { AlertCircle, Book } from 'lucide-react'
 import { Alert, Button, Modal } from '../DaisyUI'
 import { fetchBlueprints } from '../../lib/api'
+import { BLUEPRINTS_STALE_TIME_MS } from '../../lib/blueprintsCatalog'
 import { agentLabel, supportFirstAgents } from '../../lib/supportAgent'
 import { notifyOverlayClosed } from '../../lib/chromeOverlay'
 
@@ -22,6 +23,7 @@ export default function BlueprintsSheet({ isOpen, onClose }: BlueprintsSheetProp
   const blueprintsQuery = useQuery({
     queryKey: ['blueprints'],
     queryFn: fetchBlueprints,
+    staleTime: BLUEPRINTS_STALE_TIME_MS,
     enabled: isOpen,
     retry: 1,
   })

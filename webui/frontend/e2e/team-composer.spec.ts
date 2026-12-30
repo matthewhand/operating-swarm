@@ -102,7 +102,7 @@ async function stubComposerApis(page: import('@playwright/test').Page, agents: A
       body: JSON.stringify({ object: 'mcp_plugins', scope: 'user', servers: [] }),
     })
   })
-  await page.route('**/health**', async (route) => {
+  await page.route(/\/health(?:\/|\?|$)/, async (route) => {
     await route.fulfill({
       status: 200,
       contentType: 'application/json',

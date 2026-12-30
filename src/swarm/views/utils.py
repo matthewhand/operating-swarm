@@ -150,7 +150,7 @@ def _load_all_blueprint_metadata_sync():
         blueprint_classes[API_AGENT_RAIL_ID] = info
 
     # Same recipe for the builtin Support seat: the rail calls it
-    # ``starter-support``, the blueprint is ``support`` (#426). Without this the
+    # ``starter-support``, the blueprint is ``support``. Without this the
     # roster advertised the seat as an ``api`` row and every completion 404ed.
     if (
         STARTER_SUPPORT_BLUEPRINT_ID in blueprint_classes
@@ -244,6 +244,8 @@ def _load_all_blueprint_metadata_sync():
                 "role": item.get("role") or "default",
                 "provider": item.get("provider") or "",
                 "model": item.get("model") or "",
+                "upstream_model": item.get("upstream_model") or "",
+                "model_source": item.get("model_source") or "",
                 "plugins": list(item.get("plugins") or []),
                 "required_mcp_servers": list(
                     item.get("required_mcp_servers") or item.get("plugins") or []
@@ -258,7 +260,7 @@ def _load_all_blueprint_metadata_sync():
 
 
 def invalidate_blueprint_meta_cache() -> None:
-    """Drop the cached blueprint metadata map (#723).
+    """Drop the cached blueprint metadata map.
 
     Every writer of custom blueprint seats must call this after a successful
     persist — otherwise a long-running server keeps serving the map built
@@ -275,6 +277,17 @@ def get_available_blueprints_sync():
     Prefer this from sync helpers invoked by async chat turns. The
     ``@sync_to_async`` wrapper below must be *awaited* (or driven via
     ``async_to_sync`` only from a thread with no running loop).
+
+    Prefer this from any coroutine that a **sync** view may also drive. Django
+    runs a sync view on asgiref's ``CurrentThreadExecutor``; a coroutine such
+    as :func:`get_blueprint_instance` reaches ``run_coro_sync`` →
+    ``asyncio.run`` on that executor's own thread, so an awaited
+    ``@sync_to_async`` inside it submits work onto the thread it is already
+    running on and asgiref refuses: *"You cannot submit onto CurrentThreadExecutor
+    from its own thread"*. ``get_agent_info`` already reads the cache this way;
+    every coroutine with the same exposure must do the same. Discovery is
+    memoised in ``_blueprint_meta_cache``: measured cold it is ~92ms for 72
+    blueprints, once per process, and the warm read is ~0.001ms.
     """
     global _blueprint_meta_cache
     if _blueprint_meta_cache is None:
@@ -292,7 +305,7 @@ def get_available_blueprints():
 
 
 def _persisted_sandbox_param(blueprint_id: str) -> dict | None:
-    """#719: the custom seat's persisted sandbox opt-in, when it has one."""
+    """the custom seat's persisted sandbox opt-in, when it has one."""
     try:
         from swarm.views.blueprint_library_views import get_user_blueprint_library
 
@@ -305,19 +318,228 @@ def _persisted_sandbox_param(blueprint_id: str) -> dict | None:
     return None
 
 
-async def get_blueprint_instance(blueprint_id: str, params: dict = None):
+#: The two recipe blueprint ids CLI and remote seats are routed to by
+#: ``resolve_chat_blueprint_id``. A seat that lands on one of these is not an API
+#: seat whatever its own id suggests, so an API model default never applies.
+_NON_API_BLUEPRINT_IDS = frozenset({"cli_agent", "remote_harness"})
+
+#: Provenance label for the request's own ``params.model`` / ``params.llm_profile``
+#: pick. Deliberately *not* a rung of ``agent_model_default.MODEL_SOURCES``: that
+#: tuple ranks what is *stored*, and a request is not stored. It is the rung above
+#: all of them, and it is named here so a reader of the instance can tell the two
+#: apart instead of seeing "explicit" for a value that was never persisted.
+SOURCE_REQUEST = "request"
+
+
+def _seat_accepts_api_model_default(instance, blueprint_id: str) -> bool:
+    """Whether an API-namespace model default is applicable to this seat.
+
+    Asked of the *class the resolver chose*, not of the seat's id string:
+    ``classify_agent_kind`` answers ``api`` for ``grok_agent`` (it is a catalog CLI
+    seat) and for ``example_remote_minimal``, while ``isinstance(_, ApiKindBase)``
+    answers False for API seats that predate the kind bases (``SupportBlueprint``,
+    ``SoftwareDevBlueprint``). The class's own ``kind`` stamp is the declaration
+    the runtime already publishes, so it is the honest answer; the two recipe ids
+    cover the legacy classes that stamp nothing.
+
+    False means the seat keeps its canonical resolved params untouched: a CLI
+    seat's native model and a remote's harness config are not API profiles and
+    must not be rewritten from a per-agent API default.
+    """
+    kind = str(getattr(type(instance), "kind", "") or "").strip().lower()
+    if kind in ("cli", "remote"):
+        return False
+    if str(blueprint_id or "").strip() in _NON_API_BLUEPRINT_IDS:
+        return False
+    return hasattr(instance, "llm_profile_name")
+
+
+def _request_model_override(params: dict | None, config: dict | None) -> str:
+    """The request's own explicit model pick, when it is a *valid* API id.
+
+    ``params.model`` / ``params.llm_profile`` is the channel the websocket chat
+    path already honours (see ``swarm.chat.stubs_mixin``). It is validated with
+    ``model_namespace.model_valid_for_provider`` — the same predicate that path
+    uses — so a CLI-namespace id or an unknown profile is ignored rather than
+    pinned, and ``"default"`` stays the API "no pin" sentinel it already is.
+    """
+    if not isinstance(params, dict):
+        return ""
+    raw = params.get("model") or params.get("llm_profile")
+    text = raw.strip() if isinstance(raw, str) else ""
+    if not text or text == "default":
+        return ""
+    from swarm.core.model_namespace import model_valid_for_provider
+
+    if model_valid_for_provider("api", "", text, config=config):
+        return text
+    logger.info("Ignoring request model %r not valid for an API seat; keeping the seat default.", text)
+    return ""
+
+
+def _installation_default() -> str:
+    """``settings.default_llm_profile``, or ``""``. Never raises."""
+    try:
+        from swarm.core import llm_task_routing as routing
+
+        return str(routing.stored_default_profile(routing.load_swarm_config()) or "")
+    except Exception:  # pragma: no cover - defensive
+        logger.warning("Could not read the installation default model.", exc_info=True)
+        return ""
+
+
+def _known_models() -> set[str] | None:
+    """The configured profile ids, or ``None`` when the catalogue is unreadable.
+
+    ``None`` disables the dangling check rather than reporting every default as
+    dangling, which is the same contract ``agent_settings_api`` documents for its
+    own use of the resolver.
+    """
+    try:
+        from swarm.core import llm_task_routing as routing
+
+        return {name for name, _spec in routing.iter_llm_profiles(routing.load_swarm_config())}
+    except Exception:  # pragma: no cover - defensive
+        logger.warning("Could not read the model profile catalogue.", exc_info=True)
+        return None
+
+
+def apply_seat_model_default(instance, seat_id: str, blueprint_id: str, params: dict | None) -> dict:
+    """Give this seat the model default it was configured with, and say which.
+
+    This is the **execution** leg of #1834. ``agent_settings`` stores the pair,
+    ``PATCH /v1/agents/<id>/settings/`` writes it, and
+    ``agent_model_default.resolve_agent_model_default`` ranks it — but until now
+    the only caller of that resolver was the settings API that *publishes* it, so
+    a turn kept answering from ``swarm_config`` alone. This function is the
+    missing reader, placed at the one chokepoint every send path already goes
+    through, so Completions, Responses, the background worker, websocket chat and
+    roster/routine dispatch all get the same answer from the same ladder.
+
+    Precedence, most specific first, and nothing new invented for any of it:
+
+    1. a profile already pinned on the instance (a team roster's ``llm_profile``,
+       a top-level config ``llm_profile``) — left exactly as it is;
+    2. the request's own explicit, **valid** ``params.model`` /
+       ``params.llm_profile`` (``model_namespace``'s documented predicate, the
+       same one the websocket path already applies);
+    3. the seat's persisted default, resolved by the one ladder
+       ``resolve_agent_model_default``;
+    4. otherwise nothing is pinned and ``BlueprintBase._resolve_llm_profile``
+       answers as it always did.
+
+    The ``preferences`` rung is deliberately not consulted here: the legacy
+    ``agent_dropdowns`` bag is keyed by *principal*, and dispatch has no request
+    and therefore no principal. Reading it without one would answer with another
+    operator's pick. It stays a reporting-only rung on the settings GET, and a
+    composer's own per-conversation pick reaches a turn through rung 2.
+
+    ``legacy_dropdowns`` is therefore passed as ``None`` and the stored row is the
+    only input — one preference source, not a second one.
+
+    Returns the provenance recorded on ``instance.agent_model_resolution``: the
+    ladder's own ``public_dict()`` (which is exactly what the settings GET
+    publishes) plus ``dispatch_model`` / ``dispatch_source``, so a reader can tell
+    "the stored default answered" from "the request asked for something else" and
+    from "nothing was pinned".
+    """
+    from swarm.core.agent_model_default import SOURCE_UNSET, resolve_agent_model_default
+
+    if not _seat_accepts_api_model_default(instance, blueprint_id):
+        # CLI / remote seats keep their native identity, blueprint id and
+        # canonical resolved params. Nothing is recorded, nothing is written.
+        return {}
+
+    seat = str(seat_id or "").strip()
+    config = getattr(instance, "_config", None)
+    already = str(getattr(instance, "_llm_profile_name", "") or "").strip()
+    requested = _request_model_override(params, config if isinstance(config, dict) else None)
+
+    stored = {}
+    try:
+        from swarm.core.agent_settings import get_settings
+
+        stored = get_settings(seat) if seat else {}
+    except Exception:  # pragma: no cover - defensive
+        logger.warning("Could not read the seat settings row for %r.", seat, exc_info=True)
+
+    resolution = resolve_agent_model_default(
+        agent_settings=stored,
+        legacy_dropdowns=None,
+        agent_id=seat,
+        task_profile="",
+        installation_default=_installation_default(),
+        known_models=_known_models(),
+    )
+
+    if already:
+        pinned, origin = already, "existing-override"
+    elif requested:
+        pinned, origin = requested, SOURCE_REQUEST
+    elif resolution.model:
+        pinned, origin = resolution.model, resolution.source
+    else:
+        pinned, origin = "", SOURCE_UNSET
+
+    if pinned:
+        instance.llm_profile_name = pinned
+    record = {
+        **resolution.public_dict(),
+        "dispatch_model": pinned,
+        "dispatch_source": origin,
+    }
+    instance.agent_model_resolution = record
+    if pinned and origin not in ("existing-override",):
+        logger.info(
+            "Seat %r dispatches with LLM profile %r (source=%s).",
+            seat or blueprint_id,
+            pinned,
+            origin,
+        )
+    if resolution.dangling:
+        logger.warning(
+            "Seat %r has a dangling default LLM profile: %s",
+            seat or blueprint_id,
+            "; ".join(resolution.problems),
+        )
+    return record
+
+
+async def get_blueprint_instance(blueprint_id: str, params: dict = None, seat_id: str = ""):
     """Asynchronously gets a fresh instance of a specific blueprint.
 
     Always instantiates per call so concurrent requests never share mutable
     blueprint state.
+
+    ``seat_id`` names the seat whose persisted settings should be consulted,
+    when the caller already resolved ``blueprint_id`` to its recipe (websocket
+    chat passes the rail id ``api_agent`` and the recipe ``chatbot``). It
+    defaults to ``blueprint_id``, which is the right answer for every caller that
+    hands over the seat id directly.
+
+    Reads the blueprint map through :func:`get_available_blueprints_sync`, not
+    through an awaited ``@sync_to_async``. A sync view that drives this
+    coroutine already runs on asgiref's ``CurrentThreadExecutor`` —
+    ``POST /v1/agents/<seat>/send/`` does, via ``run_coro_sync`` →
+    ``asyncio.run``, and ``POST /v1/agents/route/`` does the same through
+    ``_run_sync`` — so the awaited wrapper cannot hand its work to an executor,
+    and every blueprint seat answered with *"Could not load blueprint … You
+    cannot submit onto CurrentThreadExecutor from its own thread"*.
     """
+    if params and "custom_model_id" in params:
+        # Only authenticated chat admission/execution binds the exact model
+        # against its owner and configured connection. Other routes must not
+        # silently ignore this distinct request field and dispatch a default.
+        from swarm.core.custom_api_model import CustomApiModelError
+        raise CustomApiModelError("Custom model selection requires authenticated API chat.")
+
     logger.debug(f"Getting instance for blueprint: {blueprint_id} with params: {params}")
 
     original_id = blueprint_id
     from swarm.core.cli_catalog import cli_from_rail_id
     cli_name = cli_from_rail_id(original_id)
 
-    available_blueprint_classes = await get_available_blueprints()
+    available_blueprint_classes = get_available_blueprints_sync()
     blueprint_id = resolve_chat_blueprint_id(blueprint_id)
 
     if not isinstance(available_blueprint_classes, dict) or blueprint_id not in available_blueprint_classes:
@@ -354,11 +576,25 @@ async def get_blueprint_instance(blueprint_id: str, params: dict = None):
         except Exception:
             pass
         logger.info(f"Successfully instantiated blueprint: {blueprint_id}")
+        # #1834's execution leg: the seat's persisted default model, resolved by
+        # the one ladder. Runs after the team-roster pin above (that binding is
+        # more specific and must keep winning) and before set_params, so a turn
+        # never runs against a seat whose model was chosen after its params.
+        try:
+            apply_seat_model_default(
+                instance, str(seat_id or original_id or ""), blueprint_id, params
+            )
+        except Exception:
+            logger.warning(
+                "Could not apply the seat model default for %r; keeping the resolved default.",
+                original_id,
+                exc_info=True,
+            )
         if hasattr(instance, 'set_params') and callable(instance.set_params):
              effective_params = dict(params or {})
              if "cli" not in effective_params and cli_name:
                  effective_params["cli"] = cli_name
-             # #1157: designed personality/swarm seats route through
+             # designed personality/swarm seats route through
              # agent_router with a direct target — feed the seat params
              # unless the caller already supplied routing explicitly.
              from swarm.core.router_designs import designed_seat_params
@@ -374,7 +610,7 @@ async def get_blueprint_instance(blueprint_id: str, params: dict = None):
                  effective_params.setdefault("name", remote_name)
                  effective_params.setdefault("remote", remote_name)
                  effective_params.setdefault("op", "send")
-             # #719: the seat's persisted sandbox opt-in rides set_params so
+             # the seat's persisted sandbox opt-in rides set_params so
              # make_agent can honour it for this agent alone.
              try:
                  seat_sandbox = _persisted_sandbox_param(original_id)
@@ -384,6 +620,10 @@ async def get_blueprint_instance(blueprint_id: str, params: dict = None):
                  pass
              instance.set_params(effective_params)
 
+        if seat_id:
+            from swarm.core.runtime_instruction import bind_runtime_instruction
+
+            bind_runtime_instruction(instance, seat_id, blueprint_id, params)
         return instance
     except Exception as e:
         # Catch potential TypeError during instantiation too

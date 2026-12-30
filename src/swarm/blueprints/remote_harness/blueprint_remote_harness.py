@@ -1,10 +1,10 @@
-"""remote_harness — Operating Swarm as a harness *for* Hermes / OMB / Rakazo / OS-peer.
+"""remote_harness — Operating Swarm as a harness *for* Hermes / OMB / Rakazo / nested swarm.
 
 This is not a concurrent Grok / OpenMausBot / Rakazo seat clone. Specialists
 are openai-agents agent-as-tool wrappers around each remote's real HTTP API
 (``swarm.core.remotes``). The coordinator hands off; it does not impersonate
-those products. Nested ``swarm`` (OS-peer) is another Operating Swarm process
-over HTTP — not in-process recursion.
+those products. Nested ``swarm`` is another open-swarm process over HTTP —
+not in-process recursion.
 
 Deterministic grammar (no LLM required — same idea as ``harness_fleet``):
 
@@ -49,7 +49,7 @@ def _health_tool(name: str = "") -> str:
         extra = f" version={result.version}" if result.version else ""
         if not result.ok and remotes_core.NOT_ADDED_MARKER in result.detail:
             # Never-added seat: the detail is a complete sentence — no
-            # "hermes: UNKNOWN —" prefix (issue #129).
+            # "hermes: UNKNOWN —" prefix.
             lines.append(result.detail)
             continue
         lines.append(f"{result.remote}: {result.state} — {result.detail}{extra}")
@@ -76,6 +76,9 @@ def _operate_send(
     prompt: str,
     target: str = "",
     session_id: str = "",
+    remote_model: str = "",
+    *,
+    exact_hermes_session: bool = False,
 ) -> remotes_core.OperateResult:
     """Build the per-kind send kwargs and call ``remotes.operate``."""
     kind = remotes_core.kind_of_instance(name)
@@ -85,6 +88,10 @@ def _operate_send(
     }
     if session_id:
         kwargs["session_id"] = session_id
+    if exact_hermes_session:
+        kwargs["exact_hermes_session"] = True
+    if remote_model != "":
+        kwargs["remote_model"] = remote_model
     if kind == "anythingllm":
         kwargs["timeout"] = remotes_core._ANYTHINGLLM_SEND_TIMEOUT_S
     elif kind == "flowise":
@@ -123,7 +130,7 @@ async def _send_tool_with_ask_user(
     context: dict[str, Any] | None,
     session_id: str,
     bridge: Any,
-) -> str:
+) -> tuple[str, bool, str | None]:
     """Send, then answer any remote pause through *bridge* and resume.
 
     The remote send runs off the event loop (``asyncio.to_thread``). When the
@@ -132,15 +139,45 @@ async def _send_tool_with_ask_user(
     the client tool response, looping while the remote keeps asking. With no
     bridge the pause renders honestly as its lead-in (never blocks).
     """
-    result = await asyncio.to_thread(_operate_send, name, prompt, target, session_id)
+    choice = (context or {}).get("remote_model", "")
+    extra = {"remote_model": choice} if choice != "" else {}
+    recovered = False
+    reopened = False
+    result = None
+    recover_kind = remotes_core.kind_of_instance(name)
+    if session_id and recover_kind == "trueforge":
+        # Reopen a pending native question without posting a second user turn.
+        # The freshly typed text is NOT silently interpreted as the answer.
+        from swarm.core.remote_impls.trueforge import recover_trueforge_pending_question
+
+        result = await asyncio.to_thread(recover_trueforge_pending_question, name, session_id)
+        recovered = result is not None
+    elif session_id and recover_kind == "openmuse":
+        from swarm.core.remote_impls.openmuse import recover_openmuse_pending_question
+
+        result = await asyncio.to_thread(recover_openmuse_pending_question, name, session_id)
+        recovered = result is not None
+    provider_label = "OpenMuse" if recover_kind == "openmuse" else "TrueForge"
+    if result is None:
+        result = await asyncio.to_thread(_operate_send, name, prompt, target, session_id, **extra)
+    if recover_kind == "openmuse" and isinstance(result.data, dict) and result.data.get("new_prompt_not_sent") is True:
+        recovered = True
     _arm_omb_followup(result, name, context)
     for _ in range(_MAX_REMOTE_QUESTIONS):
         pending = remotes_core.pending_question(name, result)
         if pending is None or bridge is None:
             break
-        answer = bridge(pending["question"])
+        question = pending["question"]
+        if recovered:
+            question = {**question, "ask": f"Your new message was not sent. {provider_label} is waiting for an answer: {question['ask']}"}
+        answer = bridge(question)
         if hasattr(answer, "__await__"):
             answer = await answer
+        from swarm.core.ask_user import INTERRUPTED_RESULT, TIMEOUT_RESULT
+
+        if not str(answer or "").strip() or answer in (INTERRUPTED_RESULT, TIMEOUT_RESULT):
+            # These are bridge lifecycle sentinels, never the operator's answer.
+            return f"{_render_operate(result)}\n\nStill waiting for your answer; no response was submitted.", True, None
         result = await asyncio.to_thread(
             remotes_core.resume_remote,
             name,
@@ -149,7 +186,17 @@ async def _send_tool_with_ask_user(
             answer=str(answer or ""),
         )
         _arm_omb_followup(result, name, context)
-    return _render_operate(result)
+        if recovered:
+            recovered = False
+            reopened = True
+    rendered = _render_operate(result)
+    if recovered or remotes_core.pending_question(name,result) is not None:
+        # No active bridge (or question-chain bound): this is an outstanding
+        # interaction, not a completed assistant answer.
+        return rendered, True, None
+    if reopened:
+        return rendered, not result.ok, f"Answered the earlier {provider_label} question; your new message was not sent as a separate turn."
+    return rendered, not result.ok, None
 
 
 
@@ -158,7 +205,7 @@ def _arm_omb_followup(
     name: str,
     context: dict[str, Any] | None,
 ) -> None:
-    """Keep listening for later OpenMousBot bot texts on this thread (#125)."""
+    """Keep listening for later OpenMousBot bot texts on this thread."""
     ctx = context if isinstance(context, dict) else {}
     user_key = str(ctx.get("user_key") or "").strip()
     conversation_id = str(ctx.get("conversation_id") or "").strip()
@@ -185,19 +232,32 @@ def _arm_omb_followup(
 
 # Internal gap codes -> the one action that fixes them. ``result.detail``
 # already names the cause, so these are imperatives that read naturally after
-# "Fix: ". A raw snake_case code must never reach the user (REQ-890 / #449).
+# "Fix: ". A raw snake_case code must never reach the user (REQ-890).
 _GAP_HINTS: dict[str, str] = {
+    "openrig_unknown": "check the request in its assigned OpenRig queue.",
+    "hermes_model_mismatch": "reopen the session and check its model before sending again.",
+    "hermes_sessions_unavailable": "check access to the Hermes sessions list and refresh the connection.",
+    "omb_model_unverified": "refresh the selected bot and check its current model before retrying.",
+    "rakazo_bot_required": "select the bot that owns this conversation.",
+    "remote_model_invalid": "refresh available models and select one for this connection.",
+    "remote_model_required": "choose an allowed model for this session.",
+    "remote_models_unavailable": "refresh the model list for this connection before sending.",
+    "remote_model_scope": "reopen the intended session and select its model again.",
+    "anythingllm_delivery_unknown": "check the selected AnythingLLM thread before trying again.",
     "anythingllm_thread_required": "pick a workspace thread for this remote first.",
     "computer_not_supported": "use this remote's chat instead — it exposes no computer surface.",
     "computer_operate_unwired": "use this remote's chat instead — computer control is not wired for it yet.",
     "flowise_session_required": "pick a chatflow first.",
     "herdr_reply_empty": "check that pane is still alive in herdr, then retry.",
     "herdr_reply_timeout": "check that pane in herdr — it may be busy or blocked — then retry.",
+    "hermes_session_mismatch": "open the selected Hermes session and check its history before retrying.",
+    "hermes_target_mismatch": "choose the Hermes profile assigned to this connection.",
     "hermes_reply_failed": "check the Hermes gateway's log for that run, then retry.",
     "hermes_reply_timeout": "retry in a moment — the run may still be going.",
+    "hermes_send_unconfirmed": "check the selected run or session before sending again. The gateway may have accepted the message.",
     "hermes_run_id_missing": "check the Hermes gateway returns a run id after accepting a send.",
     "n8n_workflow_required": "pick a workflow first.",
-    # #1670: the OpenMuse impl raises 23 gap codes and had no entry for any of
+    # the OpenMuse impl raises 23 gap codes and had no entry for any of
     # them, so every OpenMuse failure fell through to _gap_line's generic
     # fallback and told the operator to go look in Settings -> Remotes. Keep
     # this block in step with remote_impls/openmuse.py; the
@@ -208,7 +268,10 @@ _GAP_HINTS: dict[str, str] = {
     "openmuse_control_rejected": "that task is not in a state that accepts this transition — check its status on the OpenMuse host first.",
     "openmuse_create_failed": "OpenMuse would not create the task — check the host is up and base_url points at its API.",
     "openmuse_goal_missing": "the task's goal is not on this OpenMuse instance — pick a task that still has one.",
-    "openmuse_input_failed": "OpenMuse would not accept the follow-up input — check the host is up, then retry.",
+    "openmuse_task_identity_mismatch": "reopen the intended task before sending more input.",
+    "openmuse_task_input_refused": "check the task status for an active input request.",
+    "openmuse_task_input_unconfirmed": "check the selected task for the input before trying again.",
+    "openmuse_input_failed": "check the selected task before trying an answer again; a missing confirmation may mean it was received.",
     "openmuse_list_failed": "OpenMuse would not list its tasks — check the host is up and base_url points at its API.",
     "openmuse_model_rejected": "the host's configured MODEL is not served — set it to <provider>/<model-id> there and restart it.",
     "openmuse_no_base_url": "set a base URL for this remote in Settings → Remotes.",
@@ -216,15 +279,23 @@ _GAP_HINTS: dict[str, str] = {
     "openmuse_no_token": "sign-in returned no session token — check the access key on the OpenMuse host.",
     "openmuse_poll_failed": "OpenMuse stopped answering while polling the task — check the host, then retry.",
     "openmuse_prompt_rejected": "a task prompt must be 1-12000 characters — shorten it and retry.",
+    "openmuse_reply_unconfirmed": "Check the completed task in OpenMuse for its output; do not send it again.",
     "openmuse_prompt_required": "send a prompt — an empty one cannot become a task.",
     "openmuse_task_failed": "the task failed on the OpenMuse host — open it there to see why, then retry.",
     "openmuse_task_id_invalid": "an OpenMuse resume key must be a task id — letters, digits, dot, dash or underscore.",
     "openmuse_task_limit": "cancel or finish a task on the OpenMuse host, or control it from here with op=cancel / op=retry.",
     "openmuse_task_missing": "that task no longer exists on this OpenMuse instance — pick another from the list.",
     "openmuse_task_required": "pick a task from the list, or set a task id in Settings → Remotes.",
-    "openmuse_task_timeout": "the task is still running on the OpenMuse host — retry, or cancel it from here.",
+    "openmuse_task_timeout": "the task may still be running on the OpenMuse host; check the original task before sending anything again.",
     "openmuse_unreachable": "check the OpenMuse host is up and base_url points at its API, then retry.",
     "openmuse_unsupported_control": "OpenMuse control takes pause / resume / cancel / retry — check the verb.",
+    "omb_explicit_thread_required": "select a bot and an exact thread before continuing.",
+    "omb_send_id_required": "enter a message and send it from the selected thread.",
+    "omb_thread_conflict": "refresh the thread list and check which thread is active before sending.",
+    "omb_thread_not_owned": "choose a thread listed for the selected bot.",
+    "omb_thread_receipt_unconfirmed": "check this thread first. If a retry is needed, use Retry same send to keep the original send ID.",
+    "omb_thread_reply_pending": "the message was accepted. Reopen this thread to check for the reply without resending.",
+    "omb_unknown_operation": "open the thread controls and choose a supported action.",
     "omb_reply_failed": "retry the prompt — the turn ended without a reply and without timing out.",
     "omb_reply_timeout": "wait for the bot's follow-up, or retry — it may still be working.",
     "omb_turn_error": "retry the prompt — the bot's last turn ended in an internal error.",
@@ -234,10 +305,18 @@ _GAP_HINTS: dict[str, str] = {
         "set RAKAZO_SESSION_COOKIE (Better Auth session cookie) or RAKAZO_API_KEY, "
         "then retry — /health stays public but /rpc/* needs a session."
     ),
+    "rakazo_reply_unconfirmed": "The message was accepted. Check the original Rakazo bot conversation for its reply rather than sending again.",
+    "rakazo_send_unconfirmed": "Check the original Rakazo bot conversation; delivery was not confirmed, so do not resend blindly.",
     "rakazo_rpc_unusable": "point base_url at the Rakazo API (:3100), not the Vite UI (:5173).",
     "trueforge_no_session": (
-        "point the send at a TrueForge session id (Settings → Remotes lists the "
-        "agents it can start one for), or start a session for that agent first."
+        "reopen History to select an existing TrueForge conversation, or explicitly start a new one."
+    ),
+    # #1673: the conversations read was refused, so the empty list beside it is
+    # NOT "this server has no conversations".
+    "trueforge_auth_required": (
+        "TrueForge refused the conversations read — name the api_key_env for this "
+        "remote in Settings → Remotes and export it. Until then the History "
+        "picker is empty because it could not read, not because there is nothing."
     ),
     "octop_auth": "export OCTOP_API_KEY (the JWT access_token from Octop login), then retry.",
     "octop_agent_required": "pick an Octop agent (list rows) or resume agent_id:thread_id.",
@@ -246,6 +325,31 @@ _GAP_HINTS: dict[str, str] = {
     "octop_reply_empty": "check the Octop agent — the turn finished without assistant text.",
     "octop_reply_failed": "check the Octop server log for that turn, then retry.",
     "octop_prompt_required": "send a prompt.",
+    # Paperclip raises 14 gap codes. Same reason as the OpenMuse block above: a
+    # code with no entry still avoids leaking the identifier, but it falls back to
+    # "check this remote in Settings", which is the wrong next action for almost
+    # all of these — each one has a specific fix. Keep in step with
+    # remote_impls/paperclip.py; test_every_real_gap_code_has_a_human_hint enforces it.
+    "paperclip_company_required": "set this remote's company_id in Settings → Remotes — nothing was sent.",
+    "paperclip_auth_required": "export PAPERCLIP_API_KEY as this remote's API-key env var in Settings → Remotes, then retry.",
+    "paperclip_company_forbidden": "that board key is valid but is not a member of this company_id — check the company on the Paperclip host.",
+    "paperclip_forbidden": "Paperclip refused this task — check the key's scope for that task on the Paperclip host.",
+    "paperclip_not_found": "that task reference no longer exists — list the company's tasks and use a current id.",
+    "paperclip_task_invalid": "a Paperclip task reference is paperclip:issue:<id> (or the bare task id).",
+    "paperclip_worker_invalid": "pick a worker from this company's agent list, or submit with no target for an unassigned task.",
+    "paperclip_task_mismatch": "Paperclip answered about a different task — re-read the reference before trusting this result.",
+    # Covers both unconfirmed shapes on purpose: a 2xx that named no task, and a
+    # create whose response never arrived (so acceptance upstream is unknown).
+    # "rejected" would be the wrong word for either, and would invite a blind retry.
+    "paperclip_task_unconfirmed": "this submission is unconfirmed — Paperclip either accepted it and named no task, or no answer came back at all. List the company's tasks before retrying, so you do not create a duplicate.",
+    "paperclip_run_changed": "refresh the task before cancelling its current run.",
+    "paperclip_no_active_run": "nothing is executing on that task, so there was nothing to cancel — read its status instead.",
+    "paperclip_malformed_response": "the Paperclip host answered in a shape this bridge does not read — check its API version, then retry.",
+    "paperclip_unreachable": "check the Paperclip host is up and base_url points at its API, then retry.",
+    "paperclip_error": "Paperclip refused the call — read the host's response above for the cause.",
+    "paperclip_prompt_required": "send a prompt — an empty one cannot become a task.",
+    "orca_binary_unavailable": "install Orca or set SWARM_ORCA_IDE_BINARY on the host so Operating Swarm can read local status.",
+    "orca_read_only": "use the Providers overview to inspect local Orca status and agent counts; chat dispatch is not supported.",
 }
 
 
@@ -264,7 +368,7 @@ def _gap_line(gap: str) -> str:
 
 def _render_operate(result: remotes_core.OperateResult) -> str:
     if result.ok and result.op == "send":
-        # #686: a successful send renders ONLY its human reply. The reply may
+        # a successful send renders ONLY its human reply. The reply may
         # live in data.text / data.response (adapters that parse payloads) or
         # in detail (e.g. TrueForge, which always parses server events). It
         # must NEVER fall through to the generic data dump below — a send's
@@ -278,12 +382,12 @@ def _render_operate(result: remotes_core.OperateResult) -> str:
         return f"{result.remote} send: completed (no reply text returned)."
     if not result.ok and remotes_core.NOT_ADDED_MARKER in result.detail:
         # Never-added catalog seat: the detail is already a complete, actionable
-        # sentence — do not wrap it in "{remote} {op}: FAIL —" (issue #129).
+        # sentence — do not wrap it in "{remote} {op}: FAIL —".
         return result.detail
     if not result.ok:
         # Failures are a sentence plus a fix. Never paste the upstream body: it
         # can be a 42 KB HTML error page or the auth envelope the user cannot
-        # act on (REQ-890 / #449). ``detail`` already names the cause.
+        # act on (REQ-890). ``detail`` already names the cause.
         logger.debug(
             "remote %s %s failed (gap=%s, http=%s): %r",
             result.remote,
@@ -510,19 +614,6 @@ class RemoteHarnessBlueprint(RemoteKindBase):
                         )
                         tool_name = f"consult_{slug}"
                         tool_desc = f"Hand off to the TrueForge ({rid}) remote operator (health/list/send)."
-                    elif k in specialist_specs:
-                        # Named instance of a catalog kind (``swarm-2`` /
-                        # ``swarm_gpu``): reuse its kind's specialist, but scope
-                        # the tool name to this instance so two peers of one
-                        # kind stay two distinguishable seats.
-                        instructions = specialist_specs[k][1]
-                        slug = rid.replace("-", "_").replace(".", "_")
-                        label = remotes_core.kind_label(k)
-                        agent_name = f"{''.join(p.capitalize() for p in slug.split('_'))}Remote"
-                        tool_name = f"consult_{slug}"
-                        tool_desc = (
-                            f"Hand off to the {label} ({rid}) remote operator (health/list/send)."
-                        )
                     else:
                         continue
                 agent = _agent(agent_name, instructions, shared)
@@ -558,35 +649,9 @@ class RemoteHarnessBlueprint(RemoteKindBase):
                 return str(m["content"]).strip()
         return support.render_prompt(messages).strip()
 
-    @staticmethod
-    def _seat_remote_id(params: dict[str, Any]) -> str:
-        """Remote id a nested seat frame names via ``remote_id`` / ``agent``.
-
-        A seat rendered from the rail carries the blueprint id
-        (``remote_harness`` / ``remote``) in ``name`` and the actual remote in
-        ``remote_id``. Returning "" keeps the id-based grammar unchanged.
-        """
-        for key in ("remote_id", "agent", "agent_id"):
-            raw = str(params.get(key) or "").strip()
-            if not raw:
-                continue
-            lowered = raw.lower()
-            if lowered in {"remote", "remote_harness", "remote-harness"}:
-                continue
-            if lowered.startswith("remote:"):
-                raw = raw.split(":", 1)[1]
-            elif lowered.startswith("remote-"):
-                raw = raw[len("remote-") :]
-            if raw.strip():
-                return raw.strip()
-        return ""
-
     def _parse(self, messages: list[dict[str, Any]]) -> tuple[str, str, str, str]:
         params = dict(self._params)
         name = str(params.get("name") or params.get("remote") or "").strip()
-        seat = self._seat_remote_id(params)
-        if seat and name.lower() in {"", "remote", "remote_harness", "remote-harness"}:
-            name = seat
         op = str(params.get("op") or "").strip().lower()
         target = str(
             params.get("target")
@@ -625,11 +690,9 @@ class RemoteHarnessBlueprint(RemoteKindBase):
         params = dict(self._params)
         text = self._last_user_text(messages)
         test_mode = os.environ.get("SWARM_TEST_MODE", "").lower() in ("1", "true", "yes")
-        seat_send = op == "send" and bool(name.strip()) and bool(self._seat_remote_id(params))
         deterministic = op in ("health", "list", "send") and (
             test_mode
             or self._params.get("op")
-            or seat_send
             or (text.split()[:1] and text.split()[0].lower().rstrip(":") in (
                 "health", "status", "check", "probe", "list", "ls", "config",
                 "send", "start", "job", "run",
@@ -637,30 +700,64 @@ class RemoteHarnessBlueprint(RemoteKindBase):
         )
 
         if deterministic:
+            remote_notice = None
             if op == "health":
                 body = _health_tool(name)
             elif op == "list":
                 body = _list_tool(name)
             else:
+                choice = params.get("remote_model", "")
+                kind = remotes_core.kind_of_instance(name, remotes_core.load_raw_config()[0])
+                if choice != "" and (
+                    not isinstance(choice, str) or kind not in {"hermes", "openwebui"}
+                    or not params.get("session_id") or target != params.get("session_id")
+                ):
+                    detail = "Select a matching remote session and model."
+                    yield support.message_chunk(detail, final=True, meta={"remote_send_error": detail})
+                    return
                 if not name:
                     body = "Usage: send <hermes|omb|rakazo|herdr|swarm|trueforge|anythingllm|openwebui|flowise|n8n|octop> <prompt>"
-                elif remotes_core.kind_of_instance(name) in {"anythingllm", "openwebui", "flowise"}:
-                    stream_kind = remotes_core.kind_of_instance(name)
+                elif kind == "hermes":
+                    remote = str(params.get("remote") or "").strip()
+                    session_id = str(params.get("session_id") or params.get("session") or "").strip()
+                    exact_session = bool(remote or session_id or target)
+                    if exact_session and (
+                        (remote and remote != name) or not session_id or target != session_id
+                        or (params.get("session") and params.get("session") != session_id)
+                    ):
+                        detail = "Select an exact Hermes conversation before sending."
+                        yield support.message_chunk(detail, final=True, meta={"remote_send_error": detail})
+                        return
+                    result = await asyncio.to_thread(
+                        _operate_send, name, prompt, target, session_id,
+                        exact_hermes_session=exact_session,
+                        **({"remote_model": choice} if choice else {}),
+                    )
+                    yield support.message_chunk(
+                        _render_operate(result) if result.ok else result.detail,
+                        final=True,
+                        meta=support.backend_meta(["remote_harness", name]) if result.ok
+                        else {"remote_send_error": result.detail},
+                    )
+                    return
+                elif kind in {"anythingllm", "openwebui", "flowise"}:
+                    stream_kind = kind
                     session_id = str(params.get("session_id") or target or "").strip()
                     assembled = ""
                     try:
                         spec = remotes_core.load_remote(name)
                     except remotes_core.RemoteError as exc:
-                        yield support.message_chunk(str(exc), final=True)
+                        yield support.message_chunk(str(exc), final=True, meta={"remote_send_error": str(exc)})
                         return
-                    # #812 slice 3: the adapter owns the stream — no per-kind
+                    # slice 3: the adapter owns the stream — no per-kind
                     # branch here. Adding a streaming harness means one
                     # adapter method, not another elif in the blueprint.
                     from swarm.remotes.registry import REMOTE_ADAPTER_REGISTRY
 
                     adapter = REMOTE_ADAPTER_REGISTRY[stream_kind](spec)
                     iterator = adapter.iter_chat(
-                        prompt, session_id=session_id, target=target
+                        prompt, session_id=session_id, target=target,
+                        **({"remote_model": choice} if choice else {}),
                     )
                     sentinel = object()
                     while True:
@@ -669,7 +766,7 @@ class RemoteHarnessBlueprint(RemoteKindBase):
                             break
                         delta, done, err = item
                         if err:
-                            yield support.message_chunk(err, final=True)
+                            yield support.message_chunk(err, final=True, meta={"remote_send_error": err})
                             return
                         if delta:
                             assembled += delta
@@ -678,7 +775,7 @@ class RemoteHarnessBlueprint(RemoteKindBase):
                             break
                     if not assembled:
                         yield support.message_chunk(
-                            adapter.empty_reply_hint(), final=True
+                            adapter.empty_reply_hint(), final=True, meta={"remote_send_error": adapter.empty_reply_hint()}
                         )
                         return
                     yield support.message_chunk(
@@ -689,12 +786,14 @@ class RemoteHarnessBlueprint(RemoteKindBase):
                     return
                 else:
                     session_id = str(params.get("session_id") or "").strip()
+                    if not session_id and params.get("session") and kind == "hermes":
+                        session_id = str(params["session"]).strip()
                     from swarm.core.remote_harness import REMOTE_ASK_USER_BRIDGE_ATTR
 
                     # A capable remote that can pause on an operator question
                     # gets the chat ask-user bridge; otherwise the pause renders
                     # honestly as its lead-in. Either way the send is off-loop.
-                    body = await _send_tool_with_ask_user(
+                    body, failed, remote_notice = await _send_tool_with_ask_user(
                         name,
                         prompt,
                         target,
@@ -702,12 +801,15 @@ class RemoteHarnessBlueprint(RemoteKindBase):
                         session_id,
                         getattr(self, REMOTE_ASK_USER_BRIDGE_ATTR, None),
                     )
+                    if failed:
+                        yield support.message_chunk(body, final=True, meta={"remote_send_error": body})
+                        return
             yield support.message_chunk(
                 body,
                 final=True,
-                meta=support.backend_meta(
+                meta={**support.backend_meta(
                     ["remote_harness"] + ([name] if name else list(remotes_core.load_all_remotes()))
-                ),
+                ), **({"remote_notice": remote_notice} if remote_notice else {})},
             )
             return
 
@@ -728,7 +830,7 @@ class RemoteHarnessBlueprint(RemoteKindBase):
         except Exception as exc:
             logger.warning("remote_harness Runner failed; falling back to health: %s", exc)
             # Short, honest fallback — never dump the whole multi-remote health
-            # report or raw exception text into the chat (issue #131).
+            # report or raw exception text into the chat.
             if name.strip():
                 content = f"{_health_tool(name)}\n\n"
             else:

@@ -1,3 +1,5 @@
+import { rememberVerifiedAgentConversation } from '../agentChat'
+import { __resetRailPreviewScopeForTests } from '../railPreviewScope'
 import { afterEach, describe, expect, it } from 'vitest'
 import { conversationIdForAgent } from '../agentChat'
 import {
@@ -134,15 +136,26 @@ describe('railMenuItems (REQ-82)', () => {
     expect(items[0]).toMatchObject({ id: 'select-session', label: 'Select session' })
   })
 
-  it('adds Select session and New session for API when requested (REQ-105)', () => {
+  it('names the new-chat action after the seat it opens (REQ-105)', () => {
     const items = railMenuItems({
       ...base,
       kind: 'api',
+      seatName: 'Alpha',
       hasSelectSession: true,
       hasNewSession: true,
     })
     expect(items.map((item) => item.id).slice(0, 2)).toEqual(['select-session', 'new-session'])
-    expect(items[1]).toMatchObject({ id: 'new-session', label: 'New session' })
+    expect(items[1]).toMatchObject({ id: 'new-session', label: 'Alpha chat' })
+  })
+
+  it('falls back to a generic label for a seat it cannot name', () => {
+    // The honest answer when the caller knows no seat name. An empty
+    // interpolation would render " chat" — a label that claims to name
+    // something and does not.
+    for (const seatName of [undefined, '', '   ']) {
+      const items = railMenuItems({ ...base, kind: 'api', seatName, hasNewSession: true })
+      expect(items[0]).toMatchObject({ id: 'new-session', label: 'New chat' })
+    }
   })
 
   it('keeps Edit / Duplicate for API, team, and remote', () => {
@@ -164,11 +177,14 @@ describe('railMenuItems (REQ-82)', () => {
 
 describe('copyableConversationId / isRailMenuKey', () => {
   afterEach(() => {
+    __resetRailPreviewScopeForTests()
     localStorage.clear()
   })
 
   it('returns a stored API conversation id and mints when missing', () => {
-    localStorage.setItem('swarm_agent_chat:codey', 'conv-codey-1')
+    const owner = 'a'.repeat(48)
+    __resetRailPreviewScopeForTests(owner)
+    rememberVerifiedAgentConversation('codey', 'conv-codey-1', owner)
     expect(copyableConversationId('api', 'codey')).toBe('conv-codey-1')
     expect(copyableConversationId('api', 'stewie')).toBe(conversationIdForAgent('stewie'))
   })
@@ -237,12 +253,13 @@ describe('railMenuItems Move to (REQ-209)', () => {
 })
 
 describe('sectionMenuItems (REQ-209)', () => {
-  it('lists New section, Rename, talk lock, Move up/down, and danger Delete last', () => {
+  it('lists New section, Rename, talk lock, folder items, Move up/down, and danger Delete last', () => {
     const items = sectionMenuItems({ canMoveUp: false, canMoveDown: true })
     expect(items.map((item) => item.id)).toEqual([
       'section-create',
       'section-rename',
       'section-talk-lock',
+      'section-set-folder',
       'section-move-up',
       'section-move-down',
       'section-delete',
@@ -250,10 +267,31 @@ describe('sectionMenuItems (REQ-209)', () => {
     expect(items.find((item) => item.id === 'section-talk-lock')?.label).toBe(
       'Isolate members',
     )
+    expect(items.find((item) => item.id === 'section-set-folder')?.label).toBe(
+      'Assign folder…',
+    )
     expect(sectionMenuItems({ canMoveUp: true, canMoveDown: true, internalOnly: true }).find(
       (item) => item.id === 'section-talk-lock',
     )?.label).toBe('Enable inter-agent awareness')
+
+    // When folder is configured, shows Change folder and Clear folder
+    const withFolder = sectionMenuItems({ canMoveUp: true, canMoveDown: true, folder: '/workspace' })
+    expect(withFolder.find((item) => item.id === 'section-set-folder')?.label).toBe('Change folder…')
+    expect(withFolder.find((item) => item.id === 'section-clear-folder')?.label).toBe('Clear folder')
+
+    // Blank or whitespace folder is treated as unset
+    const withWhitespace = sectionMenuItems({ canMoveUp: true, canMoveDown: true, folder: '   ' })
+    expect(withWhitespace.find((item) => item.id === 'section-set-folder')?.label).toBe('Assign folder…')
+    expect(withWhitespace.find((item) => item.id === 'section-clear-folder')).toBeUndefined()
+
     expect(items.find((item) => item.id === 'section-move-up')?.disabled).toBe(true)
     expect(items.at(-1)).toMatchObject({ id: 'section-delete', danger: true, label: 'Delete' })
   })
+})
+
+it('offers Proven working after the existing section destinations', () => {
+  const entries = moveToMenuItem({ destinations: [
+    { id: 'saved', name: 'Saved', checked: false, selectable: true },
+  ] }).children ?? []
+  expect(entries.map(row => row.label)).toEqual(['Saved', 'Unassigned', 'Proven working', 'New section'])
 })

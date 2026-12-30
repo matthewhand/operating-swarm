@@ -1,4 +1,4 @@
-"""#812 slice 5 — TrueForge impl bodies, moved verbatim out of
+"""slice 5 — TrueForge impl bodies, moved verbatim out of
 ``swarm.core.remotes``. References to other moved names go
 through ``R`` (the remotes module object) so monkeypatching on
 ``remotes`` still lands: behaviorally this is the same code.
@@ -33,12 +33,123 @@ if TYPE_CHECKING:  # annotations only, never evaluated at runtime
 
 R: Any = importlib.import_module("swarm.core.remotes")
 
-__all__ = ['_trueforge_agent_id_shape', '_trueforge_create_session', '_trueforge_list', '_trueforge_required_actions', '_trueforge_resolve_agent_name', '_trueforge_routines', '_trueforge_send', '_trueforge_send_timeout_s', '_trueforge_sessions', '_trueforge_turn_state', '_trueforge_unwired_send', '_trueforge_collect_turn', '_trueforge_resume_pending', '_trueforge_session_turns', '_trueforge_turns_to_transcript', 'read_trueforge_recent_turns', 'trueforge_pending_question', 'trueforge_tool_response_body']
+__all__ = ['_trueforge_agent_id_shape', '_trueforge_create_session', '_trueforge_list', '_trueforge_required_actions', '_trueforge_resolve_agent_name', '_trueforge_routines', '_trueforge_send', '_trueforge_send_timeout_s', '_trueforge_sessions', '_trueforge_turn_state', '_trueforge_unwired_send', '_trueforge_collect_turn', '_trueforge_resume_pending', '_trueforge_session_turns', '_trueforge_turns_to_transcript', '_normalize_trueforge_catalog_agents', '_normalize_trueforge_catalog_sessions', '_trueforge_catalog_payload', 'read_trueforge_recent_turns', 'trueforge_catalog', 'trueforge_pending_question', 'trueforge_tool_response_body', '_trueforge_sessions_read', '_trueforge_session_rows', '_trueforge_credential_sent', '_trueforge_provable_this_host', '_trueforge_uncredentialed_send_refusal']
+
+
+def _trueforge_provable_this_host(base_url: str) -> bool:
+    """True when ``base_url`` can only mean *this* process's host.
+
+    Deliberately narrower than ``remotes._LOOPBACK_HOSTS``: ``0.0.0.0`` is in
+    that set because it is a *bind* address, and #1673/#1823 are precisely
+    about a harness bound to it — so as a *destination* it is ambiguous rather
+    than local, and it fails closed here. The check runs on the **normalized**
+    url, so a container's ``127.0.0.1`` → ``host.docker.internal`` rewrite is
+    honoured: inside a container that rewrite means the host gateway, i.e.
+    another machine, and a loopback literal must not buy an exemption it
+    cannot support."""
+    host = (urlparse(R._normalize_base_url(base_url or "")).hostname or "").lower()
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
+def _trueforge_uncredentialed_send_refusal(spec: RemoteSpec, base_url: str) -> OperateResult | None:
+    """Refuse to *start agent work* on a harness OS cannot authenticate to.
+
+    #1673's remediation 3 was "make ``TRUEFORGE_API_KEY`` meaningful", and
+    #1823 raised the severity to Critical by confirming the write path: a
+    ``400``/``404`` is a *handler* answer, not an auth refusal, and
+    ``POST /api/v1/sessions/<id>/turns`` creates **and runs** a turn. A refused
+    read is a nuisance; an uncredentialed *write* is OS spending the operator's
+    tokens on a host it has not proven is theirs.
+
+    So the rule is narrow on purpose:
+
+    * a resolved credential always passes — the operator's explicit choice wins;
+    * a **loopback** harness always passes, so a stock local TrueForge with no
+      auth keeps working exactly as before (the shipped default is
+      ``http://127.0.0.1:8791`` and must not break);
+    * anything else — a LAN name, a public host, ``0.0.0.0``, an unparseable
+      url — fails closed, *before the first byte leaves the process*.
+
+    Reads are deliberately not gated: the navbar board still reads, and
+    ``_trueforge_list`` already reports that posture as the exposure it is.
+    The contract is about the dangerous verb, not about zero traffic.
+
+    A refusal is still a refusal — ``ok is False``, with a reason and the same
+    actionable ``action`` the auth-401 legs use, so Settings → Remotes is one
+    click away instead of the operator guessing which variable is unset."""
+    if _trueforge_credential_sent(spec) or _trueforge_provable_this_host(base_url):
+        return None
+    env_var = spec.api_key_env or f"{str(getattr(spec, 'id', '') or '').upper()}_API_KEY"
+    return R.OperateResult(
+        remote=spec.id,
+        op="send",
+        ok=False,
+        detail=(
+            f"Refused to start agent work on {base_url}: that address is not provably "
+            "this host and the request carried no credential, so the turn would run "
+            "anonymously on a harness anyone who can route to it can read and write. "
+            "Set the credential — name the env var in Settings → Remotes (e.g. "
+            f"{env_var}) and export it — or point the remote at loopback. "
+            "No request was sent."
+        ),
+        data={
+            "missing_credential": True,
+            "anonymous_write_refused": True,
+            "base_url": base_url,
+            "credential_sent": False,
+        },
+        action=R._settings_action(spec.id),
+    )
+
+
+def _trueforge_credential_sent(spec: RemoteSpec) -> bool:
+    """True when this request actually carried a credential.
+
+    ``remotes._auth_headers`` sends a bearer only for a *resolved* key — an
+    unresolved ``${ENV_VAR}`` is deliberately not sent — so this asks the header
+    builder rather than re-deriving the rule, which cannot drift from it."""
+    headers = R._auth_headers(spec)
+    return bool(headers.get("Authorization") or headers.get("Cookie"))
+
+
+def _trueforge_auth_remediation(spec: RemoteSpec) -> str:
+    """The next action for a data-API 401, naming what the gate really takes.
+
+    "Name the env var and export it" was the whole advice, and it reads as
+    though any string in that variable authenticates. Read against the shipped
+    TrueForge source that is only half true. ``app.ts`` mounts
+    ``createAuthMiddleware`` on ``/api/v1/{agents,sessions,schedules}`` and
+    gives ``/api/internal/schedules`` the ``createApiKeyAuthMiddleware`` — the
+    only place a static key is compared for equality. So:
+
+    * ``Standalone`` (what ``config.ts`` resolves by default) picks
+      ``StandaloneAuthenticator``, which returns a constant context and cannot
+      raise, so that mode never answers 401 here at all;
+    * ``Oidc`` is the mode that refuses, and it ``jwtVerify``s the bearer
+      against the provider JWKS with ``accessToken``/``id_token`` cookies
+      accepted as a fallback.
+
+    An operator who followed the old sentence with an arbitrary key on an
+    enforcing instance was handed the identical advice a second time, so the
+    second half names the token shape rather than implying any string will do.
+    The env var still leads, and nothing here claims to detect the mode: OS
+    cannot tell a permissive instance from an enforced one.
+    """
+    env_var = spec.api_key_env or f"{str(getattr(spec, 'id', '') or '').upper()}_API_KEY"
+    return (
+        f"Name the env var in Settings → Remotes (e.g. {env_var}) and export it before "
+        "calling — export the instance's real Bearer token, not an arbitrary string: an "
+        "instance that refuses here verifies a user JWT (an accessToken/id_token session "
+        "cookie also works). A static API key is only compared for equality on the "
+        "internal scheduler route /api/internal/schedules, and an instance left in its "
+        "default standalone mode never refuses at all."
+    )
 
 
 def _trueforge_list(spec: RemoteSpec, timeout: float) -> OperateResult:
     base_url = (spec.base_url or "").rstrip("/")
     timeout_s = min(float(timeout or R._OPERATE_TIMEOUT_S), 10.0)
+    credentialed = _trueforge_credential_sent(spec)
     result = R.http_json(
         "GET",
         f"{base_url}/api/v1/agents",
@@ -52,36 +163,59 @@ def _trueforge_list(spec: RemoteSpec, timeout: float) -> OperateResult:
         elif isinstance(result.body, list):
             agents = result.body
         count = len(agents) if isinstance(agents, list) else (1 if agents else 0)
-        # #810: fetch the real conversation sessions so the navbar History
+        # fetch the real conversation sessions so the navbar History
         # picker resumes actual threads. Best-effort — an unreachable or
-        # erroring /api/v1/sessions never fails the agents list.
-        sessions = _trueforge_sessions(spec, timeout_s)
-        # #425: these rows are *agents*. A send resume key is a session id, and
+        # erroring /api/v1/sessions never fails the agents list, but its
+        # *reason* still travels back so a refused read is not read as an
+        # empty board (#1673).
+        sessions, sessions_posture = _trueforge_sessions_read(spec, timeout_s)
+        # these rows are *agents*. A send resume key is a session id, and
         # forwarding a row id as one produced "404 Session not found". Say what
         # the rows are so the caller can tell the two apart.
         payload = result.body if isinstance(result.body, dict) else {"data": result.body}
+        detail = (
+            f"TrueForge listed {count} agent(s) via GET /api/v1/agents — rows are agents; "
+            "send resumes on session_id"
+        )
+        data: dict[str, Any] = {
+            **payload,
+            "rows_are": "agents",
+            "resume_key": "session_id",
+            "sessions": sessions,
+            "sessions_posture": sessions_posture,
+            "credential_sent": credentialed,
+        }
+        # #1673 remediation (4), on the *data* API rather than only the health
+        # probe: a 2xx that arrived with no credential means every agent row —
+        # and, below, every conversation title — was served to a caller that
+        # proved nothing. The note is bounded to this observation, in the same
+        # words `anonymous_access_note` already uses for /healthz: it cannot
+        # claim a stranger on another path would also be admitted.
+        if not credentialed:
+            detail += (
+                " · WARNING: this answer carried no credential, so /api/v1/agents answered "
+                "an anonymous request and anyone who can reach this instance reads the same "
+                "rows"
+            )
+            data["anonymous_data_api"] = True
         return R.OperateResult(
             remote=spec.id,
             op="list",
             ok=True,
-            detail=(
-                f"TrueForge listed {count} agent(s) via GET /api/v1/agents — rows are agents; "
-                "send resumes on session_id"
-            ),
+            detail=detail,
             http_status=result.status,
-            data={**payload, "rows_are": "agents", "resume_key": "session_id", "sessions": sessions},
+            data=data,
         )
     if result.status in R._AUTH:
-        env_var = spec.api_key_env or f"{spec.id.upper()}_API_KEY"
         return R.OperateResult(
             remote=spec.id,
             op="list",
             ok=False,
-            # #494: name the env var to export — never "set remotes.<id>.api_key",
-            # which reads like the field takes a literal key (persist_remote refuses).
+            # name the env var to export — never "set remotes.<id>.api_key",
+            # which reads like the field takes a literal key (persist_remote
+            # refuses). The token shape the gate really takes is the helper's.
             detail=(
-                f"TrueForge /api/v1/agents requires auth. Name the env var in "
-                f"Settings → Remotes (e.g. {env_var}) and export it before calling."
+                f"TrueForge /api/v1/agents requires auth. {_trueforge_auth_remediation(spec)}"
             ),
             http_status=result.status,
             data=result.body,
@@ -207,7 +341,7 @@ def _trueforge_ask_question_from_action(
                 "id": call_id or str(action.get("id") or "q"),
                 "ask": ask,
                 "choices": choices,
-                "other": "Other",
+                "other": "Other" if choices else "Your answer",
             },
         }
     return None
@@ -255,12 +389,23 @@ def trueforge_tool_response_body(
     return body
 
 
-def _trueforge_sessions(spec: RemoteSpec, timeout: float) -> list[dict[str, Any]]:
-    """GET /api/v1/sessions → normalized session rows (#810).
+def _trueforge_sessions_read(
+    spec: RemoteSpec, timeout: float
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """``(rows, posture)`` for ``GET /api/v1/sessions``.
 
-    Shape: ``{id, agent, title, created_at}``. Title prefers the session's
-    own title, then metadata.title, then ``<agent> <short-id>``. Never
-    raises — a failure returns [] and the picker simply shows nothing.
+    The rows are the old contract — a failure is still an empty list, so a
+    broken sessions endpoint never fails the agents list. What changed is that
+    the *reason* now travels beside them. Before, a ``401`` and a genuinely
+    empty board were the same value, so an instance that had locked its
+    conversation API read as "this server has no conversations" in the navbar
+    History picker — the exact silence #1673 raised against the health probe.
+
+    ``posture`` is a small, JSON-safe dict: ``state`` is one of ``ok`` /
+    ``auth_required`` / ``refused`` / ``unreachable``, ``http_status`` is the
+    status actually observed (``None`` for a transport failure), and ``detail``
+    is a sentence naming the next action. No body is echoed: these are
+    conversation listings.
     """
     base_url = (spec.base_url or "").rstrip("/")
     result = R.http_json(
@@ -269,9 +414,40 @@ def _trueforge_sessions(spec: RemoteSpec, timeout: float) -> list[dict[str, Any]
         headers=R._auth_headers(spec),
         timeout=timeout,
     )
-    if result.status not in R._UP:
-        return []
-    body = result.body
+    if result.status in R._UP:
+        return _trueforge_session_rows(result.body), {
+            "state": "ok",
+            "http_status": result.status,
+            "detail": "",
+            "credential_sent": _trueforge_credential_sent(spec),
+        }
+    if result.status in R._AUTH:
+        return [], {
+            "state": "auth_required",
+            "http_status": result.status,
+            "detail": (
+                f"TrueForge refused GET /api/v1/sessions (http {result.status}), so the "
+                "conversations are unread — this is NOT an empty board. "
+                f"{_trueforge_auth_remediation(spec)}"
+            ),
+            "gap": "trueforge_auth_required",
+            "action": {"kind": "settings", "section": "remotes", "remote": str(getattr(spec, "id", "") or ""), "field": "api_key_env"},
+        }
+    if result.status is None:
+        return [], {
+            "state": "unreachable",
+            "http_status": None,
+            "detail": f"GET /api/v1/sessions did not answer: {result.error or 'no response'}.",
+        }
+    return [], {
+        "state": "refused",
+        "http_status": result.status,
+        "detail": f"TrueForge refused GET /api/v1/sessions (http {result.status}).",
+    }
+
+
+def _trueforge_session_rows(body: Any) -> list[dict[str, Any]]:
+    """Normalize a ``/api/v1/sessions`` body into picker rows."""
     rows: Any = []
     if isinstance(body, dict):
         rows = body.get("sessions") or body.get("data") or []
@@ -290,7 +466,7 @@ def _trueforge_sessions(spec: RemoteSpec, timeout: float) -> list[dict[str, Any]
         seen.add(session_id)
         agent_raw: Any = row.get("agent")
         if isinstance(agent_raw, dict):
-            # #1099: the real API nests the agent as {type, id, name} —
+            # the real API nests the agent as {type, id, name} —
             # normalize to its name instead of str()-ed dict garbage.
             agent_raw = agent_raw.get("name") or agent_raw.get("id") or ""
         agent = str(agent_raw or row.get("agent_id") or "").strip()
@@ -307,7 +483,7 @@ def _trueforge_sessions(spec: RemoteSpec, timeout: float) -> list[dict[str, Any]
                 "agent": agent,
                 "title": title,
                 "created_at": str(row.get("created_at") or row.get("createdAt") or "").strip(),
-                # #1100: the API exposes per-session recent activity — surface it
+                # the API exposes per-session recent activity — surface it
                 # so the picker can show it instead of an epoch-0 stamp.
                 "updated_at": str(row.get("updated_at") or row.get("updatedAt") or "").strip(),
             }
@@ -315,9 +491,21 @@ def _trueforge_sessions(spec: RemoteSpec, timeout: float) -> list[dict[str, Any]
     return out
 
 
-# #1307 live check: "Reply with exactly OK" session resumes took 46–59s on
+def _trueforge_sessions(spec: RemoteSpec, timeout: float) -> list[dict[str, Any]]:
+    """``GET /api/v1/sessions`` → normalized picker rows.
+
+    Kept as the rows-only view for its one remaining caller, the send
+    auto-resume in ``remotes.py``, which wants candidates and nothing else.
+    :func:`_trueforge_sessions_read` is the version that also says *why* a read
+    produced nothing.
+    """
+    rows, _posture = _trueforge_sessions_read(spec, timeout)
+    return rows
+
+
+# live check: "Reply with exactly OK" session resumes took 46–59s on
 # both TrueForge instances. A 90s SWARM_TRUEFORGE_TIMEOUT leaves ~30s of slack
-# and the next slower turn dies as a timeout. The integration floor (#1126)
+# and the next slower turn dies as a timeout. The integration floor
 # stays 180s; the env var may raise it, not undercut it.
 _TRUEFORGE_LOW_TIMEOUT_WARNED = False
 
@@ -350,7 +538,7 @@ def _trueforge_send_timeout_s(timeout: float | None = None, spec: RemoteSpec | N
 
     ``SWARM_TRUEFORGE_TIMEOUT`` may raise the budget above the 180s floor. A
     positive value at or below that floor is raised to the floor: a 90s cap
-    measured too tight against 46–59s resumes (#1307). An explicit per-call
+    measured too tight against 46–59s resumes. An explicit per-call
     timeout (anything other than the generic operate defaults) is kept even
     when shorter, so probes and tests can opt out. ``spec.timeout`` is a
     per-remote override and is not floored.
@@ -389,7 +577,7 @@ _TRUEFORGE_ULID_RE = re.compile(r"^[0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26}$")
 
 
 def _trueforge_agent_id_shape(value: str) -> bool:
-    """#759: is this key an agent *id* (ULID) rather than a display name?
+    """is this key an agent *id* (ULID) rather than a display name?
 
     TrueForge secondary agents are referenced by 26-char ULID; the session
     create schema rejects a ULID masquerading as ``agent.name`` (HTTP 400).
@@ -401,7 +589,7 @@ def _trueforge_agent_id_shape(value: str) -> bool:
 def _trueforge_resolve_agent_name(
     spec: R.RemoteSpec, base_url: str, agent_id: str, timeout_s: float
 ) -> str:
-    """#759: look up an agent's display name via ``GET /api/v1/agents``.
+    """look up an agent's display name via ``GET /api/v1/agents``.
 
     Best-effort: any failure (auth, unreachable, no match) returns ``''`` and
     the caller falls back to the schema-honest ``agent.id`` shape.
@@ -430,13 +618,13 @@ def _trueforge_create_session(
 ) -> tuple[str, R.OperateResult | None]:
     """``POST /api/v1/sessions`` for one agent. Returns ``(session_id, error)``.
 
-    Both the fresh-send path and the #425 recovery path start sessions the same
+    Both the fresh-send path and the recovery path start sessions the same
     way, so the auth / unreachable / id-missing sentences live here once.
     """
     name = (agent_name or "").strip() or "orchestrator"
     agent: dict[str, str] = {"name": name}
     if _trueforge_agent_id_shape(name):
-        # #759: a ULID is an agent id, not a name. Resolve the display name;
+        # a ULID is an agent id, not a name. Resolve the display name;
         # when that fails, still send the schema-honest ``agent.id`` field.
         resolved = _trueforge_resolve_agent_name(spec, base_url, name, timeout_s)
         if resolved:
@@ -454,13 +642,13 @@ def _trueforge_create_session(
             remote=spec.id,
             op="send",
             ok=False,
-            detail=f"TrueForge POST /api/v1/sessions requires auth. Name the env var in Settings → Remotes (e.g. {spec.api_key_env or 'TRUEFORGE_API_KEY'}) and export it before calling.",
+            detail=f"TrueForge POST /api/v1/sessions requires auth. {_trueforge_auth_remediation(spec)}",
             http_status=sess_resp.status,
             data=sess_resp.body,
             action=R._settings_action(spec.id),
         )
     if sess_resp.status not in R._UP and sess_resp.status != 201:
-        # #1159: the gateway answers a bare 400 when the agent payload doesn't
+        # the gateway answers a bare 400 when the agent payload doesn't
         # match its schema (agent: {name}). Name the schema, the agent we
         # tried, and the gateway's own detail — never a naked "http 400".
         if sess_resp.status == 400:
@@ -516,7 +704,7 @@ def _trueforge_create_session(
 
 
 def _trueforge_unwired_send(spec: R.RemoteSpec, target: str = "") -> bool:
-    """#1159: this send would use the remote's own name as the agent.
+    """this send would use the remote's own name as the agent.
 
     Auto-resume must not list sessions first — the refusal happens before
     any wire call. A real target or a wired ``spec.agent`` is not a refusal.
@@ -542,6 +730,11 @@ def _trueforge_send(
     if not prompt.strip():
         return R.OperateResult(remote=spec.id, op="send", ok=False, detail="prompt is required")
     base_url = (spec.base_url or "").rstrip("/")
+    # #1673/#1823: an uncredentialed write to a harness that is not provably
+    # this host starts *and runs* a turn. Refuse before any wire call.
+    refused = _trueforge_uncredentialed_send_refusal(spec, base_url)
+    if refused is not None:
+        return refused
     timeout_s = _trueforge_send_timeout_s(timeout, spec)
     start_time = time.monotonic()
     deadline = start_time + timeout_s
@@ -549,14 +742,13 @@ def _trueforge_send(
     # 1. Session id: reuse or create via POST /api/v1/sessions
     requested_session = (session_id or "").strip()
     sess_id = requested_session
-    created_for = ""
     if not sess_id:
-        # #1159: a trueforge seat with no agent wired used to pass the
+        # a trueforge seat with no agent wired used to pass the
         # REMOTE'S OWN NAME as the agent and eat a bare gateway 400. That is
         # never a valid agent name — fail fast with the rebind path, no wire
         # call at all. (Empty target keeps the legacy "orchestrator" default,
         # which is a real agent in a stock TrueForge install.)
-        # #1159 uplift: a wired spec.agent outranks both the raw target and
+        # uplift: a wired spec.agent outranks both the raw target and
         # the kind default — the operator's declared agent is authoritative
         # for a named instance.
         agent_name = (
@@ -598,62 +790,23 @@ def _trueforge_send(
             remote=spec.id,
             op="send",
             ok=False,
-            detail=f"TrueForge POST /turns requires auth. Name the env var in Settings → Remotes (e.g. {spec.api_key_env or 'TRUEFORGE_API_KEY'}) and export it before calling.",
+            detail=f"TrueForge POST /turns requires auth. {_trueforge_auth_remediation(spec)}",
             http_status=turn_resp.status,
             data=turn_resp.body,
             action=R._settings_action(spec.id),
         )
     if turn_resp.status not in R._UP and turn_resp.status not in (201, 202):
         if requested_session and turn_resp.status == 404:
-            # #425: a resume key taken straight off the list is an *agent* id,
-            # and TrueForge will not turn one into a session. Start a session for
-            # that name instead of handing back a bare "404 Session not found".
-            # #1159 uplift: the wired agent outranks the raw resume key when
-            # deriving the mint name — a remote's own id is not an agent name.
-            agent_name = (
-                (target or "").strip()
-                or (getattr(spec, "agent", "") or "").strip()
-                or requested_session
+            # A picker-selected native session is not an expert id or a
+            # request to mint a replacement. Never convert an invalid
+            # selection into another native conversation or a second POST.
+            return R.OperateResult(
+                remote=spec.id, op="send", ok=False,
+                detail=f"Selected TrueForge session '{requested_session}' is unavailable. No new session was created and no other conversation was sent the message. Reopen History to select an existing session, or explicitly start a new one.",
+                http_status=404,
+                data={"requested_session_id":requested_session,"session_created":False},
+                gap="trueforge_no_session",
             )
-            minted, mint_err = _trueforge_create_session(spec, base_url, agent_name, timeout_s)
-            if mint_err is not None:
-                return R.OperateResult(
-                    remote=spec.id,
-                    op="send",
-                    ok=False,
-                    detail=(
-                        f"There is no TrueForge session '{requested_session}' to resume, and a "
-                        f"session for '{agent_name}' could not be started: {mint_err.detail}"
-                    ),
-                    http_status=mint_err.http_status,
-                    data={"requested_session_id": requested_session, "agent": agent_name},
-                    gap="trueforge_no_session",
-                )
-            created_for, sess_id = agent_name, minted
-            turn_resp = R.http_json(
-                "POST",
-                f"{base_url}/api/v1/sessions/{sess_id}/turns",
-                headers=R._auth_headers(spec),
-                body={
-                    "input": [{"type": "user.message", "content": prompt}],
-                    "stream": False,
-                },
-                timeout=min(5.0, max(1.0, deadline - time.monotonic())),
-            )
-            if turn_resp.status not in R._UP and turn_resp.status not in (201, 202):
-                return R.OperateResult(
-                    remote=spec.id,
-                    op="send",
-                    ok=False,
-                    detail=(
-                        f"There is no TrueForge session '{requested_session}' to resume, and the "
-                        f"session started for '{agent_name}' did not accept the turn: "
-                        f"{R._unreachable_detail(turn_resp, 'TrueForge turn create')}"
-                    ),
-                    http_status=turn_resp.status,
-                    data={"requested_session_id": requested_session, "agent": agent_name},
-                    gap="trueforge_no_session",
-                )
         else:
             return R.OperateResult(
                 remote=spec.id,
@@ -670,8 +823,29 @@ def _trueforge_send(
         turn_resp,
         deadline=deadline,
         timeout_s=timeout_s,
-        created_for=created_for,
     )
+
+
+def _trueforge_root_text(event: Any) -> str:
+    if not isinstance(event, dict) or event.get("thread_id") not in (None, "", "main"):
+        return ""
+    if str(event.get("type") or "").lower() not in ("model.message","assistant.message","model_message","message"):
+        return ""
+    content = event.get("content")
+    if isinstance(content, str) and content.strip():
+        return content.strip()
+    if isinstance(content, list):
+        parts = []
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            value = part.get("refusal") if part.get("type") == "refusal" else part.get("text")
+            if isinstance(value, str):
+                parts.append(value)
+        if text := "".join(parts).strip():
+            return text
+    refusal = event.get("refusal")
+    return refusal.strip() if isinstance(refusal, str) else ""
 
 
 def _trueforge_collect_turn(
@@ -682,7 +856,6 @@ def _trueforge_collect_turn(
     *,
     deadline: float,
     timeout_s: float,
-    created_for: str = "",
 ) -> R.OperateResult:
     """Poll one posted turn to completion, fetch its events, build the result.
 
@@ -721,7 +894,16 @@ def _trueforge_collect_turn(
                 remote=spec.id,
                 op="send",
                 ok=False,
-                detail="TrueForge turn poll requires auth.",
+                detail=(
+                    # A poll that starts refusing after the turn POST was
+                    # accepted is the mid-flight shape: the instance verifies
+                    # a JWT, so an expired token stops the poll while the turn
+                    # itself may still be running server-side. Say so instead of
+                    # implying the send never happened.
+                    "TrueForge turn poll requires auth — the turn POST was already "
+                    "accepted, so it may still be running on the instance; refresh the "
+                    f"credential and resume. {_trueforge_auth_remediation(spec)}"
+                ),
                 http_status=poll_resp.status,
                 data=poll_resp.body,
                 action=R._settings_action(spec.id),
@@ -732,6 +914,10 @@ def _trueforge_collect_turn(
                 if isinstance(poll_resp.body, dict) and isinstance(poll_resp.body.get("data"), dict)
                 else (poll_resp.body if isinstance(poll_resp.body, dict) else {})
             )
+            if turn_data.get("id") not in (None, "", turn_id) or turn_data.get("session_id") not in (None, "", sess_id):
+                return R.OperateResult(spec.id,"send",False,
+                    "TrueForge accepted the send but returned a different turn. Check the original session; do not resend.",
+                    http_status=poll_resp.status, data={"session_id":sess_id,"turn_id":turn_id})
             last_state = _trueforge_turn_state(turn_data)
             if last_state in R._TRUEFORGE_DONE_STATES:
                 break
@@ -761,7 +947,7 @@ def _trueforge_collect_turn(
             remote=spec.id,
             op="send",
             ok=False,
-            detail=f"TrueForge turn {turn_id} timed out after {timeout_s:.1f}s (state: {last_state or 'unknown'})",
+            detail=f"TrueForge accepted turn {turn_id}, but its reply timed out after {timeout_s:.1f}s (last state: {last_state or 'unknown'}). Check the original session; do not resend.",
             data=turn_data,
         )
 
@@ -772,34 +958,24 @@ def _trueforge_collect_turn(
         headers=R._auth_headers(spec),
         timeout=min(5.0, max(1.0, deadline - time.monotonic())),
     )
+    if events_resp.status not in R._UP:
+        return R.OperateResult(spec.id,"send",False,
+            "TrueForge accepted the turn but its reply events could not be read. Check the original session; do not resend.",
+            http_status=events_resp.status, data={"session_id":sess_id,"turn_id":turn_id})
     events_data = events_resp.body
     events_list: list[Any] = []
     if isinstance(events_data, dict):
-        events_list = events_data.get("data") or events_data.get("events") or []
+        rows = events_data.get("data") or events_data.get("events") or []
+        if isinstance(rows,list):
+            events_list = rows
     elif isinstance(events_data, list):
         events_list = events_data
 
-    reply_text = ""
-    for event in reversed(events_list):
-        if isinstance(event, dict):
-            etype = str(event.get("type") or "").lower()
-            if etype in ("model.message", "assistant.message", "model_message", "message"):
-                content = event.get("content")
-                if isinstance(content, str) and content.strip():
-                    reply_text = content.strip()
-                    break
-                elif isinstance(content, list):
-                    parts = [
-                        b.get("text", "")
-                        for b in content
-                        if isinstance(b, dict) and b.get("text")
-                    ]
-                    if parts:
-                        reply_text = "".join(parts).strip()
-                        break
-
+    reply_text = next((text for event in reversed(events_list) if (text := _trueforge_root_text(event))), "")
     if not reply_text:
-        reply_text = str(turn_data.get("output") or turn_data.get("result") or "")
+        raw_output = turn_data.get("output") or turn_data.get("result")
+        if isinstance(raw_output, str):
+            reply_text = raw_output.strip()
 
     # A turn can finish ``done`` while still paused on a client action — the
     # TrueForge ``ask_user_question`` tool ends exactly this way. Surface the
@@ -811,23 +987,26 @@ def _trueforge_collect_turn(
         if ask and ask not in reply_text:
             reply_text = f"{reply_text}\n\n{ask}".strip() if reply_text else ask
 
+    if not reply_text and pending is None:
+        return R.OperateResult(spec.id,"send",False,
+            "TrueForge completed the turn but did not return a root assistant reply. Check the original session; do not resend.",
+            http_status=200,data={"session_id":sess_id,"turn_id":turn_id})
     return R.OperateResult(
         remote=spec.id,
         op="send",
         ok=True,
-        detail=reply_text or "TrueForge turn completed",
+        detail=reply_text,
         http_status=200,
         data={
             "session_id": sess_id,
             "turn_id": turn_id,
             "turn": turn_data,
             "events": events_data,
-            # #686: the parsed human reply rides in ``text`` — the chat
+            # the parsed human reply rides in ``text`` — the chat
             # renderer renders send results from this key and must never fall
             # back to dumping the transport payload (turn + every event) as a
             # raw JSON blob into the conversation.
             "text": reply_text,
-            **({"session_created_for": created_for} if created_for else {}),
             **(
                 {
                     "awaiting_input": True,
@@ -879,6 +1058,22 @@ def _trueforge_resume_pending(
         )
     timeout_s = _trueforge_send_timeout_s(timeout, spec)
     deadline = time.monotonic() + timeout_s
+    # same guard as the send leg: a resume POST is a turn POST, and it runs.
+    refused = _trueforge_uncredentialed_send_refusal(spec, base_url)
+    if refused is not None:
+        return refused
+    try:
+        rows = _trueforge_history_event_rows(spec, sess_id, min(deadline, time.monotonic() + 8.0))
+    except R.RemoteError:
+        return R.OperateResult(remote=spec.id, op="send", ok=False,
+            detail="Could not verify the pending TrueForge question. No response was submitted.")
+    if rows is not None:
+        active = _trueforge_pending_from_history(rows)
+        if (active is None or active["tool_call_id"] != tool_call_id
+                or active["previous_turn_id"] != previous_turn_id
+                or active["thread_id"] != thread_id):
+            return R.OperateResult(remote=spec.id, op="send", ok=False,
+                detail="That TrueForge question is no longer pending. No response was submitted.")
     body = trueforge_tool_response_body(
         thread_id=thread_id,
         tool_call_id=tool_call_id,
@@ -897,7 +1092,7 @@ def _trueforge_resume_pending(
             remote=spec.id,
             op="send",
             ok=False,
-            detail=f"TrueForge POST /turns requires auth. Name the env var in Settings → Remotes (e.g. {spec.api_key_env or 'TRUEFORGE_API_KEY'}) and export it before calling.",
+            detail=f"TrueForge POST /turns requires auth. {_trueforge_auth_remediation(spec)}",
             http_status=turn_resp.status,
             data=turn_resp.body,
             action=R._settings_action(spec.id),
@@ -941,7 +1136,7 @@ def _trueforge_routines(spec: RemoteSpec, timeout: float = R._OPERATE_TIMEOUT_S)
             remote=spec.id,
             op="routines",
             ok=False,
-            detail=f"TrueForge /api/v1/schedules requires auth. Name the env var in Settings → Remotes (e.g. {spec.api_key_env or 'TRUEFORGE_API_KEY'}) and export it before calling.",
+            detail=f"TrueForge /api/v1/schedules requires auth. {_trueforge_auth_remediation(spec)}",
             http_status=result.status,
             data={"routines": []},
             action=R._settings_action(spec.id),
@@ -1022,22 +1217,22 @@ def _trueforge_routines(spec: RemoteSpec, timeout: float = R._OPERATE_TIMEOUT_S)
 
 
 def _trueforge_session_turns(spec: RemoteSpec, session_id: str, timeout: float) -> list[dict[str, Any]]:
-    """GET /api/v1/sessions/{sid}/turns → raw turn rows (#1228 hydration).
+    """GET /api/v1/sessions/{sid}/turns → raw turn rows (hydration).
 
-    Never raises: an unreachable or erroring harness returns [] and the
-    caller renders an honest empty thread instead of fabricating one.
+    A refused read raises RemoteError so strict callers can distinguish it
+    from a genuinely empty legacy transcript.
     """
     base_url = (spec.base_url or "").rstrip("/")
     if not base_url or not session_id.strip():
         return []
     result = R.http_json(
         "GET",
-        f"{base_url}/api/v1/sessions/{quote(session_id.strip())}/turns",
+        f"{base_url}/api/v1/sessions/{quote(session_id.strip(), safe='')}/turns",
         headers=R._auth_headers(spec),
         timeout=min(float(timeout or R._OPERATE_TIMEOUT_S), 12.0),
     )
     if result.status not in R._UP:
-        return []
+        raise R.RemoteError("TrueForge legacy history is unavailable")
     body = result.body
     rows: Any = []
     if isinstance(body, dict):
@@ -1057,7 +1252,8 @@ def _trueforge_turns_to_transcript(turns: list[dict[str, Any]]) -> list[dict[str
     """
     out: list[dict[str, str]] = []
     for turn in turns:
-        for block in turn.get("input") or []:
+        blocks = turn.get("input")
+        for block in (blocks if isinstance(blocks, list) else []):
             if not isinstance(block, dict):
                 continue
             btype = str(block.get("type") or "").lower()
@@ -1067,27 +1263,140 @@ def _trueforge_turns_to_transcript(turns: list[dict[str, Any]]) -> list[dict[str
             if isinstance(content, str) and content.strip():
                 out.append({"role": "user", "content": content.strip()})
             elif isinstance(content, list):
-                parts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("text")]
+                parts = [
+                    b["text"] for b in content
+                    if isinstance(b, dict) and isinstance(b.get("text"), str)
+                ]
                 if "".join(parts).strip():
                     out.append({"role": "user", "content": "".join(parts).strip()})
         reply = ""
-        for event in reversed(turn.get("events") or []):
-            if not isinstance(event, dict):
-                continue
-            etype = str(event.get("type") or "").lower()
-            if etype not in ("model.message", "assistant.message", "model_message", "message"):
-                continue
-            content = event.get("content")
-            if isinstance(content, str) and content.strip():
-                reply = content.strip()
+        events = turn.get("events")
+        stamp = ""
+        for event in reversed(events if isinstance(events, list) else []):
+            reply = _trueforge_root_text(event)
+            if reply:
+                stamp = event.get("created_at") or ""
                 break
-            if isinstance(content, list):
-                parts = [b.get("text", "") for b in content if isinstance(b, dict) and b.get("text")]
-                if "".join(parts).strip():
-                    reply = "".join(parts).strip()
-                    break
         if reply:
-            out.append({"role": "assistant", "content": reply})
+            out.append({"role":"assistant","content":reply,**({"ts":stamp} if isinstance(stamp,str) and stamp else {})})
+    return out
+
+
+def _trueforge_history_event_rows(
+    spec: R.RemoteSpec, session_id: str, deadline: float
+) -> list[dict[str, Any]] | None:
+    """Read the active branch, newest first, within eight pages and one deadline.
+
+    Only an unsupported endpoint on the first request permits the older
+    embedded-turn protocol. A refusal or incomplete page walk must not be
+    presented as a successfully loaded, partial conversation.
+    """
+    url = (
+        f"{(spec.base_url or '').rstrip('/')}/api/v1/sessions/"
+        f"{quote(session_id.strip(), safe='')}/events"
+    )
+    rows: list[dict[str, Any]] = []
+    seen_tokens: set[str] = set()
+    token = ""
+    for page in range(8):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise R.RemoteError("TrueForge history read exceeded its time budget")
+        result = R.http_json(
+            "GET",
+            url + (f"?page_token={quote(token, safe='')}" if token else ""),
+            headers=R._auth_headers(spec),
+            timeout=remaining,
+        )
+        if page == 0 and result.status in (404, 405):
+            return None
+        if result.status not in R._UP:
+            raise R.RemoteError(
+                f"TrueForge history read failed (http {result.status})"
+            )
+        body = result.body
+        if not isinstance(body, dict) or not isinstance(body.get("data"), list):
+            raise R.RemoteError("TrueForge history returned an invalid event page")
+        rows.extend(row for row in body["data"] if isinstance(row, dict))
+        pagination = body.get("pagination") or {}
+        if not isinstance(pagination, dict):
+            raise R.RemoteError("TrueForge history returned invalid pagination")
+        next_token = pagination.get("next_page_token")
+        if next_token in (None, ""):
+            return rows
+        if not isinstance(next_token, str) or next_token in seen_tokens:
+            raise R.RemoteError("TrueForge history repeated or invalidated its page token")
+        seen_tokens.add(next_token)
+        token = next_token
+    raise R.RemoteError("TrueForge history exceeded its eight-page read budget")
+
+
+def _trueforge_pending_from_history(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Current pending action on the active branch, never an older answered turn."""
+    if not rows:
+        return None
+    turn_id = str(rows[0].get("turn_id") or "").strip()
+    if not turn_id:
+        return None
+    events = [row["event"] for row in rows if row.get("turn_id") == turn_id
+              and isinstance(row.get("event"), dict)]
+    done = next((event for event in events if event.get("type") == "turn.done"), None)
+    if done is None:
+        return None
+    return trueforge_pending_question(done, events, turn_id=turn_id)
+
+
+def recover_trueforge_pending_question(remote_id: str, session_id: str) -> R.OperateResult | None:
+    """Inspect a selected native session without dispatching a new turn.
+
+    Return None for a readable, non-pending session (or unsupported legacy
+    event endpoint). A failed read cannot be mistaken for an empty session.
+    """
+    try:
+        spec = R.load_remote(remote_id)
+        if not R.is_configured(spec.id):
+            raise R.RemoteError("Selected TrueForge instance is not configured")
+        rows = _trueforge_history_event_rows(spec, session_id, time.monotonic() + 8.0)
+        pending = _trueforge_pending_from_history(rows or [])
+    except Exception:
+        return R.OperateResult(remote=remote_id, op="send", ok=False,
+            detail="Could not check the selected TrueForge session before sending. No new message was sent.")
+    if pending is None:
+        return None
+    question = pending["question"]
+    text = f"TrueForge is waiting on an earlier question. Your new message was not sent.\n\n{question['ask']}"
+    return R.OperateResult(remote=spec.id, op="send", ok=True, detail=text, data={
+        "session_id": session_id, "awaiting_input": True, "pending_question": question,
+        "pending_action": {k: pending[k] for k in (
+            "type", "action_id", "thread_id", "tool_call_id", "previous_turn_id")},
+        "text": text,
+    })
+
+
+def _trueforge_history_transcript(
+    rows: list[dict[str, Any]],
+) -> list[dict[str, str]]:
+    """Project the canonical newest-first event stream in display order."""
+    out: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for row in reversed(rows):
+        event = row.get("event")
+        if not isinstance(event, dict):
+            continue
+        event_id = str(event.get("id") or "")
+        identity = (str(row.get("turn_id") or ""), event_id)
+        if event_id:
+            if identity in seen:
+                continue
+            seen.add(identity)
+        event_type = str(event.get("type") or "").lower()
+        if event_type == "turn.created":
+            turns = _trueforge_turns_to_transcript([{"input": event.get("input")}])
+            if stamp := event.get("created_at"):
+                turns = [dict(turn,ts=stamp) for turn in turns]
+            out.extend(turns)
+        elif event_type in ("model.message", "assistant.message", "model_message", "message"):
+            out.extend(_trueforge_turns_to_transcript([{"events": [event]}]))
     return out
 
 
@@ -1096,21 +1405,234 @@ def read_trueforge_recent_turns(
     session_id: str,
     config: dict[str, Any] | None = None,
     timeout: float | None = None,
+    *,
+    strict: bool = False,
 ) -> list[dict[str, str]]:
-    """Public hydration hook for chat_thread (#1228).
+    """Load the selected instance's active-branch transcript for chat_thread.
 
-    Resolves the remote spec (works with the bare kind id the SPA sends),
-    fetches the session's turns, and maps them to transcript rows. Never
-    raises — any failure is an empty list and the thread stays empty.
+    Session events include both turn inputs and assistant replies; the turn
+    listing alone does not embed those replies on current servers. Reads have
+    one deadline of at most twelve seconds and an eight-page bound. Older
+    servers with no session-events endpoint retain embedded-turn support.
+    Strict callers receive a load failure; compatibility callers keep the
+    existing empty-list contract for unavailable or incomplete history.
     """
     try:
         spec = R.load_remote(remote_id, config)
-    except Exception:
-        R.logger.debug("trueforge hydrate: cannot resolve remote %s", remote_id, exc_info=True)
+        if not R.is_configured(spec.id, config):
+            raise R.RemoteError("Selected TrueForge instance is not configured")
+        if not spec.base_url or not session_id.strip():
+            return []
+        budget = min(
+            float(R._OPERATE_TIMEOUT_S if timeout is None else timeout), 12.0
+        )
+        if budget <= 0:
+            return []
+        deadline = time.monotonic() + budget
+        events = _trueforge_history_event_rows(spec, session_id, deadline)
+        if events is not None:
+            transcript = _trueforge_history_transcript(events)
+            pending = _trueforge_pending_from_history(events)
+            if pending:
+                ask = pending["question"]["ask"]
+                if not transcript or transcript[-1].get("content") != ask:
+                    transcript.append({"role":"assistant","content":ask})
+            return transcript
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise R.RemoteError("TrueForge history read exceeded its time budget")
+        turns = _trueforge_session_turns(spec, session_id, remaining)
+        return _trueforge_turns_to_transcript(turns)
+    except Exception as exc:
+        R.logger.debug(
+            "trueforge hydrate: history unavailable for %s/%s",
+            remote_id, session_id, exc_info=True,
+        )
+        if strict:
+            raise R.RemoteError("TrueForge history is unavailable") from exc
         return []
+
+
+# ── navbar catalog (moved out of ``remotes``) ────────────────────────────────
+# These four names were the residual TrueForge catalog cluster the #812 alarm
+# froze in ``RESIDUAL_HARNESS_BODIES`` with the note that moving them out is
+# the next slice. They moved verbatim; only the kernel references became ``R.``
+# so ``monkeypatch.setattr(remotes, ...)`` still lands. ``trueforge_catalog``
+# stays public API through the package's lazy re-export, which is why the view
+# and its tests need no change.
+
+
+def _normalize_trueforge_catalog_agents(data: dict[str, Any]) -> list[dict[str, str]]:
+    """Compact ``{id, label, name}`` agent rows from a TrueForge list payload.
+
+    Never copies bulky fields. The rows are TrueForge **agents** — the resume
+    key for a send is always a *session id*, so the picker can never
+    present an agent row as a resumable session.
+    """
+    rows: Any = data.get("agents")
+    if not isinstance(rows, list):
+        rows = data.get("data")
+    if not isinstance(rows, list):
+        return []
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        agent_id = str(row.get("id") or row.get("agent_id") or row.get("name") or "").strip()
+        if not agent_id or agent_id in seen:
+            continue
+        seen.add(agent_id)
+        label = str(row.get("name") or row.get("title") or row.get("label") or agent_id).strip()
+        out.append({"id": agent_id, "label": label or agent_id, "name": label or agent_id})
+    return out
+
+
+def _normalize_trueforge_catalog_sessions(rows: Any) -> list[dict[str, str]]:
+    """Validate the normalized session rows attached to a TrueForge list."""
+    if not isinstance(rows, list):
+        return []
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        session_id = str(row.get("id") or row.get("session_id") or "").strip()
+        if not session_id or session_id in seen:
+            continue
+        seen.add(session_id)
+        agent = str(row.get("agent") or "").strip()
+        out.append(
+            {
+                "id": session_id,
+                "title": str(row.get("title") or session_id).strip() or session_id,
+                "snippet": str(row.get("snippet") or agent).strip(),
+                "agent": agent,
+                "created_at": str(row.get("created_at") or "").strip(),
+                "updated_at": str(row.get("updated_at") or "").strip(),
+            }
+        )
+    return out
+
+
+def _trueforge_catalog_payload(
+    remote_id: str,
+    *,
+    ok: bool,
+    detail: str,
+    http_status: int | None = None,
+    agents: list[dict[str, str]] | None = None,
+    sessions: list[dict[str, str]] | None = None,
+    error: str | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "object": "trueforge.catalog",
+        "remote": remote_id,
+        "kind": "trueforge",
+        "ok": bool(ok),
+        "detail": str(detail or ""),
+        "http_status": http_status,
+        "rows_are": "agents",
+        "resume_key": "session_id",
+        "agents": list(agents or []),
+        "sessions": list(sessions or []),
+    }
+    if error:
+        payload["error"] = error
+    return payload
+
+
+def trueforge_catalog(
+    remote_id: str,
+    *,
+    config: dict[str, Any] | None = None,
+    timeout: float | None = None,
+) -> dict[str, Any]:
+    """the TrueForge navbar catalog: agents **and** sessions in one read.
+
+    Strictly scoped to a TrueForge instance: a non-TrueForge remote id returns
+    ``ok=False`` with ``error='not_trueforge'`` and empty lists, so a caller can
+    never fan out to another provider or the default inference profile. An
+    unconfigured remote or a down endpoint degrades to empty lists with an
+    honest ``detail`` — this function never raises.
+    """
+    rid = str(remote_id or "").strip()
+    if not rid:
+        return _trueforge_catalog_payload(rid, ok=False, detail="Provide a TrueForge remote id.")
     try:
-        turns = _trueforge_session_turns(spec, session_id, timeout or R._OPERATE_TIMEOUT_S)
+        spec = R.load_remote(rid, config)
+        real_id = spec.id
+        rkind = spec.kind or R.kind_of_instance(real_id, config)
+    except R.RemoteError as exc:
+        return _trueforge_catalog_payload(rid, ok=False, detail=str(exc))
+    if not (
+        rkind == "trueforge"
+        or spec.kind == "trueforge"
+        or R.is_trueforge_remote(real_id, config)
+    ):
+        return _trueforge_catalog_payload(
+            real_id,
+            ok=False,
+            detail=(
+                f"'{real_id}' is not a TrueForge remote — the TrueForge pickers never "
+                "fall back to another provider."
+            ),
+            error="not_trueforge",
+        )
+    kwargs: dict[str, Any] = {}
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    result = R.operate(real_id, "list", config=config, **kwargs)
+    data = result.data if isinstance(result.data, dict) else {}
+    return _trueforge_catalog_payload(
+        real_id,
+        ok=result.ok,
+        detail=result.detail,
+        http_status=result.http_status,
+        agents=_normalize_trueforge_catalog_agents(data),
+        sessions=_normalize_trueforge_catalog_sessions(data.get("sessions")),
+    )
+
+
+def _latest_trueforge_session(
+    spec: RemoteSpec, timeout: float | None, target: str = ""
+) -> dict[str, Any] | None:
+    """Newest resumable TrueForge session for *spec*, or ``None``.
+
+    TrueForge only continues a conversation when ``POST
+    /api/v1/sessions/{id}/turns`` carries that session's id; with no id it
+    mints a brand-new session. So a follow-up turn in the same chat started
+    from scratch and lost its TrueForge context. Reuse the newest existing
+    session instead of minting a second one.
+
+    Strictly scoped to this TrueForge instance (the list call goes to its
+    ``base_url`` only); when the spec wires an agent, only that agent's
+    sessions are eligible — a TrueForge seat never resumes another agent's
+    thread. Never raises: an unreachable or erroring session list returns
+    ``None`` and the caller starts a fresh session exactly as before.
+    """
+    # A send whose target is the remote's own name has no real agent wired:
+    # the adapter refuses before the wire. Don't probe the session
+    # list first — that HTTP call would violate the "no agent wired makes no
+    # request" contract and there is no agent to scope the resume to.
+    requested = str(target or "").strip()
+    if requested and requested.lower() == str(getattr(spec, "id", "") or "").lower():
+        return None
+    try:
+        rows = R._trueforge_sessions(spec, min(float(timeout or R._OPERATE_TIMEOUT_S), 8.0))
     except Exception:
-        R.logger.debug("trueforge hydrate: turn fetch failed for %s/%s", remote_id, session_id, exc_info=True)
-        return []
-    return _trueforge_turns_to_transcript(turns)
+        R.logger.debug("trueforge session auto-resume list failed", exc_info=True)
+        return None
+    if not isinstance(rows, list):
+        return None
+    candidates = [row for row in rows if isinstance(row, dict) and str(row.get("id") or "").strip()]
+    wired = str(getattr(spec, "agent", "") or "").strip()
+    if wired:
+        candidates = [row for row in candidates if str(row.get("agent") or "").strip() == wired]
+    if not candidates:
+        return None
+
+    def _stamp(row: dict[str, Any]) -> str:
+        return str(row.get("updated_at") or row.get("created_at") or "")
+
+    return max(candidates, key=_stamp)

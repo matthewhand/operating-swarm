@@ -1,4 +1,4 @@
-"""Shared recipes visible by personal, team, or organisation scope (#1311)."""
+"""Shared recipes visible by personal, team, or organisation scope."""
 
 from __future__ import annotations
 

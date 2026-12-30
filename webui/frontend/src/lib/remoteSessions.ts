@@ -9,10 +9,27 @@ import { parseStartedAt } from './avatarStack'
 import { ombBotsFromOperate, ombNavbarOptions } from './ombBots'
 import type { RemoteEntry } from './remotesCatalog'
 import type { MemberSession } from './sessionPicker'
+// Re-exported so the composer, the header and the picker all resolve "is this
+// an opaque machine id?" from one place. The implementation lives in its own
+// leaf module because `ombBots` needs it and this file already imports
+// `ombBots` — putting it here would make the pair circular.
+export {
+  OPAQUE_RUN_ID,
+  isOpaqueRemoteAgentId,
+  humanizeRemoteAgentLabel,
+} from './remoteAgentLabels'
 
 /** Operate-list rows that are agents/bots on the far side (navbar 2nd dropdown). */
-export function remoteAgentsFromOperate(payload: unknown): Array<{ id: string; label: string }> {
-  return ombNavbarOptions(ombBotsFromOperate(payload))
+export function remoteAgentsFromOperate(payload: unknown, kind = ''): Array<{ id: string; label: string }> {
+  // Rakazo exposes the RPC response intact. Other adapters can have
+  // unrelated JSON arrays, so unwrap only this adapter's list result.
+  const normKind = kind.trim().toLowerCase()
+  const bots = normKind === 'rakazo' ? asRecord(payload)?.json : null
+  return ombNavbarOptions(
+    ombBotsFromOperate(Array.isArray(bots) ? bots : payload, {
+      allowNameFallback: normKind === 'herdr',
+    }),
+  )
 }
 
 /**
@@ -105,17 +122,34 @@ function asCatalogSession(raw: unknown): TrueForgeCatalogSession | null {
  * a malformed body degrades to an honest empty catalog (never a foreign
  * provider's rows, never the default inference profile) — this never throws.
  */
-export async function fetchTrueForgeCatalog(remoteId: string): Promise<TrueForgeCatalog> {
+export async function fetchTrueForgeCatalog(
+  remoteId: string,
+  options?: { signal?: AbortSignal },
+): Promise<TrueForgeCatalog> {
   const rid = (remoteId || '').trim()
   if (!rid) return emptyTrueForgeCatalog(rid, 'No TrueForge remote selected.')
   const url = `/v1/remotes/${encodeURIComponent(rid)}/trueforge/`
+  const externalSignal = options?.signal
+  const controller = new AbortController()
+  const onExternalAbort = () => controller.abort(externalSignal?.reason)
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason)
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+  }
+  const timer = setTimeout(() => controller.abort(), 15_000)
   try {
-    const response = await fetch(url, { method: 'GET', headers: buildHeaders(false) })
+    const response = await fetch(url, { method: 'GET', headers: buildHeaders(false), signal: controller.signal })
     if (!response.ok) {
       return emptyTrueForgeCatalog(rid, `TrueForge catalog failed (http ${response.status}).`)
     }
     const payload = asRecord(await response.json())
     if (!payload) return emptyTrueForgeCatalog(rid, 'TrueForge returned an unexpected catalog.')
+    if (payload.remote != null && String(payload.remote).trim().toLowerCase() !== rid.toLowerCase()) {
+      return emptyTrueForgeCatalog(rid, 'TrueForge returned a different connection.')
+    }
     return {
       object: 'trueforge.catalog',
       remote: String(payload.remote ?? rid).trim() || rid,
@@ -132,8 +166,16 @@ export async function fetchTrueForgeCatalog(remoteId: string): Promise<TrueForge
             .filter((row): row is TrueForgeCatalogSession => row !== null)
         : [],
     }
-  } catch {
+  } catch (err: unknown) {
+    if (externalSignal?.aborted) {
+      throw err
+    }
     return emptyTrueForgeCatalog(rid, 'TrueForge is unreachable.')
+  } finally {
+    clearTimeout(timer)
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort)
+    }
   }
 }
 
@@ -165,12 +207,15 @@ export function trueForgeMemberSessions(
 }
 
 /** #1358 — catalog → operate-shaped result so existing consumers read one shape. */
-export async function fetchTrueForgeNavbarCatalog(remoteId: string): Promise<RemoteOperateResult> {
-  const catalog = await fetchTrueForgeCatalog(remoteId)
+export async function fetchTrueForgeNavbarCatalog(
+  remoteId: string,
+  options?: { signal?: AbortSignal },
+): Promise<RemoteOperateResult> {
+  const catalog = await fetchTrueForgeCatalog(remoteId, options)
   return {
-    remote: remoteId,
+    remote: catalog.remote,
     op: 'list',
-    ok: catalog.ok,
+    ok: catalog.ok && catalog.remote === remoteId,
     detail: catalog.detail,
     http_status: catalog.http_status ?? null,
     data: {
@@ -197,14 +242,16 @@ export interface RemoteThreadRow {
  *
  * The backend owns the truth. Only two places declare it:
  *   - `src/swarm/core/remote_impls/_wiring.py` — each harness's own
- *     `capabilities=` (TrueForge :359, Octop :372, OpenMuse :391).
- *   - `src/swarm/core/remote_harness.py:285` — the `capabilities_for()`
- *     *fallback* set, consulted for an impl that is not registered yet.
+ *     `capabilities=` literal, one `register_harness` block per impl.
+ *   - `src/swarm/core/remote_harness.py` — the `capabilities_for()` *fallback*
+ *     set, consulted for an impl that is not registered yet.
  * `capabilities_for()` docs say the registered harness wins; the two agree
- * today, which is why a mirror can be checked id-by-id.
+ * today, which is why a mirror can be checked id-by-id. Named by symbol
+ * rather than by line number: the registrations move whenever a harness gains
+ * a capability, and a stale `:391` is worse than no line at all.
  *
  * Why the mirror exists at all: both production callers
- * (`ChatPage.tsx:1996`, `useChatSend.ts:153`) pass a synthetic
+ * (`ChatPage.tsx`, `useChatSend.ts`) pass a synthetic
  * `{ id, kind }` built from the `?remote=` URL param, so `capabilities` is
  * always `undefined` and the backend declaration never reaches this gate.
  * Until those call sites pass the catalog entry, **this list can drift** —
@@ -234,13 +281,93 @@ const SESSION_KINDS = new Set([
   'hermes',
   'trueforge',
   'octop',
-  // OpenMuse — tasks are the resumable unit (`_wiring.py:391`
-  // `RemoteCapabilities(sessions=True, ...)`; also the `remote_harness.py:285`
-  // fallback). Its list route is `GET /api/agent` — no trailing slash.
+  // OpenMuse — tasks are the resumable unit (`RemoteCapabilities(sessions=True,
+  // agents=False, ...)`, and the `capabilities_for()` fallback agrees). Its
+  // list route is `GET /api/agent` — no trailing slash.
   'openmuse',
   'open-muse',
   'open_muse',
 ])
+
+/**
+ * Remote kinds whose list rows are CONVERSATIONS and never a roster — a
+ * **hardcoded mirror** of the backend `agents=False` declaration, not an
+ * independent source of truth.
+ *
+ * The backend owns the truth, in the same two places `SESSION_KINDS` mirrors:
+ *   - `src/swarm/core/remote_impls/_wiring.py` — the harness's own
+ *     `capabilities=` (OpenMuse declares `sessions=True, agents=False`).
+ *   - `src/swarm/core/remote_harness.py` — the `capabilities_for()` fallback,
+ *     via `AGENTLESS_IMPL_IDS`.
+ *
+ * Why the mirror exists: both production readers of this gate are handed a
+ * synthetic `{ id, kind }` built from the `?remote=` URL param before
+ * `/v1/remotes/` answers, so the published declaration has not arrived yet and
+ * `capabilities` is `undefined`.
+ *
+ * An OpenMuse "agent" is a prompt string. Its rows are titled
+ * `Reply with exactly: OK`, so offering them in an agent picker offered the
+ * operator a list of their own requests, and picking one wrote `?session=`
+ * — the Sessions control's job, reached through the Agents control.
+ */
+const AGENTLESS_KINDS = new Set([
+  'hermes',
+  'anythingllm',
+  'openmuse',
+  'open-muse',
+  'open_muse',
+])
+
+/**
+ * Is this the sessions-only kind, in any of the spellings chat hands through?
+ *
+ * The URL arrives unnormalised, so `open-muse` and `open_muse` are the same
+ * kind, and a named instance (`openmuse-lab`) is one too — the backend folds
+ * both into `openmuse` via `normalize_impl_id`, and this has to agree or the
+ * control reappears the moment the catalog row has not loaded yet.
+ *
+ * Deliberately a prefix match on the canonical id and nothing else, so a
+ * near-miss like `openmuseish` is not swallowed.
+ */
+export function isSessionsOnlyRemoteKind(id: string | null | undefined): boolean {
+  const key = (id ?? '').trim().toLowerCase()
+  if (!key) return false
+  return (
+    AGENTLESS_KINDS.has(key) ||
+    key.startsWith('openmuse-') ||
+    key.startsWith('openmuse_') ||
+    /^(hermes|anythingllm)[-_]/.test(key)
+  )
+}
+
+/**
+ * Does this remote expose a nested agent roster?
+ *
+ * The backend declaration wins in **both** directions, for the same reason
+ * `remoteListsSessions` gives it: `remotesCatalog.ts` normalises it to a strict
+ * boolean, so an explicit `false` is a real answer and a plugin's explicit
+ * `true` is a real answer.
+ *
+ * The fallback points the OTHER way from the session gate, and the asymmetry
+ * is deliberate. `sessions` must be claimed — a row presented as a resumable
+ * session the adapter cannot resume is a 404 waiting to happen, so unknown
+ * kinds answer `false`. `agents` needs no claim: a picker over rows the harness
+ * just returned cannot break anything, so unknown kinds keep today's behaviour
+ * and only a known sessions-only kind (or an explicit `false`) takes the
+ * control away. Every remote that really has a roster keeps it.
+ */
+export function remoteListsAgents(
+  remote: Pick<RemoteEntry, 'id'> & { kind?: string; capabilities?: { agents?: boolean } },
+): boolean {
+  const kind = (remote.kind || remote.id || '').trim()
+  // A pre-fix built-in catalog used `agents:true` for model/session
+  // lists. Neither Hermes nor AnythingLLM exposes a native bot roster.
+  if (/^(hermes|anythingllm)([-_]|$)/i.test(kind) ||
+      /^(hermes|anythingllm)([-_]|$)/i.test(remote.id)) return false
+  const declared = remote.capabilities?.agents
+  if (typeof declared === 'boolean') return declared
+  return !(isSessionsOnlyRemoteKind(kind) || isSessionsOnlyRemoteKind(remote.id))
+}
 
 /**
  * Named Octop instances (`octop-lab`, `octop_prod`) and the tencent aliases.
@@ -372,8 +499,8 @@ export function sessionsFromOperateResult(
     seen.add(id)
     out.push({
       id,
-      title: String(row.title || row.display || row.name || id).trim() || id,
-      snippet: String(row.snippet || row.preview || '').trim(),
+      title: String(row.title || row.description || row.display || row.name || id).trim() || id,
+      snippet: String(row.snippet || row.preview || (typeof row.last_message === 'string' ? row.last_message : '')).trim(),
       updated_at: normalizeStamp(row.updated_at ?? row.updatedAt ?? row.last_active),
       created_at: normalizeStamp(row.created_at ?? row.createdAt ?? row.started_at),
       channel: String(row.channel || '').trim() || undefined,
@@ -417,17 +544,46 @@ export function memberSessionsFromRemoteOperate(
 export async function fetchRemoteThreadSessions(
   remote: Pick<RemoteEntry, 'id' | 'title' | 'kind'> & { capabilities?: { sessions?: boolean } },
   query = '',
+  options: { signal?: AbortSignal; nativeAgentId?: string } = {},
 ): Promise<MemberSession[]> {
   // #1358: TrueForge sessions come from the dedicated TrueForge catalog
   // endpoint — never the generic operate path, and never another provider.
   if (isTrueForgeKind(remote.kind) || isTrueForgeKind(remote.id)) {
-    const catalog = await fetchTrueForgeCatalog(remote.id)
+    const catalog = await fetchTrueForgeCatalog(remote.id, options)
+    if (catalog && (catalog.ok === false || catalog.remote !== remote.id)) {
+      throw new Error(catalog.detail || 'Could not read TrueForge sessions.')
+    }
+    if (options.nativeAgentId && catalog) {
+      const selected = catalog.agents.find(agent => agent.id === options.nativeAgentId)
+      if (!selected) return []
+      // TrueForge also returns agent names on older session rows. Resolve the
+      // name only when it uniquely identifies the selected native agent.
+      const uniqueName = selected.name && catalog.agents.filter(agent => agent.name === selected.name).length === 1
+        ? selected.name
+        : undefined
+      const sessions = catalog.sessions.filter(row => row.agent === selected.id || (uniqueName && row.agent === uniqueName))
+      return trueForgeMemberSessions(remote, { ...catalog, sessions })
+    }
     return trueForgeMemberSessions(remote, catalog)
   }
   const result = await operateRemote(
     remote.id,
     { op: 'list', ...(query.trim() ? { query: query.trim() } : {}) },
-    { timeoutMs: 15000 },
+    { timeoutMs: 15000, ...(options.signal ? { signal: options.signal } : {}) },
   )
-  return memberSessionsFromRemoteOperate(remote, result)
+  if (!result.ok) throw new Error(result.detail || 'Could not read remote sessions.')
+  if (options.nativeAgentId && result.remote !== remote.id) throw new Error('Session response belongs to another remote.')
+  if (result.data && typeof result.data === 'object' &&
+      'list_supported' in result.data && result.data.list_supported === false) {
+    throw new Error('This remote does not provide session history.')
+  }
+  const rows = memberSessionsFromRemoteOperate(remote, result)
+  if (options.nativeAgentId) {
+    if (!isOctopKind(remote.kind || remote.id)) return []
+    return rows.filter(row => {
+      const [agent, thread, extra] = row.memberId.split(':')
+      return agent === options.nativeAgentId && Boolean(thread) && extra === undefined
+    })
+  }
+  return rows
 }

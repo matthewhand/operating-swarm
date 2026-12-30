@@ -1,3 +1,6 @@
+import {agentRole} from '../lib/agentRoles'
+import {useRoleAvatarPolicy,resolveRoleAvatarTheme,roleTheme} from '../lib/roleAvatarDefaults'
+import AgentAvatar from './AgentAvatar'
 import Robot3dComboPicker from './Robot3dComboPicker'
 import { useAgentStore } from '../lib/agent-store'
 import {
@@ -5,7 +8,6 @@ import {
   avatarsForFamily,
   familyForAvatarTheme,
   uniqueAvatarFamilies,
-  resolveAvatarTheme,
   type AvatarThemeFamily,
 } from '../lib/avatarTheme'
 import { useAvatarTheme, useEnabledAvatarThemes } from '../lib/useAvatarTheme'
@@ -21,13 +23,24 @@ export default function AgentAvatarThemePicker({ agentId }: AgentAvatarThemePick
   const global = useAvatarTheme()
   const perAgent = useAgentStore((s) => s.avatarThemeByAgent[agentId])
   const setAgentAvatarTheme = useAgentStore((s) => s.setAgentAvatarTheme)
-  const resolved = resolveAvatarTheme(perAgent, enabled, global)
+  const policy=useRoleAvatarPolicy()
+  const seat=useAgentStore(s=>s.agents.find(agent=>agent.agent_id===agentId))
+  const role=agentRole({id:agentId,name:seat?.name,role:seat?.role})
+  const mapped=roleTheme(role,policy)
+  const resolved=resolveRoleAvatarTheme(agentId,role,perAgent,enabled,global,policy)
   const families = uniqueAvatarFamilies(enabled)
   const family = familyForAvatarTheme(resolved)
   const suite = avatarsForFamily(family)
 
   return (
     <div className="flex w-full flex-col gap-2" data-testid="agent-avatar-theme-picker">
+      {/* The one face this agent wears, rendered by the component every seat
+        uses. Rendering the real face here — rather than a themed swatch — means
+        the operator sees the exact thing they are about to commit to, and it
+        inherits the app-wide `prefers-reduced-motion` and light/dark theme
+        handling instead of introducing a second one. */}
+      <AgentAvatar agentId={agentId} alt="" size="md" className="self-start" />
+      {policy.enabled && mapped && enabled.includes(mapped) && <button className="btn btn-sm min-h-11" type="button" onClick={()=>setAgentAvatarTheme(agentId,null)}>Use role default</button>}
       {families.length >= 2 ? (
         <label className="flex flex-col gap-1 text-sm font-medium">
           Theme

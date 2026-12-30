@@ -1,4 +1,4 @@
-"""Tencent Octop remote (#1365).
+"""Tencent Octop remote.
 
 Octop is one self-hosted FastAPI process. Operating Swarm talks to it as a
 single ``remote`` — experts and AgentTeams stay inside Octop and are never

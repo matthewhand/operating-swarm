@@ -136,7 +136,7 @@ ROLE_FALLBACK_SOURCE = {
     "suggestions": (
         "# Blueprint recipe — Suggestions (quick-select chips)\n"
         "SUGGESTIONS_INSTRUCTIONS = (\n"
-        '    "Return JSON {\\"suggestions\\": [2-5 short strings]} the operator can click."\n'
+        '    "Return JSON {\\"suggestions\\": [3 or 4 short strings]} the operator can click."\n'
         ")\n"
     ),
     "engineer": (
@@ -187,11 +187,9 @@ def static_explanation(kind: str, role: str) -> str:
 
 def default_llm_status() -> dict[str, Any]:
     """Whether the same default model consumers.py would call is configured."""
-    model = (
-        os.environ.get("LITELLM_MODEL")
-        or os.environ.get("OPENAI_MODEL")
-        or os.environ.get("DEFAULT_LLM")
-    )
+    from swarm.utils.env_utils import get_chat_llm_model
+
+    model = get_chat_llm_model()
     model_name = str(model).strip() if model else ""
     return {"configured": bool(model_name), "model": model_name or None}
 

@@ -31,7 +31,7 @@ BlueprintBase                 ← the low-level openai-agents unit. Do not
 | `RemoteKindBase` | `remote` | on a remote harness (OMB, Hermes, Rakazo, Herdr, nested swarm, TrueForge…) | Operating Swarm sits in front of another service over HTTP |
 | `BlueprintBase` | — | — | only for legacy recipes; new work uses a kind base |
 
-References: [ADR-005 kind bases](adr/005-kind-bases.md) (REQ-159 / #570),
+References: ADR-005 kind bases (REQ-159 / #570),
 the REQ-851 follow-up that made them first-class (`base_class_for_kind()`,
 in-tree migration), ADR-011 / REQ-203 (remote = one kind, many
 implementations).
@@ -121,7 +121,6 @@ for the common ones are above; the rest are one-liners.
 | Hook | One-line contract |
 |---|---|
 | `config` (property) | merged per-blueprint config dict |
-| `abbreviation` (property) | short identifier from metadata, or `None` when omitted |
 | `llm_profile` (property) | the resolved profile dict |
 | `llm_profile_name` (property, settable) | which profile models resolve through |
 | `get_llm_profile(profile_name)` | profile dict by name |
@@ -148,6 +147,8 @@ for the common ones are above; the rest are one-liners.
 | `supports_slash_command(name)` (classmethod) | declared AND runnable |
 | `supports_cli_compact()` (classmethod) | provider-native compact available |
 | `cli_compact_argv(session_id)` (classmethod) | compact argv template |
+| `prepare_turn_messages(messages, **kwargs)` | prepare inbound messages for model context (time awareness, quiet notes, background-job notices) |
+| `emit_speaker_switch(speaker_id, …)` | announce a speaker switch during agent handoff or multi-agent turn |
 
 ## 3. What is enforced, not merely conventional
 
@@ -169,7 +170,7 @@ through `validate_writable_source()`:
    trusted — the frontend gate re-checks (`isCatalogRailSeat`).
 
 Tracked-file hygiene is separately enforced by
-`tests/test_tracked_files_sanitization.py` — no LAN IPs and no internal
+`tests/contracts/repository/test_tracked_files_sanitization.py` — no LAN IPs and no internal
 host names from any dev/prod box (the test's ban list is the source of
 truth) and no secrets. Your blueprint must pass it too.
 

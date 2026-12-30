@@ -1,11 +1,9 @@
-"""Per-agent memory API (#1390).
+"""Per-agent memory API.
 
 GET/POST ``/v1/agents/<id>/memories/``
 DELETE ``/v1/agents/<id>/memories/<memory_id>/``
 GET ``/v1/agents/<id>/memories/pack/``
 POST ``/v1/agents/<id>/memories/import/``
-
-SPA surface is #1391.
 """
 
 from __future__ import annotations
@@ -18,9 +16,11 @@ from rest_framework import status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from swarm.auth import api_permission_classes
 
 from swarm.core.agent_memory import (
     PACK_OBJECT,
+    convention_owner,
     create_memory,
     delete_memory,
     export_pack_fragment,
@@ -55,7 +55,8 @@ def _list_payload(agent_id: str, memories: list[dict]) -> dict:
 class AgentMemoriesAPIView(APIView):
     """GET/POST /v1/agents/<agent_id>/memories/"""
 
-    permission_classes = MEMORY_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_agent_memories_list",
@@ -67,7 +68,7 @@ class AgentMemoriesAPIView(APIView):
         kind = request.query_params.get("kind") or request.query_params.get("kinds")
         tier = request.query_params.get("tier")
         try:
-            rows = list_memories(agent, kind=kind, tier=tier)
+            rows = list_memories(agent, kind=kind, tier=tier, owner=convention_owner(request))
         except ValueError as exc:
             return _error(str(exc), status.HTTP_400_BAD_REQUEST)
         except OSError:
@@ -84,7 +85,7 @@ class AgentMemoriesAPIView(APIView):
         agent = normalize_agent_id(agent_id)
         body = request.data if isinstance(request.data, dict) else {}
         try:
-            memory = create_memory(agent, body)
+            memory = create_memory(agent, body, owner=convention_owner(request))
         except ValueError as exc:
             return _error(str(exc), status.HTTP_400_BAD_REQUEST)
         except OSError:
@@ -96,17 +97,18 @@ class AgentMemoriesAPIView(APIView):
 class AgentMemoryDetailAPIView(APIView):
     """DELETE /v1/agents/<agent_id>/memories/<memory_id>/"""
 
-    permission_classes = MEMORY_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_agent_memory_delete",
         summary="Delete one agent memory (#1390)",
         responses={204: OpenApiTypes.OBJECT, 404: OpenApiTypes.OBJECT},
     )
-    def delete(self, _request, agent_id: str, memory_id: str, *_args, **_kwargs):
+    def delete(self, request, agent_id: str, memory_id: str, *_args, **_kwargs):
         agent = normalize_agent_id(agent_id)
         try:
-            deleted = delete_memory(agent, memory_id)
+            deleted = delete_memory(agent, memory_id, owner=convention_owner(request))
         except OSError:
             logger.exception("Failed to delete memory for %s", agent)
             return _error("Could not delete memory.", status.HTTP_500_INTERNAL_SERVER_ERROR)
@@ -118,17 +120,18 @@ class AgentMemoryDetailAPIView(APIView):
 class AgentMemoryPackAPIView(APIView):
     """GET /v1/agents/<agent_id>/memories/pack/ — template pack fragment."""
 
-    permission_classes = MEMORY_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_agent_memory_pack_export",
         summary="Export scrubbed profile/log memories as a pack fragment (#1390)",
         responses={200: OpenApiTypes.OBJECT},
     )
-    def get(self, _request, agent_id: str, *_args, **_kwargs):
+    def get(self, request, agent_id: str, *_args, **_kwargs):
         agent = normalize_agent_id(agent_id)
         try:
-            fragment = export_pack_fragment(agent)
+            fragment = export_pack_fragment(agent, owner=convention_owner(request))
         except OSError:
             logger.exception("Failed to export memories for %s", agent)
             return _error("Could not read memories.", status.HTTP_500_INTERNAL_SERVER_ERROR)
@@ -138,7 +141,8 @@ class AgentMemoryPackAPIView(APIView):
 class AgentMemoryImportAPIView(APIView):
     """POST /v1/agents/<agent_id>/memories/import/ — write scrubbed pack rows."""
 
-    permission_classes = MEMORY_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_agent_memory_pack_import",
@@ -149,7 +153,7 @@ class AgentMemoryImportAPIView(APIView):
         agent = normalize_agent_id(agent_id)
         body = request.data
         try:
-            written = import_pack_fragment(agent, body)
+            written = import_pack_fragment(agent, body, owner=convention_owner(request))
         except ValueError as exc:
             return _error(str(exc), status.HTTP_400_BAD_REQUEST)
         except OSError:

@@ -36,6 +36,14 @@
   --os-mark-3: #4a7a9b;
   --os-mark-4: #7a6b9b;
   --os-mark-5: #8a6a5a;
+  /* Primary (OS Bot) badge ink. The same token NAME as the SPA badge and
+     this sheet's own value: these stylesheets never load together, so the
+     name is the shared vocabulary and each sheet owns its value. There is no
+     light block in this file, so there is no second value to keep in step —
+     which is precisely why the SPA side declares a token with two overrides
+     rather than a hex pair beside a hex pair. Measured 4.98:1 on --os-well
+     and 4.56:1 on --os-panel. */
+  --os-role-primary: #c2667f;
 }
 
 /* ---- page shell --------------------------------------------------------- */
@@ -806,6 +814,7 @@ html[data-os-theme="light"] {
   color: var(--os-muted);
 }
 .os-agent-role-badge[data-role="support"] { color: #3d8f8a; }
+.os-agent-role-badge[data-role="primary"] { color: var(--os-role-primary); }
 .os-agent-role-badge[data-role="admin"] { color: #4a6fa5; }
 .os-agent-role-badge[data-role="gate"] { color: #c9a227; }
 .os-agent-role-badge[data-role="skeptic"] { color: #8a5a9b; }
@@ -813,6 +822,11 @@ html[data-os-theme="light"] {
 .os-agent-role-badge[data-role="chief_of_staff"] { color: #4f8ec9; }
 .os-agent-role-badge[data-role="suggestions"] { color: #5a8a6b; }
 .os-agent-role-badge[data-role="engineer"] { color: #5c7a8a; }
+/* #1743 — the two boolean filter seats, in the same cyan/red pair the SPA badge
+   uses so a role reads the same in both surfaces. This stylesheet is dark-only,
+   so there is one value each rather than a per-scheme pair. */
+.os-agent-role-badge[data-role="filter_in"] { color: #3f9fbe; }
+.os-agent-role-badge[data-role="filter_out"] { color: #cf6a6a; }
 .os-agent-role-badge[data-kind="team"] { color: #6b7c8a; }
 .os-agent-hidden { margin-top: 0.65rem; padding-top: 0.5rem; border-top: 1px solid var(--os-border); }
 .os-agent-hidden__toggle {

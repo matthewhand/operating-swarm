@@ -7,7 +7,7 @@
  * activity timestamp. The #500 layout doctrine it established survives:
  * the slot shares the name line and nothing in it can add height.
  */
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import { describe, expect, it, vi, beforeEach } from 'vitest'
@@ -25,8 +25,8 @@ describe('REQ-208: sidepane activity stamp (#1088: Alt+N hint retired)', () => {
             ok: true,
             json: async () => ({
               data: [
-                { id: 'codey', name: 'Codey', role: 'default' },
-                { id: 'stewie', name: 'Stewie', role: 'default' },
+                { id: 'codey', name: 'Codey', role: 'default', installed: true, compiled: true, rail: true },
+                { id: 'stewie', name: 'Stewie', role: 'default', installed: true, compiled: true, rail: true },
               ],
             }),
           } as Response)
@@ -90,8 +90,6 @@ describe('REQ-208: sidepane activity stamp (#1088: Alt+N hint retired)', () => {
   }
 
   async function ready() {
-    await waitFor(() => {
-      expect(screen.queryByText('Loading agents…')).not.toBeInTheDocument()
-    })
+    await screen.findByRole('link', { name: /Codey/i })
   }
 })

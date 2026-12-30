@@ -1,3 +1,3 @@
-<div id="{{ contents_div_id }}" class="assistant-message chatbot-text-system mb-2" hx-swap-oob="true">
+<div id="{{ contents_div_id }}" class="{% if response_error %}os-chat-status{% else %}assistant-message chatbot-text-system mb-2{% endif %}"{% if produced_by %} data-produced-by="{{ produced_by }}"{% endif %}{% if speaker_agent_id %} data-speaker-agent-id="{{ speaker_agent_id }}"{% endif %}{% if link.id %} data-message-id="{{ link.id }}"{% endif %}{% if link.parent %} data-parent-id="{{ link.parent }}" data-root-id="{{ link.root }}"{% endif %}{% if response_error %} data-response-error="true" data-ts="{{ ts }}"{% endif %}{% if cli_provider %} data-cli-provider="{{ cli_provider }}"{% endif %} hx-swap-oob="true">
     {{ message }}
 </div>

@@ -1,20 +1,198 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+} from 'react'
 import { createPortal } from 'react-dom'
-import { Check, Search, Settings2 } from 'lucide-react'
+import { Check, Search, Settings2, Star } from 'lucide-react'
 import { openSettingsSheet } from './settings/kernel'
 import {
   filterModelOptions,
   groupModelOptions,
+  type ModelCapabilityFlags,
   type ModelSearchOption,
 } from '../lib/modelSearch'
+import {
+  CAPABILITY_AXES,
+  CAPABILITY_LABELS,
+  type CapabilityAxis,
+} from '../lib/modelCatalogue'
+import { vendorIconKey } from '../lib/providerVendors'
+import { providerIconComponentFor } from './icons/ProviderIcons'
+import type { ProviderVendorCatalog } from '../lib/api/types'
+// #1819 — the catalog chrome's own sheet. Imported here because this component
+// is what renders it; an import left to a host would mean a host that forgets
+// renders unstyled chrome that still passes every DOM assertion.
+import './modelCatalogSurfaces.css'
 
 export type { ModelSearchOption }
+
+/** The three 0..1 axes the backend declares, in `inference_profile.TRAITS` order. */
+const TRAIT_AXES = ['intelligence', 'speed', 'cost'] as const
+type TraitAxis = (typeof TRAIT_AXES)[number]
+
+/**
+ * A declared 0..1 axis as words, or `null` when it was not declared.
+ *
+ * Words rather than a filled bar, because a bar is read as a measurement and
+ * these are the server's own 0..1 vector — `resolve_traits` normalises and
+ * *infers* one from the model name when nothing declared it. The label says the
+ * axis and the value; it does not claim the model was benchmarked.
+ */
+function traitBadge(axis: TraitAxis, value: number | undefined, modelId: string): JSX.Element | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null
+  return (
+    <span
+      className="os-model-catalog__trait"
+      data-testid={`os-model-trait-${axis}-${modelId}`}
+      data-trait={axis}
+      data-trait-value={value}
+    >
+      {axis} {Math.round(value * 100)}%
+    </span>
+  )
+}
+
+/** A declared context window in human units. Exact under 8k, then rounded. */
+function formatTokenWindow(tokens: number): string {
+  if (!Number.isFinite(tokens) || tokens <= 0) return ''
+  if (tokens < 1000) return `${Math.round(tokens)}`
+  const thousands = tokens / 1000
+  // One decimal only where it says something: 128k is a real window, 7.5k is not.
+  return thousands >= 100 ? `${Math.round(thousands)}k` : `${Number(thousands.toFixed(1))}k`
+}
+
+/**
+ * #1833 — the words the REQ asks for when nobody has said what a model can do.
+ *
+ * Rendered in place of the percentage badges, not in addition to them, and
+ * carrying text rather than colour so it survives a badge that is styled as
+ * nothing. A blank, or a muted dot, would read as "no capabilities", which is a
+ * claim nobody made.
+ */
+export const CAPABILITIES_UNKNOWN_TEXT = 'Capabilities unknown'
+
+/**
+ * #1833 — one badge per **stated** axis, and nothing for an unstated one.
+ *
+ * `vision: false` says "No vision"; `vision: true` says "Vision"; an absent key
+ * says nothing at all here, because the row-level "Capabilities unknown" badge
+ * is already telling the operator this model is partly undescribed. Rendering
+ * `No tools` for an axis nobody mentioned is the same optimistic lie as
+ * `?? true`, wearing a `false`.
+ */
+function capabilityBadges(
+  capabilities: ModelCapabilityFlags | undefined,
+  modelId: string,
+): JSX.Element[] {
+  if (!capabilities) return []
+  const out: JSX.Element[] = []
+  for (const axis of CAPABILITY_AXES) {
+    const value = capabilities[axis as CapabilityAxis]
+    if (typeof value !== 'boolean') continue
+    const labels = CAPABILITY_LABELS[axis]
+    out.push(
+      <span
+        key={axis}
+        className="os-model-catalog__trait os-model-catalog__capability"
+        data-testid={`os-model-capability-${axis}-${modelId}`}
+        data-capability={axis}
+        data-capability-value={value ? 'yes' : 'no'}
+      >
+        {value ? labels.short : labels.off}
+      </span>,
+    )
+  }
+  return out
+}
+
+/**
+ * #1833 — how many models a vendor needs before its group may be collapsed.
+ *
+ * The REQ says "more than ~10 models". A chevron beside a group of one is a
+ * control that hides nothing and reads as a feature; below the threshold the
+ * heading is drawn exactly as it was before this flag existed.
+ */
+export const COLLAPSIBLE_GROUP_MIN = 10
+
+export interface ModelCatalogueChrome {
+  /**
+   * Paint the owning vendor's brand on each group heading.
+   *
+   * Agent config only, and it is a **different mark from the composer's
+   * provider mark**: it carries `data-catalog-vendor-mark`, never
+   * `data-provider-icon`. #1822 pins that a provider brand may not land on
+   * anything in the composer that is not the provider, and #2082 proves the
+   * point structurally — `getProviderIcon` takes a `modelId` only to ignore it,
+   * so a brand can never be pattern-matched out of a model string. The failure
+   * this separates from is the same conflation the other way: in a *catalog* a
+   * heading names a vendor grouping rows that merely belong to it, and stamping
+   * the provider's own marker on it would claim the heading IS a provider row.
+   * Two attributes for two surfaces is what keeps "provider mark" and "vendor
+   * mark" from merging into one concept later.
+   */
+  vendorMarks?: boolean
+  /** Group headings become disclosure buttons that hide their own rows. */
+  collapsible?: boolean
+  /**
+   * #1833 — the collapsed group names the operator last collapsed, and the one
+   * control that changes them.
+   *
+   * Persisted by the host (it owns the preference), because a palette that
+   * remembers in component state has forgotten by the next open: the agent-config
+   * catalog unmounts on close, so `useState([])` reset on every close/reopen and
+   * the REQ's "with the collapsed state persisted" was silently unmet. Absent
+   * ⇒ the palette keeps its own transient state, which is what the composer has
+   * always had and must keep.
+   */
+  collapsedIds?: readonly string[]
+  onToggleCollapsed?: (groupName: string) => void
+  /** Favourite ids, and the one control that changes them. Absent ⇒ no star. */
+  favourites?: { ids: readonly string[]; onToggle: (modelId: string) => void }
+  /**
+   * Model ids in dispatch order, pinned above the groups as a chip strip.
+   *
+   * A strip rather than a second pinned group on purpose: a pinned group would
+   * render the same row id twice, which is invalid in the document and makes
+   * `aria-activedescendant` ambiguous about which copy the arrow keys mean. The
+   * strip's buttons are outside the listbox, so they never join `activeIdx`.
+   */
+  recentIds?: readonly string[]
+  /** Accessible name for the recent strip. */
+  recentLabel?: string
+}
 
 export interface ModelSearchPaletteProps {
   open: boolean
   models: readonly ModelSearchOption[]
   selectedId?: string
   defaultId?: string
+  multiSelect?: boolean
+  selectedIds?: readonly string[]
+  onToggleSelect?: (model: ModelSearchOption) => void
+  /**
+   * Team-member roster actions. Absent on every model catalog and on every
+   * single-select picker, so those surfaces keep the markup they had.
+   *
+   * `selected`/`total` are the N/M the host already computed from the send
+   * target. Select all and Solo are explicit actions; they are not list rows,
+   * so arrow keys leave them and return to the filter.
+   */
+  memberRoster?: {
+    selected: number
+    total: number
+    /** Already the whole-roster target, so Select all has nothing to do. */
+    selectAllDisabled?: boolean
+    /** No roster member exists to address alone. */
+    soloDisabled?: boolean
+    countLabel: string
+    onSelectAll: () => void
+    onSolo: (highlightedId: string | undefined) => void
+  }
   onClose: () => void
   onSelect: (model: ModelSearchOption) => void
   onManageSettings?: () => void
@@ -30,6 +208,61 @@ export interface ModelSearchPaletteProps {
   loading?: boolean
   /** #494: backend-classified failure surfaced with its Fix-in-Settings action. */
   warning?: { text: string; actionLabel?: string; onAction?: () => void }
+  /**
+   * #1827 — the backend vendor catalogue. Group headings and the prefix fallback
+   * come from it rather than from a local table, which is what makes a
+   * vLLM-served `llama-…` group under its own vendor rather than under Ollama.
+   * Passed in rather than fetched: the palette renders wherever its host already
+   * has the catalogue, and a leaf that owns a fetch needs a client.
+   */
+  vendorCatalog?: ProviderVendorCatalog | null
+  /**
+   * #1819 — catalogue chrome: counts on headers, collapse, recency, favourites,
+   * vendor marks and declared-trait badges.
+   *
+   * **Absent by default, and absent at every existing call site.** The composer
+   * passes nothing, so its markup is byte-identical to before this ticket, which
+   * is the only way to claim the composer was not touched while sharing one
+   * component. Every field is individually opt-in for the same reason: a header
+   * count or a star is right in a catalog an operator configures from and wrong
+   * in a per-turn picker where the list is the answer.
+   */
+  catalogue?: ModelCatalogueChrome
+  /**
+   * `overlay` (default) portals the palette to `<body>` under a fixed backdrop —
+   * the composer's arrangement, and the only one that works from a sticky dock.
+   * `inline` renders in the flow, which is what a host inside a modal needs: a
+   * portalled `z-index: 100` overlay would be painted *under* that host's own
+   * `z-index: 999` stacking context and would be invisible while every assertion
+   * about it still passed. `SandboxChooser` made the same call for the same
+   * reason.
+   */
+  placement?: 'overlay' | 'inline'
+  /** Host for `placement="inline"`: nothing renders at all when it is false. */
+  inlineOpen?: boolean
+  /**
+   * #1819 — controlled query, for a host that has to know the query to say
+   * anything about it.
+   *
+   * The palette needs it because the REQ asks for "no matches" to be
+   * distinguishable from "no models configured", and those are answers about
+   * *filtered* counts — which means the same `filterModelOptions` call the list
+   * makes. A host that re-derived the count with a second matcher could disagree
+   * with the rows on screen; passing the query in is what keeps one filter.
+   *
+   * Omit both props and the palette keeps its own state, exactly as before.
+   */
+  query?: string
+  onQueryChange?: (next: string) => void
+  /**
+   * #1819 — the host's own copy for "this list is empty".
+   *
+   * Rendered instead of the built-in message, and only in the empty case. A
+   * host that has four distinguishable reasons for an empty catalog cannot have
+   * them decided here: this component knows a list is empty, and nothing about
+   * why.
+   */
+  emptyState?: ReactNode
 }
 
 
@@ -38,6 +271,10 @@ export default function ModelSearchPalette({
   models,
   selectedId,
   defaultId,
+  multiSelect = false,
+  selectedIds,
+  onToggleSelect,
+  memberRoster,
   onClose,
   onSelect,
   onManageSettings,
@@ -47,12 +284,38 @@ export default function ModelSearchPalette({
   onClearScope,
   loading = false,
   warning,
+  vendorCatalog = null,
+  catalogue,
+  placement = 'overlay',
+  inlineOpen,
+  query: queryProp,
+  onQueryChange,
+  emptyState,
 }: ModelSearchPaletteProps) {
-  const [query, setQuery] = useState('')
+  // #1819 — controlled only when a host asks for it. `uncontrolledQuery` is
+  // still the single source of truth for an uncontrolled palette, so omitting
+  // both props reproduces the previous behaviour exactly.
+  const [uncontrolledQuery, setUncontrolledQuery] = useState('')
+  const query = queryProp ?? uncontrolledQuery
+  const setQuery = useCallback(
+    (next: string) => {
+      if (onQueryChange) onQueryChange(next)
+      else setUncontrolledQuery(next)
+    },
+    [onQueryChange],
+  )
   // #504: the scope starts on every open and survives until the user removes
   // the chip — a fresh open re-tightens the list, matching "scoped by default".
   const [scopeCleared, setScopeCleared] = useState(false)
   const [activeIdx, setActiveIdx] = useState(0)
+  // #1819: collapsed group names. Empty by default, and only ever written when
+  // `catalogue.collapsible` is on, so the composer's palette has no code path
+  // that can set it.
+  const [collapsed, setCollapsed] = useState<readonly string[]>([])
+  // #1833 — a host that persists the collapsed set owns it outright. Two states
+  // would mean two answers to "is this group collapsed", so when the host speaks
+  // this one is never written and the host's array is the single source of truth.
+  const collapsedFromHost = catalogue?.collapsedIds
   // #634: keyboard focus lives either on the result rows or on the scope row
   // (chip / reveal control), so ← and ↑ from the top of the list can reach it.
   const [focusMode, setFocusMode] = useState<'rows' | 'scope'>('rows')
@@ -68,8 +331,46 @@ export default function ModelSearchPalette({
   const allList = allModels && allModels.length >= models.length ? allModels : models
   const effectiveModels = scopeOn ? scopedList : allList
 
-  const visible = useMemo(() => filterModelOptions(effectiveModels, query), [effectiveModels, query])
-  const groups = useMemo(() => groupModelOptions(visible), [visible])
+  const visible = useMemo(
+    () => filterModelOptions(effectiveModels, query, vendorCatalog),
+    [effectiveModels, query, vendorCatalog],
+  )
+  const groups = useMemo(
+    () => groupModelOptions(visible, vendorCatalog),
+    [visible, vendorCatalog],
+  )
+  /**
+   * #1819 — the rows the arrow keys can actually land on.
+   *
+   * A collapsed group contributes its heading and no rows, so it must contribute
+   * no entries here either: `activeIdx` is an index into this list, and
+   * `aria-activedescendant` points at `os-model-row-<id>` from the same index. With
+   * `catalogue.collapsible` off, `collapsed` is empty, `openGroups` is `groups`
+   * and `navigable` is `visible` — the identical array the composer has always
+   * navigated, so the composer's keyboard behaviour is unchanged by construction
+   * rather than by a parallel code path.
+   */
+  /**
+   * #1833 — the host's persisted set when it has one, this component's own
+   * otherwise. Declared before `openGroups` because that is the first reader, and
+   * a second name for "collapsed" would be exactly the drift this replaces.
+   */
+  const collapsedNames = collapsedFromHost ?? collapsed
+  const openGroups = useMemo(
+    () => (collapsedNames.length === 0 ? groups : groups.filter((group) => !collapsedNames.includes(group.name))),
+    [groups, collapsedNames],
+  )
+  const navigable = useMemo(() => openGroups.flatMap((group) => group.models), [openGroups])
+  const toggleGroup = useCallback(
+    (name: string) => {
+      if (catalogue?.onToggleCollapsed) {
+        catalogue.onToggleCollapsed(name)
+        return
+      }
+      setCollapsed((prev) => (prev.includes(name) ? prev.filter((row) => row !== name) : [...prev, name]))
+    },
+    [catalogue],
+  )
 
   useEffect(() => {
     setActiveIdx(0)
@@ -83,16 +384,25 @@ export default function ModelSearchPalette({
     setScopeCleared(false)
     setFocusMode('rows')
     descendFromRef.current = null
+    // #1819: a re-open shows every group. Collapse is a reading position, not a
+    // stored preference — the composer's palette keeps no such state at all, and
+    // #1833 gave the *catalog* a host-persisted set instead of this reset, so an
+    // agent-config operator's collapsed vendor is still collapsed next time.
+    if (collapsedFromHost === undefined) setCollapsed([])
     requestAnimationFrame(() => inputRef.current?.focus())
   }, [open])
 
   const choose = useCallback(
     (row: ModelSearchOption | undefined) => {
       if (!row) return
+      if (multiSelect && onToggleSelect) {
+        onToggleSelect(row)
+        return
+      }
       onSelect(row)
       onClose()
     },
-    [onClose, onSelect],
+    [multiSelect, onToggleSelect, onClose, onSelect],
   )
 
   const openManage = useCallback(() => {
@@ -106,10 +416,16 @@ export default function ModelSearchPalette({
 
   const activeIdxRef = useRef(activeIdx)
   activeIdxRef.current = activeIdx
-  const visibleRef = useRef(visible)
-  visibleRef.current = visible
-  const groupsRef = useRef(groups)
-  groupsRef.current = groups
+  // #1819: the arrow keys walk `navigable`, not `visible` — a collapsed group's
+  // rows are on screen in neither, and `activeIdx` is an index into the same list
+  // `aria-activedescendant` reads.
+  const navigableRef = useRef(navigable)
+  navigableRef.current = navigable
+  // `groupStart` documents "first VISIBLE row index", so the ref holds the open
+  // groups: counting a collapsed group's rows would hand the descent an index
+  // that names a hidden row.
+  const groupsRef = useRef(openGroups)
+  groupsRef.current = openGroups
   const scopeOnRef = useRef(scopeOn)
   scopeOnRef.current = scopeOn
   const focusModeRef = useRef(focusMode)
@@ -156,22 +472,51 @@ export default function ModelSearchPalette({
   useEffect(() => {
     if (!open) return
     const onKey = (event: KeyboardEvent) => {
-      const items = visibleRef.current
+      const items = navigableRef.current
+      /**
+       * #1819 — a PRINTABLE shortcut must not eat a keystroke aimed at the search
+       * field, which lives inside this dialog and so reaches this window listener.
+       * Every key above is non-printable and was always safe; `f` is the first one
+       * that is not, so it is the first that needs the guard. Without it, typing
+       * "fast" into the search box would pin a model on the `f`.
+       */
+      const typing =
+        event.target instanceof HTMLInputElement ||
+        event.target instanceof HTMLTextAreaElement ||
+        (event.target instanceof HTMLElement && event.target.isContentEditable)
       if (event.key === 'Escape') {
         event.preventDefault()
         onClose()
         return
       }
+      if (event.key.toLowerCase() === 'f' && !typing && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        if (!catalogue?.favourites) return
+        const row = items[activeIdxRef.current]
+        if (!row) return
+        event.preventDefault()
+        catalogue.favourites.onToggle(row.id)
+        return
+      }
+      const fromMemberBar =
+        event.target instanceof HTMLElement &&
+        Boolean(event.target.closest('[data-member-selection]'))
       if (event.key === 'ArrowDown') {
         event.preventDefault()
+        if (fromMemberBar) inputRef.current?.focus()
         setFocusMode('rows')
         setActiveIdx((i) => Math.min(i + 1, Math.max(0, items.length - 1)))
         return
       }
       if (event.key === 'ArrowUp') {
         event.preventDefault()
+        if (fromMemberBar) inputRef.current?.focus()
         // #634: from the very top, ↑ reaches the scope row (chip / reveal).
-        if (activeIdxRef.current === 0 && focusModeRef.current === 'rows' && scopeLabel) {
+        if (
+          !fromMemberBar &&
+          activeIdxRef.current === 0 &&
+          focusModeRef.current === 'rows' &&
+          scopeLabel
+        ) {
           focusScope()
           return
         }
@@ -244,28 +589,44 @@ export default function ModelSearchPalette({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [choose, onClose, open, groupStart, descendTargetGroup, focusScope, scopeLabel])
+  }, [catalogue, choose, onClose, open, groupStart, descendTargetGroup, focusScope, scopeLabel])
 
-  if (!open) return null
-
+  // #1819 — a collapse control is a real focusable button, so it handles its own
+  // activation. Collapsing a heading is a reading act, not a change of model, so
+  // the row selection stays where it is.
+  const headingKey = (event: ReactKeyboardEvent, name: string) => {
+    if (event.key !== 'Enter' && event.key !== ' ') return
+    event.preventDefault()
+    event.stopPropagation()
+    toggleGroup(name)
+  }
+  const favouriteIds = catalogue?.favourites?.ids
+  const favouriteSet = useMemo(() => new Set(favouriteIds ?? []), [favouriteIds])
+  /** #1819 — the row the footer pin control acts on. */
+  const favouriteActiveRow = navigable[activeIdx]
+  const favouriteActive = Boolean(favouriteActiveRow && favouriteSet.has(favouriteActiveRow.id))
+  const recentStrip = (catalogue?.recentIds ?? []).filter((id) =>
+    effectiveModels.some((row) => row.id === id),
+  )
+  // #1819 — an inline catalog's host owns open/closed; a portalled one keeps the
+  // prop it always had. `inlineOpen` defaults to true, so a host that renders the
+  // palette only while it is open does not have to pass anything.
+  const shown = placement === 'inline' ? inlineOpen !== false : open
+  if (shown === false) return null
   const emptySearch = effectiveModels.length > 0 && visible.length === 0
-  let optionIndex = -1
 
   const dialog = (
     <div
-      className="os-search-overlay os-search-overlay--centered os-search-overlay--workspace"
-      data-testid="os-model-search-overlay"
-      onMouseDown={(event) => {
-        if (event.target === event.currentTarget) onClose()
-      }}
+      role="dialog"
+      aria-modal={placement === 'inline' ? undefined : 'true'}
+      aria-label="Models"
+      data-testid="os-model-search-palette"
+      data-placement={placement}
+      className={[
+        'os-search-palette',
+        placement === 'inline' ? 'os-search-palette--inline' : 'os-search-palette--centered os-search-palette--workspace',
+      ].join(' ')}
     >
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="Models"
-        data-testid="os-model-search-palette"
-        className="os-search-palette os-search-palette--centered os-search-palette--workspace"
-      >
         <div className="os-search-palette__field">
           <Search className="h-4 w-4 shrink-0 text-base-content/45" aria-hidden="true" />
           <input
@@ -277,7 +638,7 @@ export default function ModelSearchPalette({
             aria-label="Filter models"
             aria-controls="os-model-results"
             aria-activedescendant={
-              visible[activeIdx] ? `os-model-row-${visible[activeIdx].id}` : undefined
+              navigable[activeIdx] ? `os-model-row-${navigable[activeIdx].id}` : undefined
             }
             role="combobox"
             aria-expanded="true"
@@ -334,6 +695,49 @@ export default function ModelSearchPalette({
           </div>
         ) : null}
 
+        {memberRoster ? (
+          <div
+            className="os-member-selection"
+            data-testid="member-selection-bar"
+            data-member-selection="true"
+            role="group"
+            aria-label="Member selection"
+          >
+            <span
+              className="os-member-selection__count"
+              data-testid="member-selection-count"
+              data-selected={String(memberRoster.selected)}
+              data-total={String(memberRoster.total)}
+              role="status"
+              aria-live="polite"
+            >
+              {memberRoster.countLabel}
+            </span>
+            <div className="os-member-selection__actions">
+              <button
+                type="button"
+                className="os-member-selection__btn"
+                data-testid="member-select-all"
+                disabled={memberRoster.selectAllDisabled}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => memberRoster.onSelectAll()}
+              >
+                Select all
+              </button>
+              <button
+                type="button"
+                className="os-member-selection__btn"
+                data-testid="member-solo"
+                disabled={memberRoster.soloDisabled}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => memberRoster.onSolo(navigable[activeIdx]?.id)}
+              >
+                Solo
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         {loading ? (
           <div
             className="os-routing-menu__loading"
@@ -364,13 +768,54 @@ export default function ModelSearchPalette({
             ) : null}
           </div>
         ) : null}
+        {/* #1819 — recency, as a strip outside the listbox. Its buttons are not
+            `role="option"`, so they never enter `activeIdx` and never render a
+            second copy of a row id the listbox already owns. A recent id with no
+            row in this scope is dropped rather than shown as a dead chip. */}
+        {recentStrip.length > 0 ? (
+          <div
+            className="os-model-catalog__recent"
+            data-testid="os-model-recent"
+            role="group"
+            aria-label={catalogue?.recentLabel || 'Recently dispatched models'}
+          >
+            <span className="os-model-catalog__recent-label" aria-hidden="true">
+              Recent
+            </span>
+            {recentStrip.map((id) => {
+              const recentRow = effectiveModels.find((candidate) => candidate.id === id)
+              return (
+                <button
+                  key={`recent-${id}`}
+                  type="button"
+                  className="os-model-catalog__recent-chip"
+                  data-testid={`os-model-recent-${id}`}
+                  data-model-id={id}
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => choose(recentRow)}
+                >
+                  {recentRow?.label || id}
+                </button>
+              )
+            })}
+          </div>
+        ) : null}
         <ul
           id="os-model-results"
           role="listbox"
           aria-label="Models"
+          aria-multiselectable={memberRoster ? 'true' : undefined}
           className="os-search-palette__list"
         >
-          {effectiveModels.length === 0 && !loading && !warning ? (
+          {/* #1819 — the host's copy wins, and only in the empty case. It is
+              tested first because "no models configured" and "no matches" are
+              different problems, and the built-in message says neither. */}
+          {emptyState !== undefined &&
+          !loading &&
+          !warning &&
+          (effectiveModels.length === 0 || emptySearch) ? (
+            <li className="os-model-catalog__state-host">{emptyState}</li>
+          ) : effectiveModels.length === 0 && !loading && !warning ? (
             <li className="os-search-empty">No models.</li>
           ) : emptySearch && !loading && !warning ? (
             <li className="os-search-empty">
@@ -378,32 +823,116 @@ export default function ModelSearchPalette({
             </li>
           ) : (
             groups.flatMap((group) => {
-              const heading = (
+              const isCollapsed = collapsedNames.includes(group.name)
+              // #1819 — the count is of what is on screen for THIS heading after
+              // the query, so a count can never overstate the offer the way a
+              // total-from-the-server would while a filter narrows the list.
+              const count = group.models.length
+              const mark = catalogue?.vendorMarks ? vendorIconKey(vendorCatalog, group.name) : null
+              const Mark = mark ? providerIconComponentFor(mark) : null
+              const headingText = (
+                <>
+                  {Mark ? (
+                    <Mark
+                      className="os-model-catalog__vendor"
+                      aria-hidden="true"
+                      data-catalog-vendor-mark={mark}
+                    />
+                  ) : null}
+                  <span className="os-model-catalog__group-name">{group.name}</span>
+                  {catalogue ? (
+                    <span
+                      className="os-model-catalog__count"
+                      data-testid={`os-model-group-count-${group.name}`}
+                      aria-hidden="true"
+                    >
+                      {count}
+                    </span>
+                  ) : null}
+                </>
+              )
+              // #1833 — the collapse affordance is for a vendor long enough to be
+              // worth folding, not for every heading. Below the threshold the
+              // heading keeps its mark, its name and its count; only the
+              // disclosure button is withheld.
+              const collapsible = Boolean(catalogue?.collapsible) && count > COLLAPSIBLE_GROUP_MIN
+              const heading = collapsible ? (
                 <li
                   key={`group-${group.name}`}
-                  className="os-search-group"
+                  className="os-search-group os-model-catalog__group"
                   role="presentation"
                   data-testid={`os-model-group-${group.name}`}
+                  data-collapsed={isCollapsed ? 'true' : 'false'}
+                  data-model-count={count}
                 >
-                  {group.name}
+                  <button
+                    type="button"
+                    className="os-model-catalog__group-toggle"
+                    data-testid={`os-model-group-toggle-${group.name}`}
+                    aria-expanded={isCollapsed ? 'false' : 'true'}
+                    onKeyDown={(event) => headingKey(event, group.name)}
+                    onClick={() => toggleGroup(group.name)}
+                  >
+                    {headingText}
+                    <span className="os-model-catalog__chevron" aria-hidden="true">
+                      {isCollapsed ? '▸' : '▾'}
+                    </span>
+                  </button>
+                  <span className="os-model-catalog__sr">
+                    {isCollapsed ? `Show ${count} models` : `Hide ${count} models`}
+                  </span>
+                </li>
+              ) : (
+                // #1833 — below the collapse threshold the heading keeps its mark,
+                // its name and its count; only the *disclosure button* is withheld.
+                // The REQ asks for a collapse affordance on long vendors, not for
+                // short vendors to lose their brand mark or their row count.
+                <li
+                  key={`group-${group.name}`}
+                  className={
+                    catalogue
+                      ? 'os-search-group os-model-catalog__group'
+                      : 'os-search-group'
+                  }
+                  role="presentation"
+                  data-testid={`os-model-group-${group.name}`}
+                  // #1833 — the count/mark attributes are catalogue chrome. They
+                  // are stamped only when `catalogue` is set, so the composer's
+                  // palette (which passes no `catalogue`) keeps byte-identical
+                  // markup — the #1812 line, and the only way to claim it.
+                  {...(catalogue
+                    ? { 'data-collapsible': collapsible ? 'true' : 'false', 'data-model-count': count }
+                    : {})}
+                >
+                  {catalogue ? headingText : group.name}
                 </li>
               )
+              if (isCollapsed && collapsible) return [heading]
               const rows = group.models.map((row) => {
-                optionIndex += 1
-                const idx = optionIndex
-                const current = row.id === selectedId
+                // `navigable`, not `visible`: a collapsed group's rows are gone
+                // from both, so the index the arrow keys carry and the index the
+                // row is drawn at cannot drift apart.
+                const idx = navigable.indexOf(row)
+                const current = multiSelect && selectedIds
+                  ? selectedIds.includes(row.id)
+                  : row.id === selectedId
                 const isDefault = Boolean(defaultId) && row.id === defaultId
+                const starred = favouriteSet.has(row.id)
+                // #1833 — computed once, then asked twice: which axes the operator
+                // stated, and therefore whether the row needs the honest unknown.
+                const caps = capabilityBadges(row.capabilities, row.id)
                 return (
                   <li
                     key={row.id}
                     id={`os-model-row-${row.id}`}
                     role="option"
-                    aria-selected={idx === activeIdx}
+                    aria-selected={idx >= 0 && idx === activeIdx}
                     aria-current={current ? 'true' : undefined}
                     data-testid={`os-model-row-${row.id}`}
                     data-model-id={row.id}
                     data-current={current ? 'true' : 'false'}
                     data-default={isDefault ? 'true' : 'false'}
+                    data-favourite={starred ? 'true' : 'false'}
                     className={[
                       'os-search-row',
                       idx === activeIdx ? 'os-search-row--active' : '',
@@ -411,7 +940,9 @@ export default function ModelSearchPalette({
                     ]
                       .filter(Boolean)
                       .join(' ')}
-                    onMouseMove={() => setActiveIdx(idx)}
+                    onMouseMove={() => {
+                      if (idx >= 0) setActiveIdx(idx)
+                    }}
                     onMouseDown={(event) => event.preventDefault()}
                     onClick={() => choose(row)}
                   >
@@ -424,7 +955,59 @@ export default function ModelSearchPalette({
                         {row.description || row.id}
                         {row.tag ? ` · ${row.tag}` : ''}
                       </span>
+                      {/* #1833 — three states, kept apart.
+                          `traits_declared: false` means the backend inferred those
+                          0..1 numbers (from a substring of the id, or from its
+                          neutral fallback), so no percentage may be drawn from
+                          them; `capabilities` are the operator's per-axis
+                          declarations, and a model with none says so in words
+                          rather than reading as a row with nothing. */}
+                      <span className="os-model-catalog__traits">
+                        {row.traits?.contextLength ? (
+                          <span
+                            className="os-model-catalog__trait"
+                            data-testid={`os-model-trait-context-${row.id}`}
+                            data-trait="context"
+                          >
+                            {formatTokenWindow(row.traits.contextLength)} context
+                          </span>
+                        ) : null}
+                        {caps}
+                        {caps.length === 0 ? (
+                          <span
+                            className="os-model-catalog__trait os-model-catalog__trait--unknown"
+                            data-testid={`os-model-capabilities-unknown-${row.id}`}
+                            data-trait="capabilities-unknown"
+                          >
+                            {CAPABILITIES_UNKNOWN_TEXT}
+                          </span>
+                        ) : null}
+                        {row.traitsDeclared === false ? null : (
+                          <>
+                            {traitBadge('intelligence', row.traits?.intelligence, row.id)}
+                            {traitBadge('speed', row.traits?.speed, row.id)}
+                            {traitBadge('cost', row.traits?.cost, row.id)}
+                          </>
+                        )}
+                      </span>
                     </span>
+                    {catalogue?.favourites && starred ? (
+                      /* A pinned row says so with a GLYPH, and the glyph is not a
+                         control. This used to be a `<button>` inside the
+                         `role="option"`, which is invalid (an option may not
+                         contain a focusable child) and — measured, not guessed —
+                         folded the star's `aria-label` into the option's own
+                         accessible name, so `getByRole('option', {name: 'gpt-4o'})`
+                         no longer found the row it was looking for. The control
+                         moved to the footer, where it acts on the highlighted row. */
+                      <span
+                        className="os-model-catalog__favourite-mark"
+                        aria-hidden="true"
+                        data-testid={`os-model-favourite-mark-${row.id}`}
+                      >
+                        <Star className="h-3.5 w-3.5" fill="currentColor" />
+                      </span>
+                    ) : null}
                     {isDefault ? (
                       <span className="os-search-row__badge">Default</span>
                     ) : null}
@@ -448,6 +1031,32 @@ export default function ModelSearchPalette({
           <span className="os-search-tip">
             <kbd className="kbd kbd-xs">Esc</kbd> Close
           </span>
+          {catalogue?.favourites ? (
+            <button
+              type="button"
+              className="os-model-catalog__favourite-control"
+              data-testid="os-model-favourite-toggle"
+              // Names the highlighted row, because "favourite what?" is the
+              // question a control outside the list raises.
+              aria-pressed={favouriteActive}
+              disabled={!favouriteActiveRow}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => {
+                if (favouriteActiveRow) catalogue.favourites?.onToggle(favouriteActiveRow.id)
+              }}
+            >
+              <Star
+                className="h-3.5 w-3.5"
+                aria-hidden="true"
+                fill={favouriteActive ? 'currentColor' : 'none'}
+              />
+              {favouriteActive
+                ? `Unpin ${favouriteActiveRow?.label}`
+                : favouriteActiveRow
+                  ? `Pin ${favouriteActiveRow.label}`
+                  : 'Pin'}
+            </button>
+          ) : null}
           <button
             type="button"
             className="btn btn-ghost btn-xs ml-auto text-primary"
@@ -459,8 +1068,19 @@ export default function ModelSearchPalette({
           </button>
         </div>
       </div>
-    </div>
   )
+
+  // #1819 — `placement="inline"` stays in the flow, and this is the reason.
+  //
+  // #1697 portalled the palette to `<body>` because the composer's own host (the
+  // sticky dock) opened a stacking context that trapped the fixed overlay's
+  // `z-index: 100`. An agent-config host has the mirror-image problem: it is a
+  // `z-index: 999` modal, so a portalled `z-index: 100` overlay is painted
+  // *underneath* its host — invisible, unfocusable, and every assertion about it
+  // still green. `SandboxChooser` reached the same conclusion for the same reason
+  // and said so. Inline also means no backdrop and no focus trap to fight, which
+  // is what the host's own dialog already provides.
+  if (placement === 'inline') return dialog
 
   // #1697: portalled to <body>. The palette is mounted inside the composer
   // (`.os-routing-picker` → `.os-chat-bottom-dock sticky bottom-0 z-20`), and
@@ -472,5 +1092,16 @@ export default function ModelSearchPalette({
   // Portalling lifts the overlay to the body stacking context, above the rail;
   // `.os-search-overlay--workspace` then centres it in the workspace itself so
   // the popup lands beside the sidepane rather than on top of it.
-  return createPortal(dialog, document.body)
+  return createPortal(
+    <div
+      className="os-search-overlay os-search-overlay--centered os-search-overlay--workspace"
+      data-testid="os-model-search-overlay"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose()
+      }}
+    >
+      {dialog}
+    </div>,
+    document.body,
+  )
 }

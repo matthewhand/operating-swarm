@@ -20,15 +20,23 @@ def _read(*paths: Path) -> str:
     return "\n".join(path.read_text(encoding="utf-8") for path in paths)
 
 
-def test_verified_happy_path_and_detailed_support_guide_are_documented():
+def test_happy_path_and_under_the_hood_are_documented():
     readme = README.read_text(encoding="utf-8")
     docs = DOCS.read_text(encoding="utf-8")
     blob = f"{readme}\n{docs}"
-    assert "inventory_demo" in readme
+    assert "under the hood" in blob.lower()
     assert "Python" in blob
     assert "ApiKindBase" in blob or "blueprint class" in blob.lower()
-    assert "docs/verification-2026-10-20.md" in readme
-    assert "`stock_report` tool" in readme
+    # Replaced: `ask **Support**` was README prose. The operator's front door does
+    # not advertise the NL path, so the call to action is asserted where the flow
+    # is actually documented -- the Support card's own document. The rest of the
+    # chain below was already asserted against that document.
+    assert "Support" in docs, "the Support entry point is the start of this flow"
+    # The card label is `View code`; `View / edit code` was retired from the
+    # product surface. Pinning the retired string here would have kept the docs
+    # advertising a control that no longer ships.
+    assert "View code" in blob
+    assert "View / edit code" not in blob
     assert "Add as agent" in docs
     assert "Save as blueprint" in docs
     assert "Socratic" in docs or "socratic" in docs.lower()

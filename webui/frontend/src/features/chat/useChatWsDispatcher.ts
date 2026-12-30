@@ -7,7 +7,13 @@
  * notifications, and #96 unread marking. All state stays owned by
  * ChatPage; callbacks and setters are passed in. Deps array is unchanged.
  */
-import { useCallback, type Dispatch, type MutableRefObject, type SetStateAction } from 'react'
+import {
+  useCallback,
+  useRef,
+  type Dispatch,
+  type MutableRefObject,
+  type SetStateAction,
+} from 'react'
 import {
   applyAuxFrame,
   announceAuxTasks,
@@ -17,6 +23,7 @@ import {
   publishContextUsage,
   type ContextUsage,
 } from '../../lib/contextUsage'
+import { latestConversationRowIndex } from './chatMessages'
 import { publishExpectedSpaVersion } from '../../lib/spaHello'
 import { markAgentUnread } from '../../lib/unreadAgents'
 import {
@@ -30,19 +37,34 @@ import {
   type TurnSnapshot,
 } from '../../lib/agentTurns'
 import { applyFanOutLeg, type FanOutLeg } from '../../lib/runningCards'
+import {
+  applyFanOutLegTurn,
+  recordFanOutLegTurn,
+} from '../../lib/fanOutLegTurns'
+import {
+  applySeatRunningTurn,
+  applySeatTurnsFinished,
+  recordSeatRunningTurn,
+  recordSeatTurnsFinished,
+} from '../../lib/seatRunningTurns'
 import type { DecisionQuestion } from '../../lib/decisionQuestion'
-import { parseDecisionQuestion, stripDecisionQuestion } from '../../lib/decisionQuestion'
+import { presentDecisionQuestion } from '../../lib/decisionQuestion'
 import { registerDynamicSubagent } from '../../lib/dynamicSubagents'
+import { insertSubagentLifecycleRow } from './subagentLifecycleRows'
+import { registrationsForLifecycle } from '../../lib/subagentLifecycle'
 import { isToolAlwaysAllowed, type ToolCallState } from '../../lib/safety'
 import { isCompressionNoticeText } from '../../lib/compressionNotices'
 import { isSwarmOwnedAgent } from '../../lib/agentKind'
 import { CLI_TERMINATED_STATUS } from '../../lib/cliRunState'
 import { insertCliSessionNotice } from '../../lib/chatTranscript'
 import { notifyGenerationComplete } from '../../lib/railOrder'
+import { railEventTimeMs } from '../../lib/chatTime'
 import { maybeNotifyAgentTurn } from '../../lib/agentNotifications'
-import type { ChatMessage } from './chatMessages'
+import { speakerAttributionKeys, type ChatMessage } from './chatMessages'
+import { appendChunk, finalizeContainer, finalizeTransportError, openContainerSlot, settleManagedQuestion } from './responseSlots'
 
 interface UseChatWsDispatcherOptions {
+  onReplyRefused?: () => void
   activeChatAgentId: string | null
   attachQuestionToThread: (question: DecisionQuestion, blocking: boolean) => void
   attachToolToThread: (tool: ToolCallState) => void
@@ -68,9 +90,27 @@ interface UseChatWsDispatcherOptions {
   }>
   /** #1168: disarm the pending-send watchdog on first server confirmation. */
   disarmPendingSendWatchdog?: () => void
+  /**
+   * The conversation this chat's socket is subscribed to, live.
+   *
+   * A ref rather than a value because the subscription is what makes a frame
+   * arrive here: this dispatcher only ever sees frames for the conversation the
+   * page mounted, so the id is known rather than inferred — it is the same
+   * `conversationId` the mux was handed in `subscribeSpa`, and a bookend is
+   * therefore stamped with the conversation it actually belongs to instead of
+   * being resolved later from "some turn of this seat".
+   */
+  conversationIdRef?: MutableRefObject<string>
 }
 
 export function useChatWsDispatcher(options: UseChatWsDispatcherOptions) {
+  // The `turn_id` of the turn currently running on this socket, tracked from the
+  // `turn_started` bookend. A `seat_running` frame names the participant but not
+  // the turn, and the participant turn has to be namespaced by it — otherwise two
+  // turns of the same seat on two conversations would share one participant turn
+  // and finishing one would switch the other's face off. Turns are serialised per
+  // agent server-side, so the latest bookend is the one in flight.
+  const currentTurnIdRef = useRef('')
   const {
     activeChatAgentId,
     attachQuestionToThread,
@@ -90,9 +130,13 @@ export function useChatWsDispatcher(options: UseChatWsDispatcherOptions) {
     selectedBlueprint,
     userKeyCounterRef,
     notifyCtxRef,
+    conversationIdRef,
   } = options
   const handleWsEvent = useCallback(
     (event: ChatWsEvent) => {
+      // The submission-scoped mux listener also covers background chats.
+      if (event.kind === 'remote_history_refused' || event.kind === 'remote_history_committed') return
+      if (event.kind === 'reply_refused') options.onReplyRefused?.()
       if (event.kind === 'unknown') {
         console.warn('Unrecognised chat websocket frame:', summarizeUnknownWsFrame(event.raw))
         return
@@ -113,6 +157,42 @@ export function useChatWsDispatcher(options: UseChatWsDispatcherOptions) {
             batchId: event.batchId,
           }),
         )
+        // #1979: a fan-out turn registers ONE turn, not one per member
+        // (`swarm/consumers.py` leaves `member_key` empty for `target="all"`),
+        // so until a leg was folded in, the sidepane and the header were blind
+        // to a fan-out that was visibly running. The leg folds into the *same*
+        // registry — globally for the rail, and into the page's own snapshot
+        // for the header, exactly as `tool_status` below is. No second "am I
+        // animating" store: a parallel one is how #1866 read seven seconds
+        // stale. `fanOutLegs` above is untouched, so the transcript's running
+        // cards behave identically.
+        const leg = {
+          legId: event.id,
+          status: event.status,
+          batchId: event.batchId,
+          conversationId: conversationIdRef?.current,
+        }
+        recordFanOutLegTurn(leg)
+        setAgentTurns((prev) => applyFanOutLegTurn(prev, leg))
+        return
+      }
+      if (event.kind === 'seat_running') {
+        // The participant the runtime actually chose, not the seat the composer
+        // was pointed at. Folded into the same registry the rail and header
+        // resolve `isSeatWorking` against — no second "am I animating" store,
+        // which is what produced the stale reads and avatar displacement earlier.
+        const announcement = {
+          seatId: event.seatId,
+          agentId: event.agentId,
+          turnId: currentTurnIdRef.current,
+        }
+        // Two writes because there are two readers and they must not be able to
+        // disagree: the process-wide registry the rail resolves `isSeatWorking`
+        // against, and the page's own snapshot the header ring reads. One
+        // derivation, two folds — exactly how the fan-out leg is wired, and the
+        // reason there is no second "am I animating" store.
+        recordSeatRunningTurn(announcement)
+        setAgentTurns((prev) => applySeatRunningTurn(prev, announcement))
         return
       }
       if (event.kind === 'turn_started' || event.kind === 'turn_finished') {
@@ -120,13 +200,42 @@ export function useChatWsDispatcher(options: UseChatWsDispatcherOptions) {
         // row stop can name the exact turn_id when it cancels (#1113).
         // #1684: `turn_finished` also retires any in-flight tool badge
         // (never-stuck layer 2 — see lib/agentTurns.ts).
-        recordTurnFrame(event)
-        setAgentTurns((prev) => applyTurnFrame(prev, event))
+        if (event.kind === 'turn_started') {
+          currentTurnIdRef.current = String(event.turnId || '')
+        } else {
+          // Stand the announced participant down. `turn_finished` is the frame
+          // the server guarantees for every turn, so it is the only safe place
+          // to do this — without it the participant's face stays lit for as
+          // long as the registry lives.
+          recordSeatTurnsFinished(event.turnId)
+          if (currentTurnIdRef.current === String(event.turnId || '')) {
+            currentTurnIdRef.current = ''
+          }
+        }
+        recordTurnFrame(event, conversationIdRef?.current)
+        // Same two readers, same one derivation: the stand-down reaches the page
+        // snapshot too, so the header cannot keep a face lit the rail retired.
+        setAgentTurns((prev) =>
+          event.kind === 'turn_finished'
+            ? applySeatTurnsFinished(
+                applyTurnFrame(prev, event, conversationIdRef?.current),
+                event.turnId,
+              )
+            : applyTurnFrame(prev, event, conversationIdRef?.current),
+        )
 
         // #1764: drop this seat's fan-out legs when the turn ends so a missed
         // terminal `fan_out_leg` cannot leave a stuck Running card. Sibling
         // legs (other openIds) stay until their own bookends arrive.
         if (event.kind === 'turn_finished') {
+          setThreads(prev => {
+            const rows = prev[threadKey] ?? []
+            const next = rows.reduce((current, row) => row.question?.managed && row.question.turnId &&
+              row.question.turnId === event.turnId && !row.questionAnswered
+              ? settleManagedQuestion(current, row.question.id, 'interrupted', false, new Date().toISOString())
+              : current, rows)
+            return next === rows ? prev : {...prev, [threadKey]: next}
+          })
           const finishedId = String(event.agentId || '').trim()
           if (finishedId) {
             setFanOutLegs((prev) =>
@@ -166,12 +275,15 @@ export function useChatWsDispatcher(options: UseChatWsDispatcherOptions) {
         return
       }
       if (event.kind === 'tool_status') {
-        attachToolToThread({
+        const inThisConversation = !event.conversationId ||
+          event.conversationId === conversationIdRef?.current
+        if (inThisConversation) attachToolToThread({
           id: event.id,
           name: event.name,
           status: event.status,
           agentId: event.agentId,
           needsApproval: false,
+          ...(event.backgroundable !== undefined ? { backgroundable: event.backgroundable } : {}),
         })
         // #1684: …and fold the phase into the turn registry, which is what
         // the "Running" badge reads. The frame carries no `turn_id` (see
@@ -181,8 +293,51 @@ export function useChatWsDispatcher(options: UseChatWsDispatcherOptions) {
         setAgentTurns((prev) => applyTurnFrame(prev, event))
         return
       }
+      if (event.kind === 'handoff') {
+        // Announced, because control moved — but as chrome, not as a speaker.
+        // The row is `status` for two reasons. It keeps the notice out of the
+        // assistant slot, so a handoff can never read as the subagent having
+        // answered (the doctrine for `as_tool`, which shares this dispatcher).
+        // And `role: 'status'` is what `transcript_roles.is_chrome_message`
+        // accepts server-side, so the notice stays out of model context.
+        //
+        // Which agent the chat treats as *answering* is a separate question,
+        // owned by the turn registry rather than by an announcement.
+        setThreads((prev) => {
+          const current = prev[threadKey] ?? []
+          // The id is minted per handoff, so a redelivered frame (demo replay,
+          // a reconnect mid-notice) updates the existing row instead of
+          // stacking a second identical notice.
+          if (current.some((m) => m.key === event.id)) return prev
+          return {
+            ...prev,
+            [threadKey]: [
+              ...current,
+              {
+                key: event.id,
+                role: 'status',
+                text: event.text,
+                handoffTeamId: event.teamId,
+                streaming: false,
+                ts: new Date().toISOString(),
+              },
+            ],
+          }
+        })
+        return
+      }
       if (event.kind === 'user_question') {
         attachQuestionToThread(event.question, true)
+        return
+      }
+      if (event.kind === 'question_settled') {
+        setThreads((prev) => {
+          const current = prev[threadKey] ?? []
+          if (!current.some(row => row.question?.managed && row.question.id === event.id &&
+              row.question.turnId === event.turnId)) return prev
+          const next = settleManagedQuestion(current, event.id, event.state, event.resume, new Date().toISOString())
+          return next === current ? prev : {...prev, [threadKey]: next}
+        })
         return
       }
       if (event.kind === 'reaction_turn') {
@@ -232,11 +387,32 @@ export function useChatWsDispatcher(options: UseChatWsDispatcherOptions) {
         return
       }
       if (event.kind === 'suggestions') {
-        if (!useSuggestions) {
-          setSuggestionChips([])
+        if (event.replyId) {
+          if (
+            event.conversationId !== conversationIdRef?.current ||
+            event.agentId !== (activeChatAgentId || selectedBlueprint)
+          ) return
+        } else if (!useSuggestions) {
           return
         }
-        setSuggestionChips(event.suggestions)
+        if (!event.suggestions.length && !event.decision) return
+        if (!event.replyId && event.suggestions.length) setSuggestionChips(event.suggestions)
+        // The final frame and suggestions may arrive in the same React batch.
+        // Resolve against the thread update queue so they bind to the actual
+        // final assistant slice and cannot overwrite a later turn.
+        setThreads((prev) => {
+          const current = prev[threadKey] ?? []
+          const latest = latestConversationRowIndex(current)
+          const reply = current[latest]
+          if (!reply || reply.role !== 'assistant' || reply.streaming || !reply.text.trim()) return prev
+          if (event.replyId && event.replyId !== (reply.containerId || reply.key)) return prev
+          const next = current.slice()
+          next[latest] = {
+            ...reply,
+            followupSuggestions: { suggestions: event.suggestions, ...(event.decision ? { decision: event.decision } : {}) },
+          }
+          return { ...prev, [threadKey]: next }
+        })
         return
       }
       if (event.kind === 'pr_opened') {
@@ -259,7 +435,38 @@ export function useChatWsDispatcher(options: UseChatWsDispatcherOptions) {
         })
         return
       }
-      if (event.kind === 'teammate_task') {
+      if (event.kind === 'teammate_task' || event.kind === 'subagent_fan_out') {
+        const payload = event.event as {
+          subagents?: Array<Record<string, any>>
+          communications?: unknown[]
+          comms?: unknown[]
+        }
+        const children = payload.subagents ?? []
+        for (const s of children) {
+          if (!s?.id) continue
+          const parentAgentId = String(
+            s.parentAgentId || selectedBlueprint || activeChatAgentId || '',
+          ).trim()
+          registerDynamicSubagent({
+            id: s.id,
+            name: s.name,
+            ...(parentAgentId ? { parentAgentId } : {}),
+            role: s.role,
+            status: s.status,
+            summary: s.summary,
+            task: s.task,
+            prompt: s.prompt || s.task,
+            result: s.result,
+            events: s.events,
+            startedAt: s.startedAt,
+            finishedAt: s.finishedAt,
+          })
+        }
+        const comms = payload.communications || payload.comms
+        const hasComms = Array.isArray(comms) && comms.length > 0
+        if (event.kind === 'subagent_fan_out' || (!hasComms && children.length > 0)) {
+          return
+        }
         setThreads((prev) => {
           const current = prev[threadKey] ?? []
           return {
@@ -279,34 +486,21 @@ export function useChatWsDispatcher(options: UseChatWsDispatcherOptions) {
         })
         return
       }
-      if (event.kind === 'subagent_fan_out') {
+      if (event.kind === 'subagent_lifecycle') {
         setThreads((prev) => {
           const current = prev[threadKey] ?? []
           return {
             ...prev,
-            [threadKey]: [
-              ...current,
-              {
-                key: `subagent-fan-out-${current.length}-${Date.now()}`,
-                role: 'assistant' as const,
-                text: '',
-                streaming: false,
-                ts: new Date().toISOString(),
-                subagentFanOut: event.event,
-              },
-            ],
+            [threadKey]: insertSubagentLifecycleRow(
+              current,
+              event.event,
+              `subagent-lifecycle-${current.length}-${Date.now()}`,
+            ),
           }
         })
-        for (const s of event.event.subagents ?? []) {
-          registerDynamicSubagent({
-            id: s.id,
-            name: s.name,
-            parentAgentId: s.parentAgentId,
-            role: s.role,
-            status: s.status,
-            summary: s.summary,
-            task: s.task,
-          })
+        const fallbackParent = String(selectedBlueprint || activeChatAgentId || '').trim()
+        for (const row of registrationsForLifecycle(event.event, Date.now(), fallbackParent)) {
+          registerDynamicSubagent(row)
         }
         return
       }
@@ -334,26 +528,37 @@ export function useChatWsDispatcher(options: UseChatWsDispatcherOptions) {
         })
         return
       }
+      if (event.kind === 'user_echo') {
+        options.disarmPendingSendWatchdog?.()
+      }
       setThreads((prev) => {
         const current = prev[threadKey] ?? []
         let next = current
         switch (event.kind) {
+          case 'reply_refused': {
+            next = current.filter(m => !event.submission ||
+              (m.replySubmission !== event.submission && m.key !== event.submission))
+            next = [...next, { role: 'status', key: 'reply-refused-' + Date.now(), streaming: false,
+              text: 'The original message is unavailable. Your reply was not sent.' }]
+            break
+          }
           case 'user_echo': {
             // #1149: the row already exists optimistically (pending) —
             // upgrade the FIRST matching pending row instead of appending a
             // duplicate; only unmatched echoes append as before.
-            // #1168: a confirmed echo also disarms the pending-send watchdog.
-            options.disarmPendingSendWatchdog?.()
+            // (Watchdog disarmed cleanly outside the updater below.)
             const pendingIdx = current.findIndex(
               (m) =>
                 m.role === 'user' &&
                 (m.pending || m.sendFailed) &&
-                (m.text === event.text || !m.text),
+                (event.submission ? m.key === event.submission : !m.pendingEnvelope && (m.text === event.text || !m.text)),
             )
             if (pendingIdx >= 0) {
               next = current.map((m, i) =>
                 i === pendingIdx
-                  ? { ...m, text: event.text || m.text, pending: false, sendFailed: false }
+                  ? { ...m, text: event.text || m.text, pending: false, sendFailed: false,
+                      railReceivedAt: m.railReceivedAt ?? new Date().toISOString(),
+                      ...(event.link ? { replyLink: event.link, pendingEnvelope: undefined } : {}) }
                   : m,
               )
             } else {
@@ -363,62 +568,76 @@ export function useChatWsDispatcher(options: UseChatWsDispatcherOptions) {
                 {
                   key: `user-${userKeyCounterRef.current}-${Date.now()}`,
                   role: 'user',
+                  ...(event.link ? { replyLink: event.link } : {}),
                   text: event.text,
                   streaming: false,
                   ts: new Date().toISOString(),
+                  railReceivedAt: new Date().toISOString(),
                 },
               ]
             }
             break
           }
           case 'assistant_start':
-            if (current.some((m) => m.key === event.id)) return prev
-            next = [
-              ...current,
-              // #774: stamp arrival time now — the row's clock must not wait
-              // for final text, or the IRC gutter shows nothing for the turn.
-              { key: event.id, role: 'assistant', text: '', streaming: true, ts: new Date().toISOString() },
-            ]
+            // One container can be more than one bubble. A slot opened at Send is
+            // ADOPTED here rather than duplicated, and a container that is already
+            // open (the replayed start of a turn whose slice is live) is a no-op —
+            // both of which the one-container case reduced to this same check.
+            // #774: stamp arrival time now — the row's clock must not wait for
+            // final text, or the IRC gutter shows nothing for the turn.
+            next = openContainerSlot(current, event.id, new Date().toISOString())
+            if (event.link) next = next.map(row =>
+              row.containerId === event.id ? { ...row, replyLink: event.link } : row)
             break
           case 'assistant_chunk':
-            next = current.map((m) =>
-              m.key === event.id ? { ...m, text: m.text + event.text } : m,
-            )
+            // Routed to the container's OPEN slice. After a question that is a
+            // different bubble from the one the question interrupted, which is the
+            // reported "the reply animates inside the question's own bubble".
+            next = appendChunk(current, event.id, event.text, new Date().toISOString())
             break
           case 'assistant_final': {
-            const fence = parseDecisionQuestion(event.text)
-            const text = fence ? stripDecisionQuestion(event.text) : event.text
+            if (event.responseError) {
+              next = finalizeTransportError(current, event.id, event.text, event.eventAt ?? new Date().toISOString(), event.link)
+              break
+            }
+            const { question: fence, text } = presentDecisionQuestion(event.text)
             const rawResp =
               typeof (event as { raw_response?: string }).raw_response === 'string'
                 ? (event as { raw_response?: string }).raw_response
                 : undefined
-            if (!current.some((m) => m.key === event.id)) {
-              next = [
-                ...current,
-                {
-                  key: event.id,
-                  role: 'assistant',
-                  text,
-                  rawResponse: rawResp,
-                  streaming: false,
-                  ts: new Date().toISOString(),
-                  question: fence ?? undefined,
-                  questionBlocking: false,
-                },
-              ]
-            } else {
-              next = current.map((m) => {
-                if (m.key !== event.id) return m
-                return {
-                  ...m,
-                  text,
-                  rawResponse: rawResp ?? m.rawResponse,
-                  streaming: false,
-                  question: m.question ?? fence ?? undefined,
-                  questionBlocking: m.questionBlocking ?? false,
-                }
-              })
-            }
+            // What the turn wrote, and who the row speaks as. The final frame is
+            // the only one that carries either — the start partial is rendered
+            // before the answering seat is known — so this is where a live row
+            // becomes attributable, and it has to be the same code path the
+            // rehydrated row uses or the two would disagree after a reload.
+            // `speakerAttributionKeys` omits a key the frame did not name, so a
+            // frame with no producer produces a row with no producer rather
+            // than one holding something to resolve.
+            const speakerKeys = speakerAttributionKeys(event)
+            // CUMULATIVE, and the container may be several bubbles by now, so the
+            // final's share is projected onto the open slice rather than copied
+            // over it — the text the earlier slices already show is its head.
+            const receivedAt = new Date().toISOString()
+            const priorReceipt = current.find(row =>
+              (row.containerId === event.id || row.key === event.id) && row.railReceivedAt)?.railReceivedAt
+            const priorEvent = current.find(row =>
+              (row.containerId === event.id || row.key === event.id) && railEventTimeMs(row.railEventAt) !== null)?.railEventAt
+            const authoritativeAt = priorEvent ?? (railEventTimeMs(event.eventAt) !== null ? event.eventAt : undefined)
+            const replyLink = event.link ??
+              current.find(row => row.containerId === event.id && row.replyLink)?.replyLink
+            next = finalizeContainer(current, event.id, text, receivedAt, {
+              // A replay of the same container does not acquire a newer receipt.
+              railReceivedAt: priorReceipt ?? receivedAt,
+              ...(authoritativeAt ? { railEventAt: authoritativeAt } : {}),
+              ...(/^message-response-[0-9a-f]{32}$/.test(event.id)
+                ? { replyLink: replyLink ?? { id: event.id.slice('message-response-'.length) } } : {}),
+              rawResponse: rawResp,
+              responseError: event.responseError,
+              question: fence ?? undefined,
+              questionBlocking: false,
+              ...speakerKeys,
+              ...(event.cliProvider ? { cliProvider: event.cliProvider } : {}),
+            })
             break
           }
           case 'status':
@@ -449,7 +668,7 @@ export function useChatWsDispatcher(options: UseChatWsDispatcherOptions) {
         }
         return { ...prev, [threadKey]: next }
       })
-      if (event.kind === 'assistant_final') {
+      if (event.kind === 'assistant_final' && !event.responseError) {
         const { agentId, agentName } = notifyCtxRef.current
         if (agentId) {
           notifyGenerationComplete(agentId, {
@@ -481,8 +700,10 @@ export function useChatWsDispatcher(options: UseChatWsDispatcherOptions) {
       attachToolToThread,
       sendToolDecision,
       threadKey,
+      selectedBlueprint,
       useSuggestions,
       seatUnread,
+      options.disarmPendingSendWatchdog,
     ],
   )
   return handleWsEvent

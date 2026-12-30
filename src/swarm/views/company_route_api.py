@@ -1,4 +1,4 @@
-"""GET ``/v1/company-route/`` — auto-applied Company model (#1317).
+"""GET ``/v1/company-route/`` — auto-applied Company model.
 
 The payload is routing parameters for the signed-in principal. It never
 names a replacement seat or ``blueprint_id``. An unavailable Company model

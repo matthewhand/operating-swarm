@@ -7,6 +7,23 @@ import { ToastProvider } from '../../components/DaisyUI'
 import { resetConversationThreads } from '../../lib/chatMeter'
 import { clearAllQueuedSends } from '../../lib/chatQueue'
 
+/**
+ * #1874: a plain progress notice now follows a per-tier presentation mode and
+ * ships `none` on every tier. This file asserts that a team-target status event
+ * is NOT rendered as a bubble, which is a statement about chrome rather than
+ * about which mode is selected, so the suite pins `inline` — the behaviour it
+ * was written against — and asserts what it always asserted. All three modes
+ * are covered in
+ * `features/chat/__tests__/ChatMessageList.noticeRouting.test.tsx`.
+ */
+vi.mock('../../lib/responsivePrefs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../lib/responsivePrefs')>()
+  return {
+    ...actual,
+    loadNotificationModes: () => ({ mobile: 'inline', tablet: 'inline', desktop: 'inline' }),
+  }
+})
+
 type WsHandler = ((ev?: Event) => void) | null
 
 class MockWebSocket {
@@ -144,7 +161,10 @@ describe('ChatPage team member ?session= (REQ-171A-1 / #601)', () => {
     await openSocket()
 
     // #755: the member pick now rides the composer routing picker.
+    // The default seat is already checked, so All members clears it before
+    // an exclusive Stewie pick. Clicking Stewie alone would add him.
     fireEvent.click(await screen.findByTestId('routing-pill-agent'))
+    fireEvent.click(await screen.findByTestId('os-model-row-all'))
     fireEvent.click(await screen.findByTestId('os-model-row-stewie'))
 
     await waitFor(() => {

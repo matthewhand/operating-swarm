@@ -47,7 +47,7 @@ function apiFetch() {
 
 function renderEditor() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  return render(
+  const view = render(
     <MemoryRouter>
       <QueryClientProvider client={client}>
         <ToastProvider>
@@ -56,6 +56,8 @@ function renderEditor() {
       </QueryClientProvider>
     </MemoryRouter>,
   )
+  fireEvent.click(screen.getByRole('tab', { name: 'Media' }))
+  return view
 }
 
 describe('#527 AgentEditor persona avatar pickers', () => {

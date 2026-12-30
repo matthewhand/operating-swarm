@@ -3,11 +3,13 @@
 // delete/talk-lock, move-to-section, per-agent bubble-theme override, pane
 // menu, notification toggle + permission retry). Menu states stay
 // page-owned; this hook owns the commands that act on them.
-import { useCallback, type Dispatch, type SetStateAction } from 'react'
+import { useCallback, useState, type Dispatch, type SetStateAction } from 'react'
 import {
   setAgentBubbleTheme,
+  setSessionBubbleTheme,
   type BubbleTheme,
 } from '../../lib/bubbleTheme'
+import { parseRailChatRowId } from '../../lib/railChatRows'
 import {
   isAgentNotifyEnabled,
   disableAgentNotify,
@@ -15,6 +17,9 @@ import {
 } from '../../lib/agentNotifications'
 import {
   NEW_SECTION_TARGET,
+  PROVEN_SECTION_NAME,
+  PROVEN_SECTION_TARGET,
+  clearSectionFolder,
   createSection,
   createSectionWithAgent,
   deleteSection,
@@ -22,7 +27,9 @@ import {
   moveAgentToSection,
   moveSection,
   renameSection,
+  setSectionFolder,
   type RailSectionsState,
+  sectionFolder,
   toggleSectionInternalOnly,
 } from '../../lib/railSections'
 import { unpinAgent, type PinnedAgent } from '../../lib/pinnedAgents'
@@ -52,9 +59,20 @@ export interface RailMenuCommandsOptions {
   setPins: Dispatch<SetStateAction<PinnedAgent[]>>
   setNotifyIds: Dispatch<SetStateAction<string[]>>
   setNotifyHint: Dispatch<SetStateAction<NotifyOutcomeHint | null>>
+  /**
+   * #2364: which section the Folder dialog is editing, or null when it is
+   * closed. Kept here, with the other menu-owned command state, because the
+   * dialog is opened BY a menu selection — it is not a separate surface.
+   */
+  sectionFolderSectionId?: string | null
+  setSectionFolderSectionId?: Dispatch<SetStateAction<string | null>>
 }
 
 export function useRailMenuCommands(opts: RailMenuCommandsOptions) {
+  const [folderPicker, setFolderPicker] = useState<{
+    sectionId: string
+    initialPath: string
+  } | null>(null)
   const {
     menu: _menu,
     sectionMenu,
@@ -73,6 +91,7 @@ export function useRailMenuCommands(opts: RailMenuCommandsOptions) {
     setPins,
     setNotifyIds,
     setNotifyHint,
+    setSectionFolderSectionId,
   } = opts
   void _menu
 
@@ -81,6 +100,31 @@ export function useRailMenuCommands(opts: RailMenuCommandsOptions) {
     setSectionMenu(null)
     setPaneMenu(null)
   }, [setMenu, setSectionMenu, setPaneMenu])
+
+  /**
+   * #2364 — apply a Folder from the dialog, or clear it from the menu.
+   *
+   * Both write the same field through `setSectionFolder`, which sanitizes and
+   * then calls `saveRailSections` — so the change lands in the section state
+   * that `AgentSidebar.flushPrefsSave` already PATCHes to /v1/preferences/.
+   * There is no second request, no new endpoint and no per-section store to
+   * keep in step with the durable one.
+   */
+  const applySectionFolder = useCallback(
+    (sectionId: string, folder: string) => {
+      setSectionState((current) => setSectionFolder(current, sectionId, folder))
+      setSectionFolderSectionId?.(null)
+    },
+    [setSectionFolderSectionId, setSectionState],
+  )
+
+  const clearSectionFolderFor = useCallback(
+    (sectionId: string) => {
+      setSectionState((current) => clearSectionFolder(current, sectionId))
+      closeMenu()
+    },
+    [closeMenu, setSectionState],
+  )
 
   const commitSectionRename = useCallback(() => {
     if (!editingSectionId) return
@@ -113,6 +157,18 @@ export function useRailMenuCommands(opts: RailMenuCommandsOptions) {
           current.some((pin) => pin.id === agentId) ? unpinAgent(agentId, current) : current,
         )
       }
+      if (target === PROVEN_SECTION_TARGET) {
+        setSectionState((current) => {
+          const existing = current.sections.find((section) =>
+            section.id === target || section.name.trim().toLowerCase() === PROVEN_SECTION_NAME.toLowerCase(),
+          )
+          return existing
+            ? moveAgentToSection(current, agentId, existing.id)
+            : createSectionWithAgent(current, agentId, PROVEN_SECTION_NAME).state
+        })
+        closeMenu()
+        return
+      }
       if (target === NEW_SECTION_TARGET) {
         const created = createSectionWithAgent(sectionState, agentId)
         setSectionState(created.state)
@@ -126,11 +182,24 @@ export function useRailMenuCommands(opts: RailMenuCommandsOptions) {
     [closeMenu, isPinnedId, sectionState, setPins, setSectionState, startSectionRename],
   )
 
-  /** #724: dispatch the per-agent bubble-theme override from the rail menu. */
+  /**
+   * #724: dispatch the bubble-theme override from the rail menu.
+   *
+   * The submenu acts on the ROW it was opened on, and that row is what decides
+   * the level: a chat row names a session, so the choice is that conversation's
+   * and the seat stays the fallback; a seat row keeps writing the seat's own
+   * key exactly as before. Deriving it from the row id means the write lands
+   * on the same level the check mark in that same submenu was describing.
+   */
   const handleBubbleTheme = useCallback(
-    (agentId: string, theme: string) => {
-      if (!agentId) return
-      setAgentBubbleTheme(agentId, theme === '__default__' ? null : (theme as BubbleTheme))
+    (rowId: string, theme: string) => {
+      if (!rowId) return
+      const next = theme === '__default__' ? null : (theme as BubbleTheme)
+      // A rail chat row's id IS the composite key (`railChatRowId`) — the rail
+      // already treats that id as the conversation's identity, so the theme map
+      // keys on it rather than on a bare session id that two seats could share.
+      if (parseRailChatRowId(rowId)) setSessionBubbleTheme(rowId, next)
+      else setAgentBubbleTheme(rowId, next)
       closeMenu()
     },
     [closeMenu],
@@ -175,6 +244,19 @@ export function useRailMenuCommands(opts: RailMenuCommandsOptions) {
         closeMenu()
         return
       }
+      if (id === 'section-set-folder' || id === 'section-folder') {
+        // The picker browses real server directories, so an assigned folder is
+        // always a path that exists and is permitted - nothing is typed blind.
+        const initialPath = sectionFolder(sectionState, sectionId) || ''
+        setFolderPicker({ sectionId, initialPath })
+        closeMenu()
+        return
+      }
+      if (id === 'section-clear-folder' || id === 'section-folder-clear') {
+        setSectionState((current) => setSectionFolder(current, sectionId, undefined))
+        closeMenu()
+        return
+      }
       if (id === 'section-move-up') {
         setSectionState((current) => moveSection(current, sectionId, 'up'))
         closeMenu()
@@ -193,10 +275,12 @@ export function useRailMenuCommands(opts: RailMenuCommandsOptions) {
     },
     [
       cancelSectionRename,
+      clearSectionFolderFor,
       closeMenu,
       editingSectionId,
       sectionMenu,
       sectionState,
+      setSectionFolderSectionId,
       setSectionState,
       startSectionRename,
     ],
@@ -269,7 +353,22 @@ export function useRailMenuCommands(opts: RailMenuCommandsOptions) {
     })
   }, [notifyHint, setNotifyHint, setNotifyIds])
 
+  const closeFolderPicker = useCallback(() => setFolderPicker(null), [])
+  const commitFolderPicker = useCallback(
+    (path: string) => {
+      if (folderPicker) {
+        const { sectionId } = folderPicker
+        setSectionState((current) => setSectionFolder(current, sectionId, path))
+      }
+      setFolderPicker(null)
+    },
+    [folderPicker, setSectionState],
+  )
+
   return {
+    folderPicker,
+    closeFolderPicker,
+    commitFolderPicker,
     closeMenu,
     commitSectionRename,
     cancelSectionRename,
@@ -278,6 +377,7 @@ export function useRailMenuCommands(opts: RailMenuCommandsOptions) {
     handleBubbleTheme,
     openSectionMenuAt,
     handleSectionMenuSelect,
+    applySectionFolder,
     openPaneMenuAt,
     handlePaneMenuSelect,
     toggleNotify,

@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-# In-product paths. Settings is the SPA sheet (#1442), not the Django dump.
+# In-product paths. Settings is the SPA sheet, not the Django dump.
 SPA_SETTINGS_INFERENCE_HREF = "/chat?settings=llm-profiles"
 CREATE_PATHS = {
     "agent": "/agent-creator/",

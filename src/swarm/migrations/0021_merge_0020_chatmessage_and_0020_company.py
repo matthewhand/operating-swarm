@@ -1,7 +1,7 @@
 """Merge the two 0020 leaves that landed from separate branches.
 
-`0020_company` (#1315) and `0020_chatmessage_extra_chatconversation_ui_events`
-(#1440) were both created against `0019_alter_chatattachment_id_alter_herdragent_remote`,
+`0020_company` and `0020_chatmessage_extra_chatconversation_ui_events`
+were both created against `0019_alter_chatattachment_id_alter_herdragent_remote`,
 so neither depends on the other and Django sees two leaf nodes in the `swarm`
 graph. `manage.py migrate` refuses to run at all in that state:
 
@@ -14,7 +14,7 @@ other creates the Company model -- so this merge has no operations and applies
 both in dependency order. It exists only to give the graph a single leaf.
 
 This went unnoticed because the `postgres-migrate` job is the only CI check
-that runs `migrate`, and the Actions budget has been exhausted (#1346) so no
+that runs `migrate`, and the Actions budget has been exhausted so no
 job can start. It reached 845 test errors and would have crash-looped the next
 deploy of `main`.
 

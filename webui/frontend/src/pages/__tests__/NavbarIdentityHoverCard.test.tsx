@@ -5,7 +5,6 @@ import { MemoryRouter } from 'react-router-dom'
 import { ToastProvider } from '../../components/DaisyUI'
 import ChatPage from '../ChatPage'
 import * as agentEditorModule from '../../lib/agentSettings'
-import { OPEN_GENERATIONS_EVENT } from '../../components/settings/generationsEntry'
 import { declaration, readCssSource } from '../../lib/__tests__/helpers/cssRules'
 
 /**
@@ -63,10 +62,26 @@ describe('REQ-214: Navbar agent identity hover card', () => {
     vi.stubGlobal('WebSocket', MockWebSocket)
     vi.stubGlobal(
       'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => ({ results: [] }),
-      } as Response),
+      vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+        const path = String(input)
+        if (path.includes('/activity/?capability=1')) {
+          return { ok: true, status: 200, json: async () => ({ supported: true, computer_supported: true }) } as Response
+        }
+        let body: unknown = { results: [] }
+        if (path.endsWith('/support/routines/')) {
+          body = { routines: [
+            { id: 'upcoming', name: 'Prepare agenda', active: true, next_run: '2099-04-12T09:00:00Z' },
+            { id: 'disabled', name: 'Paused routine', active: false, next_run: '2099-04-12T08:00:00Z' },
+          ] }
+        }
+        if (path.endsWith('/support/sandbox-display/')) {
+          body = { provider: 'bare_metal', reason: 'no_active_sandbox', available: true, display: null, sandbox: null }
+        }
+        if (path.endsWith('/support/media/')) {
+          body = { media: [{ id: 'agenda', name: 'agenda.txt', content_type: 'text/plain', size: 12 }] }
+        }
+        return { ok: true, status: 200, json: async () => body } as Response
+      }),
     )
   })
 
@@ -127,32 +142,18 @@ describe('REQ-214: Navbar agent identity hover card', () => {
     // Avatar, name, and pencil are inside the card
     const avatar = card.querySelector('.os-chat-header__avatar')
     expect(avatar).toBeInTheDocument()
-    expect(card).toHaveTextContent('Support')
+    expect(card).toHaveTextContent('Primary')
     const pencil = card.querySelector('.os-navbar-edit-btn')
     expect(pencil).toBeInTheDocument()
 
     fireEvent.click(screen.getByTestId('header-avatar-generations'))
     expect(openEditorSpy).not.toHaveBeenCalled()
-    // #1258: the avatar opens agent configuration — never generations.
-    expect(screen.getByTestId('agent-config-sidepane')).toBeInTheDocument()
-    expect(screen.queryByTestId('generations-panel')).toBeNull()
+    const pane = screen.getByRole('complementary', { name: 'Agent panel' })
+    expect(within(pane).getByRole('button', { name: /^Settings$/ })).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(within(pane).getByRole('button', { name: /^Activity$/ }))
+    expect(within(pane).getByRole('button', { name: /^Activity$/ })).toHaveAttribute('aria-pressed', 'true')
+    expect(within(pane).queryByRole('tab', { name: 'Library' })).not.toBeInTheDocument()
+    expect(screen.queryByTestId('agent-activity-sidepane')).not.toBeInTheDocument()
 
-    // #1354: the diagnostics entry moved to Settings; the sheet dispatches
-    // this event and the mounted chat header opens the panel.
-    await act(async () => {
-      window.dispatchEvent(new CustomEvent(OPEN_GENERATIONS_EVENT))
-    })
-    expect(await screen.findByTestId('generations-panel')).toBeInTheDocument()
-
-    openEditorSpy.mockClear()
-    fireEvent.click(card)
-    expect(openEditorSpy).not.toHaveBeenCalled()
-
-    fireEvent.click(within(card).getByRole('button', { name: 'Edit agent' }))
-    expect(openEditorSpy).toHaveBeenCalledWith(
-      expect.objectContaining({ agentId: 'support' })
-    )
-
-    openEditorSpy.mockRestore()
   })
 })

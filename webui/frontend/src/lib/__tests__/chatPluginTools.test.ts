@@ -9,6 +9,7 @@ import {
   saveEnabledPluginToolIds,
   setPluginToolEnabled,
   snapshotPluginToolOrder,
+  pluginToolIdentity,
   sortPluginTools,
   toolsFromMcpPlugins,
   visiblePluginTools,
@@ -55,11 +56,20 @@ describe('plugin tool sort and search', () => {
 
   it('freezes snapshot order while filtering even if enablement changes (#278)', () => {
     const snapshot = snapshotPluginToolOrder([zebra, apple, mid], [])
-    expect(snapshot).toEqual(['apple_tool', 'mid_tool', 'zebra_tool'])
+    expect(snapshot).toEqual([apple, mid, zebra].map(pluginToolIdentity))
     const frozen = visiblePluginToolsFrozen([zebra, apple, mid], 'e', snapshot)
     expect(frozen.map((tool) => tool.id)).toEqual(['apple_tool', 'mid_tool', 'zebra_tool'])
     const resorted = visiblePluginTools([zebra, apple, mid], 'e', ['zebra_tool'])
     expect(resorted.map((tool) => tool.id)).toEqual(['zebra_tool', 'apple_tool', 'mid_tool'])
+  })
+
+  it('deduplicates only matching sources and prefers an exact tool name', () => {
+    const time = { ...apple, id: 'get_current_time', name: 'Get Current Time' }
+    const other = { ...time, serverId: 'other' }
+    const unrelated = { ...mid, description: 'Get current time while clicking' }
+    const tools = [time, time, other, unrelated]
+    expect(visiblePluginToolsFrozen(tools, 'Get Current Time', snapshotPluginToolOrder(tools, [])))
+      .toEqual([time, other])
   })
 
   it('filters by name, description, and server', () => {
@@ -138,6 +148,23 @@ describe('catalog degrade', () => {
     expect(resolved.source).toBe('live')
     expect(JSON.stringify(resolved.tools)).not.toMatch(/BRAVE|API_KEY|secret/i)
     expect(resolved.tools[0].id).toBe('web_search')
+  })
+
+  it('retains same-name tools from different fallback catalog servers', () => {
+    const resolved = resolvePluginCatalog({
+      skills: [],
+      inference: { traits: [], cli_traits: {}, model_traits: {}, model_flags: {} },
+      tools: {
+        capabilities: ['read_file'],
+        mcp_catalog: ['first', 'second', 'first'].map(name => ({
+          name, provides: ['read_file'], command: '', args: [],
+          needs_auth: false, auth_env: [], note: '',
+        })),
+      },
+    })
+    expect(resolved.tools.map(tool => [tool.id, tool.serverId])).toEqual([
+      ['read_file', 'first'], ['read_file', 'second'],
+    ])
   })
 
   it('maps discovered MCP plugin tools and skips disabled servers', () => {

@@ -59,6 +59,10 @@ def test_fetch_on_mode_does_not_append_to_old_transcript(test_user, tmp_path, mo
     assert consumer.conversation_id != old_cid
     minted = consumer.conversation_id
     assert minted.startswith("task-")
+    assert not ChatConversation.objects.filter(conversation_id=minted).exists()
+    assert fetch_sync(consumer, old_cid) == []
+    assert not ChatConversation.objects.filter(conversation_id=consumer.conversation_id).exists()
+    consumer.conversation_id = minted
 
     save_sync(
         consumer,

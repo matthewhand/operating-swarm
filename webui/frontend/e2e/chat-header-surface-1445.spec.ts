@@ -46,7 +46,7 @@ async function stubApis(page: Page) {
       body: JSON.stringify(REMOTES),
     }),
   )
-  await page.route('**/health**', (route) =>
+  await page.route(/\/health(?:\/|\?|$)/, (route) =>
     route.fulfill({
       status: 200,
       contentType: 'application/json',

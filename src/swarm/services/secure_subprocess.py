@@ -14,7 +14,8 @@ def execute_command_safe(
     timeout: int | None = None,
     capture_output: bool = True,
     text: bool = True,
-    check: bool = False
+    check: bool = False,
+    env: dict | None = None
 ) -> subprocess.CompletedProcess:
     """
     Execute a command safely without shell=True vulnerability.
@@ -25,6 +26,9 @@ def execute_command_safe(
         capture_output: Capture stdout and stderr
         text: Return output as string (True) or bytes (False)
         check: Raise CalledProcessError if command fails
+        env: Optional environment for the child (inherited when None). Used to
+            widen a child's PATH to the same dirs the product resolves
+            CLIs from, without mutating ``os.environ``.
 
     Returns:
         CompletedProcess with result
@@ -58,7 +62,8 @@ def execute_command_safe(
         capture_output=capture_output,
         text=text,
         timeout=timeout,
-        check=check
+        check=check,
+        env=env
     )
 
     return result

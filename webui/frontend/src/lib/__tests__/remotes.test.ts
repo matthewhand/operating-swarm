@@ -4,6 +4,7 @@ import {
   configuredRemotes,
   herdrLocationLabel,
   isHerdrKind,
+  isSendEligible,
   remoteKindLabel,
   remoteKinds,
   remoteSelectPlaceholder,
@@ -15,9 +16,7 @@ describe('remotes catalog (REQ-59)', () => {
     expect(remoteKindLabel('omb')).toBe('OpenMousBot')
     expect(remoteKindLabel('openmousbot')).toBe('OpenMousBot')
     expect(remoteKindLabel('hermes')).toBe('Hermes')
-    expect(remoteKindLabel('open-swarm')).toBe('Operating Swarm')
-    expect(remoteKindLabel('os-peer')).toBe('Operating Swarm')
-    expect(remoteKindLabel('swarm')).toBe('Operating Swarm')
+    expect(remoteKindLabel('open-swarm')).toBe('open-swarm')
     expect(remoteKindLabel('octop')).toBe('Tencent Octop')
     expect(remoteKindLabel('tencent-octop')).toBe('Tencent Octop')
     expect(remoteKindLabel('omb')).not.toMatch(/\bOMB\b/)
@@ -135,5 +134,25 @@ describe('remotes catalog (REQ-59)', () => {
         ssh_port: 22,
       }),
     ).toBe('SSH herdr@herdr.example.test')
+  })
+})
+
+
+describe('remote send eligibility', () => {
+  it('honors explicit refusal without disabling legacy ordinary connections', () => {
+    expect(isSendEligible({ id: 'sample', kind: 'hermes' })).toBe(true)
+    expect(isSendEligible({ id: 'sample', kind: 'hermes', capabilities: {} })).toBe(true)
+    expect(isSendEligible({ id: 'sample', kind: 'hermes', capabilities: { send: true } })).toBe(true)
+    expect(isSendEligible({ id: 'sample', kind: 'hermes', capabilities: { send: false } })).toBe(false)
+  })
+
+  it('rejects every Orca alias regardless of its advertised send support', () => {
+    for (const kind of ['orca', 'orca-ade', 'orca_ade', 'orca-ide', ' ORCA ']) {
+      expect(isSendEligible({ id: 'custom-instance', kind })).toBe(false)
+      expect(isSendEligible({ id: 'custom-instance', kind, capabilities: { send: true } })).toBe(false)
+    }
+    expect(isSendEligible({ id: 'ORCA' })).toBe(false)
+    expect(isSendEligible({ id: 'orca-ide', kind: '  ' })).toBe(false)
+    expect(isSendEligible({ id: 'orca', kind: 'hermes' })).toBe(true)
   })
 })

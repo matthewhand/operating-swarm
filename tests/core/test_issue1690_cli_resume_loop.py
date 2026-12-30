@@ -25,7 +25,7 @@ import pytest
 
 from swarm.blueprints.cli_agent.blueprint_cli_agent import CliAgentBlueprint
 from swarm.core import chat_store, cli_catalog
-from swarm.core.cli_sessions import get_cli_session
+from swarm.core.cli_sessions import get_cli_session, put_cli_session
 
 # A fake host CLI. It behaves like the real ones: a resume flag names an
 # existing session, otherwise a brand new one is minted. Every invocation is
@@ -91,7 +91,14 @@ def _seat(tmp_path: Path, cli: str):
     script.write_text(f"#!{sys.executable}\n" + _FAKE_CLI, encoding="utf-8")
     script.chmod(0o755)
     catalog = cli_catalog.CATALOG[cli]
-    cmd = [str(script), *catalog["cmd"][1:]]
+    if sys.platform == "win32":
+        wrapper = tmp_path / f"{cli}.cmd"
+        wrapper.write_text(
+            f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n', encoding="utf-8"
+        )
+        cmd = [str(wrapper), *catalog["cmd"][1:]]
+    else:
+        cmd = [str(script), *catalog["cmd"][1:]]
     raw = {"cmd": cmd, "parse": catalog.get("parse", "text")}
     if catalog.get("prompt_mode"):
         raw["prompt_mode"] = catalog["prompt_mode"]
@@ -109,12 +116,13 @@ async def _collect(gen) -> list[dict]:
     return [chunk async for chunk in gen]
 
 
-def _text(chunks) -> str:
+def _text(chunks, *, stream=False) -> str:
     text = ""
     for chunk in chunks:
         msgs = chunk.get("messages") if isinstance(chunk, dict) else None
         if msgs and msgs[0].get("content") is not None:
-            text = str(msgs[0]["content"])
+            content = str(msgs[0]["content"])
+            text = text + content if stream else content
     return text
 
 
@@ -138,6 +146,53 @@ def _runs(log: Path) -> list[list[str]]:
     ]
 
 
+#: Populated by the ``persistent_workspace`` fixture below. A dict rather than
+#: another fixture argument, so every call site in this file keeps its shape.
+_WORKSPACE: dict[str, str] = {}
+
+
+@pytest.fixture(autouse=True)
+def persistent_workspace(tmp_path, monkeypatch):
+    """Give the seat a workspace that is still there on turn 2.
+
+    A blank ``workdir`` mints a marked per-run directory and removes it when the
+    run ends. That is the ordinary production shape, and for the three catalog
+    CLIs whose sessions are keyed by that directory — ``grok``, ``omp``, ``qwen``,
+    declared ``session_workspace_scoped`` — a stored id from turn 1 is then
+    genuinely unresumable, so the workspace guard refuses to replay it and
+    starts a fresh session. That behaviour is asserted where it belongs, in
+    ``tests/core/test_cli_session_workspace_guard.py``.
+
+    What *this* file asserts is different: that the resume loop is closed, i.e.
+    that turn 2 carries turn 1's id on its argv. That is only reachable in a seat
+    whose workspace still exists, so the fixture pins one. For ``gemini``,
+    ``_gemini_resume_guard`` refuses the turn when
+    ``gemini_session_file_for_project`` returns ``None``. The fake CLI mints
+    ``host-sess-N``, which is not a canonical UUID, and it writes no native
+    store file, so the real lookup returns ``None`` before argv is built.
+    Writing a store file would not reach that argv: the id fails the UUID
+    gate first. The fixture stubs the lookup with a path under this test's
+    ``tmp_path``. The guard compares the result to ``None`` and does not open
+    the path, so the file is left absent on purpose. Every assertion below is
+    unchanged; the premise they were written against — a session that can
+    still be resumed — is simply made true instead of assumed.
+    """
+    root = tmp_path / "workspaces"
+    root.mkdir()
+    monkeypatch.setenv("SWARM_WORKSPACES_DIR", str(root))
+    monkeypatch.setattr(
+        "swarm.core.cli_session_stores.gemini_session_file_for_project",
+        lambda *a, **k: tmp_path / "fake_gemini_session.json",
+    )
+    seat_ws = root / "seat"
+    seat_ws.mkdir()
+    _WORKSPACE["path"] = str(seat_ws)
+    try:
+        yield str(seat_ws)
+    finally:
+        _WORKSPACE.pop("path", None)
+
+
 async def _turn(
     bp: CliAgentBlueprint,
     seat: str,
@@ -151,6 +206,8 @@ async def _turn(
     params: dict = {"user_key": user_key, "agent": seat, "cli": cli}
     if cid:
         params["conversation_id"] = cid
+    if "path" in _WORKSPACE:
+        params["workdir"] = _WORKSPACE["path"]
     bp.set_params(params)
     return await _collect(bp.run([{"role": "user", "content": text}], stream=stream))
 
@@ -159,6 +216,7 @@ def _resume_argv_for(cli: str) -> list[str]:
     return list((cli_catalog.session_policy(cli) or {}).get("resume_argv") or [])
 
 
+@pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("cli", MATRIX)
 async def test_followup_turn_replays_the_stored_session_id(tmp_path, monkeypatch, cli):
     """THE bug: turn 2 must carry turn 1's host session id on its argv.
@@ -170,6 +228,15 @@ async def test_followup_turn_replays_the_stored_session_id(tmp_path, monkeypatch
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     seat = f"seat-{cli}"
+    if cli == "grok":
+        put_cli_session("u1690", seat, cli, "existing-retired-session")
+        first = await _turn(bp, seat, cli, "one", stream=False)
+        second = await _turn(bp, seat, cli, "two", stream=False)
+        assert "authorization" in str(first) and "authorization" in str(second)
+        assert not _runs(log)
+        assert get_cli_session("u1690", seat, cli) == "existing-retired-session"
+        return
+
 
     first = await _turn(bp, seat, cli, "remember: the pin is 7")
     second = await _turn(bp, seat, cli, "what was the pin?")
@@ -194,13 +261,23 @@ async def test_followup_turn_replays_the_stored_session_id(tmp_path, monkeypatch
         assert token not in runs[0], f"{cli}: turn 1 already injected {token!r}"
 
 
+@pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("cli", MATRIX)
 async def test_followup_turn_keeps_the_id_it_replayed(tmp_path, monkeypatch, cli):
     """A resume must not be one-shot: the id stays on the thread afterwards."""
-    bp, _, env = _seat(tmp_path, cli)
+    bp, log, env = _seat(tmp_path, cli)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     seat = f"keep-{cli}"
+    if cli == "grok":
+        put_cli_session("u1690", seat, cli, "existing-retired-session")
+        first = await _turn(bp, seat, cli, "one", stream=False)
+        second = await _turn(bp, seat, cli, "two", stream=False)
+        assert "authorization" in str(first) and "authorization" in str(second)
+        assert not _runs(log)
+        assert get_cli_session("u1690", seat, cli) == "existing-retired-session"
+        return
+
 
     await _turn(bp, seat, cli, "one")
     stored = get_cli_session("u1690", seat, cli)
@@ -209,6 +286,7 @@ async def test_followup_turn_keeps_the_id_it_replayed(tmp_path, monkeypatch, cli
     assert get_cli_session("u1690", seat, cli) == stored
 
 
+@pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("cli", ISSUE_CLIS)
 async def test_streaming_followup_turn_replays_the_stored_session_id(
     tmp_path, monkeypatch, cli
@@ -223,12 +301,21 @@ async def test_streaming_followup_turn_replays_the_stored_session_id(
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     seat = f"stream-{cli}"
+    if cli == "grok":
+        put_cli_session("u1690", seat, cli, "existing-retired-session")
+        first = await _turn(bp, seat, cli, "one", stream=True)
+        second = await _turn(bp, seat, cli, "two", stream=True)
+        assert "authorization" in str(first) and "authorization" in str(second)
+        assert not _runs(log)
+        assert get_cli_session("u1690", seat, cli) == "existing-retired-session"
+        return
+
 
     first = await _turn(bp, seat, cli, "remember: the pin is 7", stream=True)
     second = await _turn(bp, seat, cli, "what was the pin?", stream=True)
 
-    first_id = _sid(_text(first))
-    second_id = _sid(_text(second))
+    first_id = _sid(_text(first, stream=True))
+    second_id = _sid(_text(second, stream=True))
     assert second_id == first_id, (
         f"{cli}: streaming — turn 1 minted {first_id}, turn 2 minted "
         f"{second_id}. argv: {_runs(log)}"
@@ -236,6 +323,7 @@ async def test_streaming_followup_turn_replays_the_stored_session_id(
     assert get_cli_session("u1690", seat, cli) == first_id
 
 
+@pytest.mark.django_db(transaction=True)
 async def test_turn_announces_the_resume_instead_of_a_new_session(tmp_path, monkeypatch):
     """The user-facing line must match what actually happened."""
     bp, _, env = _seat(tmp_path, "agy")
@@ -252,6 +340,7 @@ async def test_turn_announces_the_resume_instead_of_a_new_session(tmp_path, monk
     assert not any("Carried context" in n for n in _notices(second)), _notices(second)
 
 
+@pytest.mark.django_db(transaction=True)
 async def test_kilocode_is_honest_about_never_resuming(tmp_path, monkeypatch):
     """kilo 1.0.0 has no session flag (#1658). The seat must say so, not fake it.
 
@@ -323,7 +412,48 @@ def _cid(cli: str) -> str:
     return f"chat-minted-1690-{cli}"
 
 
-@pytest.mark.django_db
+# `transaction=True` is REQUIRED here, for the same reason as on
+# `test_thread_stem_tracks_the_thread_layer_it_mirrors` below. This is an ASYNC
+# test whose database work runs on a *different connection* from the one
+# pytest-django's plain `django_db` atomic block wraps, so the writes COMMIT FOR
+# REAL and are never rolled back. The casualties here are the transcript itself:
+# the two `append_message` calls below leave eight `ChatMessage` rows, measured
+# -- two per parametrised run across the four CLIs in `ISSUE_CLIS` -- alongside
+# the `User` and `ChatConversation` rows that go with them.
+#
+# Those rows then broke ten tests in a much later file:
+# `tests/views/test_chat_jobs_api.py` asserts on *unfiltered* counts --
+# `ChatMessage.objects.count() == 1`,
+# `ChatMessage.objects.filter(sender="user").count() == 1`,
+# `not ChatMessage.objects.exists()` -- over a table it creates rows in and
+# never clears. Ten of its fourteen failed:
+#   test_lost_start_receipt_and_retry_have_one_canonical_input
+#   test_reusing_key_with_changed_input_conflicts
+#   test_wrong_conversation_or_seat_has_no_write[agent_id]
+#   test_wrong_conversation_or_seat_has_no_write[conversation_id]
+#   test_unsupported_work_is_rejected_before_canonical_write[approval]
+#   test_unsupported_work_is_rejected_before_canonical_write[kind]
+#   test_cancellation_is_requested_until_worker_acknowledges
+#   test_restart_expires_receipt_without_replay
+#   test_terminal_result_is_inserted_once
+#   test_purged_conversation_is_not_resurrected
+# They pass in isolation and after this file, which is why it read as an
+# order-dependent flake in a file with nothing to do with CLI resume.
+#
+# The ordering that hides it is worth naming, because it is why grouping the
+# tree by directory keeps reporting "all green": any
+# `django_db(transaction=True)` test flushes the database at teardown, so the
+# leak is erased before the victim file runs, and the casualty only appears when
+# this test and the victim are collected adjacently. That adjacency is not
+# stable either -- `pytest --collect-only` in this tree yields
+# filesystem-walk order, not sorted order, so which two files sit next to each
+# other changes with the checkout. A bisect that grouped by directory and
+# included a transactional test therefore erased the evidence it was looking
+# for. Reproduced with just the two files:
+#   pytest tests/core/test_issue1690_cli_resume_loop.py::\
+# test_minted_conversation_resumes_across_turns tests/views/test_chat_jobs_api.py
+# -> 11 failed, 7 passed before, 14 passed after.
+@pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("cli", ISSUE_CLIS)
 async def test_minted_conversation_resumes_across_turns(monkeypatch, tmp_path, cli):
     """A real seat thread: minted ``conversation_id``, real user, real persist.
@@ -350,6 +480,15 @@ async def test_minted_conversation_resumes_across_turns(monkeypatch, tmp_path, c
     cid = _cid(cli)
     assert cid != chat_store.conversation_id_for(user, seat)
 
+    if cli == "grok":
+        put_cli_session(user_key, seat, cli, "existing-retired-session", conversation_id=cid)
+        first = await _turn(bp, seat, cli, "one", cid=cid, user_key=user_key)
+        second = await _turn(bp, seat, cli, "two", cid=cid, user_key=user_key)
+        assert "authorization" in str(first) and "authorization" in str(second)
+        assert not _runs(log)
+        assert get_cli_session(user_key, seat, cli, conversation_id=cid) == "existing-retired-session"
+        return
+
     first = await _turn(bp, seat, cli, "remember: the pin is 7", cid=cid, user_key=user_key)
     first_id = _sid(_text(first))
     # The consumer stores each turn as one ChatMessage row; that is what
@@ -359,6 +498,18 @@ async def test_minted_conversation_resumes_across_turns(monkeypatch, tmp_path, c
     )
     await sync_to_async(append_message)(
         user, seat, cid, {"role": "assistant", "content": _text(first)}
+    )
+
+    # The rows are asserted here, not only in the guard below. A guard that asks
+    # "did anything survive?" is satisfied just as well by a test that wrote
+    # nothing, so it says nothing unless the write is asserted to have happened.
+    # This is the same reason `test_async_django_db_isolation.py` keeps its
+    # leaky half: an absence is only evidence if the presence was measured.
+    from swarm.models import ChatMessage
+
+    assert ChatMessage.objects.filter(conversation_id=cid).count() == 2, (
+        f"{cli}: the two transcript writes did not land, so the isolation guard "
+        f"below would pass for the wrong reason"
     )
 
     # The invariant, stated on the file itself: the id and the stamp that
@@ -381,6 +532,59 @@ async def test_minted_conversation_resumes_across_turns(monkeypatch, tmp_path, c
     )
     assert f"RESUMED {first_id}" in _text(second), _text(second)
     assert get_cli_session(user_key, seat, cli, conversation_id=cid) == first_id
+
+
+# --- regression guard for the transcript leak fixed above -------------------
+# A real behavioural assertion, not a marker check. It runs AFTER
+# `test_minted_conversation_resumes_across_turns` in the same session and asks
+# whether anything that test wrote is still in the database. If `transaction=True`
+# is ever reverted to a plain `django_db`, the async test's writes commit for
+# real, these rows reappear, and THIS fails -- naming the defect at its actual
+# boundary rather than at a decorator.
+#
+# It has to sit HERE, immediately after the test and before
+# `test_thread_stem_tracks_the_thread_layer_it_mirrors`. That test is itself
+# `transaction=True`, so it FLUSHES at teardown: a guard placed after it would
+# be satisfied by that flush rather than by this test being contained, and would
+# go on passing after the marker was reverted. An isolation guard that can be
+# satisfied by an unrelated teardown is not a guard.
+#
+# The conversation ids are the test's own (`_cid`), so this is specific: it is
+# not satisfied by a tree where `append_message` writes nothing, which is the
+# other way it could be vacuous -- and the write is asserted inside the test
+# above so that case is closed too.
+@pytest.mark.django_db
+def test_the_minted_test_leaves_no_durable_transcript_behind():
+    from django.contrib.auth import get_user_model
+
+    from swarm.models import ChatConversation, ChatMessage
+
+    leaked_messages = list(
+        ChatMessage.objects.filter(
+            conversation__conversation_id__startswith="chat-minted-1690-"
+        ).values_list("conversation__conversation_id", "sender")
+    )
+    assert leaked_messages == [], (
+        "the async test above committed ChatMessage rows that outlived it, and "
+        f"they broke ten tests in tests/views/test_chat_jobs_api.py: {leaked_messages!r}"
+    )
+    leaked_conversations = list(
+        ChatConversation.objects.filter(
+            conversation_id__startswith="chat-minted-1690-"
+        ).values_list("conversation_id", flat=True)
+    )
+    assert leaked_conversations == [], (
+        f"the async test above committed ChatConversation rows that outlived it: "
+        f"{leaked_conversations!r}"
+    )
+    leaked_users = list(
+        get_user_model()
+        .objects.filter(username__startswith="issue1690-")
+        .values_list("username", flat=True)
+    )
+    assert leaked_users == [], (
+        f"the async test above committed User rows that outlived it: {leaked_users!r}"
+    )
 
 
 # `transaction=True` is REQUIRED here, not a style choice. This is an ASYNC

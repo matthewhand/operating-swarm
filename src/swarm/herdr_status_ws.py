@@ -1,4 +1,4 @@
-"""#1729 — the Herdr status websocket.
+"""the Herdr status websocket.
 
 A Herdr pane's status belongs to **no conversation**, and that is exactly why
 it does not ride the SPA multiplex socket

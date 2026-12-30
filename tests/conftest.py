@@ -1,4 +1,9 @@
+from __future__ import annotations
+
+import asyncio
 import os
+import random
+import sys
 
 # MUST run before anything imports swarm.settings. pytest-django imports it
 # during collection, and settings.py:17 calls load_swarm_dotenv() at module
@@ -23,6 +28,14 @@ from asgiref.sync import sync_to_async  # noqa: E402
 # explicitly set DJANGO_DEBUG.
 os.environ.setdefault("DJANGO_DEBUG", "true")
 
+if sys.platform == "win32":
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_asyncio_loop_factories():
+        """Use the subprocess-capable native asyncio loop on Windows."""
+        return {"windows-proactor": asyncio.ProactorEventLoop}
+
+
 @pytest.fixture(autouse=True)
 def isolate_swarm_chat_dir(tmp_path, monkeypatch):
     """Keep per-agent chat JSON off the real XDG/home tree during tests."""
@@ -42,16 +55,10 @@ def isolate_xdg_config(tmp_path, monkeypatch):
     """
     xdg = tmp_path / "xdg-config-home"
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+    if sys.platform == "win32":
+        monkeypatch.setenv("SWARM_CONFIG_DIR", str(xdg / "swarm"))
+        monkeypatch.setenv("SWARM_USER_DATA_DIR", str(tmp_path / "swarm-data"))
     monkeypatch.setenv("HOME", str(xdg))
-    # Explicit overlays outrank HOME/XDG, and native Windows uses APPDATA.
-    # Without clearing/pinning these, one test can mutate the caller's store
-    # and leak rosters into later tests despite the apparent XDG isolation.
-    monkeypatch.delenv("SWARM_CONFIG_DIR", raising=False)
-    monkeypatch.delenv("SWARM_CONFIG_PATH", raising=False)
-    monkeypatch.setenv("SWARM_USER_DATA_DIR", str(tmp_path / "data"))
-    monkeypatch.setenv("APPDATA", str(xdg / "appdata"))
-    monkeypatch.setenv("LOCALAPPDATA", str(xdg / "localappdata"))
-    monkeypatch.setenv("USERPROFILE", str(xdg))
 
 
 @pytest.fixture(autouse=True)
@@ -67,6 +74,43 @@ def isolate_custom_blueprint_registry():
     api_views._custom_blueprints_registry.clear()
     yield
     api_views._custom_blueprints_registry.clear()
+
+
+@pytest.fixture(autouse=True)
+def isolate_cli_run_owner():
+    """No test may inherit another test's CLI turn owner.
+
+    ``core.cli_run_registry._current_owner`` is a ContextVar bound for the
+    duration of one CLI turn, so nested ``stream_run`` calls report the seat
+    that made the turn. ``blueprints/cli_agent.run`` binds it inside an *async
+    generator*, and a generator the consumer abandons is finalised by the event
+    loop in a different context: ``reset_run_owner`` then raises
+    ``ValueError: Token was created in a different Context`` (swallowed as
+    "Exception ignored"), and the restore never happens.
+
+    Measured on 2026-10-04 at ``5553f202e``: 53 binds, 2 failed resets, and
+    every later test in the process then read the stale owner
+    ``{'user_key': 'u0', 'agent_id': 'cli_agent', 'conversation_id': ''}``
+    bound by ``tests/api/test_blueprint_api_smoke.py``. Four workspace-
+    confinement tests in #2162 failed only in a full-suite ordering because
+    ``team_roster_executor._run_cli_member`` read that owner and resolved the
+    member id to ``cli_agent`` instead of the seat under test.
+
+    A live request cannot leak this way — its context dies with the request —
+    so this is test-harness isolation, the same layer as
+    ``isolate_app_config`` above, not a change to what a turn records. It is
+    also not a licence to leave the product defect: the swallowed ValueError in
+    ``reset_run_owner`` is reported to the A-085 owner separately.
+    """
+    from swarm.core import cli_run_registry
+
+    # Set-and-clear rather than snapshot-and-restore: restoring the value we
+    # found would hand the same stale owner to the next test.
+    cli_run_registry._current_owner.set(None)
+    try:
+        yield
+    finally:
+        cli_run_registry._current_owner.set(None)
 
 
 @pytest.fixture(autouse=True)
@@ -91,20 +135,114 @@ def isolate_app_config():
         app.config = saved
 
 
+@pytest.fixture(autouse=True)
+def isolate_agent_router_singleton():
+    """No test may inherit another test's lazily built router blueprint.
+
+    ``swarm.views.agent_router_views.agent_router`` is a process-global lazy
+    singleton: ``get_agent_router_blueprint()`` builds an
+    ``AgentRouterBlueprint`` once and every later reader in that process gets
+    the same object. Its shape is decided *at build time* by whether
+    ``OPENAI_API_KEY`` was set — with a key the ``router`` seat registers, and
+    without one ``_create_router_agent`` fails, is caught, and the seat silently
+    vanishes from ``GET /v1/agents/``.
+
+    So one keyed test that reaches ``/v1/agents/`` used to decide the roster for
+    every test after it in the same process. Measured on 2026-10-04 at
+    ``14d8eda17``: ``tests/test_agent_router.py::test_list_agents_endpoint``
+    collected after ``tests/core/test_rail_role_from_either_owner_1771.py``
+    failed ``assert 'router' in agents``; the same two files in the opposite
+    order passed 42/42. Two files then each carried their own private copy of
+    the invalidation for that one ordering, which left every *other* reader of
+    the rail unprotected. This is the single owner for all of them.
+
+    Set-and-clear, like ``isolate_cli_run_owner`` above and for the same
+    reason: restoring whatever we found would hand the same cached blueprint to
+    the next test, which is the leak rather than the fix.
+
+    ``OPENAI_API_KEY`` is deliberately *not* set here. A keyless rail is a real
+    deployment (``#1771`` reads it that way on purpose), so a blanket key would
+    quietly make the keyless case untestable; a test that needs the ``router``
+    seat still sets the key itself and builds from the dropped cache.
+    ``tests/core/test_router_singleton_guard.py`` pins both halves and fails if
+    this fixture is removed.
+
+    No production code changes: a live server keeps one blueprint for the life
+    of the process, and a request cannot leak into the next one. This is
+    test-harness isolation, the same layer as the fixtures above.
+    """
+    from swarm.views import agent_router_views as views
+
+    views.agent_router = None
+    try:
+        yield
+    finally:
+        views.agent_router = None
+
+
 # --- Fixtures ---
 
 def pytest_collection_modifyitems(config, items):
-    """Optionally skip asyncio-marked tests in restricted environments.
+    """Reorder or restrict the run, both explicitly and reproducibly.
 
-    Set DISABLE_ASYNC_TESTS=1 to skip tests marked with @pytest.mark.asyncio.
-    This is useful in sandboxes that prohibit socketpair(), which
-    pytest-asyncio needs to create an event loop.
+    Two independent jobs, kept in one hook because both act on `items`:
+
+    1. ``--order-seed=N`` shuffles collection with a seeded RNG. Off by default,
+       so the gate's order is unchanged unless someone asks for it; on, it is
+       *deterministic*, so a failure found under one seed replays under exactly
+       that seed. This is the difference between "ordering matters here" and a
+       report nobody can reproduce: the seed is echoed in the run header and in
+       the script's per-run record, so the order that produced a failure is
+       named rather than hoped for.
+
+       A dependency would do this too (``pytest-randomly``), but a seeded
+       ``random.Random`` is the whole mechanism and adding a plugin to buy it
+       would make the gate's behaviour depend on a resolution result.
+
+    2. ``DISABLE_ASYNC_TESTS=1`` skips asyncio-marked tests in sandboxes that
+       prohibit ``socketpair()``, which pytest-asyncio needs for an event loop.
     """
+    seed = config.getoption("--order-seed")
+    if seed is not None:
+        # Sort first so the shuffle is a function of the seed alone, not of
+        # whatever order collection happened to produce this time. Without the
+        # sort, "seed 7" means a different order on a different filesystem.
+        items.sort(key=lambda item: item.nodeid)
+        random.Random(seed).shuffle(items)
     if os.getenv("DISABLE_ASYNC_TESTS", "").lower() in ("1", "true", "yes", "y"):
         skip_async = pytest.mark.skip(reason="Async tests disabled in restricted env (socketpair not permitted)")
         for item in items:
             if "asyncio" in item.keywords:
                 item.add_marker(skip_async)
+
+
+def pytest_addoption(parser):
+    parser.addoption(
+        "--order-seed",
+        action="store",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "shuffle test collection deterministically from seed N. Unset (the "
+            "default) leaves the gate's collection order untouched. Re-running "
+            "with the same seed replays the same order, so an order-dependent "
+            "failure can be reproduced instead of chased."
+        ),
+    )
+
+
+def pytest_report_header(config):
+    """Name the order the run used, so a failure can be replayed.
+
+    A seed nobody wrote down is not reproducible; a seed printed at the top of
+    the run is. This is the whole difference between the option being useful
+    and being decoration.
+    """
+    seed = config.getoption("--order-seed")
+    if seed is not None:
+        return f"collection order: shuffled from seed {seed}"
+    return None
 
 # Note: Avoid overriding pytest-django's internal django_db_setup fixture.
 # Doing so can lead to subtle ordering/teardown issues in large test runs.

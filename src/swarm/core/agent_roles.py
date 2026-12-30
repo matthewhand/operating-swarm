@@ -3,10 +3,18 @@
 Canonical roles:
 
 * ``default`` / ``none`` — ordinary worker (no badge)
-* ``support`` — Support seat (REQ-7). Teal badge.
+* ``support`` — Support seat (REQ-7). Teal badge. **Retired**, and *absorbed*
+  by ``primary`` in the identity sense: a seat carrying it is the hub, so
+  ``ABSORBED_ROLE_IDS`` resolves it before cardinality.
+* ``primary`` — the one day-to-day operator seat, OS Bot, ``primary@rig``.
+  Singleton: one seat may hold it. Replaces the retired Support / CoS hub.
 * ``gate`` — tool-call classifier (alias ``tool_gate``). Amber badge.
 * ``skeptic`` — post-run reviewer. Violet badge.
-* ``chief_of_staff`` — talks to any team (aliases ``cos``, ``chief``). Ice-steel badge.
+* ``chief_of_staff`` — talks to any team (aliases ``cos``, ``chief``).
+  Ice-steel badge. **Retired**, and it *shares* Primary's lifecycle and
+  topology machinery — but it is **not** absorbed in the identity sense: it
+  stays its own role, is not a singleton, and resolves as a CoS. Absorbing it
+  would make a CoS seat answer as the hub.
 * ``engineer`` — implementer seat (software-dev / Chatty). Slate badge.
 * ``suggestions`` — quick-select chips after a turn (REQ-85). Sage badge.
 
@@ -16,7 +24,7 @@ Sidepane class names (reuse these; do not invent a parallel set):
 * ``data-role="<role>"`` may appear on the row for identification
 * Rows have no role fill, left-border accent, or outline (REQ-67)
 
-REQ-852 (#206): this module is now the **compatibility shim** for the roles
+REQ-852: this module is now the **compatibility shim** for the roles
 package (``swarm.core.roles``). The ``Role`` base class, ``ROLE_REGISTRY``,
 and per-role classes live there; the tables below **derive** from the
 registry at import time. Every public name is re-exported here so existing
@@ -26,6 +34,7 @@ tests that grep for that import line) keep working unchanged.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
@@ -33,20 +42,31 @@ from typing import Any
 from swarm.core.roles import adapters as _adapters  # noqa: F401  (populate registry)
 from swarm.core.roles.base import ROLE_CSS_CLASS_PREFIX
 
-# #1706: the single role-validity decision point, re-exported so call sites
+# the single role-validity decision point, re-exported so call sites
 # (and their tests) keep importing from this hub like every other role name.
 from swarm.core.roles.registry import (  # noqa: F401  (re-export)
+    ABSORBED_ROLE_IDS,
+    API_ONLY_ROLE_IDS,
+    RETIRED_ROLE_IDS,
     ROLE_REGISTRY,
+    SINGLETON_ROLE_IDS,
     SUPPORT_ROLE_KIND_ERROR,
     SUPPORT_ROLE_SEAT_KINDS,
     TEAM_CHAT_ROLE_INCAPABLE_SEAT_KINDS,
     TEAM_CHAT_ROLE_KIND_ERROR,
+    is_retired_role,
+    is_singleton_role,
+    resolve_role_identity,
     role_seat_kind_for,
+    validate_role_cardinality,
     validate_role_for_kind,
 )
 
+logger = logging.getLogger(__name__)
+
 ROLE_DEFAULT = "default"
 ROLE_ADMIN = "admin"
+ROLE_PRIMARY = "primary"
 ROLE_SUPPORT = "support"
 ROLE_GATE = "gate"
 ROLE_BELAY = "gate"
@@ -55,6 +75,12 @@ ROLE_ADVISOR = "advisor"
 ROLE_CHIEF_OF_STAFF = "chief_of_staff"
 ROLE_ENGINEER = "engineer"
 ROLE_SUGGESTIONS = "suggestions"
+#: #1743 boolean filter seats. Underscored on purpose: ``normalize_agent_role``
+#: folds ``-`` to ``_`` *before* the registry lookup, so a hyphenated canonical
+#: id is a key normalisation can never produce and would silently degrade to
+#: ``default``. The hyphen spellings are published as aliases instead.
+ROLE_FILTER_IN = "filter_in"
+ROLE_FILTER_OUT = "filter_out"
 
 # User-facing / config aliases → canonical role. Derived from the registry's
 # per-role ``aliases`` tuples (single source of truth).
@@ -65,6 +91,14 @@ ROLE_ALIASES: dict[str, str] = {
 }
 
 CANONICAL_ROLES: tuple[str, ...] = tuple(ROLE_REGISTRY)
+
+#: Canonical roles a seat may still be *given*. A retired role keeps resolving
+#: (so an existing assignment keeps its badge and its wiring) but is not
+#: offered for a new one — which is what stops the picker and the API from
+#: creating the next CoS / Support the hub consolidation exists to end.
+ASSIGNABLE_ROLES: tuple[str, ...] = tuple(
+    role_id for role_id in CANONICAL_ROLES if role_id not in RETIRED_ROLE_IDS
+)
 
 ROLE_BADGE_LABELS: dict[str, str] = {
     role_id: (role.badge or "") for role_id, role in ROLE_REGISTRY.items()
@@ -81,7 +115,7 @@ WORKFLOW_ALIASES: dict[str, str] = {
 }
 CANONICAL_WORKFLOWS: tuple[str, ...] = (WORKFLOW_HANDOFF, WORKFLOW_AS_TOOL)
 
-# WebUI-as-blueprint leftovers (#419 deleted django_chat). REQ-75 pickers
+# WebUI-as-blueprint leftovers (deleted django_chat). REQ-75 pickers
 # still refuse a webui kind if a leftover row appears.
 WEBUI_BLUEPRINT_IDS = frozenset({"django_chat"})
 WEBUI_KINDS = frozenset({"webui", "django_chat", "webpage", "django-chat"})
@@ -108,7 +142,12 @@ ROLE_ALLOW_ALL: dict[str, bool] = {
 }
 
 __all__ = [
+    "ABSORBED_ROLE_IDS",
+    "API_ONLY_ROLE_IDS",
+    "ASSIGNABLE_ROLES",
+    "RETIRED_ROLE_IDS",
     "ROLE_DEFAULT",
+    "ROLE_PRIMARY",
     "ROLE_SUPPORT",
     "ROLE_GATE",
     "ROLE_BELAY",
@@ -117,6 +156,8 @@ __all__ = [
     "ROLE_CHIEF_OF_STAFF",
     "ROLE_ENGINEER",
     "ROLE_SUGGESTIONS",
+    "ROLE_FILTER_IN",
+    "ROLE_FILTER_OUT",
     "ROLE_ALIASES",
     "CANONICAL_ROLES",
     "ROLE_BADGE_LABELS",
@@ -142,8 +183,16 @@ __all__ = [
     "is_belay_role",
     "can_manage_agent_lifecycle",
     "can_manage_topology",
+    "can_review_agent_sessions",
+    "seat_role_for_wiring",
     "validate_role_for_kind",
+    "validate_role_cardinality",
+    "is_retired_role",
+    "is_singleton_role",
+    "resolve_role_identity",
+    "is_primary_role",
     "role_seat_kind_for",
+    "SINGLETON_ROLE_IDS",
     "SUPPORT_ROLE_SEAT_KINDS",
     "SUPPORT_ROLE_KIND_ERROR",
     "TEAM_CHAT_ROLE_INCAPABLE_SEAT_KINDS",
@@ -232,7 +281,7 @@ def is_webui_blueprint(blueprint_id: Any = None, meta: dict[str, Any] | None = N
     """True when a catalog row is a leftover webui/django-chat recipe.
 
     Pickers must not offer a webui kind (REQ-75). ``django_chat`` is
-    already gone (#419); this helper still classifies leftovers.
+    already gone; this helper still classifies leftovers.
     """
     bid = str(blueprint_id or "").strip().lower().replace("-", "_")
     if bid in WEBUI_BLUEPRINT_IDS:
@@ -267,21 +316,89 @@ def is_chief_of_staff(role: Any) -> bool:
     return normalize_agent_role(role) == ROLE_CHIEF_OF_STAFF
 
 
+def is_primary_role(role: Any) -> bool:
+    """True when *role* is the day-to-day hub (including ``os_bot`` / ``osbot``).
+
+    Resolves through :func:`normalize_agent_role` like every other role test
+    here, so an alias spelling and the canonical id answer the same question.
+    """
+    return normalize_agent_role(role) == ROLE_PRIMARY
+
+
 def is_belay_role(role: Any) -> bool:
     """True when *role* is the safety belay/interceptor role (or legacy gate alias)."""
     return normalize_agent_role(role) == ROLE_GATE
 
 
 def can_manage_agent_lifecycle(role: Any) -> bool:
-    """True for Admin / Support / CoS — the only roles that get create/archive tools (REQ-154)."""
+    """True for Admin / Primary / Support / CoS — the roles with create/archive tools (REQ-154).
+
+    ``primary`` is here because it *absorbed* Support's create / inbox /
+    lifecycle tooling — the same job under a new name, so it keeps the
+    authority its predecessor had rather than losing it on retirement.
+    """
     canonical = normalize_agent_role(role)
-    return canonical in (ROLE_ADMIN, ROLE_SUPPORT, ROLE_CHIEF_OF_STAFF) or is_chief_of_staff(role)
+    return canonical in (ROLE_ADMIN, ROLE_PRIMARY, ROLE_SUPPORT, ROLE_CHIEF_OF_STAFF) or is_chief_of_staff(role)
 
 
 def can_manage_topology(role: Any) -> bool:
-    """True for Admin / CoS — section/talk-ACL tools (Issue #219). Support stays lifecycle-only."""
+    """True for Admin / Primary / CoS — section/talk-ACL tools. Support stays lifecycle-only."""
     canonical = normalize_agent_role(role)
-    return canonical == ROLE_ADMIN or is_chief_of_staff(role)
+    return canonical == ROLE_ADMIN or canonical == ROLE_PRIMARY or is_chief_of_staff(role)
+
+
+def can_review_agent_sessions(role: Any, *, explicit_allow: bool = False) -> bool:
+    """True for Primary (chief-of-staff superpower), or explicitly configured seats.
+
+    Granted by default to the Primary role only; other roles don't get it
+    unless explicitly configured.
+    """
+    if explicit_allow:
+        return True
+    return is_primary_role(role)
+
+
+def seat_role_for_wiring(agent_id: Any, declared: Any = None) -> str:
+    """The role a seat's tool wiring, ACL and authority actually ask about.
+
+    The authority predicates above take a role **string**, so every owner that
+    attaches tools to a running turn has to produce one. Each of them used to
+    build that string from the roster/design **declaration**
+    (:func:`~swarm.core.team_isolation.role_of_member`, plus the blueprint's own
+    metadata) and never asked the owner — which is why ``primary`` could hold the
+    authority and still not receive the tooling: a Primary seat whose roster row
+    said ``default``, or that sat in no roster at all, resolved to ``default``
+    here and was handed no ``create_agent``, no archive tools, no section ACL and
+    no mailbox-wide inbox reach.
+
+    ``declared`` is whatever the caller already resolved, passed through unchanged
+    for a seat that has never decided, so an install created before the canonical
+    owner existed still wires the role it was created with. The return is a
+    **canonical role id**, so a recorded clear reads as ``default`` here exactly as
+    it does in the catalog — one vocabulary for one answer. A **roster-level Chief
+    of Staff designation** is authority rather than a role claim —
+    ``chief_of_staff_id`` names a seat without stamping its role — so it is passed
+    through untouched, and a seat that both holds the designation and recorded a
+    different role keeps the designation.
+
+    A role store that cannot be read degrades to the declaration, the same honest
+    default the rail badge and role addressing give. Failing closed here would
+    silently strip a working seat's tools, which is a worse wrong answer than
+    answering from the row the caller already had.
+    """
+    canonical = normalize_agent_role(declared)
+    if is_chief_of_staff(canonical):
+        return canonical
+    seat_id = str(agent_id or "").strip()
+    if not seat_id:
+        return canonical
+    try:
+        from swarm.core.agent_settings import canonical_seat_role_for
+
+        return normalize_agent_role(canonical_seat_role_for(seat_id, declared=declared))
+    except Exception:  # pragma: no cover - a store read must not strip a seat's tools
+        logger.info("canonical seat role unreadable for %s", seat_id, exc_info=True)
+        return canonical
 
 
 def role_css_class(role: Any) -> str:

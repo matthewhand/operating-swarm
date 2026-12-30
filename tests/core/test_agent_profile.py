@@ -36,6 +36,7 @@ def test_defaults_are_rail_safe(tmp_path, monkeypatch):
     assert got["role"] == ""
     assert got["avatar_shape"] == "circle"
     assert got["avatar_color"] == ""
+    assert got["avatar_body_shape"] == ""
     assert got["avatar_path"] is None
 
 
@@ -47,7 +48,11 @@ def test_create_update_read_profile(tmp_path, monkeypatch):
             "display_name": "Bee",
             "description": "Friendly helper",
             "title": "Guide",
-            "role": "support",
+            # #1762: a *new* retired role can no longer be assigned, so the
+            # round-trip uses an assignable canonical role. The legacy case — a
+            # seat that already holds Support being replaced — is pinned in
+            # tests/core/test_role_wiring_optin_1762.py.
+            "role": "engineer",
             "avatar_shape": "rounded",
             "avatar_color": "#f59e0b",
             "avatar_path": "/avatars/bee/missing-still.png",
@@ -55,7 +60,7 @@ def test_create_update_read_profile(tmp_path, monkeypatch):
     )
     assert created["display_name"] == "Bee"
     assert created["description"] == "Friendly helper"
-    assert created["role"] == "support"
+    assert created["role"] == "engineer"
     assert created["avatar_shape"] == "rounded"
     assert created["avatar_color"] == "#f59e0b"
     assert created["avatar_path"] == "/avatars/bee/missing-still.png"
@@ -101,15 +106,58 @@ def test_rgb_hex_expands():
     assert profile.normalize_avatar_color("#f80") == "#ff8800"
 
 
+def test_avatar_body_shape_empty_or_known_bodies():
+    assert profile.normalize_avatar_body_shape(None) == ""
+    assert profile.normalize_avatar_body_shape("") == ""
+    assert profile.normalize_avatar_body_shape("CUBE") == "cube"
+    for shape in ("sphere", "blob", "cube", "capsule", "star"):
+        assert profile.normalize_avatar_body_shape(shape) == shape
+
+
+def test_invalid_avatar_body_shape_rejected(tmp_path, monkeypatch):
+    _isolate(tmp_path, monkeypatch)
+    with pytest.raises(ValueError, match="avatar_body_shape"):
+        store.update_profile("worker", {"avatar_body_shape": "triangle"})
+    with pytest.raises(ValueError, match="avatar_body_shape"):
+        store.update_profile("worker", {"avatar_body_shape": "circle"})
+    assert store.get_profile("worker")["avatar_body_shape"] == ""
+
+
+def test_avatar_body_shape_persists_next_to_color(tmp_path, monkeypatch):
+    _isolate(tmp_path, monkeypatch)
+    updated = store.update_profile(
+        "bee",
+        {"avatar_color": "#f59e0b", "avatar_body_shape": "star"},
+    )
+    assert updated["avatar_color"] == "#f59e0b"
+    assert updated["avatar_body_shape"] == "star"
+    store.reset_agent_settings_cache()
+    read = store.get_profile("bee")
+    assert read["avatar_color"] == "#f59e0b"
+    assert read["avatar_body_shape"] == "star"
+    cleared = store.update_profile("bee", {"avatar_color": "", "avatar_body_shape": ""})
+    assert cleared["avatar_color"] == ""
+    assert cleared["avatar_body_shape"] == ""
+
+
 def test_role_alias_normalizes_and_unknown_rejected(tmp_path, monkeypatch):
     _isolate(tmp_path, monkeypatch)
-    got = store.update_profile("cos", {"role": "cos"})
-    assert got["role"] == "chief_of_staff"
-    hyphen = store.update_profile("cos", {"role": "chief-of-staff"})
-    assert hyphen["role"] == "chief_of_staff"
+    # #1762 changed which roles may be *newly* assigned, not how an alias is
+    # resolved: `cos` → `chief_of_staff` is now refused outright (CoS is retired),
+    # so the normalization contract is pinned on aliases that are still
+    # assignable — `eng` → `engineer`, `os-bot` → `primary` — and the retired
+    # alias gets its own assertion below rather than being dropped.
+    got = store.update_profile("cos", {"role": "eng"})
+    assert got["role"] == "engineer"
+    hyphen = store.update_profile("cos", {"role": "os-bot"})
+    assert hyphen["role"] == "primary"
     assert store.update_profile("cos", {"role": "worker"})["role"] == ""
     with pytest.raises(ValueError, match="role"):
         store.update_profile("cos", {"role": "wizard"})
+    # A retired role's alias spelling is refused with the retired copy, because
+    # a gate that compared strings would let `cos` through.
+    with pytest.raises(ValueError, match="retired role"):
+        store.update_profile("cos", {"role": "cos"})
 
 
 def test_registered_custom_role_persists(tmp_path, monkeypatch):
@@ -184,7 +232,10 @@ def test_saved_custom_role_survives_registry_loss(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="role"):
         store.update_profile("bee", {"role": "wizard"})
     assert store.get_profile("bee")["role"] == slug
-    assert store.update_profile("bee", {"role": "support"})["role"] == "support"
+    # A canonical role, different from the forgotten slug, still saves. `support`
+    # was the stand-in here and #1762 made it the wrong choice: a retired role can
+    # no longer be newly assigned to a seat that never held it.
+    assert store.update_profile("bee", {"role": "engineer"})["role"] == "engineer"
 
 
 def test_avatar_path_rejects_traversal_and_urls():

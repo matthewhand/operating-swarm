@@ -3,7 +3,7 @@ import { render, screen, waitFor, fireEvent, act } from '@testing-library/react'
 import UpdateChrome, { updateChromeVisibleLabel } from '../UpdateChrome'
 import { publishExpectedSpaVersion, resetExpectedSpaVersion } from '../../lib/spaHello'
 import { setBakedSpaVersionForTests } from '../../lib/spaVersion'
-import { GITHUB_ISSUES_URL, resetGithubReleaseCache } from '../../lib/githubRelease'
+import { resetGithubReleaseCache } from '../../lib/githubRelease'
 
 function stubGithub(tag: string | null) {
   vi.stubGlobal(
@@ -38,16 +38,27 @@ describe('UpdateChrome (REQ-78)', () => {
     setBakedSpaVersionForTests(null)
   })
 
-  it('match → ⓘ and click opens Issues (never stacks a cloud)', async () => {
+  // #1911 SUPERSEDES this one. It used to read "match → ⓘ and click opens
+  // Issues". That was pinning the idle GLYPH, and the glyph was the bug: a
+  // permanent rail control, sized and coloured as an update alarm, existing only
+  // to open the issue tracker — at a 20x20 hit target under the 24px minimum,
+  // and suppressed outright in the avatar-only rail. The requirement has changed
+  // from "an idle affordance that opens Issues" to "no idle affordance here at
+  // all, because the issue tracker is a named footer row"
+  // (`RailFeedbackItem1911.test.tsx` owns the destination and its proof). What
+  // this test now holds is the stronger statement: when there is nothing to
+  // report, this component renders nothing — no glyph, no cloud, no slot.
+  it('match → renders nothing at all (idle is not an update)', async () => {
     stubGithub('0.5.4')
     const openUrl = vi.fn()
-    render(<UpdateChrome openUrl={openUrl} />)
-    const btn = screen.getByTestId('rail-update-chrome')
-    expect(btn).toHaveAttribute('data-kind', 'idle')
-    expect(btn).toHaveAttribute('aria-label', 'Operating Swarm issues')
-    fireEvent.click(btn)
-    expect(openUrl).toHaveBeenCalledWith(GITHUB_ISSUES_URL)
-    expect(screen.queryByTestId('rail-update-chrome')).toHaveAttribute('data-kind', 'idle')
+    const { container } = render(<UpdateChrome openUrl={openUrl} />)
+    await waitFor(() => {
+      expect(fetch).toHaveBeenCalled()
+    })
+    expect(screen.queryByTestId('rail-update-chrome')).not.toBeInTheDocument()
+    expect(container).toBeEmptyDOMElement()
+    // Nothing to click, so nothing can open the tracker from here any more.
+    expect(openUrl).not.toHaveBeenCalled()
   })
 
   it('SPA mismatch only → amber cloud and reload', async () => {
@@ -84,15 +95,23 @@ describe('UpdateChrome (REQ-78)', () => {
     )
   })
 
-  it('API fail → no upstream cloud', async () => {
+  it('API fail → nothing renders (no upstream, no idle glyph either)', async () => {
     stubGithub(null)
-    render(<UpdateChrome />)
+    const { container } = render(<UpdateChrome />)
     act(() => {
       publishExpectedSpaVersion('0.5.4')
     })
+    // An unreachable GitHub must not fall back to rendering SOMETHING. Before
+    // #1911 the fallback was the idle circled-i, so "no upstream signal" was
+    // indistinguishable from "there is a link here"; now an unreachable API and
+    // a current tab are the same answer, which is the point.
     await waitFor(() => {
-      expect(screen.getByTestId('rail-update-chrome')).toHaveAttribute('data-kind', 'idle')
+      expect(fetch).toHaveBeenCalled()
     })
+    await waitFor(() => {
+      expect(container).toBeEmptyDOMElement()
+    })
+    expect(screen.queryByTestId('rail-update-chrome')).not.toBeInTheDocument()
   })
 
   it('#547: the on-screen label is words for reload/update and nothing for idle', () => {
@@ -115,11 +134,19 @@ describe('UpdateChrome (REQ-78)', () => {
     expect(label).toHaveAttribute('aria-hidden', 'true')
   })
 
-  it('#547: idle stays icon-only so the ⓘ never shouts', async () => {
+  // #1911 SUPERSEDES this one. It read "idle stays icon-only so the ⓘ never
+  // shouts" — a guard against an idle glyph growing a text label. The idle glyph
+  // is gone, so there is nothing to keep quiet; the "no label when idle"
+  // contract survives one level up in `updateChromeVisibleLabel` (still `null`
+  // for idle, asserted above), which is where a caller would look for it.
+  it('#1911: idle paints no glyph and no label', async () => {
     stubGithub('0.5.4')
-    render(<UpdateChrome />)
-    const btn = screen.getByTestId('rail-update-chrome')
-    expect(btn.querySelector('.os-rail-update-chrome__label')).toBeNull()
+    const { container } = render(<UpdateChrome />)
+    await waitFor(() => {
+      expect(fetch).toHaveBeenCalled()
+    })
+    expect(container.querySelector('.os-rail-update-chrome__label')).toBeNull()
+    expect(container.querySelector('svg')).toBeNull()
   })
 
   it('both → local priority, tooltip mentions upstream, one icon only', async () => {

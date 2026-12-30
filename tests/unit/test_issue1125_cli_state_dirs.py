@@ -28,8 +28,8 @@ REPO = Path(__file__).resolve().parents[2]
 COMPOSE = REPO / "docker-compose.yml"
 
 BUN_EACCES_DUMP = (
-    "exited 1: EACCES: permission denied, mkdir '/home/matthewh/.local/share/opencode'\n"
-    "    path: \"/home/matthewh/.local/share/opencode\",\n"
+    "exited 1: EACCES: permission denied, mkdir '/home/demo-user/.local/share/opencode'\n"
+    "    path: \"/home/demo-user/.local/share/opencode\",\n"
     '    syscall: "mkdir",\n'
     "    errno: -13,\n"
     '    code: "EACCES"\n'
@@ -62,7 +62,7 @@ def test_opencode_state_dirs_are_mounted_writable():
 def test_classifies_state_dir_eacces_with_path_and_remedy():
     hit = classify_state_dir_eacces(BUN_EACCES_DUMP)
     assert hit is not None
-    assert hit["path"] == "/home/matthewh/.local/share/opencode"
+    assert hit["path"] == "/home/demo-user/.local/share/opencode"
     assert "XDG_DATA_HOME" in hit["remedy"]
     assert "writable" in hit["remedy"]
 
@@ -81,3 +81,20 @@ def test_remedy_is_appended_to_the_surfaced_failure():
     # A normal failure passes through untouched.
     plain = "exited 1: model quota exhausted"
     assert annotate_cli_failure(plain) == plain
+
+
+def test_antigravity_eligibility_failure_recommends_native_verification_without_url():
+    from types import SimpleNamespace
+
+    from swarm.blueprints.common.cli_fusion_support import format_cli_error
+
+    output = (
+        "exited 1: Eligibility check failed. Verify your account: "
+        "https://accounts.google.com/signin?state=ephemeral"
+    )
+    notice = format_cli_error(SimpleNamespace(name="agy"), output)
+    assert "Verify your account" in notice
+    assert "Antigravity" in notice
+    assert "https://" not in notice
+    assert "ephemeral" not in notice
+    assert format_cli_error(SimpleNamespace(name="agy"), "provider outage") == "[agy] failed: provider outage"

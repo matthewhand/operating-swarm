@@ -37,14 +37,43 @@ describe('#1274 day labels', () => {
 })
 
 describe('#1274 marker derivation', () => {
-  it('opens the transcript with a day marker on the first message row', () => {
-    const rows = [
+  it('marks nothing on the first message row, because a divider there divides nothing', () => {
+    // The premise this replaces asserted that a transcript OPENS with a day
+    // marker. The operator reported that heading — `--Today--` above the first
+    // message of a freshly opened chat — as jarring: it announces a boundary for
+    // a stretch of transcript that has nothing above it. What replaced it is the
+    // requirement rather than a weaker version of the old claim: the first
+    // message row carries no marker, in any shape of transcript, and the second
+    // row does as soon as there is a day or a silence to divide.
+    const sameDay = [
       { role: 'user', ts: '2026-09-26T09:00:00' },
       { role: 'assistant', ts: '2026-09-26T09:00:05' },
     ]
-    const markers = timelineMarkersFor(rows, NOW)
-    expect(markers.size).toBe(1)
-    expect(markers.get(0)).toMatchObject({ kind: 'day', label: 'Today' })
+    expect([...timelineMarkersFor(sameDay, NOW).keys()]).toEqual([])
+
+    // The boundary between two days is still marked, and it lands on the SECOND
+    // row — the first row above it is what makes it a divider rather than a
+    // heading.
+    const acrossDays = [
+      { role: 'user', ts: '2026-09-25T22:00:00' },
+      { role: 'assistant', ts: '2026-09-26T08:30:00' },
+    ]
+    const markers = timelineMarkersFor(acrossDays, NOW)
+    expect([...markers.keys()]).toEqual([1])
+    expect(markers.get(1)).toMatchObject({ kind: 'day', label: 'Today' })
+  })
+
+  it('marks nothing when the first message is from a previous day', () => {
+    // The case that separates "no preceding message" from "this is the initial
+    // paint", and the one the rejected condition would answer differently. A
+    // chat opened at 3am whose first message is from yesterday HAS a preceding
+    // period and no preceding message; the operator asked for the heading to go
+    // when nothing is above it, so it goes. The row still knows when it
+    // happened — that is the row's `ts`, not a divider's business.
+    const yesterday = [{ role: 'user', ts: '2026-09-25T22:00:00' }]
+    const markers = timelineMarkersFor(yesterday, NOW)
+    expect(markers.size).toBe(0)
+    expect(dayLabelFor(new Date('2026-09-25T22:00:00'), NOW)).toBe('Yesterday')
   })
 
   it('emits a day marker at a calendar-day boundary', () => {
@@ -82,14 +111,17 @@ describe('#1274 marker derivation', () => {
     expect(markers.get(2)).toMatchObject({ kind: 'day' })
   })
 
-  it('ignores rows without a parseable ts', () => {
+  it('ignores rows without a parseable ts, and does not mark the first readable one', () => {
     const rows = [
       { role: 'user', ts: null },
       { role: 'assistant', ts: 'not-a-date' },
       { role: 'user', ts: '2026-09-26T10:00:00' },
     ]
     const markers = timelineMarkersFor(rows, NOW)
-    expect(markers.size).toBe(1)
+    // Both the unreadable rows and the first readable one carry nothing: a row
+    // with no usable instant cannot be dated, and the readable row above which
+    // this one sits has no readable instant either.
+    expect(markers.size).toBe(0)
     expect(markers.has(0)).toBe(false)
   })
 
@@ -122,14 +154,16 @@ describe('#1274 interleave into display items', () => {
   it('inserts marker items without reindexing the original items', () => {
     const out = interleaveTimelineMarkers(items, messages, NOW)
     const markers = out.filter((item) => item.kind === 'marker')
-    expect(markers).toHaveLength(2)
+    // One marker, not two: the opener's is gone, so the only divider here is
+    // the calendar-day change between the evening pair and the morning pair.
+    expect(markers).toHaveLength(1)
     // Every original item survives in order with its identity intact.
     const original = out.filter((item) => item.kind === 'message')
     expect(original).toHaveLength(4)
     expect((original[0] as any).rawIndex).toBe(0)
     expect((original[3] as any).rawIndex).toBe(3)
     // A marker precedes the day-B message (raw index 2).
-    const markerBeforeIdx2 = out.indexOf(markers[1]) < out.indexOf(original[2])
+    const markerBeforeIdx2 = out.indexOf(markers[0]) < out.indexOf(original[2])
     expect(markerBeforeIdx2).toBe(true)
   })
 
@@ -137,15 +171,17 @@ describe('#1274 interleave into display items', () => {
     expect(interleaveTimelineMarkers(items, [], NOW)).toBe(items)
   })
 
-  it('always opens a non-empty transcript with its first day marker', () => {
+  it('opens a non-empty transcript with its first message, not a divider', () => {
     const sameDay = [
       { role: 'user', ts: '2026-09-26T10:00:00' },
       { role: 'assistant', ts: '2026-09-26T10:00:05' },
     ]
     const sameItems = sameDay.map((message) => ({ kind: 'message', message }))
     const out = interleaveTimelineMarkers(sameItems, sameDay, NOW)
-    expect(out).toHaveLength(3)
-    expect(out[0]).toMatchObject({ kind: 'marker', marker: { kind: 'day', label: 'Today' } })
+    // Nothing to interleave, so the list comes back as it went in — the
+    // transcript's first entry is a message, which is the whole point.
+    expect(out).toBe(sameItems)
+    expect(out[0]).toMatchObject({ kind: 'message' })
   })
 
   it('anchors a boundary marker before a summary block whose span starts there', () => {
@@ -158,14 +194,15 @@ describe('#1274 interleave into display items', () => {
     const out = interleaveTimelineMarkers(withSummary, messages, NOW)
     expect(out.map((item) => item.kind)).toEqual(['marker', 'summary', 'message'])
     expect((out[0] as any).marker).toMatchObject({ kind: 'day' })
-    // A summary covering from the very first row carries the opening marker.
+    // A summary covering from the very first row gets nothing above it. This is
+    // the case that makes the walk invariant a claim rather than an assertion:
+    // the block is the first entry in the transcript, so a divider above it
+    // would be a divider with nothing above IT.
     const opening = [
       { kind: 'summary', summary: { id: 2, span: { start: 0, end: 1 }, body: 'day one' } },
       ...messages.slice(2).map((message) => ({ kind: 'message', message })),
     ]
     const out2 = interleaveTimelineMarkers(opening, messages, NOW)
-    expect(out2.map((item) => item.kind)).toEqual([
-      'marker', 'summary', 'marker', 'message', 'message',
-    ])
+    expect(out2.map((item) => item.kind)).toEqual(['summary', 'marker', 'message', 'message'])
   })
 })

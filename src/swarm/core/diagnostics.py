@@ -1,6 +1,6 @@
-"""#904 — tech_support_dump(): the sanitized operator diagnostics payload.
+"""tech_support_dump(): the sanitized operator diagnostics payload.
 
-Composes three layers — recent logs (#903), a masked config dump, and
+Composes three layers — recent logs, a masked config dump, and
 server facts — into the single dict an operator hands to support.
 
 Masking rules (non-negotiable): any value whose KEY looks secret-shaped is
@@ -50,7 +50,7 @@ def _is_secret_key(key: str) -> bool:
 
 
 def mask_secret(value: Any) -> str:
-    """Mask per the #904 examples.
+    """Mask per the examples.
 
     ``sk-ant-...`` → ``sk-ant...***``; ``gsk_abc...`` → ``gsk_abc...***``
     (short two-segment vendor tags preserved); ``Bearer xyz...`` →

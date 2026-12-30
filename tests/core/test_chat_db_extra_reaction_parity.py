@@ -23,7 +23,7 @@ from swarm.core.message_reactions import REACTION_EMOJIS, reaction_only_record
 from swarm.core.thread_load import public_message
 
 PALETTE = REACTION_EMOJIS[0]
-OFF_PALETTE = "🔥"
+OFF_PALETTE = "🦄"
 
 
 def _row(turn: dict) -> SimpleNamespace:

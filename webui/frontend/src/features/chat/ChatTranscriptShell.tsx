@@ -46,6 +46,7 @@ export function ChatTranscriptShell(props: Props): React.ReactNode {
     showHostCliTip,
     showRoleTip,
     statusLabel,
+    signInRequired,
     themeUsesIrcGutter,
 } = props
 
@@ -73,10 +74,20 @@ export function ChatTranscriptShell(props: Props): React.ReactNode {
       {showRoleTip ? <RoleAgentTip onDismiss={dismissRoleTip} /> : null}
       {showDefaultLlmTip ? <DefaultLlmTip onDismiss={dismissDefaultLlmTip} /> : null}
 
-      <span role="status" aria-live="polite" aria-atomic="true" aria-label="Connection status" className="sr-only">
-        {statusLabel}
-      </span>
+      {!signInRequired ? (
+        <span role="status" aria-live="polite" aria-atomic="true" aria-label="Connection status" className="sr-only">
+          {statusLabel}
+        </span>
+      ) : null}
 
+      {props.replyThreads?.active ? (
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {props.replyThreads.pane}
+          <div className="shrink-0">
+            <ChatBottomDock {...props} />
+          </div>
+        </div>
+      ) : (
       <div
         ref={scrollBoxRef}
         className="os-chat-transcript min-h-0 flex-1 space-y-1 overflow-y-auto px-2 py-3 sm:px-3 select-none outline-none focus:outline-none flex flex-col justify-between relative"
@@ -122,9 +133,12 @@ export function ChatTranscriptShell(props: Props): React.ReactNode {
               onDoubleClick={onIrcRailDoubleClick}
             />
           ) : null}
-<ChatMessageList {...props} />
-          <ChatBottomDock {...props} />
+            <>
+              <ChatMessageList {...props} />
+              <ChatBottomDock {...props} />
+            </>
       </div>
+      )}
     </>
   )
 }

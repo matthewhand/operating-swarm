@@ -81,7 +81,7 @@ CoS section / talk-ACL tools (Issue #219) are documented in [COS_TOPOLOGY.md](./
 
 Beyond roster CRUD, each agent turn traverses a state machine from idle standby to routing, active streaming, tool calls, and handoffs:
 
-*Interactive diagram:* [docs/diagrams/agent-lifecycle-state-diagram.html](diagrams/agent-lifecycle-state-diagram.html) · Visual gallery: [docs/diagrams/](diagrams/README.md)
+*Interactive diagram:* docs/diagrams/agent-lifecycle-state-diagram.html · Visual gallery: [docs/diagrams/](diagrams/README.md)
 
 ```mermaid
 stateDiagram-v2

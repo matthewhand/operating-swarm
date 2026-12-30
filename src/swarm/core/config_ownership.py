@@ -1,4 +1,4 @@
-"""ADR-002 / #776 config ownership.
+"""ADR-002 config ownership.
 
 Decision: **Full** coverage of non-secret product settings via Settings.
 Secrets and deploy flags stay env-only (explicit split). Precedence is
@@ -244,12 +244,21 @@ _INVENTORY: tuple[dict[str, Any], ...] = (
         "partition": "webui",
         "sot": "swarm_config.json",
         "write_api": "/v1/config/sections/llm/",
+        # Removal is its own route and its own consent step: DELETE refuses
+        # with the dependent list while anything still names the profile, and
+        # never touches the ${VAR} secret the profile pointed at.
+        "delete_api": "/v1/llm-profiles/<profile_id>/",
+        "delete_api_name": "llm-profiles-detail",
+        "delete_refuses_with_dependents": True,
         "settings_section": "llm-profiles",
         "ui": "pane",
         "secret_fields": ["api_key"],
         "env_twins": {"api_key": "(per-profile ${VAR})", "base_url": "OPENAI_BASE_URL"},
         "notes": (
             "Named profiles. api_key must be ${VAR}. CRUD via Settings → LLM profiles. "
+            "Delete removes the record only — the ${VAR} secret it named stays in the "
+            "environment, and a profile something still references is refused with the "
+            "dependent list rather than left dangling. "
             "Optional user-defined rate_limits (messages/requests/tokens per minute or day) "
             "live on the profile — empty means unlimited. Local swarm_config, not Neon."
         ),

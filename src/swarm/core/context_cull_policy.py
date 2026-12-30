@@ -1,6 +1,6 @@
 """REQ-121 — cache-friendly cull / start-context-from-here (API agents).
 
-Distinct from REQ-87 compress (#444) and the LLM-summariser bug (#672).
+Distinct from REQ-87 compress and the LLM-summariser bug.
 Cull drops the oldest slice so the recent suffix stays byte-stable for
 input token caching. Manual hover is “start the chat context from here”
 (earlier turns excluded from subsequent prompts). CLI is out of v1.
@@ -14,6 +14,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
+
+from django.db import transaction
 
 from swarm.core.chat_compact import (
     CompactError,
@@ -67,7 +69,7 @@ class ContextPolicy:
 
 @dataclass
 class ContextPrepResult:
-    """Unified send-path outcome for compress (#444) or cull (#504)."""
+    """Unified send-path outcome for compress or cull."""
 
     acted: bool
     reason: str
@@ -210,6 +212,131 @@ def apply_context_start(
     return raw[start:]
 
 
+#: Roles a prompt is allowed to open with: a provider rejects a payload
+#: whose first message is ``assistant`` ("first message must have role 'user'")
+#: and one whose first message is an orphaned ``tool`` result.
+CONTEXT_LEADING_ROLES = frozenset({"system", "user"})
+
+#: ``ContextPrepResult.reason`` when the remaining transcript has no legal
+#: opening, so the cull did not happen.
+NO_CLEAN_BOUNDARY = "no_clean_boundary"
+NO_CLEAN_BOUNDARY_INFO = (
+    "Auto-cull skipped — the remaining turns start mid-answer and the provider "
+    "would reject the prompt."
+)
+
+#: ``ContextPrepResult.reason`` when the conversation belongs to another account.
+#: ``ensure_transcript`` already answers that question and raises
+#: ``CompactError(..., status=403)``; this is that answer carried out of the
+#: helper instead of being flattened into "this thread has no rows".
+FOREIGN_CONVERSATION = "foreign_conversation"
+FOREIGN_CONVERSATION_INFO = "This conversation belongs to another account."
+
+#: ``CompactError.status`` for an ownership refusal. Read off the existing
+#: exception rather than matched by message text, so a wording change upstream
+#: cannot silently turn the refusal back into a miss.
+FOREIGN_CONVERSATION_STATUS = 403
+
+
+def _clean_boundaries(raw: list[dict[str, Any]]) -> list[int]:
+    """Raw indexes from which the dispatched payload is a legal prompt.
+
+    Two conditions, both about the payload rather than the raw row:
+
+    * it must open the conversation — ``system`` or ``user``, never
+      ``assistant`` ("first message must have role 'user'") and never an
+      orphaned ``tool`` result;
+    * the next dispatched row must not be a ``tool`` result, which is what
+      makes a ``user`` turn that sits between an assistant's tool call and that
+      call's results a false boundary.
+
+    :func:`transcript_roles.messages_for_model` drops status / info chrome and
+    unknown roles, so a raw index and a position in the dispatched payload are
+    not the same number. Projecting one row at a time keeps this in step with
+    the projector rather than restating its filter.
+    """
+    kept = [index for index in range(len(raw)) if messages_for_model([raw[index]])]
+    boundaries: list[int] = []
+    for position, index in enumerate(kept):
+        if messages_for_model([raw[index]])[0].get("role") not in CONTEXT_LEADING_ROLES:
+            continue
+        following = kept[position + 1] if position + 1 < len(kept) else None
+        if following is not None and messages_for_model([raw[following]])[0].get("role") == "tool":
+            # Opening here would orphan a tool result whose parent call was cut.
+            continue
+        boundaries.append(index)
+    return boundaries
+
+
+def clean_start_offset(
+    messages: list[dict[str, Any]] | None,
+    start_offset: int,
+) -> int | None:
+    """First offset >= ``start_offset`` whose dispatched payload a provider accepts.
+
+    A cull offset is arithmetic — ``(window * fraction) // 100`` — so it
+    lands wherever the arithmetic lands, including on an ``assistant`` turn or
+    in the middle of a tool round trip. :func:`apply_context_start` then sliced
+    there and the next inference was rejected outright:
+
+    * Anthropic — ``first message must have role 'user'``, when the offset landed
+      on an ``assistant`` turn.
+    * OpenAI — ``'tool' message must follow an 'assistant' message with
+      'tool_calls'`` — when it landed on a ``tool`` result, *or* on a ``user``
+      turn that sits between an assistant's tool call and its results (a real
+      shape: a follow-up typed while a tool was still running).
+
+    See :func:`_clean_boundaries` for why the decision is made on the payload.
+
+    Returns ``None`` when nothing at or after the offset can legally open. The
+    caller must then keep serving what it already had: an over-full prompt
+    fails the way it always failed, and a deliberately malformed one fails
+    always.
+    """
+    raw = list(messages or [])
+    start = max(0, int(start_offset or 0))
+    if start <= 0 or not raw:
+        return start
+    for index in _clean_boundaries(raw):
+        if index >= start:
+            return index
+    return None
+
+
+def heal_start_offset(
+    messages: list[dict[str, Any]] | None,
+    start_offset: int,
+) -> int:
+    """An offset that is dispatchable now, repaired in whichever direction works.
+
+    :func:`clean_start_offset` only moves forward, because a cull that cannot
+    be made legal should not happen. A stored offset is a different question:
+    it was written once and is read on every later send, and the transcript it
+    was written against has since moved — rows were compacted away, a tool
+    round trip was left dangling, a build older than the boundary rule wrote
+    it. Serving the un-healed offset then dispatched a payload opening on an
+    ``assistant`` turn or an orphaned ``tool`` result, which is the 400 this
+    module exists to prevent.
+
+    So: forward first (it keeps the cull the offset asked for), and failing
+    that back to the last legal boundary before it. That gives back a little
+    context, which is the same trade refusing to cull makes — an over-full
+    prompt fails, but it fails the way it always failed.
+
+    Returns ``0`` only when the transcript has no legal opening at all. That
+    payload is malformed at its first row, so there is nothing to slice to.
+    """
+    raw = list(messages or [])
+    start = max(0, int(start_offset or 0))
+    if start <= 0 or not raw:
+        return start
+    forward = clean_start_offset(raw, start)
+    if forward is not None:
+        return forward
+    earlier = [index for index in _clean_boundaries(raw) if index < start]
+    return earlier[-1] if earlier else 0
+
+
 def _iso_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -272,7 +399,8 @@ def _ensure_conversation(conversation_id: str, user=None, agent_id: str = ""):
     defaults: dict[str, Any] = {"agent_id": agent_id or ""}
     if user is not None and getattr(user, "is_authenticated", False):
         defaults["student"] = user
-    row, _created = ChatConversation.objects.get_or_create(
+    # Serialize metadata changes with a concurrent explicit history clear.
+    row, _created = ChatConversation.objects.select_for_update().get_or_create(
         conversation_id=conversation_id,
         defaults=defaults,
     )
@@ -282,6 +410,7 @@ def _ensure_conversation(conversation_id: str, user=None, agent_id: str = ""):
     return row
 
 
+@transaction.atomic
 def record_context_event(
     conversation_id: str,
     kind: str,
@@ -311,6 +440,10 @@ def record_context_event(
     if start_offset is not None:
         meta["start_offset"] = max(0, int(start_offset))
     meta["last_event"] = clean
+    # The public event payload deliberately omits the private clear marker.
+    # An offset or compression update must not make cleared native rows reappear.
+    if (row.context_meta or {}).get("native_history_cleared"):
+        meta["native_history_cleared"] = row.context_meta["native_history_cleared"]
     row.context_meta = meta
     row.save(update_fields=["context_meta", "updated_at"])
     return public_context_meta(row.context_meta)
@@ -404,6 +537,14 @@ def auto_cull_before_send(
     meta = load_context_meta(conversation_id)
     start = int(meta.get("start_offset") or 0)
     start = min(start, max(0, len(raw) - 1)) if raw else 0
+    # An offset written by an older build — or written against a transcript
+    # that has since lost rows — can land on a role a provider rejects. Heal
+    # it before anything is dispatched or estimated, so the estimate below is
+    # of the payload that will actually be sent. Backwards repair matters as
+    # much as forwards here: this offset is read on every send, and serving it
+    # un-healed is the 400.
+    if raw and start > 0:
+        start = heal_start_offset(raw, start)
     served = _model_suffix(raw, start)
     estimated = estimate_context_tokens(served, model=str(model_id or "cl100k_base"))
     pct = usage_pct(estimated, max_ctx)
@@ -456,6 +597,27 @@ def auto_cull_before_send(
             estimated_pct=pct,
         )
 
+    # The arithmetic offset is a candidate, not an answer. Advance to the
+    # next offset whose payload a provider will accept, and refuse the cull
+    # outright when the tail has no legal opening at all — serving what we were
+    # serving beats dispatching a prompt that is certain to be rejected.
+    boundary = clean_start_offset(raw, next_start)
+    if boundary is None:
+        return ContextPrepResult(
+            acted=False,
+            reason=NO_CLEAN_BOUNDARY,
+            strategy=STRATEGY_CULL,
+            info=NO_CLEAN_BOUNDARY_INFO,
+            threshold_pct=trigger,
+            estimated_tokens=estimated,
+            max_context=max_ctx,
+            context=served,
+            start_offset=start,
+            last_event=meta.get("last_event"),
+            cull_fraction_pct=fraction,
+            estimated_pct=pct,
+        )
+    next_start = boundary
     culled = next_start - start
     context = _model_suffix(raw, next_start)
     after_est = estimate_context_tokens(context, model=str(model_id or "cl100k_base"))
@@ -510,7 +672,31 @@ def preview_start_from_here(
         try:
             chat, persisted = ensure_transcript(user, conversation_id, agent_id, raw or None)
             raw = list(persisted or raw)
-        except CompactError:
+        except CompactError as exc:
+            # ``ensure_transcript`` is this family's owner for "whose
+            # conversation is this", and it answers a row belonging to somebody
+            # else with ``CompactError(..., status=403)``. A bare
+            # ``except CompactError: chat = None`` cannot tell that refusal from
+            # a benign miss ("this thread simply has no rows"), so the walk
+            # carried on and then persisted the caller's start offset through
+            # ``record_context_event`` -> ``_ensure_conversation``, which is
+            # ``get_or_create(conversation_id=...)`` with no student
+            # comparison. Measured before this change: a foreign caller got
+            # ``200`` with ``applied: true`` and the owner's
+            # ``ChatConversation.context_meta`` was overwritten.
+            #
+            # Nothing else decides ownership here — the refusal is recognised,
+            # carried out, and refused before anything is persisted.
+            if getattr(exc, "status", None) == FOREIGN_CONVERSATION_STATUS:
+                return ContextPrepResult(
+                    acted=False,
+                    reason=FOREIGN_CONVERSATION,
+                    strategy=STRATEGY_CULL,
+                    info=FOREIGN_CONVERSATION_INFO,
+                    threshold_pct=policy.cull_trigger_pct,
+                    cull_fraction_pct=policy.cull_fraction_pct,
+                    context=[],
+                )
             chat = None
     if through_message_id is not None and through_message_id != "":
         try:
@@ -537,6 +723,21 @@ def preview_start_from_here(
         )
     if raw:
         start = min(start, len(raw) - 1)
+    # "Start the chat context from here" is the same dispatch path as an
+    # auto-cull, so it gets the same boundary: an operator who picks an
+    # assistant turn would otherwise bake a 400 into every later send. Refusing
+    # honestly is better than persisting an offset nothing can be sent from.
+    boundary = clean_start_offset(raw, start) if raw and start > 0 else start
+    if boundary is None:
+        return ContextPrepResult(
+            acted=False,
+            reason=NO_CLEAN_BOUNDARY,
+            strategy=STRATEGY_CULL,
+            info=NO_CLEAN_BOUNDARY_INFO,
+            threshold_pct=policy.cull_trigger_pct,
+            context=[],
+        )
+    start = boundary
     context = _model_suffix(raw, start)
     max_ctx = resolve_model_context_max(
         profile=profile,
@@ -607,7 +808,7 @@ def prepare_context_before_send(
     from swarm.core.agent_kind import classify_agent_kind
 
     raw_agent = agent_id or model_id or ""
-    # Issue #72: compression/cull applies to API seats; blueprint seats keep
+    # compression/cull applies to API seats; blueprint seats keep
     # it too (issue acceptance). CLI/remote manage their own context.
     if raw_agent and classify_agent_kind(raw_agent) not in ("api", "blueprint"):
         return ContextPrepResult(

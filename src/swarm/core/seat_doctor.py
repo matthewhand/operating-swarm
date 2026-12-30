@@ -36,7 +36,10 @@ Buckets and the evidence that selects them
                           400/404/422 whose body names the model — and the
                           remediation lists ids read back from the gateway's
                           real ``action="list_models"`` response.
-``not_installed``         ``shutil.which(cmd[0])`` is None for a catalogued CLI.
+``not_installed``         ``seat_health.resolve_cli_executable(cmd[0])`` is None
+                          for a catalogued CLI — resolved through the *product's*
+                          PATH, not the caller's, so a binary the OS can run is
+                          never called missing (#1675).
 ``not_executable``        ``which`` resolved it but the OS would not run it (no
                           execute bit, wrong architecture). Different fix from
                           ``not_installed`` — do not reinstall a binary that is
@@ -88,7 +91,6 @@ import errno
 import logging
 import os
 import re
-import shutil
 import socket
 import time
 from collections.abc import Iterable
@@ -97,7 +99,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
 
-from swarm.core.seat_health import VALID_KINDS
+from swarm.core.seat_health import VALID_KINDS, resolve_cli_executable
 from swarm.utils.redact import SENSITIVE_PATTERNS, redact_uri_credentials
 
 logger = logging.getLogger(__name__)
@@ -227,7 +229,7 @@ _UNCONFIGURED_MARKERS = (
 
 #: Install commands for the CLIs whose upstream package is known. This is a
 #: *remediation hint* table, never a bucket table: ``not_installed`` is still
-#: decided by ``shutil.which`` returning nothing.
+#: decided by ``seat_health.resolve_cli_executable`` returning nothing.
 INSTALL_COMMANDS: dict[str, str] = {
     "ocr": "npm i -g @alibaba-group/open-code-review",
 }
@@ -708,11 +710,14 @@ def enumerate_seats(config: dict[str, Any] | None = None) -> list[SeatSpec]:
     # -- rail rows -----------------------------------------------------------
     default_cli = ""
     try:
-        payload = cli_catalog.cli_agents_catalog_payload(cfg)
-        default_cli = str(payload.get("default_cli") or "").strip()
+        default_cli = cli_catalog.resolve_default_cli(
+            cfg,
+            configured=sorted(configured_clis),
+            discovered=sorted(discovered_clis),
+        )
     except Exception:  # noqa: BLE001
-        logger.debug("seat_doctor: cli catalog payload failed", exc_info=True)
-    for row in cli_catalog.rail_cli_rows(cfg):
+        logger.debug("seat_doctor: default_cli resolution failed", exc_info=True)
+    for row in cli_catalog.rail_cli_rows(cfg, discovered=sorted(discovered_clis)):
         seat_id = str(row.get("id") or "").strip()
         if row.get("kind") == "cli":
             target = str(row.get("cli") or "").strip() or default_cli
@@ -784,6 +789,12 @@ def enumerate_seats(config: dict[str, Any] | None = None) -> list[SeatSpec]:
         chat_profile = resolve_chat_model(cfg).profile
     except Exception:  # noqa: BLE001
         chat_profile = ""
+    api_profile_ids = {s.seat_id for s in seats.values() if s.origin == "llm_profile"}
+    if chat_profile not in api_profile_ids:
+        if "default" in api_profile_ids:
+            chat_profile = "default"
+        elif api_profile_ids:
+            chat_profile = sorted(api_profile_ids)[0]
     if chat_profile:
         for spec in seats.values():
             if spec.kind == "api" and not spec.base_url and not spec.model:
@@ -843,7 +854,11 @@ def enumerate_seats(config: dict[str, Any] | None = None) -> list[SeatSpec]:
         add(SeatSpec(kind="remote", seat_id=rid, origin="remote_config"))
     configured_now = set(remote_ids)
     for kind in remotes.REMOTE_KIND_IDS:
-        if kind in configured_now:
+        if kind in configured_now or kind in remotes.OPT_IN_REMOTE_IDS:
+            continue
+        if kind == "swarm" and any(
+            remotes.kind_of_instance(cid, cfg) == "swarm" for cid in configured_now
+        ):
             continue
         add(
             SeatSpec(
@@ -967,6 +982,13 @@ _TCP_ERRNO_STATES: dict[int, str] = {
     errno.EINPROGRESS: "timeout",
     errno.EALREADY: "timeout",
     errno.EWOULDBLOCK: "timeout",
+    getattr(errno, "WSAECONNREFUSED", 10061): "refused",
+    getattr(errno, "WSAEHOSTUNREACH", 10065): "no_route",
+    getattr(errno, "WSAENETUNREACH", 10051): "no_route",
+    getattr(errno, "WSAENETDOWN", 10050): "no_route",
+    getattr(errno, "WSAEHOSTDOWN", 10064): "no_route",
+    getattr(errno, "WSAEADDRNOTAVAIL", 10049): "no_route",
+    getattr(errno, "WSAETIMEDOUT", 10060): "timeout",
 }
 
 
@@ -1002,7 +1024,20 @@ def _tcp_state(host: str, port: int, timeout: float = TCP_TIMEOUT_S) -> str:
     sock = socket.socket(family, socktype, proto)
     try:
         sock.settimeout(timeout)
-        return _state_for_errno(sock.connect_ex(sockaddr))
+        code = sock.connect_ex(sockaddr)
+        in_progress = {
+            errno.EINPROGRESS,
+            errno.EWOULDBLOCK,
+            getattr(errno, "WSAEWOULDBLOCK", 10035),
+        }
+        if os.name == "nt" and code in in_progress:
+            import select
+
+            _, writable, errored = select.select([], [sock], [sock], timeout)
+            if not writable and not errored:
+                return "timeout"
+            code = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+        return _state_for_errno(code)
     except OSError:
         return "unresolved"
     finally:
@@ -1427,9 +1462,9 @@ def _probe_cli_seat(spec: SeatSpec, *, deep: bool, redactor: _Redactor) -> SeatF
             f"until then the seat answers 'No CLI agents are configured'"
         )
         finding.evidence = {
-            "probe": "shutil.which",
+            "probe": "seat_health.resolve_cli_executable",
             "executable": executable_for(name) or name,
-            "path": shutil.which(executable_for(name) or name),
+            "path": resolve_cli_executable(executable_for(name) or name),
             "configured": False,
         }
         return finding
@@ -1456,7 +1491,7 @@ def _probe_cli_seat(spec: SeatSpec, *, deep: bool, redactor: _Redactor) -> SeatF
         finding.verdict = VERDICT_BROKEN
         finding.proves = PROVES_NOTHING
         finding.bucket = _bucket_from_markers(reason) or BUCKET_NOT_INSTALLED
-        path = shutil.which(executable_for(name) or name)
+        path = resolve_cli_executable(executable_for(name) or name)
         if finding.bucket == BUCKET_NOT_INSTALLED:
             finding.remediation = _install_hint(name)
         elif finding.bucket == BUCKET_NOT_EXECUTABLE:
@@ -1645,8 +1680,12 @@ def _probe_remote_seat(spec: SeatSpec, *, deep: bool, redactor: _Redactor) -> Se
         if deep:
             operated = _remote_list(spec.seat_id)
             if operated is not None:
-                finding.evidence["deep_probe"] = "remotes.operate(list)"
                 ok, op_detail, status = operated
+                finding.evidence["deep_probe"] = "remotes.operate(list)"
+                finding.evidence["deep_ok"] = bool(ok)
+                finding.evidence["deep_detail"] = redactor.text(op_detail)
+                if status is not None:
+                    finding.evidence["deep_http_status"] = status
                 if not ok:
                     bucket = BUCKET_AUTH if status in {401, 403} else _bucket_from_markers(op_detail)
                     if bucket:
@@ -1657,6 +1696,12 @@ def _probe_remote_seat(spec: SeatSpec, *, deep: bool, redactor: _Redactor) -> Se
                         finding.remediation = _remote_auth_remediation(
                             bucket, spec.seat_id, resolved
                         )
+                else:
+                    # Still `unverified` and `turn_proved: false` — a list is
+                    # not a turn, and the report must not claim otherwise. But
+                    # say it happened, so the seat is not "unknown" when it is in
+                    # fact reachable.
+                    finding.detail = f"{finding.detail} · the remote answered a real list"
         return finding
 
     finding.verdict = VERDICT_BROKEN
@@ -1990,16 +2035,8 @@ def diagnose(
             for key, finding in pool.map(run, direct):
                 findings[key] = finding
 
-    # Delegates that are only referenced (e.g. an LLM profile nobody else uses
-    # is already a direct probe; a remote referenced by a team is too).
-    for spec in specs_list:
-        for name in spec.delegates_to:
-            kind = spec.delegate_kinds.get(name, "cli")
-            if (kind, name) not in findings:
-                findings[(kind, name)] = SeatFinding(
-                    kind=kind, seat_id=name, origin="referenced_only", verdict=VERDICT_UNVERIFIED
-                )
-
+    # A delegate outside the selected roster has no result to propagate.
+    # Do not add placeholder rows that bypass the kind filter or seat limit.
     _apply_delegate_verdicts(specs, findings, set(direct))
 
     # Count who a broken seat takes down with it: every seat whose delegation
@@ -2056,6 +2093,11 @@ def _with_dependent_count(remediation: str, count: int) -> str:
     return f"{remediation.rstrip('.')}; {count} dependent {noun} {verb} with it."
 
 
+def _not_configured_rows(rows: Iterable[dict[str, Any]]) -> int:
+    """How many rows are a setup gap rather than an operational fault."""
+    return sum(1 for row in rows if row.get("bucket") == BUCKET_NOT_CONFIGURED)
+
+
 def report_payload(
     config: dict[str, Any] | None = None,
     *,
@@ -2063,7 +2105,13 @@ def report_payload(
     limit: int = MAX_SEATS,
     kinds: Iterable[str] | None = None,
 ) -> dict[str, Any]:
-    """The JSON shape. Counters first, rows after — scripts read the summary."""
+    """The JSON shape. Counters first, rows after — scripts read the summary.
+
+    ``totals.not_configured`` counts seats whose bucket is ``not_configured``.
+    Those seats stay inside ``totals.broken``: an unconfigured seat cannot do
+    its job. The two numbers are separate so a setup gap is not read as an
+    operational fault.
+    """
     redactor = _Redactor()
     findings = diagnose(config, deep=deep, limit=limit, kinds=kinds)
     rows = [f.as_dict(redactor) for f in findings]
@@ -2078,6 +2126,7 @@ def report_payload(
         "totals": {
             "seats": len(rows),
             "broken": sum(1 for r in rows if r["verdict"] == VERDICT_BROKEN),
+            "not_configured": _not_configured_rows(rows),
             "unverified": sum(1 for r in rows if r["verdict"] == VERDICT_UNVERIFIED),
             "ok": sum(1 for r in rows if r["verdict"] == VERDICT_OK),
         },
@@ -2105,11 +2154,22 @@ def format_report(payload: dict[str, Any], *, show_all: bool = False) -> str:
         text = str(row.get("remediation") or row.get("detail") or "").replace("\n", " ")
         lines.append("  ".join(cells) + "  " + text)
     totals = payload.get("totals") or {}
+    if "not_configured" in totals:
+        try:
+            not_configured = int(totals.get("not_configured") or 0)
+        except (TypeError, ValueError):
+            not_configured = 0
+    else:
+        # A caller that built the payload before this field existed still
+        # gets the split, counted from the rows it actually passed in.
+        not_configured = _not_configured_rows(payload.get("results") or [])
     lines.append("")
     lines.append(
-        "seats {seats} · broken {broken} · unverified {unverified} · ok {ok}".format(
+        "seats {seats} · broken {broken} · not_configured {not_configured} · "
+        "unverified {unverified} · ok {ok}".format(
             seats=totals.get("seats", 0),
             broken=totals.get("broken", 0),
+            not_configured=not_configured,
             unverified=totals.get("unverified", 0),
             ok=totals.get("ok", 0),
         )

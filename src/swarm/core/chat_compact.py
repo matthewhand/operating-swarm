@@ -1,11 +1,11 @@
-"""Nested conversation compact / summaries (REQ-37 / #672).
+"""Nested conversation compact / summaries (REQ-37).
 
 Raw transcripts stay on disk (JSON) and in ``ChatMessage``. Django/sqlite
 stores summary rows. Serving model context walks the summary tree — later
 compacts may summarise a mix of raw turns and earlier summaries.
 
 Compact **body** is an LLM-written digest (agent profile or Settings default),
-not a concatenated transcript dump. Auto-threshold (#444) should call
+not a concatenated transcript dump. Auto-threshold should call
 :func:`compact_backlog` so it gets the same summariser when wired.
 """
 
@@ -69,13 +69,13 @@ def _as_summary_rows(summaries: Iterable[Any]) -> list[Any]:
 
 
 def _includes_in_context(row: Any) -> bool:
-    """#214: rows without the flag (legacy fakes/rows) default to included."""
+    """rows without the flag (legacy fakes/rows) default to included."""
     value = getattr(row, "include_in_context", True)
     return value is not False
 
 
 def excluded_summary_ids(summaries: Iterable[Any]) -> set[int]:
-    """#214: ids of excluded summaries **plus their nested descendants**.
+    """ids of excluded summaries **plus their nested descendants**.
 
     Excluding a parent implicitly excludes the summaries nested inside it:
     an excluded row contributes nothing, and a child's tree would otherwise
@@ -245,7 +245,7 @@ def validate_compaction_context_window(
 
 
 def resolve_compact_model(agent_id: str = "") -> str:
-    """#859: Resolve compaction model using dedicated compaction override, env, auxiliary, then agent/default."""
+    """Resolve compaction model using dedicated compaction override, env, auxiliary, then agent/default."""
     config: dict[str, Any] | None = None
     try:
         from swarm.core.llm_task_routing import load_swarm_config
@@ -300,11 +300,9 @@ def resolve_compact_model(agent_id: str = "") -> str:
             validate_compaction_context_window(agent_model, config)
             return agent_model
 
-    other_env = (
-        (os.environ.get("LITELLM_MODEL") or "").strip()
-        or (os.environ.get("OPENAI_MODEL") or "").strip()
-        or (os.environ.get("DEFAULT_LLM") or "").strip()
-    )
+    from swarm.utils.env_utils import get_chat_llm_model
+
+    other_env = get_chat_llm_model(skip_blank=True)
     if other_env:
         validate_compaction_context_window(other_env, config)
         return other_env
@@ -327,7 +325,11 @@ def resolve_compact_model(agent_id: str = "") -> str:
     )
 
 
-def llm_summarize_items(items: list[dict[str, Any]], *, agent_id: str = "") -> str:
+def llm_summarize_items(
+    items: list[dict[str, Any]], *, agent_id: str = "",
+    usage_callback: Callable[[dict[str, Any]], None] | None = None,
+    request_timeout_seconds: int | None = None,
+) -> str:
     """Call the agent / Settings-default LLM. No secrets in logs. Fail closed."""
     model = resolve_compact_model(agent_id)
     prompt = build_compact_prompt(items)
@@ -338,7 +340,12 @@ def llm_summarize_items(items: list[dict[str, Any]], *, agent_id: str = "") -> s
         from swarm.core.model_text import sanitize_model_text
         from swarm.utils.env_utils import openai_client_kwargs
 
-        client = OpenAI(**openai_client_kwargs())
+        client_options = openai_client_kwargs()
+        if request_timeout_seconds is not None:
+            # Idle background work is a separately bounded operation; keep
+            # manual compaction defaults unchanged.
+            client_options = {**client_options, "timeout": request_timeout_seconds, "max_retries": 0}
+        client = OpenAI(**client_options)
         resp = client.chat.completions.create(
             model=model,
             messages=[
@@ -354,6 +361,15 @@ def llm_summarize_items(items: list[dict[str, Any]], *, agent_id: str = "") -> s
         logger.warning("compact LLM failed: %s", type(exc).__name__)
         raise CompactError(_public_llm_error(exc), status=502) from exc
 
+    # Report only counters *returned by the provider/proxy*. The compaction
+    # prompt is NOT the chat prompt, and even positive cache-read tokens here
+    # do not establish reuse of the original conversation's cached prefix.
+    if usage_callback is not None:
+        try:
+            from swarm.core.cache_usage2419 import extract_cache_usage
+            usage_callback(extract_cache_usage(resp))
+        except Exception:
+            logger.debug("compact usage metadata unavailable")
     content = ""
     choices = getattr(resp, "choices", None) or []
     if choices:
@@ -383,6 +399,9 @@ def _message_item(message: dict[str, Any], offset: int) -> dict[str, Any]:
     src_kind = message.get("kind")
     if isinstance(src_kind, str) and src_kind.strip():
         item["source_kind"] = src_kind.strip()
+    from swarm.core.transcript_roles import tool_metadata_from_turn
+
+    item.update(tool_metadata_from_turn(message))
     return item
 
 
@@ -392,7 +411,7 @@ def build_context_items(
 ) -> list[dict[str, Any]]:
     """Walk the raw transcript, substituting outermost summaries for covered spans.
 
-    #214: summaries with ``include_in_context=False`` are skipped — the
+    summaries with ``include_in_context=False`` are skipped — the
     summary is omitted AND its span's raw turns stay out of context (the
     operator archived this stretch of the conversation; the transcript row
     itself is untouched).
@@ -408,7 +427,7 @@ def build_context_items(
     cover: list[Any | None] = [None] * len(raw)
     excluded = excluded_summary_ids(rows)
     for row in outermost_summaries(rows):
-        # #214: excluded rows still *cover* their span — the summarised raw
+        # excluded rows still *cover* their span — the summarised raw
         # turns stay archived from context — they just emit nothing.
         start, end = _span_bounds(row)
         start = max(0, start)
@@ -425,7 +444,7 @@ def build_context_items(
         if row is not None:
             row_id = getattr(row, "id", None)
             if row_id is not None and row_id in excluded:
-                # #214: archived from context — emit nothing, skip the span.
+                # archived from context — emit nothing, skip the span.
                 idx = min(len(raw) - 1, _span_bounds(row)[1]) + 1
                 continue
             if row_id not in emitted:
@@ -464,7 +483,7 @@ def build_model_context(
 ) -> list[dict[str, str]]:
     """Context the model sees: summary tree + uncovered raw turns. Raw file is untouched.
 
-    #214: rows with ``include_in_context=False`` contribute nothing — and
+    rows with ``include_in_context=False`` contribute nothing — and
     because ``build_context_items`` keeps their spans covered by no row, the
     raw turns they summarised do not silently reappear either.
     """
@@ -476,6 +495,9 @@ def build_model_context(
         for row_id in (getattr(row, "id", None),)
         if row_id is not None and row_id not in excluded
     }
+    from swarm.core.reply_threads import projected_content
+
+    sources = {}
     out: list[dict[str, str]] = []
     for item in build_context_items(messages, rows):
         if item.get("kind") == "summary":
@@ -489,7 +511,18 @@ def build_model_context(
         role_s = str(role)
         if role_s not in ("system", "assistant", "tool", "developer"):
             role_s = "user"
-        row: dict[str, str] = {"role": role_s, "content": str(item.get("content") or "")}
+        from swarm.core.decision_attention import model_decision_text
+
+        original = messages[item["offset"]]
+        content = model_decision_text(original, projected_content(original, sources, str(item.get("content") or "")))
+        row: dict[str, Any] = {"role": role_s, "content": content}
+        if item.get("ts"):
+            row["ts"] = item["ts"]
+        elif item.get("timestamp"):
+            row["ts"] = item["timestamp"]
+        from swarm.core.transcript_roles import tool_metadata_from_turn
+
+        row.update(tool_metadata_from_turn(item))
         name = item.get("name") or item.get("speaker") or item.get("agent")
         if isinstance(name, str) and name.strip():
             row["name"] = name.strip()
@@ -558,6 +591,9 @@ def _normalize_client_messages(raw: Any) -> list[dict[str, str]]:
         else:
             role_s = "user"
         row = {"role": role_s, "content": content}
+        from swarm.core.transcript_roles import tool_metadata_from_turn
+
+        row.update(tool_metadata_from_turn(item))
         ts = item.get("ts") or item.get("timestamp") or item.get("created_at")
         if isinstance(ts, str) and ts:
             row["ts"] = ts
@@ -577,7 +613,7 @@ def ensure_transcript(
     """Resolve the raw transcript without deleting originals.
 
     Compact never deletes raw ``ChatMessage`` rows (REQ-37). Django is still
-    filled one-way when empty (#1440). JSON is rewritten as the Settings cache.
+    filled one-way when empty. JSON is rewritten as the Settings cache.
     """
     from swarm.core import chat_store
     from swarm.core.chat_db import turn_from_row
@@ -593,7 +629,7 @@ def ensure_transcript(
     user_key = chat_store.user_key_for(user)
     # Load the record for the conversation being compacted, not the seat's
     # default file. A conversation that is not the owner's default one lives
-    # in ``<agent>__<conversation_id>.json`` (#1722), so a no-id load here
+    # in ``<agent>__<conversation_id>.json``, so a no-id load here
     # returned another conversation's turns — and, once the write path stopped
     # filing this thread under the default file, returned nothing at all and
     # fell through to the raw ``ChatMessage`` rows with their canonical

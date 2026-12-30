@@ -28,7 +28,7 @@ API_AGENT_BLUEPRINT_ID = "chatbot"
 # The builtin Support seat is exposed on the rail as ``starter-support`` but the
 # blueprint that actually runs a turn is ``support``. Same alias recipe as
 # ``api_agent`` -> ``chatbot`` above, so ``POST /v1/chat/completions`` and the
-# websocket resolve the rail id instead of 404ing it (#426).
+# websocket resolve the rail id instead of 404ing it.
 STARTER_SUPPORT_RAIL_ID = "starter-support"
 STARTER_SUPPORT_BLUEPRINT_ID = "support"
 
@@ -47,16 +47,12 @@ def resolve_chat_blueprint_id(model_or_agent_id: str | None) -> str:
         return API_AGENT_BLUEPRINT_ID
     if raw.lower() == STARTER_SUPPORT_RAIL_ID:
         return STARTER_SUPPORT_BLUEPRINT_ID
-    if (
-        raw.lower().startswith("remote:")
-        or raw.lower().startswith("remote-")
-        or is_remote_impl_id(raw)
-    ):
+    if raw.lower().startswith("remote:") or is_remote_impl_id(raw):
         return "remote_harness"
     from swarm.core.cli_catalog import cli_from_rail_id
     if cli_from_rail_id(raw):
         return "cli_agent"
-    # #1157 / #1439: designer-created seats have no blueprint class of their
+    # designer-created seats have no blueprint class of their
     # own. Personality, swarm, and remote designs run through agent_router,
     # which binds them via _attach_designed (remote designs then hit
     # _run_remote_agent). CLI designs are already remapped above; catalog
@@ -117,11 +113,11 @@ def classify_agent_kind(
     * everything else (including API blueprints such as ``cli_agent``) → api
     """
     text = (raw or "").strip().lower()
-    # #1436: a blueprint tag must not hide a remote seat. Explicit api/cli
+    # a blueprint tag must not hide a remote seat. Explicit api/cli
     # still win; only the persistence tag ``blueprint`` yields to remote identity.
     if explicit == "blueprint" and _is_remote_seat_id(text):
         return "remote"
-    # Same persistence tag must not hide a ``cli:`` seat (#1436).
+    # Same persistence tag must not hide a ``cli:`` seat.
     if explicit == "blueprint" and _is_cli_prefixed_seat(text):
         return "cli"
     if explicit in _VALID_KINDS:
@@ -141,7 +137,7 @@ def classify_agent_kind(
         or is_remote_impl_id(text)
     ):
         return "remote"
-    # #534: recipe blueprints run a turn for their payload kind. The SPA sends
+    # recipe blueprints run a turn for their payload kind. The SPA sends
     # ``blueprint: remote_harness`` (+ ``params.remote``) when a remote seat
     # chats, so the recipe id is what every send-path gate sees — classifying
     # it ``api`` let the REQ-87 compression hook run (and emit 'Auto-compress
@@ -152,7 +148,7 @@ def classify_agent_kind(
         return "remote"
     if text == "cli_agent":
         return "cli"
-    # #1283 follow-up: designer-created seats declare their kind, but their ids
+    # follow-up: designer-created seats declare their kind, but their ids
     # are neither ``cli_agent`` nor ``cli:``-prefixed, so they fell through to
     # ``api`` — which let the REQ-87 compression gate run on a CLI seat and
     # emit 'Auto-compress skipped' notices. Consult the designs registry first.

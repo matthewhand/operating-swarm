@@ -12,7 +12,7 @@ function renderSheet() {
   const view = render(
     <QueryClientProvider client={client}>
       <ToastProvider>
-        <SettingsSheet isOpen={true} onClose={onClose} />
+        <SettingsSheet isOpen={true} onClose={onClose} initialSurface="operator" />
       </ToastProvider>
     </QueryClientProvider>,
   )
@@ -53,7 +53,7 @@ describe('REQ-188A-5: Remotes Add must not post live api_key (env name only)', (
     )
 
     renderSheet()
-    fireEvent.click(screen.getByRole('button', { name: 'Remotes' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Remote agents' }))
 
     await waitFor(() => {
       expect(screen.getByText('No remotes configured yet.')).toBeInTheDocument()
@@ -114,7 +114,7 @@ describe('REQ-188A-5: Remotes Add must not post live api_key (env name only)', (
     )
 
     renderSheet()
-    fireEvent.click(screen.getByRole('button', { name: 'Remotes' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Remote agents' }))
 
     await waitFor(() => {
       expect(screen.getByText('No remotes configured yet.')).toBeInTheDocument()

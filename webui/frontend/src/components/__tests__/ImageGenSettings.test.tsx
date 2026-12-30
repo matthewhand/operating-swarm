@@ -11,7 +11,7 @@ function renderSheet() {
   render(
     <QueryClientProvider client={client}>
       <ToastProvider>
-        <SettingsSheet isOpen={true} onClose={vi.fn()} />
+        <SettingsSheet isOpen={true} onClose={vi.fn()} initialSurface="operator" />
       </ToastProvider>
     </QueryClientProvider>,
   )

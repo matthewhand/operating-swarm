@@ -9,6 +9,8 @@
 import { transcribeSpeechAudio, speakSpeechText, type SpeechSettings } from './api'
 import { isCustomSpeechConfigured } from './speechSettings'
 
+const systemUtterances = new WeakMap<SpeechSynthesis, SpeechSynthesisUtterance>()
+
 export type SpeechPath = 'system' | 'custom'
 
 export interface SpeechRecognitionLike {
@@ -192,7 +194,7 @@ export async function recordMicrophoneAudio(
   }
 }
 
-export function speakSystem(text: string, win: Window = window): { stop: () => void; path: 'system' } {
+export function speakSystem(text: string, win: Window = window, onFinished?: () => void): { stop: () => void; path: 'system' } {
   const spoken = text.trim()
   if (!spoken) {
     throw new Error('Nothing to read aloud.')
@@ -204,10 +206,28 @@ export function speakSystem(text: string, win: Window = window): { stop: () => v
   // DOM lib types Window without the SpeechSynthesisUtterance constructor.
   const utteranceCtor = (win as unknown as { SpeechSynthesisUtterance: new (text: string) => SpeechSynthesisUtterance }).SpeechSynthesisUtterance
   const utterance = new utteranceCtor(spoken)
-  win.speechSynthesis.speak(utterance)
+  const finish = () => {
+    if (systemUtterances.get(win.speechSynthesis) === utterance) {
+      systemUtterances.delete(win.speechSynthesis)
+    }
+    onFinished?.()
+  }
+  utterance.onend = finish
+  utterance.onerror = finish
+  systemUtterances.set(win.speechSynthesis, utterance)
+  try {
+    win.speechSynthesis.speak(utterance)
+  } catch (error) {
+    finish()
+    throw error
+  }
   return {
     path: 'system',
     stop: () => {
+      if (systemUtterances.get(win.speechSynthesis) !== utterance) return
+      systemUtterances.delete(win.speechSynthesis)
+      utterance.onend = null
+      utterance.onerror = null
       try {
         win.speechSynthesis.cancel()
       } catch {
@@ -219,30 +239,53 @@ export function speakSystem(text: string, win: Window = window): { stop: () => v
 
 export async function speakCustom(
   text: string,
-  opts?: { audioCtor?: typeof Audio; voice?: string; instruction?: string; agentId?: string },
+  opts?: {
+    audioCtor?: typeof Audio
+    voice?: string
+    instruction?: string
+    agentId?: string
+    signal?: AbortSignal
+    onFinished?: () => void
+  },
 ): Promise<{ stop: () => void; path: 'custom' }> {
   const spoken = text.trim()
-  if (!spoken) {
-    throw new Error('Nothing to read aloud.')
-  }
+  if (!spoken) throw new Error('Nothing to read aloud.')
+  const signal = opts?.signal
+  signal?.throwIfAborted()
   const blob = await speakSpeechText(spoken, {
     voice: opts?.voice,
     instruction: opts?.instruction,
     agentId: opts?.agentId,
+    signal,
   })
+  signal?.throwIfAborted()
   const url = URL.createObjectURL(blob)
-  const Ctor = opts?.audioCtor ?? Audio
-  const audio = new Ctor(url)
+  let audio: HTMLAudioElement | undefined
+  let stopped = false
   const stop = () => {
-    try {
-      audio.pause()
-    } catch {
-      /* ignore */
+    if (stopped) return
+    stopped = true
+    signal?.removeEventListener('abort', stop)
+    if (audio) {
+      audio.onended = null
+      audio.onerror = null
+      try { audio.pause() } catch { /* already stopped */ }
     }
     URL.revokeObjectURL(url)
+    opts?.onFinished?.()
   }
-  audio.onended = stop
-  audio.onerror = stop
-  await audio.play()
-  return { path: 'custom', stop }
+  try {
+    const Ctor = opts?.audioCtor ?? Audio
+    audio = new Ctor(url)
+    audio.onended = stop
+    audio.onerror = stop
+    signal?.addEventListener('abort', stop, { once: true })
+    signal?.throwIfAborted()
+    await audio.play()
+    signal?.throwIfAborted()
+    return { path: 'custom', stop }
+  } catch (error) {
+    stop()
+    throw error
+  }
 }

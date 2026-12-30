@@ -124,6 +124,15 @@ export interface OutboundAttachmentLike {
   uploadId?: string | null
 }
 
+export function trimOutboundChatText(text: string): string {
+  const value = String(text || '')
+  const firstLine = value.replace(/^(?:[ \t]*\r?\n)+/, '')
+  // Trimming Markdown code indentation can turn an example into an instruction.
+  return /^(?: {4}| {0,3}\t)[ \t]*\S/.test(firstLine)
+    ? firstLine.trimEnd()
+    : value.trim()
+}
+
 /**
  * Wire / echo text for a send. Audio attachments become voice-note markdown
  * so the bubble renders a player. Non-audio captioning stays the #835 rule
@@ -133,7 +142,7 @@ export function composeOutboundDisplayText(
   text: string,
   attachments: readonly OutboundAttachmentLike[] = [],
 ): string {
-  const trimmed = String(text || '').trim()
+  const trimmed = trimOutboundChatText(text)
   const ready = attachments.filter((item) => typeof item.uploadId === 'string' && item.uploadId)
   const audio = ready.filter((item) => isAudioAttachment(item))
   const other = ready.filter((item) => !isAudioAttachment(item))

@@ -48,12 +48,12 @@ describe('remoteSessions (issue #88 AnythingLLM)', () => {
       name: 'anythingllm',
       op: 'send',
     })
-    expect(remoteChatTurnParams('anythingllm', 'teamstinky:thread-1')).toEqual({
+    expect(remoteChatTurnParams('anythingllm', 'demo-bastion:thread-1')).toEqual({
       remote: 'anythingllm',
       name: 'anythingllm',
       op: 'send',
-      session_id: 'teamstinky:thread-1',
-      target: 'teamstinky:thread-1',
+      session_id: 'demo-bastion:thread-1',
+      target: 'demo-bastion:thread-1',
     })
   })
 

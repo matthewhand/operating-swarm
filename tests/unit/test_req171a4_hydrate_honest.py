@@ -67,7 +67,7 @@ def test_chat_page_toasts_keeps_bucket_and_hydrates_remotes():
     assert "Same GET /chat/thread/ path as API/team" in src
     hydrate = src.split("const noteHydrateFailure", 1)[1]
     assert "hadMessages" in hydrate
-    assert "setHydrateError" in hydrate
+    assert "setHydrateFailure({ message: detail || fallback, requiresSignIn })" in hydrate
     assert "setThreads((prev) => ({ ...prev, [key]: [] }))" not in src.split(
         "userKeyCounterRef.current = 0", 1
     )[1].split("let cancelled = false", 1)[0]

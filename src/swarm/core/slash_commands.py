@@ -18,9 +18,9 @@ slash_registry = SlashCommandRegistry()
 # Built-in '/help' slash command
 @slash_registry.register('/help')
 def _help_command(blueprint=None, args=None):
-    """List available slash commands."""
+    """List registered commands without claiming each one is functional."""
     cmds = sorted(slash_registry.commands.keys())
-    return "Available slash commands:\n" + "\n".join(cmds)
+    return "Registered slash commands (support varies by seat):\n" + "\n".join(cmds)
 
 # Built-in '/compact' slash command
 @slash_registry.register('/compact')
@@ -101,11 +101,11 @@ def _history_command(blueprint=None, args=None):
 # Built-in '/clear' slash command
 @slash_registry.register('/clear')
 def _clear_command(blueprint=None, args=None):
-    """Clear the screen and current context."""
-    return "[slash command] context cleared."
+    """Reserved for context clearing; never report success without mutation."""
+    return "[slash command] /clear is not implemented; conversation context was not cleared."
 
 # Built-in '/clearhistory' slash command
 @slash_registry.register('/clearhistory')
 def _clearhistory_command(blueprint=None, args=None):
-    """Clear the command history."""
-    return "[slash command] command history cleared."
+    """Reserved for history clearing; never report success without mutation."""
+    return "[slash command] /clearhistory is not implemented; command history was not cleared."

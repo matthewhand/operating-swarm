@@ -1,4 +1,4 @@
-"""Persisted rail sections (Issue #219).
+"""Persisted rail sections.
 
 CoS tools create / rename / archive sections and move agents — the server-side
 counterpart of REQ-209 localStorage (``swarm_rail_sections``). Membership is
@@ -148,13 +148,17 @@ def _normalize_section(raw: Any) -> dict[str, Any] | None:
     if not ident or ident == UNASSIGNED_SECTION_ID:
         return None
     name = raw.get("name")
-    return {
+    folder = raw.get("folder")
+    entry: dict[str, Any] = {
         "id": ident,
         "name": str(name) if isinstance(name, str) else "",
         "archived": raw.get("archived") is True,
         "archived_at": str(raw.get("archived_at") or "") or None,
         "internal_only": raw.get("internal_only") is True or raw.get("internalOnly") is True,
     }
+    if isinstance(folder, str) and folder.strip():
+        entry["folder"] = folder.strip()
+    return entry
 
 
 def public_section(row: dict[str, Any], *, members: list[str] | None = None) -> dict[str, Any]:
@@ -164,6 +168,9 @@ def public_section(row: dict[str, Any], *, members: list[str] | None = None) -> 
         "archived": row.get("archived") is True,
         "internal_only": row.get("internal_only") is True,
     }
+    folder = row.get("folder")
+    if isinstance(folder, str) and folder.strip():
+        payload["folder"] = folder.strip()
     if row.get("archived_at"):
         payload["archived_at"] = row["archived_at"]
     if members is not None:

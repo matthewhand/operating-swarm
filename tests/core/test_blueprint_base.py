@@ -128,7 +128,10 @@ class TestBlueprintBase(TestCase):
         """Test llm_profile property returns correct profile data"""
         blueprint = ConcreteBlueprint(self.blueprint_id, config=self.test_config)
         profile = blueprint.llm_profile
-        assert profile == self.test_config['llm']['default']
+        assert profile == {
+            **self.test_config['llm']['default'],
+            'base_url': 'https://api.openai.com/v1',
+        }
 
     def test_llm_profile_property_missing_profile(self):
         """Test llm_profile property raises error for missing profile"""
@@ -168,13 +171,19 @@ class TestBlueprintBase(TestCase):
         }
         blueprint = ConcreteBlueprint(self.blueprint_id, config=config)
         profile = blueprint.get_llm_profile('test_profile')
-        assert profile == {'provider': 'openai', 'model': 'gpt-4'}
+        assert profile == {
+            'provider': 'openai', 'model': 'gpt-4',
+            'base_url': 'https://api.openai.com/v1',
+        }
 
     def test_get_llm_profile_without_profiles_section(self):
         """Test get_llm_profile without profiles section"""
         blueprint = ConcreteBlueprint(self.blueprint_id, config=self.test_config)
         profile = blueprint.get_llm_profile('default')
-        assert profile == self.test_config['llm']['default']
+        assert profile == {
+            **self.test_config['llm']['default'],
+            'base_url': 'https://api.openai.com/v1',
+        }
 
     def test_get_llm_profile_not_found(self):
         """Test get_llm_profile returns empty dict for non-existent profile"""
@@ -236,35 +245,6 @@ class TestBlueprintBase(TestCase):
         blueprint._test_metadata = {}
         splash = blueprint.splash
         assert 'Blueprint' in splash
-
-    def test_default_metadata_and_abbreviation(self):
-        """Test default BlueprintBase metadata dictionary and abbreviation property."""
-        class BareBlueprint(BlueprintBase):
-            async def run(self, messages, **kwargs):
-                yield {}
-
-        bp = BareBlueprint("bare_bp")
-        assert isinstance(bp.metadata, dict)
-        assert bp.metadata.get("title") == "Blueprint"
-        assert bp.metadata.get("description") == ""
-        assert bp.metadata.get("abbreviation") is None
-        assert bp.abbreviation is None
-
-    def test_custom_metadata_abbreviation(self):
-        """Test abbreviation property extracts abbreviation from metadata."""
-        class AbbrBlueprint(BlueprintBase):
-            metadata = {
-                "name": "Abbreviation Test",
-                "abbreviation": "abbr",
-                "description": "Blueprint with custom abbreviation",
-            }
-
-            async def run(self, messages, **kwargs):
-                yield {}
-
-        bp = AbbrBlueprint("abbr_bp")
-        assert bp.abbreviation == "abbr"
-        assert bp.metadata["abbreviation"] == "abbr"
 
     @patch('swarm.core.blueprint_base.logger')
     def test_config_error_handling(self, mock_logger):

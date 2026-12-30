@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import sys
 
+import pytest
+
 from swarm.blueprints.cli_agent.blueprint_cli_agent import CliAgentBlueprint
 from swarm.core import chat_store
 from swarm.core.cli_session_error import (
@@ -208,6 +210,7 @@ def _notices(chunks) -> list[str]:
     return [str(c.get("content") or "") for c in chunks if c.get("session_notice")]
 
 
+@pytest.mark.django_db(transaction=True)
 async def test_stale_session_id_recovers_on_the_same_turn(tmp_path):
     """The seat answers, the dead id is dropped, and the line is honest.
 
@@ -235,6 +238,7 @@ async def test_stale_session_id_recovers_on_the_same_turn(tmp_path):
     assert get_cli_session("u1", "seat1", "opencode") is None
 
 
+@pytest.mark.django_db(transaction=True)
 async def test_next_turn_after_recovery_starts_fresh(tmp_path):
     """The turn after a recovery must not replay the id the CLI rejected."""
     script = tmp_path / "cli.py"
@@ -252,6 +256,7 @@ async def test_next_turn_after_recovery_starts_fresh(tmp_path):
     assert not any("was gone" in n for n in _notices(second)), _notices(second)
 
 
+@pytest.mark.django_db(transaction=True)
 async def test_streaming_turn_recovers_too(tmp_path):
     """The streaming fast path recovers identically.
 
@@ -269,11 +274,19 @@ async def test_streaming_turn_recovers_too(tmp_path):
         bp.run([{"role": "user", "content": "ping"}], stream=True)
     )
 
-    assert _final(chunks).startswith("FRESH-OK")
+    # Raw streaming has incremental assistant deltas and no full final chunk.
+    text = "".join(
+        message["content"]
+        for chunk in chunks
+        for message in chunk.get("messages", [])
+        if message.get("role") == "assistant"
+    )
+    assert text.strip() == "FRESH-OK ping"
     assert any("was gone" in n for n in _notices(chunks)), _notices(chunks)
     assert get_cli_session("u1", "seat3", "opencode") is None
 
 
+@pytest.mark.django_db(transaction=True)
 async def test_one_retry_only_never_a_loop(tmp_path):
     """A CLI that rejects every run is retried exactly once, not forever.
 
@@ -312,6 +325,7 @@ raise SystemExit(1)
 """
 
 
+@pytest.mark.django_db(transaction=True)
 async def test_credential_failure_keeps_the_session_and_does_not_retry(tmp_path):
     """A bad credential must not be papered over by a fresh session.
 
@@ -342,3 +356,31 @@ async def test_credential_failure_keeps_the_session_and_does_not_retry(tmp_path)
     # One spawn, not two — the retry is for session misses only.
     runs = [line for line in log.read_text(encoding="utf-8").splitlines() if line]
     assert len(runs) == 1, runs
+
+
+@pytest.mark.asyncio
+async def test_agy_verification_preserves_the_admitted_route_without_fallback(tmp_path):
+    failure = tmp_path / "agy.py"
+    failure.write_text(
+        "import sys\n"
+        "sys.stderr.write('Eligibility check failed. Verify your account: "
+        "https://accounts.google.com/signin?state=one-time-fixture\\n')\n"
+        "raise SystemExit(1)\n"
+    )
+    marker = tmp_path / "unexpected-fallback"
+    fallback = tmp_path / "fallback.py"
+    fallback.write_text(f"from pathlib import Path\nPath({str(marker)!r}).touch()\n")
+    config = {"cli_agents": {
+        "agy": {"cmd": [PY, str(failure), "{prompt}"], "parse": "json:.response"},
+        "second": {"cmd": [PY, str(fallback), "{prompt}"], "parse": "text"},
+    }}
+    blueprint = CliAgentBlueprint(blueprint_id="cli_agent", config=config)
+    chunks = await _collect(blueprint._run_cli_turn_in_workdir(
+        [{"role": "user", "content": "fixture"}], {"cli": "agy", "fallback": ["second"]},
+        "fixture", str(tmp_path),
+    ))
+    assert not marker.exists()
+    assert "Verify your account" in _final(chunks)
+    assert "dispatch_failed" in str(chunks[-1])
+    assert "https://" not in str(chunks)
+    assert "one-time-fixture" not in str(chunks)

@@ -1,10 +1,10 @@
-"""Routine Tools catalog, Open Pull Request hook (#1403), and extra tools (#1406).
+"""Routine Tools catalog, Open Pull Request hook, and extra tools.
 
 ``open_pull_request`` is a first-class routine tool. GitHub-issue triggers
 default it on; every other trigger defaults it off. An explicit ``tools``
 list (including empty) is the operator's choice and persists.
 
-#1406 lets operators attach additional plugin / MCP catalog ids to the same
+lets operators attach additional plugin / MCP catalog ids to the same
 ``tools`` list. Those ids come from the existing OS plugin/MCP catalog
 (``plugin_catalog_ids``, ``tool_capabilities.CATALOG``, installed
 ``mcpServers``) — this module does not invent a second registry.
@@ -340,8 +340,8 @@ def normalize_routine_tools(raw: Any) -> list[str]:
     canonical slug. Plugin/MCP ids persist as the catalog registered them
     (hyphens and case included). Other well-formed ids pass through so
     sibling tools and live MCP names can share the list. Missing-tool
-    detect lives in ``routine_tool_suggestions`` (#1410), which is the
-    single source of truth for that rule set (#1669) — this normalizer
+    detect lives in ``routine_tool_suggestions``, which is the
+    single source of truth for that rule set — this normalizer
     stores ids, it does not flag gaps.
     """
     if raw is None:
@@ -429,7 +429,7 @@ def apply_routine_plugin_runtime(blueprint: Any, tools: list[str] | None) -> lis
     return plugin_ids
 
 
-# --- Memories tool (#1404) -----------------------------------------------
+# --- Memories tool -------------------------------------------------------
 #
 # The routine's Memories attachment is a *configured* document: the operator
 # owns the filename and the initial content, the run loads both, and the agent
@@ -474,7 +474,7 @@ def routine_memories_block(
 ) -> dict[str, Any] | None:
     """The ``memories`` block to persist for *tools*, or ``None`` to clear it.
 
-    Removing the Memories tool clears the attachment (#1404: "remove tool
+    Removing the Memories tool clears the attachment ("remove tool
     clears attachment"). The file on disk is left alone — the run simply stops
     reading it — so nothing stale is fed back into a later run.
     """
@@ -760,11 +760,11 @@ def compose_routine_picker_catalog(config: dict[str, Any] | None = None) -> list
     seen.add(TOOL_OPEN_PULL_REQUEST)
 
     if TOOL_MEMORIES not in seen:
-        # ``wired`` stays False while the run path (#1404) has not been wired
+        # ``wired`` stays False while the run path has not been wired
         # into ``routine_jobs``: the tool, the Manage block, and the guarded
         # document all exist here, but nothing in the live turn calls
         # ``apply_routine_memories_runtime`` yet. Flipping it is a one-line
-        # change plus the #1410 picker assertion.
+        # change plus the picker assertion.
         items.append(
             _picker_item(
                 tool_id=TOOL_MEMORIES,

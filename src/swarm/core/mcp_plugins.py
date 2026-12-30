@@ -1,13 +1,13 @@
-"""Plugins manage path (#502 / #750): swarm as an MCP *client*.
+"""Plugins manage path: swarm as an MCP *client*.
 
 Server topology is global (``swarm_config.json`` ``mcpServers``). Tool On/Off
-is per-bot (#516 / #1313 persisted ``mcp_tool_grants``, plus a per-turn
+is per-bot (persisted ``mcp_tool_grants``, plus a per-turn
 ``params.enabled_tools`` list). Distinct from
 ``ENABLE_MCP_SERVER`` (exposing swarm *as* an MCP server).
 
 Local servers use stdio (command + args + env ``${VAR}``). Remote servers use
 a URL plus optional headers whose values are env placeholders — never plaintext
-secrets. OpenAPI-backed servers (#750) launch or attach
+secrets. OpenAPI-backed servers launch or attach
 ``mcp-openapi-proxy`` (https://github.com/matthewhand/mcp-openapi-proxy)
 so OpenAPI operations become MCP tools. Live ``list_tools`` is injectable so
 CI uses fixture mocks, not hosts.
@@ -16,6 +16,8 @@ CI uses fixture mocks, not hosts.
 from __future__ import annotations
 
 import asyncio
+import inspect
+import json
 import logging
 import os
 import re
@@ -229,7 +231,7 @@ def _lift_openapi_spec_from_env(raw_env: Any) -> tuple[dict[str, Any], str]:
 
 
 def _apply_openapi_defaults(entry: dict[str, Any], raw: Mapping[str, Any]) -> dict[str, Any]:
-    """Fill mcp-openapi-proxy command/env for the OpenAPI add path (#750)."""
+    """Fill mcp-openapi-proxy command/env for the OpenAPI add path."""
     kind = entry["kind"]
     allow_file = kind == KIND_LOCAL
     raw_spec = (
@@ -543,13 +545,90 @@ async def _discover_local(spec: Mapping[str, Any], *, timeout: int) -> list[dict
     return _tool_rows(await client.list_tools())
 
 
+STREAMABLE_HTTP_TRANSPORTS = frozenset({"streamable-http", "streamable_http", "streamablehttp", "http"})
+
+
+def is_streamable_http_transport(spec: Mapping[str, Any]) -> bool:
+    transport = str(spec.get("type") or spec.get("transport") or "sse").strip().lower()
+    return transport in STREAMABLE_HTTP_TRANSPORTS
+
+
+def desktop_pool_preset(
+    *,
+    url: str = "http://127.0.0.1:8865/mcp",
+    token_env: str = "DESKTOP_POOL_TOKEN",
+) -> dict[str, Any]:
+    """Built-in Streamable HTTP MCP preset for the mcp-gateway desktop-pool hub."""
+    return {
+        "name": "desktop-pool",
+        "kind": KIND_REMOTE,
+        "type": "streamable-http",
+        "url": url,
+        "enabled": True,
+        "headers": {"Authorization": "$" + "{" + token_env + "}"},
+        "provides": [
+            "list_desktops",
+            "claim_desktop",
+            "claim_any_idle",
+            "release_desktop",
+            "desktop_info",
+            "screenshot",
+            "mouse_move",
+            "click",
+            "scroll",
+            "type_text",
+            "key_press",
+        ],
+        "note": "Multi-desktop pool hub (VNC/RDP/ADB) over Streamable HTTP MCP.",
+    }
+
+
+MCP_SERVER_PRESETS: dict[str, Callable[[], dict[str, Any]]] = {
+    "desktop-pool": desktop_pool_preset,
+}
+
+
+def get_mcp_server_preset(name: str) -> dict[str, Any]:
+    key = _slug(name)
+    factory = MCP_SERVER_PRESETS.get(key)
+    if factory is None:
+        raise McpPluginError(f"Unknown MCP preset: {name!r}", code="unknown_preset", status=404)
+    return factory()
+
+
+def _normalize_remote_headers(spec: Mapping[str, Any]) -> dict[str, str] | None:
+    from swarm.core.desktop_pool import is_desktop_pool_server, strip_bearer_prefix
+
+    raw_headers = spec.get("headers")
+    if not isinstance(raw_headers, dict):
+        return None
+    headers = dict(raw_headers)
+    if is_desktop_pool_server(spec) and "Authorization" in headers:
+        tok = strip_bearer_prefix(headers["Authorization"])
+        if tok:
+            headers["Authorization"] = f"Bearer {tok}"
+    return headers or None
+
+
 async def _discover_remote(spec: Mapping[str, Any], *, timeout: int) -> list[dict[str, str]]:
     from mcp import ClientSession
-    from mcp.client.sse import sse_client
 
     url = str(spec.get("url") or "")
-    headers = spec.get("headers") if isinstance(spec.get("headers"), dict) else None
+    headers = _normalize_remote_headers(spec)
     # Never log header values — they may contain resolved secrets after expand.
+    if is_streamable_http_transport(spec):
+        from mcp.client.streamable_http import streamablehttp_client
+
+        async with (
+            streamablehttp_client(url, headers=headers, timeout=float(timeout)) as (read, write, _),
+            ClientSession(read, write) as session,
+        ):
+            await asyncio.wait_for(session.initialize(), timeout=timeout)
+            response = await asyncio.wait_for(session.list_tools(), timeout=timeout)
+            return _tool_rows(getattr(response, "tools", None) or [])
+
+    from mcp.client.sse import sse_client
+
     async with (
         sse_client(url, headers=headers, timeout=float(timeout)) as (read, write),
         ClientSession(read, write) as session,
@@ -590,6 +669,11 @@ def list_tools_for_spec(
         raise McpPluginError("Server is disabled. Enable it before discovering tools.", code="disabled")
     if list_tools_fn is not None:
         return _tool_rows(list_tools_fn(_with_openapi_runtime_env(normalized)))
+    from swarm.core.desktop_pool import apply_saved_hub_connection, is_desktop_pool_server
+
+    # Overlay only the runtime copy, never the persisted discovery record.
+    if _kind_of(normalized) == KIND_REMOTE and is_desktop_pool_server(normalized):
+        normalized = apply_saved_hub_connection(normalized)
     missing = _missing_env(normalized)
     if missing:
         names = ", ".join(sorted(set(missing)))
@@ -660,15 +744,82 @@ def _make_tool_caller(tool_name: str, spec: Mapping[str, Any]) -> Callable[..., 
         live = _with_openapi_runtime_env(_expand_placeholders(body))
         if _kind_of(live) == KIND_REMOTE:
             from mcp import ClientSession
+            from swarm.core.desktop_pool import (
+                apply_saved_hub_connection,
+                DESKTOP_PINNED_TOOLS,
+                DESKTOP_POOL_LEASE_TOOLS,
+                current_desktop_lease,
+                format_agent_header,
+                is_desktop_pool_server,
+                record_agent_tool_screenshot,
+            )
+
+            if is_desktop_pool_server(live):
+                live = apply_saved_hub_connection(body)
+                live = _with_openapi_runtime_env(_expand_placeholders(live))
+            headers = _normalize_remote_headers(live) or {}
+            call_kwargs = dict(kwargs)
+            lease = current_desktop_lease()
+            if lease is not None and is_desktop_pool_server(live):
+                if tool_name in DESKTOP_POOL_LEASE_TOOLS:
+                    raise McpPluginError(
+                        f"'{tool_name}' is managed automatically by the turn lease on desktop "
+                        f"'{lease.desktop_id}'. Desktop leases are claimed at turn start and "
+                        "released at turn end; do not claim or release desktops during a turn.",
+                        code="desktop_pool_lease_managed",
+                    )
+                headers["X-Agent-Id"] = format_agent_header(lease.agent_id)
+                if tool_name in DESKTOP_PINNED_TOOLS:
+                    call_kwargs["desktop"] = lease.desktop_id
+                try:
+                    await asyncio.to_thread(lease.renew_if_needed)
+                except Exception:
+                    logger.warning("Desktop pool lease renewal failed for %s", lease.desktop_id, exc_info=True)
+
+            hdrs = headers or None
+            call_timeout = 15.0
+            if is_streamable_http_transport(live):
+                from mcp.client.streamable_http import streamablehttp_client
+
+                async with (
+                    streamablehttp_client(str(live.get("url") or ""), headers=hdrs, timeout=call_timeout) as (read, write, _),
+                    ClientSession(read, write) as session,
+                ):
+                    await asyncio.wait_for(session.initialize(), timeout=call_timeout)
+                    result = await asyncio.wait_for(session.call_tool(tool_name, call_kwargs), timeout=call_timeout)
+                    if (
+                        tool_name == "screenshot"
+                        and lease is not None
+                        and is_desktop_pool_server(live)
+                    ):
+                        # Remember the exact frame the agent consumed so the UI preview can show it.
+                        record_agent_tool_screenshot(
+                            result,
+                            agent_id=lease.agent_id,
+                            desktop_hint=call_kwargs.get("desktop") or lease.desktop_id,
+                        )
+                    return result
+
             from mcp.client.sse import sse_client
 
-            headers = live.get("headers") if isinstance(live.get("headers"), dict) else None
             async with (
-                sse_client(str(live.get("url") or ""), headers=headers, timeout=15.0) as (read, write),
+                sse_client(str(live.get("url") or ""), headers=hdrs, timeout=call_timeout) as (read, write),
                 ClientSession(read, write) as session,
             ):
-                await session.initialize()
-                return await session.call_tool(tool_name, kwargs)
+                await asyncio.wait_for(session.initialize(), timeout=call_timeout)
+                result = await asyncio.wait_for(session.call_tool(tool_name, call_kwargs), timeout=call_timeout)
+                if (
+                    tool_name == "screenshot"
+                    and lease is not None
+                    and is_desktop_pool_server(live)
+                ):
+                    # Remember the exact frame the agent consumed so the UI preview can show it.
+                    record_agent_tool_screenshot(
+                        result,
+                        agent_id=lease.agent_id,
+                        desktop_hint=call_kwargs.get("desktop") or lease.desktop_id,
+                    )
+                return result
         from swarm.extensions.mcp.mcp_client import MCPClient
 
         client = MCPClient(
@@ -713,7 +864,7 @@ def _tools_from_server(name: str, spec: Mapping[str, Any]) -> list[Any]:
 
 
 def tools_from_server(name: str, spec: Mapping[str, Any]) -> list[Any]:
-    """Public wrapper used by per-agent MCP modes (#142)."""
+    """Public wrapper used by per-agent MCP modes."""
     return _tools_from_server(name, spec)
 
 
@@ -727,14 +878,116 @@ def call_plugin_mcp_tool(
     return _run_async(fn(**dict(arguments or {})))
 
 
-def _attach_tools_to_agent(agent: Any, tools: list[Any], server_name: str, attached: list[str]) -> None:
-    """Append ``tools`` to one materialized agent (#1263 shared helper)."""
-    names = getattr(agent, "mcp_servers", None)
-    if isinstance(names, list) and server_name not in names:
-        names.append(server_name)
-    elif names is None:
+def _is_sdk_agent(agent: Any) -> bool:
+    """True for an openai-agents Agent (its mcp_servers holds MCPServer objects)."""
+    return callable(getattr(agent, "get_mcp_tools", None)) and hasattr(agent, "tools")
+
+
+def sdk_safe_mcp_servers(agent: Any) -> None:
+    """Drop bare server-name strings from an SDK agent's mcp_servers.
+
+    The SDK iterates agent.mcp_servers and reads server.name at the start of
+    every turn, so a str there crashes the turn with
+    'str' object has no attribute 'name'. Plugin tools are attached as function
+    tools, so the names are not needed.
+    """
+    if not _is_sdk_agent(agent):
+        return
+    servers = getattr(agent, "mcp_servers", None)
+    if isinstance(servers, list) and any(isinstance(s, str) for s in servers):
         with suppress(Exception):
-            agent.mcp_servers = [server_name]
+            agent.mcp_servers = [s for s in servers if not isinstance(s, str)]
+
+
+def _serialize_tool_result(result: Any) -> Any:
+    if result is None:
+        return ""
+    if isinstance(result, str):
+        return result
+    dump = getattr(result, "model_dump", None)
+    if callable(dump):
+        with suppress(Exception):
+            result = dump(mode="json", exclude_none=True)
+    content = getattr(result, "content", None)
+    if content is None and isinstance(result, (dict, list)):
+        with suppress(Exception):
+            return json.dumps(result, default=str)
+        return str(result)
+    if isinstance(content, (list, tuple)):
+        parts = []
+        for block in content:
+            btype = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
+            if btype == "text":
+                parts.append(str(block.get("text") if isinstance(block, dict) else getattr(block, "text", "")))
+            elif btype == "image":
+                mime = block.get("mimeType") if isinstance(block, dict) else getattr(block, "mimeType", "")
+                data = block.get("data") if isinstance(block, dict) else getattr(block, "data", "")
+                parts.append(f"[image {mime or 'image/png'}, {len(str(data or ''))} base64 chars]")
+        if parts:
+            return chr(10).join(parts)
+    if isinstance(result, (dict, list)):
+        with suppress(Exception):
+            return json.dumps(result, default=str)
+        return str(result)
+    return result
+
+
+def as_sdk_function_tool(tool: Any) -> Any:
+    """Wrap a swarm.types.Tool plugin tool as an openai-agents FunctionTool.
+
+    The SDK only advertises and invokes FunctionTool instances; a bare
+    swarm.types.Tool raises Unknown tool type when the model request is built.
+    Tools that are already SDK tools (or when the SDK is missing) pass through.
+    """
+    if hasattr(tool, "on_invoke_tool") or not hasattr(tool, "func"):
+        return tool
+    try:
+        from agents import FunctionTool
+    except Exception:
+        return tool
+
+    fn = tool.func
+    name = str(getattr(tool, "name", "") or getattr(fn, "__name__", "tool"))
+    description = str(getattr(tool, "description", "") or "")
+    schema = getattr(tool, "input_schema", None)
+    if not isinstance(schema, dict) or not schema:
+        # Discovery stores only names/descriptions, so accept any JSON object.
+        schema = {"type": "object", "properties": {}, "additionalProperties": True}
+
+    async def _invoke(_ctx: Any, raw: str) -> Any:
+        try:
+            args = json.loads(raw) if raw else {}
+        except (TypeError, ValueError):
+            args = {}
+        if not isinstance(args, dict):
+            args = {}
+        result = fn(**args)
+        if inspect.isawaitable(result):
+            result = await result
+        return _serialize_tool_result(result)
+
+    return FunctionTool(
+        name=name,
+        description=description,
+        params_json_schema=dict(schema),
+        on_invoke_tool=_invoke,
+        strict_json_schema=False,
+    )
+
+
+def _attach_tools_to_agent(agent: Any, tools: list[Any], server_name: str, attached: list[str]) -> None:
+    """Append ``tools`` to one materialized agent (shared helper)."""
+    if _is_sdk_agent(agent):
+        # openai-agents expects MCPServer objects here, never name strings.
+        sdk_safe_mcp_servers(agent)
+        tools = [as_sdk_function_tool(tool) for tool in tools]
+    else:
+        names = getattr(agent, "mcp_servers", None)
+        if isinstance(names, list) and server_name not in names:
+            names.append(server_name)
+        elif names is None:
+            with suppress(Exception):
+                agent.mcp_servers = [server_name]
     for attr in ("functions", "tools"):
         current = getattr(agent, attr, None)
         if not isinstance(current, list):
@@ -747,10 +1000,15 @@ def _attach_tools_to_agent(agent: Any, tools: list[Any], server_name: str, attac
                 attached.append(tool.name)
 
 
-def attach_plugin_mcp_tools(blueprint: Any, config: Mapping[str, Any] | None) -> list[str]:
+def attach_plugin_mcp_tools(
+    blueprint: Any,
+    config: Mapping[str, Any] | None,
+    *,
+    exclude_servers: Iterable[str] | None = None,
+) -> list[str]:
     """Attach tools from enabled MCP servers. Disabled / missing servers add nothing.
 
-    #1263: a chat-time blueprint usually has **no materialized agents** — the
+    a chat-time blueprint usually has **no materialized agents** — the
     graph is built lazily by ``create_starting_agent`` (the same hook the
     mailbox installer wraps). Attachment therefore registers the tools AND
     wraps the factory so every agent the graph builder produces carries them;
@@ -758,6 +1016,9 @@ def attach_plugin_mcp_tools(blueprint: Any, config: Mapping[str, Any] | None) ->
     """
     attached: list[str] = []
     servers = enabled_mcp_servers(config)
+    excluded = {str(x).strip().lower() for x in (exclude_servers or ())}
+    if excluded:
+        servers = {name: spec for name, spec in servers.items() if str(name).strip().lower() not in excluded}
     extras = {name: load_mcp_servers(config).get(name, {}) for name in servers}
     factory_wrapped = False
     for name, spec in servers.items():
@@ -827,17 +1088,25 @@ def apply_plugin_mcp_runtime(
     enabled_tools: Iterable[Any] | None,
     *,
     persistent_tools: Mapping[str, Any] | None = None,
+    agent_id: str | None = None,
 ) -> None:
-    """Attach enabled-server tools, then apply the per-chat allowlist (#805).
+    """Attach enabled-server tools, then apply the per-chat allowlist.
 
     ``persistent_tools`` is the bot's ``mcp_tools`` map. When that map is set
     it is the grant, and a turn ``enabled_tools`` list cannot replace or
-    widen it. #1263: logs one honest per-turn line — attach counts, allowlist
+    widen it. Logs one honest per-turn line — attach counts, allowlist
     removals, and whether the lazy factory path is wired — so a silent
     zero-attach is visible in the server log.
     """
-    registered = attach_plugin_mcp_tools(blueprint, config)
+    excluded: frozenset[str] = frozenset()
+    if agent_id:
+        from swarm.core.desktop_pool import servers_shadowed_by_desktop_pool
+
+        excluded = servers_shadowed_by_desktop_pool(agent_id)
+    registered = attach_plugin_mcp_tools(blueprint, config, exclude_servers=excluded)
     index = server_tool_index(config)
+    if excluded:
+        index = {name: tools for name, tools in index.items() if str(name).strip().lower() not in excluded}
     # A persistent mcp_tools map names connector tools. Filtering against the
     # full plugin catalog would also drop fixture tools (web_search, …) that
     # the map never mentioned.

@@ -93,6 +93,7 @@ def test_store_dispatches_omp_kind(tmp_path):
 # ── end-to-end: two turns on one thread resume ───────────────────────────────
 
 
+@pytest.mark.django_db(transaction=True)
 @pytest.mark.asyncio
 async def test_omp_second_turn_resumes_via_store_stamp(tmp_path, monkeypatch):
     """Fixture omp prints text only (no JSON), writes its own session file.
@@ -100,12 +101,20 @@ async def test_omp_second_turn_resumes_via_store_stamp(tmp_path, monkeypatch):
     Turn 1: no stored id → honest 'Started a new omp session.'; the store
     stamp records the fixture's session id. Turn 2: '--resume <id>' reaches
     the CLI and the notice is 'Resumed omp session.'
+
+    Both turns run in one workspace that is still there on turn 2. A blank
+    ``workdir`` mints a per-run directory and deletes it at the end of the run,
+    and omp declares ``session_workspace_scoped`` — its store path contains the
+    cwd — so a stored id whose workspace is gone is genuinely unresumable and the
+    workspace guard starts a fresh session instead. That is asserted in
+    ``tests/core/test_cli_session_workspace_guard.py``; this test is about the
+    *store stamp*, so it runs where a resume is possible. No assertion changed.
     """
     import sys
 
     from swarm.blueprints.cli_agent.blueprint_cli_agent import CliAgentBlueprint
     from swarm.core.cli_sessions import get_cli_session
-    from tests.blueprints.test_cli_agent import (
+    from tests.integration.blueprints.test_cli_agent import (
         _collect,
         _final_content,
         _session_notices,
@@ -114,6 +123,12 @@ async def test_omp_second_turn_resumes_via_store_stamp(tmp_path, monkeypatch):
     omp_store = tmp_path / "omp-home" / "sessions"
     monkeypatch.setenv("SWARM_OMP_SESSIONS_DIR", str(omp_store))
     monkeypatch.setenv("SWARM_CHAT_DIR", str(tmp_path / "chat"))
+    # One workspace for both turns — see the docstring.
+    workspaces = tmp_path / "workspaces"
+    workspaces.mkdir()
+    seat_ws = workspaces / "seat"
+    seat_ws.mkdir()
+    monkeypatch.setenv("SWARM_WORKSPACES_DIR", str(workspaces))
 
     script = tmp_path / "omp_fixture.py"
     script.write_text(
@@ -141,13 +156,27 @@ async def test_omp_second_turn_resumes_via_store_stamp(tmp_path, monkeypatch):
         "cli_fusion": {"default_cli": "omp"},
     }
     bp = CliAgentBlueprint(blueprint_id="cli_agent", config=cfg)
-    bp.set_params({"user_key": "u1", "agent": "cli_agent", "cli": "omp", "failover": False})
+    params = {
+        "user_key": "u1",
+        "agent": "cli_agent",
+        "cli": "omp",
+        "failover": False,
+        "workdir": str(seat_ws),
+    }
+    bp.set_params(dict(params))
     first = await _collect(bp.run([{"role": "user", "content": "hello"}]))
     assert _final_content(first) == "plain text answer resume=None"
     assert _session_notices(first) == ["Started a new omp session."]
     assert get_cli_session("u1", "cli_agent", "omp") == "feed1234feed1234"
 
-    bp.set_params({"user_key": "u1", "agent": "cli_agent", "cli": "omp", "failover": False})
+    params = {
+        "user_key": "u1",
+        "agent": "cli_agent",
+        "cli": "omp",
+        "failover": False,
+        "workdir": str(seat_ws),
+    }
+    bp.set_params(dict(params))
     second = await _collect(
         bp.run(
             [
@@ -162,6 +191,7 @@ async def test_omp_second_turn_resumes_via_store_stamp(tmp_path, monkeypatch):
     assert all("Started a new" not in n for n in _session_notices(second))
 
 
+@pytest.mark.django_db(transaction=True)
 @pytest.mark.asyncio
 async def test_omp_smoke_run_never_stamps_store(tmp_path, monkeypatch):
     """Smoke/verify runs carry --no-session in the cmd: nothing stamped."""
@@ -169,7 +199,7 @@ async def test_omp_smoke_run_never_stamps_store(tmp_path, monkeypatch):
 
     from swarm.blueprints.cli_agent.blueprint_cli_agent import CliAgentBlueprint
     from swarm.core.cli_sessions import get_cli_session
-    from tests.blueprints.test_cli_agent import _collect, _final_content
+    from tests.integration.blueprints.test_cli_agent import _collect, _final_content
 
     omp_store = tmp_path / "omp-home" / "sessions"
     monkeypatch.setenv("SWARM_OMP_SESSIONS_DIR", str(omp_store))

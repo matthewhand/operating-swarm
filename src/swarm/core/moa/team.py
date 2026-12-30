@@ -196,7 +196,7 @@ _DEFAULT_OUTPUT_PATHS: dict[str, str] = {
     "researcher": "research_notes.md",
 }
 
-# Recognized artifact extensions for ``purpose:instr@file.ext`` (no slash).
+# Recognized artifact extensions for ``purpose:instr@fixture-domain-1.test`` (no slash).
 _OUTPUT_PATH_EXTENSIONS: frozenset[str] = frozenset(
     {"md", "txt", "json", "yaml", "yml", "rst", "toml", "csv"}
 )

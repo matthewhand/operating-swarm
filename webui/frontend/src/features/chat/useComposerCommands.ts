@@ -79,6 +79,11 @@ export function useComposerCommands({
         persistSessionWorkspace(selectedBlueprint, {
           folder: result.folder ?? undefined,
           gitBranch: result.git_branch ?? undefined,
+          // #1900 — the remote goes in SANITIZED. `persistSessionWorkspace`
+          // sanitizes again at the write, so a token cannot reach storage even
+          // if a future backend stops doing it.
+          gitRemote: result.git_remote ?? undefined,
+          detachedSha: result.git_detached_sha ?? undefined,
         })
         dispatchCliSessionSwitched({
           agentId: selectedBlueprint,

@@ -1,4 +1,4 @@
-"""Shared fetch-outcome classification for marketplace catalog sources (#1327).
+"""Shared fetch-outcome classification for marketplace catalog sources.
 
 Every catalog source (Official MCP Registry, Composio, GitHub fallback) must
 report *why* it stalled with a machine-readable reason instead of a bare

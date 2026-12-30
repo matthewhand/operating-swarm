@@ -1,4 +1,4 @@
-# Merge #359 0012_chatattachment with 0012_herdragent → 0013_conversationsummary.
+# Merge 0012_chatattachment with 0012_herdragent → 0013_conversationsummary.
 
 from django.db import migrations
 

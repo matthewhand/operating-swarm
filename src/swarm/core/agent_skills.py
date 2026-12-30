@@ -1,4 +1,4 @@
-"""Per-agent skills store (#1392).
+"""Per-agent skills store.
 
 File-backed JSON so CRUD, library attach, pack export/import, and first-run
 ``gettingStarted`` share one source of truth. Skills are **prose only**
@@ -29,7 +29,7 @@ Layout::
 
 Library attach copies discovered ``SKILL.md`` prose onto the seat. Pack
 import recreates the same records and marks ``gettingStarted`` for the
-first conversation. SPA editor is #1393.
+first conversation. The SPA editor is a separate surface.
 """
 
 from __future__ import annotations

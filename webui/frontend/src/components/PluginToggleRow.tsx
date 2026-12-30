@@ -20,23 +20,25 @@ export interface PluginToggleRowProps {
 export function PluginToggleRow({ tool, on, onToggle, testId }: PluginToggleRowProps) {
   return (
     <>
-      <span className="os-search-row__icon" aria-hidden="true">
+      <span className="os-search-row__icon shrink-0" aria-hidden="true">
         <Plug className="h-4 w-4" />
       </span>
-      <span className="min-w-0 flex-1">
-        <span className="os-search-row__name">{tool.name}</span>
-        <span className="os-search-row__desc">
-          {tool.serverName}
-          {tool.description ? ` · ${tool.description}` : ''}
+      <span className="min-w-0 flex-1 overflow-hidden">
+        <span className="os-search-row__name block truncate">{tool.name}</span>
+        <span
+          className="os-search-row__desc block truncate"
+          title={`${tool.serverName} · ${tool.id}${tool.description ? ` — ${tool.description}` : ""}`}
+        >
+          <span className="os-plugin-provider-label">{tool.serverName}</span> <span className="os-plugin-tool-id">{tool.id}</span>{tool.description ? <span> · {tool.description}</span> : null}
         </span>
       </span>
       <button
         type="button"
         role="switch"
         aria-checked={on}
-        aria-label={`${tool.name} ${on ? 'On' : 'Off'}`}
+        aria-label={`${tool.name} ${on ? 'On' : 'Off'} (${tool.serverName} · ${tool.id})`}
         data-testid={testId}
-        className="os-plugin-toggle flex items-center gap-2"
+        className="os-plugin-toggle flex items-center gap-2 shrink-0 ml-auto"
         onClick={(event) => {
           event.stopPropagation()
           onToggle(tool)

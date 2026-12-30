@@ -80,3 +80,29 @@ describe('#566 resolveCurrentCli — one chain for labels, sends, and the audit'
     expect(result).toEqual({ cli: '', source: 'none' })
   })
 })
+
+describe('named AGY route stays AGY without a verified switch', () => {
+  it('ignores stale Grok prefs and a missing catalogue', () => {
+    expect(resolveCurrentCli({
+      isCliSeat: true, param: '', persisted: 'grok', declared: '',
+      discovered: ['grok'], preferred: PREFERRED_FIRST, namedSeatCli: 'agy',
+    })).toEqual({ cli: 'agy', source: 'declared' })
+  })
+  it('ignores a stale Grok query param unless an approved switch is present', () => {
+    const options = {
+      isCliSeat: true, param: 'grok', persisted: 'grok', declared: 'agy',
+      discovered: ['grok'], preferred: PREFERRED_FIRST, namedSeatCli: 'agy',
+    }
+    expect(resolveCurrentCli(options)).toEqual({ cli: 'agy', source: 'declared' })
+    for (const switchId of ['false', '0', 'expired']) {
+      expect(resolveCurrentCli({...options, switchId, conversationId: 'a', seatId: 'agy_agent'}))
+        .toEqual({ cli: 'agy', source: 'declared' })
+    }
+    const verified = { id: 'verified-123', target: 'grok', model: 'grok-4', conversationId: 'a', agentId: 'agy_agent' }
+    const receipt = {...options, conversationId: 'a', seatId: 'agy_agent', switchId: 'verified-123', approvedSwitch: verified}
+    expect(resolveCurrentCli(receipt)).toEqual({ cli: 'grok', source: 'param' })
+    expect(resolveCurrentCli({...receipt, conversationId: 'b'})).toEqual({ cli: 'agy', source: 'declared' })
+    expect(resolveCurrentCli({...receipt, seatId: 'other'})).toEqual({ cli: 'agy', source: 'declared' })
+    expect(resolveCurrentCli({...receipt, param: 'codex'})).toEqual({ cli: 'agy', source: 'declared' })
+  })
+})

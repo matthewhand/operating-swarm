@@ -1,0 +1,29 @@
+.os-plugins-transition { min-width: 0; transition: width 180ms ease, height 180ms ease; }
+.os-plugins-transition[data-enabled-face="true"] {
+  min-width: 0;
+  width: min(26rem, calc(100vw - 2rem));
+  height: min(var(--os-enabled-plugins-height, 100%), calc(var(--os-viewport-h, 100dvh) - 4rem));
+  max-height: calc(var(--os-viewport-h, 100dvh) - 4rem);
+}
+.os-plugins-transition__face { min-height: 0; overflow: auto; animation: os-plugin-face-in 150ms ease both; }
+.os-plugins-transition[data-enabled-face="false"] > .os-search-palette__field {
+  animation: os-plugin-face-in 150ms ease both;
+}
+@keyframes os-plugin-face-in { from { opacity: .5; } to { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) {
+  .os-plugins-transition { transition: none; }
+  .os-plugins-transition__face,
+  .os-plugins-transition[data-enabled-face="false"] > .os-search-palette__field { animation: none; }
+}
+
+.os-search-palette.os-plugins-popup { background: var(--color-base-100); color: var(--color-base-content); padding-left: 32px; padding-right: 32px; }
+.os-plugins-popup > .os-search-palette__field { flex: 0 0 auto; padding-left: 0; padding-right: 0; }
+.os-plugins-provider-heading { flex: 0 0 auto; padding: 0.25rem 0 0.35rem; font-size: 0.72rem; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: color-mix(in srgb, var(--color-primary) 65%, var(--color-base-content)); }
+.os-plugin-provider-header { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; padding: 0.45rem 0.25rem 0.25rem; font-size: 0.75rem; font-weight: 600; border-top: 1px solid color-mix(in srgb, var(--color-base-content) 10%, transparent); }
+.os-plugin-provider-header:first-child { border-top: 0; }
+.os-plugin-provider-label { color: color-mix(in srgb, var(--color-primary) 65%, var(--color-base-content)); font-weight: 600; }
+.os-plugin-provider-meta { display: flex; align-items: center; gap: 0.35rem; }
+.os-plugin-tool-id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.7rem; color: color-mix(in srgb, var(--color-base-content) 72%, transparent); }
+.os-plugins-popup .os-plugin-row { min-height: 46px; }
+.os-plugins-popup .os-search-palette__list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding-left: 0; padding-right: 0; }
+@media (max-width: 640px) { .os-search-palette.os-plugins-popup { padding-left: 16px; padding-right: 16px; } }

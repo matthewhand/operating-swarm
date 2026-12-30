@@ -18,7 +18,7 @@ import logging
 from typing import Any, ClassVar
 
 from swarm.blueprints.common import cli_fusion_support as support
-from swarm.blueprints.common.cli_deliberation_base import CliDeliberationBase
+from swarm.core.kind_bases import CliKindBase
 from swarm.core.cli_adapter import CliAdapterRegistry
 from swarm.core.consensus import run_consensus, safe_json
 
@@ -38,7 +38,7 @@ Question:
 """
 
 
-class CliOrchestratorBlueprint(CliDeliberationBase):
+class CliOrchestratorBlueprint(CliKindBase):
     """Single-inference router that escalates hard questions to consensus."""
 
     metadata: ClassVar[dict[str, Any]] = {
@@ -58,46 +58,67 @@ class CliOrchestratorBlueprint(CliDeliberationBase):
 
     def __init__(self, blueprint_id: str = "cli_orchestrator", config=None, config_path=None, **kwargs):
         super().__init__(blueprint_id, config=config, config_path=config_path, **kwargs)
+        self._params: dict[str, Any] = {}
+
+    def set_params(self, params: dict[str, Any] | None) -> None:
+        self._params = dict(params or {})
 
     def _resolve(
         self, params: dict[str, Any], registry: CliAdapterRegistry
     ) -> tuple[str | None, list[str], str | None]:
         """Resolve (router, panel, judge), falling back to cli_fusion config."""
-        oc = self.get_strategy_config("cli_orchestrator")
-        default_cli = self.get_default_cli()
+        oc = (self._config or {}).get("cli_orchestrator") or {}
+        fusion = (self._config or {}).get("cli_fusion") or {}
 
-        router = params.get("router") or oc.get("router") or default_cli
-        panel = params.get("panel") or oc.get("panel")
-        judge = params.get("judge") or oc.get("judge")
-        if not panel:
-            preset = self.get_fusion_preset()
+        router = params.get("router") if "router" in params else (oc.get("router") or fusion.get("default_cli"))
+        panel = params.get("panel") if "panel" in params else oc.get("panel")
+        judge = params.get("judge") if "judge" in params else oc.get("judge")
+        if not panel and "panel" not in params:
+            preset = (fusion.get("presets") or {}).get(fusion.get("default_preset")) or {}
             panel = preset.get("panel")
-            judge = judge or preset.get("judge")
-        if not router:
-            available = registry.available() or registry.names()
-            router = available[0] if available else None
+            if "judge" not in params:
+                judge = judge or preset.get("judge")
 
+        designated = bool(judge)
         known = set(registry.names())
-        panel = [n for n in (panel or []) if n in known]
-        if judge and judge not in known:
+        panel = [n for n in panel if n in known] if isinstance(panel, list) else []
+        if not isinstance(judge, str) or not judge.strip() or judge not in known:
             judge = None
         if router and router not in known:
             router = None
+        if "router" not in params:
+            router = support.inherited_cli_choice(router, registry, self._config)
+        if "panel" not in params:
+            panel = support.inherited_cli_panel(panel, registry, self._config)
+        if "judge" not in params:
+            judge = support.inherited_cli_choice(judge, registry, self._config)
+        if designated and not judge:
+            panel = []
         return router, panel, judge
 
     async def run(self, messages: list[dict[str, Any]], **kwargs) -> Any:
-        prompt, registry, workdir, err = self.prepare_deliberation(messages)
-        if err:
-            yield err
+        params = dict(self._params)
+
+        prompt = support.render_prompt(messages)
+        if not prompt:
+            yield support.message_chunk("No prompt provided.", final=True)
             return
 
-        params = dict(self._params)
+        registry = support.apply_overrides(support.build_registry(self._config), params)
         router, panel_names, judge_name = self._resolve(params, registry)
         if not router:
             yield support.message_chunk(
                 support.unconfigured_cli_message("No router CLI is configured"),
                 final=True,
             )
+            return
+
+        from swarm.core.workdir import WorkdirEscapeError
+
+        try:
+            workdir = support.resolve_workdir(params)
+        except WorkdirEscapeError as e:
+            yield support.message_chunk(str(e), final=True)
             return
 
         # 1. Single routing inference.

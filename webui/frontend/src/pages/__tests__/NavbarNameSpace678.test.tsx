@@ -82,6 +82,7 @@ function renderChat(entry: string, narrow: boolean) {
           value={{
             narrow,
             railOpen: false,
+            railSide: 'left',
             openRail: () => undefined,
             closeRail: () => undefined,
           }}
@@ -114,10 +115,7 @@ describe('#678/#679 navbar identity space', () => {
     const header = screen.getByRole('banner')
     const pickers = header.querySelectorAll('[data-testid="navbar-routing-picker"]')
     expect(pickers.length).toBe(0)
-    // The composer still owns the picker.
-    const composer = screen.getByRole('textbox', { name: 'Chat message' }).closest('.os-composer')
-    const composerPicker = await screen.findByTestId('navbar-routing-picker')
-    expect(composer).toContainElement(composerPicker)
+    expect(screen.queryByTestId('navbar-routing-picker')).toBeNull()
   })
 
   it('#678: the name element carries the truncation-aware fade wiring', async () => {

@@ -1,4 +1,4 @@
-"""REQ-79 / #424 — in-app self-update path (CLI coding agent → GitHub PR).
+"""REQ-79 — in-app self-update path (CLI coding agent → GitHub PR).
 
 This module is the wiring, not a live PR. It:
 

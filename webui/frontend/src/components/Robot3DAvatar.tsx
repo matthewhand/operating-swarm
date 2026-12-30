@@ -1,3 +1,4 @@
+import {useAvatarMotionEnabled} from '../lib/motionPreference'
 /**
  * REQ-194 — the `robot3d` theme avatar for the chat header.
  *
@@ -66,6 +67,9 @@ export const Robot3DAvatar = memo(function Robot3DAvatar({
   gl = false,
   active = false,
 }: Robot3DAvatarProps) {
+  const motionEnabled=useAvatarMotionEnabled()
+  const statusRef=useRef(status)
+  statusRef.current=status
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const playerRef = useRef<{ play(id: string): void; dispose(): void } | null>(null)
   const [mode, setMode] = useState<Robot3dMode>('pending')
@@ -94,7 +98,7 @@ export const Robot3DAvatar = memo(function Robot3DAvatar({
   // Lazy-load the pose-player only on the chat hero (`gl`), when GL exists.
   useEffect(() => {
     let cancelled = false
-    if (!gl) {
+    if (!gl || !motionEnabled) {
       setMode('fallback')
       return
     }
@@ -111,7 +115,7 @@ export const Robot3DAvatar = memo(function Robot3DAvatar({
       try {
         player = createRobot3dPlayer({ canvas, combo })
         playerRef.current = player
-        player.play(statusToClipId(status))
+        player.play(statusToClipId(statusRef.current))
         setMode('gl')
       } catch {
         setMode('fallback')
@@ -123,7 +127,7 @@ export const Robot3DAvatar = memo(function Robot3DAvatar({
       playerRef.current = null
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [comboKey, gl])
+  }, [comboKey, gl, motionEnabled])
 
   // Status drives the clip (Phase 3) — both for GL and the fallback pose.
   useEffect(() => {
@@ -141,6 +145,7 @@ export const Robot3DAvatar = memo(function Robot3DAvatar({
       data-avatar-theme="robot3d"
       data-robot3d-mode={mode}
       data-robot3d-status={status}
+      data-robot3d-motion={motionEnabled ? "enabled" : "disabled"}
       data-eye-state={eyeState}
       data-agent-id={agentId ?? undefined}
       aria-hidden="true"
@@ -150,7 +155,7 @@ export const Robot3DAvatar = memo(function Robot3DAvatar({
         className="absolute inset-0 h-full w-full"
         style={{ display: mode === 'gl' ? 'block' : 'none' }}
       />
-      {mode !== 'gl' && <Robot3dStaticSvg status={status} eyeState={eyeState} />}
+      {mode !== 'gl' && <Robot3dStaticSvg status={status} eyeState={eyeState} motionEnabled={motionEnabled} />}
     </span>
   )
 })
@@ -162,7 +167,9 @@ export const Robot3DAvatar = memo(function Robot3DAvatar({
 function Robot3dStaticSvg({
   status,
   eyeState,
+  motionEnabled,
 }: {
+  motionEnabled:boolean
   status: AgentStatus
   eyeState: 'idle' | 'active'
 }) {
@@ -186,7 +193,7 @@ function Robot3dStaticSvg({
         <rect x="24" y="38" width="16" height="16" rx="4" fill="#64748b" />
         {/* chest light */}
         <circle cx="32" cy="44" r="2.4" fill={working ? '#34d399' : error ? '#f87171' : '#64748b'}>
-          {working && <animate attributeName="opacity" values="1;0.35;1" dur="0.9s" repeatCount="indefinite" />}
+          {motionEnabled && working && <animate attributeName="opacity" values="1;0.35;1" dur="0.9s" repeatCount="indefinite" />}
         </circle>
         {/* neck + head */}
         <g transform={`translate(0 ${headDy})`}>
@@ -201,11 +208,11 @@ function Robot3dStaticSvg({
           </g>
           {/* antennas */}
           <line x1="25" y1="18" x2="22" y2="10" stroke="#64748b" strokeWidth="1.6" strokeLinecap="round">
-            {listen && <animateTransform attributeName="transform" type="rotate" values="-2 25 18;2 25 18;-2 25 18" dur="1.6s" repeatCount="indefinite" />}
+            {motionEnabled && listen && <animateTransform attributeName="transform" type="rotate" values="-2 25 18;2 25 18;-2 25 18" dur="1.6s" repeatCount="indefinite" />}
           </line>
           <circle cx="22" cy="9" r="1.8" fill="#34d399" />
           <line x1="39" y1="18" x2="42" y2="10" stroke="#64748b" strokeWidth="1.6" strokeLinecap="round">
-            {listen && <animateTransform attributeName="transform" type="rotate" values="2 39 18;-2 39 18;2 39 18" dur="1.6s" repeatCount="indefinite" />}
+            {motionEnabled && listen && <animateTransform attributeName="transform" type="rotate" values="2 39 18;-2 39 18;2 39 18" dur="1.6s" repeatCount="indefinite" />}
           </line>
           <circle cx="42" cy="9" r="1.8" fill="#34d399" />
         </g>

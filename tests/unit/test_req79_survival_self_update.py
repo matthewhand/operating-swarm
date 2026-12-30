@@ -21,12 +21,9 @@ SESSION_RESTORE = REPO_ROOT / "webui" / "frontend" / "src" / "lib" / "sessionRes
 
 
 def test_req79_doc_and_feature_status():
-    assert REQ_DOC.is_file(), "docs/requirements/REQ-79.md must exist"
-    doc_text = REQ_DOC.read_text(encoding="utf-8")
-    assert "https://github.com/matthewhand/open-swarm/issues/424" in doc_text
-    assert "REQ-79" in doc_text
-    assert "Self-update prove" in doc_text
-
+    """Source feature status and self-update guide remain public; historical request record does not."""
+    guide = REPO_ROOT / "docs" / "SELF_UPDATE.md"
+    assert guide.is_file()
     fs_text = FEATURE_STATUS.read_text(encoding="utf-8")
     assert "REQ-79 / #424" in fs_text
     assert "Survival CLI/API chat" in fs_text

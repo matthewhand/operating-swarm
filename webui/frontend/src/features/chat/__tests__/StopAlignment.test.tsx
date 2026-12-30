@@ -159,10 +159,11 @@ const EXPECTED_AXIS: Record<BubbleTheme, 'bubble' | 'line'> = {
   speech: 'bubble',
   simple: 'bubble',
   irc: 'line',
+  trajectory: 'bubble',
 }
 
 describe('D1 stop control axis per bubble theme', () => {
-  for (const theme of ['speech', 'simple', 'irc'] as BubbleTheme[]) {
+  for (const theme of ['speech', 'simple', 'irc', 'trajectory'] as BubbleTheme[]) {
     it(`${theme}: slot carries data-stop-axis="${EXPECTED_AXIS[theme]}"`, () => {
       render(<ChatMessageList {...baseProps(theme)} />)
       const slot = screen.getByTestId('agent-row-stop-slot')
@@ -201,6 +202,9 @@ describe('D1 stop control axis per bubble theme', () => {
     )
     expect(css).toMatch(
       /\[data-message-layout="line"\]\s+\.os-agent-row__stop-slot\s*\{[^}]*--os-stop-axis-offset:\s*calc\(var\(--irc-gutter-px/s,
+    )
+    expect(css).toMatch(
+      /\[data-bubble-theme="trajectory"\]\s+\.os-agent-row__stop-slot\s*\{[^}]*--os-stop-axis-offset:\s*2rem/s,
     )
   })
 })

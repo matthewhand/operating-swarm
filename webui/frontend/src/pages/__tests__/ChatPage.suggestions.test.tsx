@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, waitFor, act, fireEvent } from '@testing-library/react'
+import { __resetAgentDraftsForTests } from '../../features/chat/usePerAgentDraft'
+import { render, screen, waitFor, act, fireEvent, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, useSearchParams } from 'react-router-dom'
 import ChatPage from '../ChatPage'
@@ -33,8 +34,18 @@ class MockWebSocket {
   }
 }
 
-const KICKSTART = ['What should we explore first?', 'Show me how this agent is set up']
-const CONTINUE = ['Can you expand on that?', 'What are the main risks?']
+// The wire contract is 3 or 4 chips: a shorter stub list would be dropped by
+// the validator, so these fixtures carry the minimum the UI accepts.
+const KICKSTART = [
+  'What should we explore first?',
+  'Show me how this agent is set up',
+  'Give me a short status',
+]
+const CONTINUE = [
+  'Can you expand on that?',
+  'What are the main risks?',
+  'What would a minimal next step look like?',
+]
 
 function stubFetch(opts: { useSuggestions?: boolean; cli?: boolean } = {}) {
   const useSuggestions = opts.useSuggestions ?? true
@@ -129,6 +140,7 @@ describe('ChatPage REQ-85 suggestion chips', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
     window.localStorage.clear()
+    __resetAgentDraftsForTests()
     resetConversationThreads()
   })
 
@@ -153,26 +165,35 @@ describe('ChatPage REQ-85 suggestion chips', () => {
     expect(chips.querySelector('.chat-bubble')).toBeNull()
   })
 
-  it('click chip sends that exact user message', async () => {
+  function push(ws: MockWebSocket, data: string | object) {
+    ws.onmessage?.(
+      new MessageEvent('message', { data: typeof data === 'string' ? data : JSON.stringify(data) }),
+    )
+  }
+
+  function completeReply(ws: MockWebSocket, id: string, text: string) {
+    push(ws, '<div id="message-list" hx-swap-oob="beforeend"><div class="user-message">hi</div></div>')
+    push(ws, `<div id="message-list" hx-swap-oob="beforeend"><div id="${id}" class="assistant-message"></div></div>`)
+    push(ws, `<div id="${id}" hx-swap-oob="true">${text}</div>`)
+  }
+
+  function hasChatSend(ws: MockWebSocket) {
+    return ws.send.mock.calls.some(([data]) => JSON.parse(String(data)).kind === 'chat.send')
+  }
+
+  it('places a kickstart chip in the composer without sending it', async () => {
     window.localStorage.setItem(
       localSettingsKey('codey'),
       JSON.stringify({ use_suggestions: true }),
     )
     stubFetch()
     const ws = await openChat()
-    const chip = await screen.findByRole('button', { name: KICKSTART[0] })
-    fireEvent.click(chip)
-    await waitFor(() => {
-      expect(ws.send).toHaveBeenCalled()
-    })
-    const frames = ws.send.mock.calls.map((c) => String(c[0])).filter((s) => !s.includes('"kind":"subscribe"'))
-    expect(JSON.parse(String(frames.at(-1)))).toMatchObject({
-      message: KICKSTART[0],
-      blueprint: 'codey',
-    })
+    fireEvent.click(await screen.findByRole('button', { name: KICKSTART[0] }))
+    expect(screen.getByRole('textbox', { name: 'Chat message' })).toHaveValue(KICKSTART[0])
+    expect(hasChatSend(ws)).toBe(false)
   })
 
-  it('after a stub generation, chips refresh', async () => {
+  it('attaches legacy line suggestions to the reply and never fetches continue in the SPA', async () => {
     window.localStorage.setItem(
       localSettingsKey('codey'),
       JSON.stringify({ use_suggestions: true }),
@@ -181,39 +202,66 @@ describe('ChatPage REQ-85 suggestion chips', () => {
     const ws = await openChat()
     await screen.findByTestId('suggestion-chips')
     await act(async () => {
-      ws.onmessage?.(
-        new MessageEvent('message', {
-          data: '<div id="message-list" hx-swap-oob="beforeend"><div class="user-message">hi</div></div>',
-        }),
-      )
-      ws.onmessage?.(
-        new MessageEvent('message', {
-          data: '<div id="message-list" hx-swap-oob="beforeend"><div id="message-response-abc" class="assistant-message"></div></div>',
-        }),
-      )
+      completeReply(ws, 'message-response-list', 'Done.')
+      push(ws, { type: 'suggestions', suggestions: CONTINUE })
     })
-    expect(
-      screen.getAllByTestId('suggestion-chip').every((el) => !(el as HTMLButtonElement).disabled),
-    ).toBe(true)
-    fireEvent.click(screen.getByRole('button', { name: KICKSTART[0] }))
-    expect(ws.send.mock.calls.some((c) => String(c[0]).includes('"kind":"chat.send"'))).toBe(false)
-    const queued = screen.getAllByTestId('queued-row')
-    expect(queued).toHaveLength(1)
-    expect(queued[0]).toHaveTextContent(KICKSTART[0])
-    await act(async () => {
-      ws.onmessage?.(
-        new MessageEvent('message', {
-          data: '<div id="message-response-abc" hx-swap-oob="true">Done.</div>',
-        }),
-      )
-      ws.onmessage?.(
-        new MessageEvent('message', {
-          data: JSON.stringify({ type: 'suggestions', suggestions: CONTINUE }),
-        }),
-      )
-    })
-    expect(await screen.findByRole('button', { name: CONTINUE[0] })).toBeInTheDocument()
+
+    const followup = await screen.findByTestId('followup-suggestions')
+    expect(followup.closest('[data-message-key]')).toHaveAttribute('data-message-key', 'message-response-list')
     expect(screen.queryByRole('button', { name: KICKSTART[0] })).not.toBeInTheDocument()
+    fireEvent.click(within(followup).getByRole('button', { name: CONTINUE[0] }))
+    const composer = screen.getByRole('textbox', { name: 'Chat message' })
+    expect(composer).toHaveValue(CONTINUE[0])
+    await waitFor(() => expect(composer).toHaveFocus())
+    expect(hasChatSend(ws)).toBe(false)
+    expect(vi.mocked(fetch).mock.calls.some(([url]) => String(url).includes('mode=continue'))).toBe(false)
+  })
+
+  it('scopes decision cards to the right seat and reply, then drafts the full prompt and preserves an existing draft', async () => {
+    stubFetch({ useSuggestions: false })
+    const ws = await openChat('/chat?blueprint=codey&session=conv-1')
+    const text = 'Compare the implementation choices in detail, covering cost, rollout and rollback.\nGive the safest next step and explain why.'
+    const frame = {
+      type: 'suggestions',
+      suggestions: [],
+      decision: {
+        heading: 'Which approach should we compare?',
+        options: [
+          { label: 'Compare approaches', prompt: text },
+          { label: 'Explore the trade-offs', prompt: 'List the trade-offs for both approaches.' },
+          { label: 'Choose a path', prompt: 'Choose the safest path and explain how to start.' },
+        ],
+      },
+      reply_id: 'message-response-decision',
+      agent_id: 'codey',
+      conversation_id: 'conv-1',
+    }
+
+    await act(async () => completeReply(ws, frame.reply_id, 'There are three viable approaches.'))
+    await act(async () => {
+      push(ws, { ...frame, conversation_id: 'wrong-conversation' })
+      push(ws, { ...frame, agent_id: 'another-seat' })
+      push(ws, { ...frame, reply_id: 'message-response-inactive' })
+    })
+    expect(screen.queryByTestId('suggestion-decision')).toBeNull()
+    await act(async () => push(ws, frame))
+    const decision = await screen.findByTestId('suggestion-decision')
+    expect(decision).toHaveTextContent(frame.decision.heading)
+    const option = within(decision).getByRole('button', { name: 'Compare approaches' })
+    expect(option).not.toHaveTextContent(text)
+    const composer = screen.getByRole('textbox', { name: 'Chat message' })
+    fireEvent.change(composer, { target: { value: 'A prior draft' } })
+    fireEvent.click(option)
+    expect(composer).toHaveValue('A prior draft')
+    expect(hasChatSend(ws)).toBe(false)
+    fireEvent.change(composer, { target: { value: '' } })
+    fireEvent.click(option)
+    expect(composer).toHaveValue(text)
+    expect(hasChatSend(ws)).toBe(false)
+
+    await act(async () => completeReply(ws, 'message-response-new', 'A newer reply.'))
+    await act(async () => push(ws, frame))
+    expect(screen.queryByTestId('suggestion-decision')).toBeNull()
   })
 
   it('suggestions off → no chips', async () => {

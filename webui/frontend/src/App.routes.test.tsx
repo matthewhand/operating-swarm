@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, act } from '@testing-library/react'
+import { render, screen, act, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import App, { chatPathWithSearch } from './App'
 
@@ -74,15 +74,19 @@ describe('SPA /chat stays Chat (not /agents)', () => {
 
   it('renders composer + silent healthy status at /chat', async () => {
     await renderAppAt('/chat')
+    // The textbox can mount before the chat socket, and the Herdr status
+    // feed may open first. Wait for the chat socket before simulating health.
+    const chatSocket = await waitFor(() => {
+      const socket = MockWebSocket.instances.find((ws) => ws.url.includes('/ws/spa/'))
+      if (!socket) throw new Error('The chat WebSocket has not been created')
+      return socket
+    })
     await act(async () => {
-      // The app opens more than one socket: the chat multiplex plus #1729's
-      // dedicated Herdr status feed. Open the CHAT one by URL — index 0 is
-      // whichever mounted first, and this assertion is about chat health.
-      MockWebSocket.instances.find((ws) => ws.url?.includes('/ws/spa/'))?.open()
+      chatSocket.open()
     })
     expect(window.location.pathname).toBe('/chat')
     expect(screen.getByRole('textbox', { name: 'Chat message' })).toBeInTheDocument()
-    expect(screen.getByLabelText('Connection status')).toHaveTextContent('')
+    await waitFor(() => expect(screen.getByLabelText('Connection status')).toBeEmptyDOMElement())
     expect(screen.queryByRole('navigation', { name: 'Primary' })).not.toBeInTheDocument()
     expect(screen.queryByRole('link', { name: /^Chat$/ })).not.toBeInTheDocument()
   })

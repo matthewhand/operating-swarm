@@ -173,23 +173,61 @@ def default_chat(
     """Sync chat.completions against the operator default LiteLLM/OpenAI profile."""
     from openai import OpenAI
 
-    from swarm.utils.env_utils import get_llm_base_url
+    from swarm.core.llm_environment import openai_compat_env_configured
+    from swarm.utils.env_utils import get_llm_base_url, get_llm_model, openai_client_kwargs
 
-    base_url = get_llm_base_url() or os.getenv("OPENAI_BASE_URL") or ""
-    api_key = (
-        os.getenv("LITELLM_API_KEY")
-        or os.getenv("OPENAI_API_KEY")
-        or "ollama"
-    )
-    model = (
-        os.getenv("LITELLM_MODEL")
-        or os.getenv("DEFAULT_LLM")
-        or os.getenv("OPENAI_MODEL")
-        or "auxiliary"
-    )
-    kwargs: dict[str, Any] = {"api_key": api_key, "timeout": timeout}
-    if base_url:
-        kwargs["base_url"] = base_url
+    if openai_compat_env_configured():
+        kwargs = openai_client_kwargs()
+        kwargs["timeout"] = timeout
+    else:
+        resolved_default: dict[str, Any] | None = None
+        try:
+            from swarm.core.config_loader import get_resolved_llm_profile
+            from swarm.core.llm_task_routing import load_swarm_config
+
+            config = load_swarm_config()
+            default_profile = str(
+                (config.get("settings") or {}).get("default_llm_profile") or ""
+            ).strip()
+            resolved_default = get_resolved_llm_profile(
+                config, default_profile or None, allow_missing=True
+            )
+        except Exception:
+            resolved_default = None
+
+        if isinstance(resolved_default, dict):
+            from swarm.core.grok_route_policy import refuse_grok_api_route
+            refuse_grok_api_route(default_profile, resolved_default.get("provider"), resolved_default.get("model"), resolved_default.get("base_url"))
+            from swarm.core.llm_provider import (
+                is_privategpt_provider,
+                privategpt_client_kwargs,
+            )
+
+            if is_privategpt_provider(resolved_default.get("provider")):
+                from swarm.core.privategpt_client import create_message
+
+                pgpt_kwargs = privategpt_client_kwargs(resolved_default)
+                content = create_message(
+                    pgpt_kwargs["base_url"],
+                    model=pgpt_kwargs["model"],
+                    messages=messages,
+                    max_tokens=max_tokens,
+                    api_key=pgpt_kwargs["api_key"],
+                    collection=pgpt_kwargs["collection"],
+                    timeout=timeout,
+                )
+                return sanitize_model_text(content)
+
+        kwargs = {
+            "api_key": os.getenv("LITELLM_API_KEY") or os.getenv("OPENAI_API_KEY") or "ollama",
+            "timeout": timeout,
+        }
+        base_url = get_llm_base_url()
+        if base_url:
+            kwargs["base_url"] = base_url
+    model = get_llm_model() or "auxiliary"
+    from swarm.core.grok_route_policy import refuse_grok_api_route
+    refuse_grok_api_route(model, kwargs.get("base_url"))
     client = OpenAI(**kwargs)
     resp = client.chat.completions.create(
         model=model,
@@ -202,7 +240,7 @@ def default_chat(
 
 
 def _resolve_assist_route() -> tuple[str, str]:
-    """#858/#731: (profile_id, model_id) for tiny-class assist calls.
+    """(profile_id, model_id) for tiny-class assist calls.
 
     Resolution order: the ``tiny`` task override, then ``auxiliary``, then the
     API default — a configured-but-missing 'tiny' slug must never 404 when the
@@ -239,6 +277,10 @@ def _resolve_assist_route() -> tuple[str, str]:
 
     if config:
         route = resolve_tiny_model(config)
+        from swarm.core.llm_task_routing import is_grok_profile
+        from swarm.core.grok_route_policy import BLOCKED_PROFILE, GrokRouteRequiresExplicitSelection, MESSAGE
+        if route.profile == BLOCKED_PROFILE:
+            raise GrokRouteRequiresExplicitSelection(MESSAGE)
         if route.source != "env" and route.override_on and _known(route.profile):
             model = model_id_for_profile(route.profile, config)
             if model:
@@ -246,6 +288,8 @@ def _resolve_assist_route() -> tuple[str, str]:
 
         stored = stored_task_map(config)
         aux_profile = stored.get(TASK_CLASS_AUXILIARY) or ""
+        if aux_profile and is_grok_profile(aux_profile, config):
+            raise GrokRouteRequiresExplicitSelection(MESSAGE)
         if aux_profile and _known(aux_profile):
             model = model_id_for_profile(aux_profile, config)
             if model:
@@ -254,6 +298,8 @@ def _resolve_assist_route() -> tuple[str, str]:
         default_profile = str(
             (config.get("settings") or {}).get("default_llm_profile") or ""
         ).strip()
+        if default_profile and is_grok_profile(default_profile, config):
+            raise GrokRouteRequiresExplicitSelection(MESSAGE)
         if default_profile and _known(default_profile):
             model = model_id_for_profile(default_profile, config)
             if model:
@@ -269,11 +315,13 @@ def tiny_chat(
     temperature: float = 0.3,
     timeout: float = 30.0,
 ) -> str:
-    """#858: Sync chat.completions using the tiny→auxiliary→default chain."""
+    """Sync chat.completions using the tiny→auxiliary→default chain."""
     from openai import OpenAI
 
+    from swarm.core.config_loader import get_resolved_llm_profile
+    from swarm.core.llm_provider import profile_client_kwargs
     from swarm.core.llm_task_routing import get_profile_dict
-    from swarm.utils.env_utils import get_llm_base_url
+    from swarm.utils.env_utils import openai_client_kwargs
 
     profile_id, model = _resolve_assist_route()
 
@@ -286,24 +334,31 @@ def tiny_chat(
         config = None
     profile = get_profile_dict(profile_id, config) if config else None
 
-    base_url = ""
-    api_key = ""
     if profile and isinstance(profile, dict):
-        base_url = str(profile.get("base_url") or "").strip()
-        api_key = str(profile.get("api_key") or "").strip()
-
-    if not base_url:
-        base_url = get_llm_base_url() or os.getenv("OPENAI_BASE_URL") or ""
-    if not api_key:
-        api_key = (
-            os.getenv("LITELLM_API_KEY")
-            or os.getenv("OPENAI_API_KEY")
-            or "ollama"
+        from swarm.core.llm_provider import (
+            is_privategpt_provider,
+            privategpt_client_kwargs,
         )
 
-    kwargs: dict[str, Any] = {"api_key": api_key, "timeout": timeout}
-    if base_url:
-        kwargs["base_url"] = base_url
+        resolved = get_resolved_llm_profile({"llm": {"selected": profile}}, "selected")
+        if isinstance(resolved, dict) and is_privategpt_provider(resolved.get("provider")):
+            from swarm.core.privategpt_client import create_message
+
+            pgpt_kwargs = privategpt_client_kwargs(resolved)
+            content = create_message(
+                pgpt_kwargs["base_url"],
+                model=model or pgpt_kwargs["model"],
+                messages=messages,
+                max_tokens=max_tokens,
+                api_key=pgpt_kwargs["api_key"],
+                collection=pgpt_kwargs["collection"],
+                timeout=timeout,
+            )
+            return sanitize_model_text(content)
+        kwargs = profile_client_kwargs(resolved)
+    else:
+        kwargs = openai_client_kwargs()
+    kwargs["timeout"] = timeout
     client = OpenAI(**kwargs)
     resp = client.chat.completions.create(
         model=model or "tiny",
@@ -315,8 +370,109 @@ def tiny_chat(
     return sanitize_model_text(content)
 
 
+#: A generated title is a NAME, not a summary. The operator asked for "as few
+#: words as possible", and the rail has one line to draw it on: three is the
+#: target, five is the ceiling. The deterministic fallback is four words, so
+#: anything longer than that is the model having ignored the prompt — which is
+#: why the cap below is enforced here and not only asked for in the prompt.
+TITLE_WORD_MAX = 5
+#: The same bound ``agent_sessions.TITLE_MAX`` clips to, kept here so the
+#: sanitiser is whole on its own and a caller cannot reach a shape the column
+#: would have to truncate.
+TITLE_CHAR_MAX = 80
+
+#: Wrapping the model keeps putting around its answer. Stripped repeatedly,
+#: because a model that quotes a quoted title produces two layers.
+_TITLE_WRAPPERS = "\"'`*_“”‘’"
+
+#: Punctuation a title ends with when the model was nearly right. A full stop is
+#: a sentence mark; a name is not a sentence.
+_TITLE_TAIL = ".,:;!·-–—"
+
+_ALNUM_TITLE = re.compile(r"[A-Za-z0-9]")
+
+#: Function words a clip leaves hanging: ``Deploy the billing service **to**``.
+#: A trailing preposition is the one artefact truncation reliably produces, and
+#: it reads as a broken label. Removed ONLY when the clip is what created it —
+#: "Talk to Grok" is a three-word title that ends in a preposition on purpose,
+#: and trimming it there would leave the single word "Talk".
+_DANGLING_TAIL_WORDS = frozenset(
+    {
+        "a", "an", "and", "as", "at", "but", "by", "for", "from", "in", "into",
+        "nor", "of", "on", "onto", "or", "over", "per", "so", "than", "the",
+        "to", "up", "via", "with", "yet",
+    }
+)
+
+
+def canonical_title(raw: str | None, fallback: str = "") -> str:
+    """Reduce a model's title attempt to something a rail row can carry.
+
+    The prompt asks for a short noun phrase, and a model that ignores the ask
+    must not get to decide what the row in the rail says. Four habits are
+    removed, each because it breaks a real surface rather than because it looks
+    untidy:
+
+    * **extra lines** — a title is drawn on one row, and the stored string is
+      also a tooltip and an accessible name, so an explanatory second sentence
+      is rendered verbatim in all three;
+    * **wrapping quotes and markdown** — the visible text would carry glyphs
+      the operator never typed;
+    * **word count over :data:`TITLE_WORD_MAX`** — this is the one the prompt
+      alone cannot enforce, and it is the failure the operator reported. The
+      clip takes the LEADING words because a noun phrase's head comes first:
+      ``Deploy the billing service…`` truncated still names the thing, while its
+      tail does not;
+    * **non-words** — a reply that is nothing but markup or punctuation is not
+      a name, and is replaced by ``fallback`` rather than stored.
+
+    ``fallback`` is the deterministic opener-derived name, so an unusable
+    answer degrades to something still derived from the conversation instead of
+    to an empty title the picker would render as a blank row.
+    """
+    text = sanitize_model_text(raw or "")
+    # First non-empty line only: a model that adds a lead-in or a note below
+    # must not turn the row's name into two lines.
+    for line in text.splitlines():
+        line = line.strip()
+        if line:
+            text = line
+            break
+    else:
+        text = ""
+
+    # Wrappers, to a fixed point — each pass strictly shrinks the string, so a
+    # bounded loop terminates even on adversarial nesting.
+    for _ in range(3):
+        stripped = text.strip().strip(_TITLE_WRAPPERS).strip()
+        if stripped == text:
+            break
+        text = stripped
+
+    # Sentence punctuation and any leftover wrapping, then split on ANY
+    # whitespace. The split is what collapses the gaps — "Billing  service"
+    # and "Billing\tservice" both become two words — so there is deliberately
+    # no earlier collapse here. An earlier `" ".join(text.split())` was a
+    # second answer to the same question, and deleting it changed nothing,
+    # which is how it was found: the join below already does it.
+    text = text.strip(_TITLE_WRAPPERS).strip(_TITLE_TAIL).strip()
+
+    words = text.split()
+    if len(words) > TITLE_WORD_MAX:
+        words = words[:TITLE_WORD_MAX]
+        while len(words) > 1 and words[-1].lower() in _DANGLING_TAIL_WORDS:
+            words.pop()
+    text = " ".join(words)
+    if len(text) > TITLE_CHAR_MAX:
+        text = text[:TITLE_CHAR_MAX].rstrip()
+
+    if text and _ALNUM_TITLE.search(text):
+        return text
+    return fallback.strip() or ""
+
+
 def generate_session_title(messages: list[dict[str, Any]]) -> str:
-    """#858: Generate a concise 3-5 word conversation title from opening turns."""
+    """Name a conversation from its opening turns, in as few words as possible."""
     first_user = ""
     for msg in messages or []:
         role = msg.get("role") or msg.get("sender")
@@ -330,30 +486,36 @@ def generate_session_title(messages: list[dict[str, Any]]) -> str:
 
     fallback = " ".join(first_user.split()[:4]).capitalize() or "New Conversation"
     if os.getenv("PYTEST_CURRENT_TEST") and os.getenv("SWARM_LLM_ASSIST") != "1":
-        return fallback
+        return canonical_title(fallback, fallback)
 
     prompt = (
-        "Generate a concise, descriptive 3-5 word title for this conversation based on the user's initial message.\n"
-        "Return ONLY the title text, with no quotes, markdown formatting, or punctuation at the end.\n\n"
+        "Name this conversation in as few words as possible: a short noun phrase "
+        f"of at most {TITLE_WORD_MAX} words, never a sentence and never a summary.\n"
+        "Return ONLY the name, with no quotes, no markdown and no trailing punctuation.\n\n"
         f"User message: {first_user[:500]}"
     )
     try:
         title = tiny_chat(
             [
-                {"role": "system", "content": "You generate concise 3-5 word conversation titles."},
+                {
+                    "role": "system",
+                    "content": (
+                        "You name conversations in as few words as possible — a short "
+                        "noun phrase, never a sentence."
+                    ),
+                },
                 {"role": "user", "content": prompt},
             ],
             max_tokens=30,
             temperature=0.3,
         )
-        cleaned = title.strip().strip('"\'`').rstrip(".").strip()
-        return cleaned if cleaned else fallback
+        return canonical_title(title, fallback)
     except Exception:
-        return fallback
+        return canonical_title(fallback, fallback)
 
 
 def generate_commit_message(diff: str) -> str:
-    """#858: Generate a conventional commit message from git diff."""
+    """Generate a conventional commit message from git diff."""
     trimmed = (diff or "").strip()
     if not trimmed:
         return "chore: update code"
@@ -384,7 +546,7 @@ def generate_commit_message(diff: str) -> str:
 
 
 def enhance_user_prompt(prompt: str) -> str:
-    """#858: Expand and refine user prompt draft to make it clearer and more effective."""
+    """Expand and refine user prompt draft to make it clearer and more effective."""
     trimmed = (prompt or "").strip()
     if not trimmed:
         return prompt
@@ -416,7 +578,7 @@ def draft_system_instruction(
     brief: str = "",
     current: str = "",
 ) -> tuple[str, str]:
-    """#932: AI-assisted system-instruction drafting for the agent popup.
+    """AI-assisted system-instruction drafting for the agent popup.
 
     Returns ``(status, draft)`` where status is ``"success"`` when the default
     LLM produced the draft and ``"fallback"`` when a heuristic template was

@@ -1,9 +1,9 @@
 """example_advisor_tool — an agent other agents consult *as a tool*.
 
 Read this file top-to-bottom; it teaches the agent-as-tool axis
-(REQ-920 / #539; SDK docs: REQ-921 / #540): how to expose an agent's
+(REQ-920; SDK docs: REQ-921): how to expose an agent's
 capability as a callable tool so ANY other seat can consult it — the
-"advisor" pattern (the role-model refactor #502 calls this the advisor /
+"advisor" pattern (the role-model refactor calls this the advisor /
 research role).
 
 Base: ApiKindBase. Why: `as_tool()` composition is openai-agents

@@ -8,16 +8,19 @@
 # swarm_config.json). That covers the pure-REST blueprints (chatbot, the REST
 # half of hybrid_team, anything that talks to an OpenAI-compatible HTTP backend).
 #
-# It does NOT include the agentic CLIs (claude, grok, gemini, codex, opencode).
-# Those carry their OWN host-bound auth (OAuth / device login living in your home
-# dir) and cannot be baked into a portable image. So the CLI-driven blueprints
+# The default image does NOT include agentic CLIs or the Node/acpx runtime.
+# Opt in at build time with INSTALL_OPENCODE, INSTALL_ACPX and PYTHON_EXTRAS
+# (see docs/DEPLOYMENT.md). Existing host mounts below are still available.
+# Agentic CLIs carry their OWN host-bound auth (OAuth / device login living in your home
+# dir) which is not baked into the image. So the CLI-driven blueprints
 # (cli_agent, cli_fusion, cli_orchestrator, cli_map, persona_council, the cli_*
-# orchestrators, the CLI half of the hybrids) will NOT work until you map each
-# CLI in yourself.
+# orchestrators, the CLI half of the hybrids) need their executable, runtime
+# and auth available in the container before they can run.
 #
 # ── The trade-off of running in a container ──
-# To use any CLI blueprint you must map that CLI's binary, runtime and auth
-# folder into the container MANUALLY. This is deliberate — the project does not
+# For CLIs not bundled through an opt-in build, map the binary and runtime
+# into the container. Auth/state must be provided separately for every CLI.
+# This is deliberate — the project does not
 # ship/maintain mappings for every CLI (paths, runtimes and login state differ
 # per host and per version). Copy docker-compose.override.example.yml to
 # docker-compose.override.yml, uncomment the CLIs you actually have, and adjust
@@ -73,6 +76,9 @@ services:
       context: .
       args:
         PORT: "8000"
+        INSTALL_OPENCODE: "${INSTALL_OPENCODE:-false}"
+        INSTALL_ACPX: "${INSTALL_ACPX:-false}"
+        PYTHON_EXTRAS: "${PYTHON_EXTRAS:-}"
     image: open-swarm:local
     # Run as your host user so any folders you later bind-mount (CLI auth, config)
     # stay readable/writable and files the app writes don't end up root-owned.
@@ -116,7 +122,7 @@ services:
       POSTGRES_DB: "${POSTGRES_DB:-swarm}"
       POSTGRES_USER: "${POSTGRES_USER:-swarm}"
       POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-swarm}"
-      DATABASE_URL: "${DATABASE_URL:-postgres://swarm:swarm@postgres:5432/swarm}"
+      DATABASE_URL: "${DATABASE_URL:-}"
       # Async /v1/responses store on the mounted volume (not the Django DB).
       SWARM_RESPONSES_DIR: "${HOME}/.local/share/swarm/responses"
       # Async /v1/responses cancel + inflight limits are process-local until a
@@ -138,7 +144,7 @@ services:
       SWARM_HOST_GATEWAY_EXTERNAL: "${SWARM_HOST_GATEWAY_EXTERNAL:-}"
       ENABLE_WEBUI: "${ENABLE_WEBUI:-true}"
       # Optional heavy deps installed with `pip --target` into the mounted
-      # state volume (Daytona SDK, REQ-863/#253): the runtime python's
+      # state volume (optional SDKs): the runtime python's
       # site-packages is root-owned, so in-container pip installs would fail
       # with EACCES. Appended (not prepended) so app source always wins.
       PYTHONPATH: "${PYTHONPATH:-/app/src}:${HOME}/.local/share/swarm/pylibs"

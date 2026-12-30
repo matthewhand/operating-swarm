@@ -1,4 +1,5 @@
 """API tests for /v1/team-rosters/ (composition, not LLM aliases)."""
+import sys
 
 import pytest
 from rest_framework.test import APIClient
@@ -11,6 +12,37 @@ def api_client():
     return APIClient()
 
 
+def _rebind_leaked_roster_loader(store) -> list[str]:
+    """Point every already-imported swarm module back at the store's loader.
+
+    The rule is structural, not a name list: the store's loader is the only one
+    that can come from the ``swarm`` package, so a reference bound from anywhere
+    else was captured from a test module and is put back. Anything that already
+    is a swarm function is left alone, so this cannot overwrite a deliberate
+    rebinding of some other module's attribute.
+    """
+    core = store.load_team_rosters
+    repaired: list[str] = []
+    for module in list(sys.modules.values()):
+        if module is None:
+            continue
+        name = getattr(module, "__name__", "")
+        if not name.startswith("swarm.") or name == "swarm.core.team_rosters":
+            continue
+        bound = getattr(module, "load_team_rosters", None)
+        if bound is None or bound is core or not callable(bound):
+            continue
+        # A roster loader that comes from outside the `swarm` package cannot be
+        # the store's: it was bound from a test module (rootdir collection makes
+        # the module name bare, e.g. `test_issue1185_rosters_json_registry`, so
+        # this is a package test, not a `test_*` string match).
+        if (getattr(bound, "__module__", "") or "").split(".")[0] == "swarm":
+            continue
+        setattr(module, "load_team_rosters", core)
+        repaired.append(f"{name}.load_team_rosters")
+    return repaired
+
+
 @pytest.fixture(autouse=True)
 def _isolate_rosters(tmp_path, monkeypatch):
     from swarm.core import team_rosters as store
@@ -20,8 +52,34 @@ def _isolate_rosters(tmp_path, monkeypatch):
     monkeypatch.setattr(store, "get_user_config_dir_for_swarm", lambda: cfg)
     monkeypatch.setattr(store, "ensure_swarm_directories_exist", lambda: None)
     reset_team_rosters()
+    _rebind_leaked_roster_loader(store)
     yield
     reset_team_rosters()
+
+
+def test_the_registry_this_file_reads_is_the_store_and_not_a_leaked_patch():
+    """The invariant the fixture restores, asserted on the resolved object.
+
+    Without it this file's results depend on whether another test file patched
+    the core loader *before* ``swarm.views.team_rosters_api`` was first
+    imported. That is why the pair
+
+        tests/unit/test_issue1185_rosters_json_registry.py
+        tests/views/test_team_rosters_api.py
+
+    was red (2 failed, 10 passed) while this file alone was green (9 passed),
+    on pristine origin/main with the routing overlay reversed. Asserted on the
+    object rather than on source text, so a comment or a renamed function
+    cannot make it pass.
+    """
+    from swarm.core import team_rosters as store
+    from swarm.views import team_rosters_api as rosters_view
+
+    assert rosters_view.load_team_rosters is store.load_team_rosters, (
+        "the REST owner reads the registry through "
+        f"{rosters_view.load_team_rosters!r}, which is not the store's loader; "
+        "an earlier test's monkeypatch was captured by the from-import"
+    )
 
 
 def test_create_and_list_nested_roster_with_cos(api_client):
@@ -277,3 +335,65 @@ def test_create_roster_persists_tools_and_derived_wires(api_client):
     )
     assert rejected.status_code == 400
     assert "secret-shaped" in rejected.json()["error"]
+
+
+def test_add_existing_palette_agent_preserves_roster_across_reads(api_client, monkeypatch):
+    from swarm.core import team_rosters as store
+
+    monkeypatch.setattr(
+        "swarm.views.team_rosters_api.list_team_agents",
+        lambda: [
+            {"id": "writer", "name": "Writer", "kind": "api", "source": "blueprint:writer"},
+            {"id": "unavailable", "kind": "cli", "source": "cli:unavailable", "placeholder": True},
+        ],
+    )
+    store.upsert_roster({
+        "id": "squad",
+        "name": "Squad",
+        "members": [{"id": "reviewer", "kind": "api"}],
+        "decision": {"signal": "llm"},
+        "wires": {"handoff": False, "as_tool": True},
+    })
+    route = "/v1/team-rosters/squad/members/"
+    assert api_client.post(route, {"source": "cli:unavailable"}, format="json").status_code == 400
+    assert api_client.post(route, {"source": "blueprint:unknown"}, format="json").status_code == 400
+    missing = api_client.post("/v1/team-rosters/unknown/members/", {"source": "blueprint:writer"}, format="json")
+    assert missing.status_code == 404
+
+    for _ in range(2):
+        response = api_client.post(route, {"source": "blueprint:writer"}, format="json")
+        assert response.status_code == 200
+        assert [member["id"] for member in response.json()["members"]] == ["reviewer", "writer"]
+
+    reset_team_rosters()
+    saved = api_client.get("/v1/team-rosters/squad/").json()
+    assert [member["id"] for member in saved["members"]] == ["reviewer", "writer"]
+    assert saved["decision"]["signal"] == "llm"
+    assert saved["wires"] == {"handoff": False, "as_tool": True}
+
+
+def test_remove_member_endpoint_auth_scope_and_replay(api_client):
+    from django.test import override_settings
+    from swarm.core import team_rosters as store
+    from urllib.parse import quote
+
+    member = {"id": "cli/provider", "kind": "cli"}
+    store.upsert_roster({"id": "squad", "name": "Squad", "members": [
+        member, {"id": "keep", "kind": "api"}
+    ]})
+    store.upsert_roster({"id": "other", "name": "Other", "members": [member]})
+    path = "/v1/team-rosters/squad/members/" + quote(member["id"], safe="") + "/"
+    with override_settings(ENABLE_API_AUTH=True, SWARM_API_KEY="test-removal-token"):
+        assert api_client.delete(path).status_code in (401, 403)
+        api_client.credentials(HTTP_AUTHORIZATION="Bearer wrong-token")
+        assert api_client.delete(path).status_code in (401, 403)
+        assert len(store.get_roster("squad")["members"]) == 2
+        api_client.credentials(HTTP_AUTHORIZATION="Bearer test-removal-token")
+        for _ in range(2):
+            response = api_client.delete(path)
+            assert response.status_code == 200, response.content
+            assert [row["id"] for row in response.json()["members"]] == ["keep"]
+        assert api_client.delete("/v1/team-rosters/unknown/members/keep/").status_code == 404
+    reset_team_rosters()
+    assert [row["id"] for row in store.get_roster("other")["members"]] == ["cli/provider"]
+    assert [row["id"] for row in store.get_roster("squad")["members"]] == ["keep"]

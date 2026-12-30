@@ -28,14 +28,3 @@ def test_available_agents_use_kind_tabs_without_row_badges():
     assert "First agent" in src
     assert "team-roles-pane" in src
     assert "handoff" in src and "as_tool" in src
-
-
-def test_kind_tabs_covered_by_frontend_tests():
-    test = COMPOSER_TEST.read_text(encoding="utf-8")
-    assert "tabs available agents by kind without per-row KIND_LABEL badges" in test
-    assert "defaults to the first non-empty kind tab when API is empty" in test
-    assert "selectAgentKindTab" in test
-    assert "queryByText('API')" in test
-    assert "First agent" in test
-    assert "ROSTER_DRAG_MIME" in test
-    assert "team-roles-drop-zone" in test

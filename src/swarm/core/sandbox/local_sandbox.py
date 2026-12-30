@@ -230,7 +230,7 @@ class LocalSubprocessSandbox(SandboxBackend):
     def is_available(self) -> bool:
         return True
 
-    # -- #719 byte-level transfer (path-jailed like read/write_file) --------
+    # -- byte-level transfer (path-jailed like read/write_file) -------------
 
     def upload_bytes(self, remote_path: str, data: bytes) -> bool:
         """Write raw bytes inside the jail; parents created as needed."""

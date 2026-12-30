@@ -1,0 +1,150 @@
+{
+  "cli": "echo",
+  "lines": [
+    {
+      "text": "Started a new echo session.",
+      "is_cli_session_notice": true,
+      "is_new_cli_session_notice": true
+    },
+    {
+      "text": "Started a new echo session on remote.",
+      "is_cli_session_notice": true,
+      "is_new_cli_session_notice": true
+    },
+    {
+      "text": "Started a new echo session",
+      "is_cli_session_notice": true,
+      "is_new_cli_session_notice": true
+    },
+    {
+      "text": "Started a new echo-cli session.",
+      "is_cli_session_notice": true,
+      "is_new_cli_session_notice": true
+    },
+    {
+      "text": "Resumed echo session.",
+      "is_cli_session_notice": true,
+      "is_new_cli_session_notice": false
+    },
+    {
+      "text": "Resumed echo session on remote.",
+      "is_cli_session_notice": true,
+      "is_new_cli_session_notice": false
+    },
+    {
+      "text": "The previous echo session was gone; started a new echo session.",
+      "is_cli_session_notice": true,
+      "is_new_cli_session_notice": true
+    },
+    {
+      "text": "The previous echo session was gone; started a new echo session on remote.",
+      "is_cli_session_notice": true,
+      "is_new_cli_session_notice": true
+    },
+    {
+      "text": "The previous echo session's workspace is gone; started a new echo session.",
+      "is_cli_session_notice": true,
+      "is_new_cli_session_notice": true
+    },
+    {
+      "text": "The previous echo session's workspace is gone; started a new echo session on remote.",
+      "is_cli_session_notice": true,
+      "is_new_cli_session_notice": true
+    },
+    {
+      "text": "The previous echo session workspace is gone; started a new echo session.",
+      "is_cli_session_notice": true,
+      "is_new_cli_session_notice": true
+    },
+    {
+      "text": "The live echo session on this thread is busy; started a separate echo session.",
+      "is_cli_session_notice": true,
+      "is_new_cli_session_notice": true
+    },
+    {
+      "text": "The live echo session on this thread is busy; started a separate echo session on remote.",
+      "is_cli_session_notice": true,
+      "is_new_cli_session_notice": true
+    },
+    {
+      "text": "THE LIVE ECHO SESSION ON THIS THREAD IS BUSY; STARTED A SEPARATE ECHO SESSION.",
+      "is_cli_session_notice": true,
+      "is_new_cli_session_notice": true
+    },
+    {
+      "text": "The live echo session is busy; started a separate echo session.",
+      "is_cli_session_notice": false,
+      "is_new_cli_session_notice": false
+    },
+    {
+      "text": "THE PREVIOUS ECHO SESSION WAS GONE; STARTED A NEW ECHO SESSION.",
+      "is_cli_session_notice": true,
+      "is_new_cli_session_notice": true
+    },
+    {
+      "text": "Started a new grok session (antigravity → grok). No prior context to carry from antigravity.",
+      "is_cli_session_notice": false,
+      "is_new_cli_session_notice": false
+    },
+    {
+      "text": "The previous build cache was gone; started a new build.",
+      "is_cli_session_notice": false,
+      "is_new_cli_session_notice": false
+    },
+    {
+      "text": "The previous echo session was gone",
+      "is_cli_session_notice": false,
+      "is_new_cli_session_notice": false
+    },
+    {
+      "text": "The previous echo session was gone; started a new echo session on a remote host with a long name.",
+      "is_cli_session_notice": false,
+      "is_new_cli_session_notice": false
+    },
+    {
+      "text": "I checked and the previous echo session was gone; started a new echo session.",
+      "is_cli_session_notice": false,
+      "is_new_cli_session_notice": false
+    },
+    {
+      "text": "The previous echo session was gone; started a new echo session. Also, the sandbox was reset.",
+      "is_cli_session_notice": false,
+      "is_new_cli_session_notice": false
+    },
+    {
+      "text": "The previous echo session workspace was gone; started a new echo session.",
+      "is_cli_session_notice": false,
+      "is_new_cli_session_notice": false
+    },
+    {
+      "text": "The previous echo session's workspace is missing; started a new echo session.",
+      "is_cli_session_notice": false,
+      "is_new_cli_session_notice": false
+    },
+    {
+      "text": "Started a new echo session for the second time.",
+      "is_cli_session_notice": false,
+      "is_new_cli_session_notice": false
+    },
+    {
+      "text": "Resumed the previous echo session.",
+      "is_cli_session_notice": false,
+      "is_new_cli_session_notice": false
+    },
+    {
+      "text": "The repo I was reading was gone, so I regenerated the index.",
+      "is_cli_session_notice": false,
+      "is_new_cli_session_notice": false
+    },
+    {
+      "text": "",
+      "is_cli_session_notice": false,
+      "is_new_cli_session_notice": false
+    },
+    {
+      "text": "   ",
+      "is_cli_session_notice": false,
+      "is_new_cli_session_notice": false
+    }
+  ]
+}

@@ -19,10 +19,10 @@ def test_source_returns_primary_file_and_content(client):
     assert resp.status_code == 200
     data = resp.json()
     assert data["id"] == "cli_fusion"
-    assert data["primary"] == "blueprint_cli_fusion.py"
-    assert data["selected"] == "blueprint_cli_fusion.py"
-    assert any(f["name"] == "blueprint_cli_fusion.py" for f in data["files"])
-    assert "class CliFusionBlueprint" in data["content"]
+    assert data["primary"] == "blueprint_moa.py"
+    assert data["selected"] == "blueprint_moa.py"
+    assert any(f["name"] == "blueprint_moa.py" for f in data["files"])
+    assert "class MoABlueprint" in data["content"]
     assert data["editable"] is False
     assert data["origin"] == "bundled"
     assert "Bundled" in (data.get("readonly_reason") or "")
@@ -55,7 +55,7 @@ def test_source_selects_requested_file(client):
     assert resp.status_code == 200
     data = resp.json()
     assert data["selected"] == "README.md"
-    assert data["primary"] == "blueprint_cli_fusion.py"
+    assert data["primary"] == "blueprint_moa.py"
     assert len(data["content"]) > 0
 
 
@@ -70,7 +70,7 @@ def test_source_html_accept_is_pretty_python_not_json(client):
     assert "application/json" not in resp["Content-Type"]
     html = resp.content.decode()
     assert "language-python" in html
-    assert "class CliFusionBlueprint" in html
+    assert "class MoABlueprint" in html
     assert '"content":' not in html
     assert html.strip()[:1] != "{"
 
@@ -84,7 +84,7 @@ def test_source_json_accept_stays_json(client):
     assert resp.status_code == 200
     data = resp.json()
     assert data["id"] == "cli_fusion"
-    assert "class CliFusionBlueprint" in data["content"]
+    assert "class MoABlueprint" in data["content"]
 
 
 @pytest.mark.django_db
@@ -94,7 +94,7 @@ def test_library_source_page_is_pretty_python(client, test_user):
     assert resp.status_code == 200
     html = resp.content.decode()
     assert "language-python" in html
-    assert "class CliFusionBlueprint" in html
+    assert "class MoABlueprint" in html
     assert '"primary":' not in html
     assert "os-source-save" not in html
     assert "Bundled checkout recipe" in html
@@ -249,7 +249,12 @@ def test_cli_agents_endpoint_exposes_native_consensus(client):
     assert data["list_sessions"]["grok"]["capability"] == "works"
     assert data["list_sessions"]["grok"]["list_argv"][:2] == ["grok", "sessions"]
     assert data["list_sessions"]["agy"]["list_store"] == "agy_conversations"
-    assert data["list_sessions"]["claude"]["capability"] == "paste-only"
+    # Claude lists from its projects store. A paste-only cell here would
+    # disagree with list_sessions_catalog and with a grok hop that stays quiet.
+    assert data["list_sessions"]["claude"]["capability"] == "works"
+    assert data["list_sessions"]["claude"]["list_store"] == "claude_projects"
+    assert data["list_sessions"]["claude"]["list_argv"] is None
+    assert data["list_sessions"]["kilocode"]["capability"] == "paste-only"
 
 
 @pytest.mark.django_db

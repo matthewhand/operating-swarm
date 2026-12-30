@@ -8,6 +8,8 @@ export const REQ42_INJECTED_FIXTURE = 'REQ42_INJECTED_FIXTURE_MARKER'
 export type DefinitionKind = 'role' | 'blueprint' | 'team'
 
 export const ROLE_BRIEFS: Record<string, string> = {
+  primary:
+    'Primary is the day-to-day hub role, held by OS Bot by default: it takes any ask, does the reversible work itself without stopping to ask, and hands the rest to a specialised seat (engineer, gate, skeptic) rather than doing every job itself. One seat per rig — the address is primary@rig, and assigning it to a second seat is refused.',
   support:
     'Support is Socratic: it talks about the other agents and how this team is wired. It asks one clarifying question at a time, offers a short multiple-choice when you are stuck, and never takes over the work.',
   gate:
@@ -130,6 +132,9 @@ export function defaultExtra(kind: DefinitionKind, role: string): string {
   if (role === 'chief_of_staff' || role === 'cos') {
     return 'Runtime injects the list of teams CoS may address.'
   }
+  if (role === 'primary') {
+    return 'Runtime injects the seats the hub may route to, and the singleton seat address primary@rig.'
+  }
   if (role === 'suggestions') {
     return 'Runtime injects the latest consumer turn so the specialist can propose the next chips.'
   }
@@ -154,6 +159,9 @@ export function handoffNote(kind: DefinitionKind, role: string): string {
   }
   if (role === 'chief_of_staff' || role === 'cos') {
     return 'CoS can address any team roster (talk-to-any-team).'
+  }
+  if (role === 'primary') {
+    return 'Primary is the routing hub: it hands work to specialised seats as_tool / handoff, and is itself addressable as primary@rig. At most one seat holds it.'
   }
   if (role === 'suggestions') {
     return 'Suggestions is invoked as_tool after a consumer turn (and on an empty thread for kickstart).'

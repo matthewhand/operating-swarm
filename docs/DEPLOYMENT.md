@@ -25,6 +25,67 @@ Auth, per CLI:
 | `codex` | `OPENAI_API_KEY` |
 | `opencode` | per its own config (`opencode models`) |
 
+## Minimal Docker image and optional tools
+
+The default Docker build contains the core Python application, ASGI server,
+database clients and built SPA. It does **not** install OpenCode, acpx, runtime
+Node/npm, or Python extras. Node is still used in the frontend build stage;
+only the resulting static assets enter the default runtime image.
+
+Optional components require explicit **build arguments**:
+
+| Argument | Default | Adds |
+| --- | --- | --- |
+| `INSTALL_OPENCODE` | `false` | OpenCode binary |
+| `INSTALL_ACPX` | `false` | Pinned acpx and its Node runtime, without npm/npx |
+| `PYTHON_EXTRAS` | empty | Comma-separated extras declared in `pyproject.toml` |
+
+The tool flags accept exactly `true` or `false`. Unknown Python extras fail the
+build instead of silently leaving out a requested capability. For example:
+
+```bash
+# Minimal image, no optional tools or Python extras
+docker build -t operating-swarm:core .
+
+# OpenCode plus ACP sessions, with optional social sign-in
+docker build -t operating-swarm:tools \
+  --build-arg INSTALL_OPENCODE=true \
+  --build-arg INSTALL_ACPX=true \
+  --build-arg PYTHON_EXTRAS=oauth .
+
+# Compose forwards the same defaults and explicitly selected values
+INSTALL_OPENCODE=true INSTALL_ACPX=true PYTHON_EXTRAS=oauth docker compose build swarm
+```
+
+`PYTHON_EXTRAS=deploy` restores the previous Python bundle (OAuth + gunicorn).
+Use `oauth` alone for social sign-in with the existing ASGI server. **Before
+replacing an existing deployment that relies on GitHub/Google sign-in, opt in
+to `oauth` or `deploy`.** The minimal image retains password login, but does not
+provide social-login routes. Existing OAuth credentials in the environment do
+not install the extra. See [AUTH.md](AUTH.md).
+
+These are build-time choices, not runtime feature switches. Rebuild the image
+to change them. Fly uses the same Dockerfile defaults; a deployment that needs
+an extra must explicitly supply its build argument. Building an image does not
+authorize or perform a deployment.
+
+CLI discovery remains server-side. A minimal image reports absent CLIs as
+unavailable; configured CLI seats still need their executable. ACP `auto` mode
+falls back to raw mode when acpx is missing, while forced ACP reports the
+missing dependency. Raw mode still requires the selected CLI itself. The
+Compose host mounts can expose an existing CLI even when it was not baked into
+the image. Host-mounted JavaScript CLIs and Node/npm MCP servers need their own
+compatible runtime; the base image supplies neither Node nor npm/npx. Keep auth
+and state out of the image and provide them separately.
+
+The focused recipe regressions are in
+`tests/unit/test_container_optional_tools.py`. They execute the optional shell
+branches against fixture installers, check the staged acpx symlink and validate
+Python-extra selection. They do not replace real default and opt-in image
+builds, startup/migration/login checks, or resource measurements. Removing an
+unused executable reduces image contents; it does not by itself prove lower
+idle RAM or enough RAM for an enabled CLI workload.
+
 ## 1. Update
 
 ```bash
@@ -61,7 +122,7 @@ point only at CLIs that showed as authenticated — `--init` prefers `grok` then
 
 The server and `swarm-cli` both find this XDG file automatically — no extra
 step. Set `SWARM_CONFIG_PATH` only to point at a non-standard path. See
-[CONFIGURATION.md §1](../CONFIGURATION.md#1-config-file-location-and-discovery)
+[CONFIGURATION.md §1](reference/configuration.md#1-config-file-location-and-discovery)
 for the full resolution rules.
 
 ## 3. Run
@@ -79,12 +140,12 @@ docker compose up -d
 `restart: unless-stopped`, so a LAN endpoint that dies comes back by itself.
 The base file deliberately keeps the `restart: on-failure:5` cap — see
 [DATABASE.md](./DATABASE.md#fail-fast) and
-[RUNBOOK_NEON_QUOTA_CRASH_LOOP.md](./RUNBOOK_NEON_QUOTA_CRASH_LOOP.md) — so a
+RUNBOOK_NEON_QUOTA_CRASH_LOOP.md — so a
 dev stack pointed at a cloud `DATABASE_URL` does **not** inherit that
 protection. Note that `docker kill` / `docker stop` is a *manual* stop: Docker
 will not restart the container until it is started again, whatever the policy.
 
-**Boot:** [`deploy/systemd/open-swarm-dev.service`](../deploy/systemd/open-swarm-dev.service)
+**Boot:** `deploy/systemd/open-swarm-dev.service`
 brings the dev stack up at boot. Install it as root and replace `YOURUSER`:
 
 ```bash
@@ -111,7 +172,7 @@ that never runs `collectstatic` (the docker/LAN one) still gets styled pages.
 finders on, WhiteNoise walks every static directory at boot to build its file
 map. Django's own static view is deliberately **not** used — it is `DEBUG`-only
 and is not meant to face a network. If you *do* put nginx in front of the app,
-[`deploy/oracle/nginx-open-swarm.conf`](../deploy/oracle/nginx-open-swarm.conf)
+`deploy/oracle/nginx-open-swarm.conf`
 carries an equivalent `location /static/` alias. Prove:
 `uv run pytest tests/unit/test_issue423_production_static.py`.
 
@@ -188,8 +249,8 @@ presets, per-request `params`, failover, workdir isolation, native best-of-N).
 ## Common gotchas
 
 - **`All CLI panelists failed` / empty answers** → the CLI isn't installed or not
-  authenticated *in the server's environment*. Re-run `swarm-cli cli-agents
-  --check-auth` on the host.
+  authenticated *in the server's environment*. From that environment, run
+  `oswarm cli-agents --check-auth` to check harness availability and sign-in.
 - **Server refuses to start** → in production (`DJANGO_DEBUG` not true) you must
   set `DJANGO_SECRET_KEY`, `DJANGO_ALLOWED_HOSTS`, and `API_AUTH_TOKEN`.
   Production also **forces secure cookies** (`SESSION_COOKIE_SECURE` /

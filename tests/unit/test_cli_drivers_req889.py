@@ -31,6 +31,16 @@ def test_split_cli_string():
     assert split_cli_string("") == []
 
 
+def test_split_cli_string_windows_preserves_backslashes_and_strips_quotes(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert split_cli_string(r'"C:\Program Files\Claude\claude.exe" -p "hello world"') == [
+        r"C:\Program Files\Claude\claude.exe",
+        "-p",
+        "hello world",
+    ]
+    assert split_cli_string("cli 'single quoted'") == ["cli", "single quoted"]
+
+
 def test_built_in_drivers_protocol():
     claude = get_driver("claude")
     assert isinstance(claude, ClaudeCliAgent)
@@ -108,19 +118,47 @@ def test_scaffold_cli_agent_driver(tmp_path):
 
 
 @pytest.mark.django_db
-def test_cli_api_endpoints(client):
-    # GET /v1/cli-agents/candidates
-    resp = client.get("/v1/cli-agents/candidates?name=python3")
+def test_cli_api_endpoints(client, monkeypatch):
+    import shutil
+
+    py_name = "python3" if shutil.which("python3") else "python"
+    # GET /v1/cli-agents/candidates accepts bare executable names
+    resp = client.get(f"/v1/cli-agents/candidates?name={py_name}")
     assert resp.status_code == 200
     data = resp.json()
-    assert data["name"] == "python3"
+    assert data["name"] == py_name
     assert isinstance(data["candidates"], list)
     assert len(data["candidates"]) >= 1
 
-    # POST /v1/cli-agents/test
-    resp = client.post(
+    # GET /v1/cli-agents/candidates refuses path separators (no file-existence oracle)
+    bad_cand = client.get(f"/v1/cli-agents/candidates?name={sys.executable}")
+    assert bad_cand.status_code == 400
+
+    # POST /v1/cli-agents/test refuses arbitrary executable paths and extra args
+    bad_exec = client.post(
         "/v1/cli-agents/test",
         data={"cli": sys.executable},
+        content_type="application/json",
+    )
+    assert bad_exec.status_code == 400
+    assert bad_exec.json()["ok"] is False
+
+    bad_args = client.post(
+        "/v1/cli-agents/test",
+        data={"cli": "claude --version"},
+        content_type="application/json",
+    )
+    assert bad_args.status_code == 400
+    assert bad_args.json()["ok"] is False
+
+    # POST /v1/cli-agents/test permits a single allowlisted bare CLI name
+    monkeypatch.setattr(
+        "swarm.core.cli_probe_policy.allowed_http_clis",
+        lambda: {py_name},
+    )
+    resp = client.post(
+        "/v1/cli-agents/test",
+        data={"cli": py_name},
         content_type="application/json",
     )
     assert resp.status_code == 200

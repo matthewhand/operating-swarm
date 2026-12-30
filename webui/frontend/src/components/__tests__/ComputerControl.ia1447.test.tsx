@@ -49,7 +49,7 @@ describe('#1447 config vs routines IA', () => {
     localStorage.clear()
   })
 
-  it('Computer Control has Routines + Test schedule only — no Agent tab or config fields', async () => {
+  it('Computer Control has a screen and no routine tabs or agent config fields', async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     render(
       <QueryClientProvider client={client}>
@@ -59,10 +59,7 @@ describe('#1447 config vs routines IA', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Computer control' }))
     const dialog = await screen.findByRole('dialog', { name: 'Computer control', hidden: true })
 
-    expect(within(dialog).getAllByRole('tab').map((tab) => tab.textContent)).toEqual([
-      'Routines',
-      'Test schedule',
-    ])
+    expect(within(dialog).queryByRole('tablist')).toBeNull()
     expect(within(dialog).queryByRole('tab', { name: /^Agent$/ })).toBeNull()
     expect(within(dialog).queryByTestId('agent-customisation-pane')).toBeNull()
     expect(within(dialog).queryByTestId('agent-config-sidepane')).toBeNull()
@@ -70,9 +67,7 @@ describe('#1447 config vs routines IA', () => {
     expect(within(dialog).queryByLabelText('Agent name')).toBeNull()
     expect(within(dialog).queryByLabelText('System instruction')).toBeNull()
     expect(within(dialog).queryByRole('button', { name: /^Save agent$/ })).toBeNull()
-    // The routines pane is a lazy chunk fed by a query — wait for it rather
-    // than racing its first paint.
-    expect(await within(dialog).findByRole('heading', { name: 'Routines' })).toBeInTheDocument()
+    expect(within(dialog).getByTestId('desktop-pool-screen-pane')).toBeInTheDocument()
   })
 
   it('AgentConfigSidepane owns config fields and does not render Routines', () => {
@@ -87,9 +82,9 @@ describe('#1447 config vs routines IA', () => {
     )
     const pane = screen.getByTestId('agent-config-sidepane')
     expect(within(pane).getByTestId('agent-config-name-input')).toBeInTheDocument()
-    expect(within(pane).getByTestId('agent-config-role')).toBeInTheDocument()
-    expect(within(pane).getByTestId('agent-config-profile')).toBeInTheDocument()
-    expect(within(pane).getByTestId('agent-config-instructions')).toBeInTheDocument()
+    expect(within(pane).getByTestId('agent-identity-role')).toBeInTheDocument()
+    expect(within(pane).getByTestId('agent-identity-inference')).toBeInTheDocument()
+    expect(within(pane).getByTestId('agent-identity-instructions')).toBeInTheDocument()
     expect(within(pane).getByTestId('sandbox-opt-in')).toBeInTheDocument()
     expect(within(pane).queryByRole('heading', { name: 'Routines' })).toBeNull()
     expect(within(pane).queryByRole('tab', { name: 'Routines' })).toBeNull()

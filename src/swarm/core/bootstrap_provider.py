@@ -1,4 +1,4 @@
-"""Bootstrap provider: deterministic onboarding for fresh installs (#893).
+"""Bootstrap provider: deterministic onboarding for fresh installs.
 
 When the Admin agent's ``provider`` field is set to ``"bootstrap"`` and no LLM
 inference has been configured yet, the consumer calls :func:`respond_with_bootstrap`
@@ -236,7 +236,7 @@ def bootstrap_reply(user_text: str) -> dict[str, Any]:
     """
     intent = _detect_intent(user_text)
     text = _REPLIES.get(intent, _REPLIES["unknown"])
-    # #894: the configure intent attaches the interactive in-chat setup card
+    # the configure intent attaches the interactive in-chat setup card
     # (fenced JSON the bubble parses into ProviderSetupCard). The prose still
     # carries the provider table; the card replaces the manual .env steps.
     if intent == "configure_provider":

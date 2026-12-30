@@ -22,7 +22,7 @@ import logging
 from typing import Any, ClassVar
 
 from swarm.blueprints.common import cli_fusion_support as support
-from swarm.blueprints.common.cli_deliberation_base import CliDeliberationBase
+from swarm.core.kind_bases import CliKindBase
 from swarm.core.cli_adapter import CliAdapterRegistry
 
 logger = logging.getLogger(__name__)
@@ -48,7 +48,7 @@ The current draft (produced by an earlier stage) is:
 """
 
 
-class CliPipelineBlueprint(CliDeliberationBase):
+class CliPipelineBlueprint(CliKindBase):
     """Run a prompt through an ordered chain of CLIs, each refining the last."""
 
     metadata: ClassVar[dict[str, Any]] = {
@@ -68,6 +68,10 @@ class CliPipelineBlueprint(CliDeliberationBase):
 
     def __init__(self, blueprint_id: str = "cli_pipeline", config=None, config_path=None, **kwargs):
         super().__init__(blueprint_id, config=config, config_path=config_path, **kwargs)
+        self._params: dict[str, Any] = {}
+
+    def set_params(self, params: dict[str, Any] | None) -> None:
+        self._params = dict(params or {})
 
     def _resolve_stages(
         self, params: dict[str, Any], registry: CliAdapterRegistry
@@ -77,21 +81,19 @@ class CliPipelineBlueprint(CliDeliberationBase):
         A stage may be a bare cli name or ``{"cli": name, "instruction": str}``.
         Unknown CLIs are dropped. Falls back to a ``cli_fusion`` preset panel.
         """
-        pc = self.get_strategy_config("cli_pipeline")
+        pc = (self._config or {}).get("cli_pipeline") or {}
+        fusion = (self._config or {}).get("cli_fusion") or {}
 
-        raw = params.get("stages") or pc.get("stages")
-        if not raw:
-            preset = self.get_fusion_preset()
+        raw = params["stages"] if "stages" in params else pc.get("stages")
+        if not raw and "stages" not in params:
+            preset = (fusion.get("presets") or {}).get(fusion.get("default_preset")) or {}
             # Prefer an explicit panel / default_cli over "every CLI in series"
             # (which routinely exceeds chat prove budgets on multi-CLI hosts).
-            default_cli = self.get_default_cli()
-            available = registry.available() or registry.names()
+            default_cli = fusion.get("default_cli")
             if preset.get("panel"):
                 raw = preset.get("panel")
             elif default_cli and default_cli in set(registry.names()):
                 raw = [default_cli]
-            elif available:
-                raw = [available[0]]
             else:
                 raw = []
 
@@ -105,15 +107,20 @@ class CliPipelineBlueprint(CliDeliberationBase):
                 name, instruction = item, None
             if name and name in known:
                 stages.append((str(name), instruction))
+        if "stages" not in params:
+            stages = [(name, instruction) for name, instruction in stages
+                      if support.inherited_cli_choice(name, registry, self._config)]
         return stages[:MAX_STAGES]
 
     async def run(self, messages: list[dict[str, Any]], **kwargs) -> Any:
-        prompt, registry, workdir, err = self.prepare_deliberation(messages)
-        if err:
-            yield err
+        params = dict(self._params)
+
+        prompt = support.render_prompt(messages)
+        if not prompt:
+            yield support.message_chunk("No prompt provided.", final=True)
             return
 
-        params = dict(self._params)
+        registry = support.apply_overrides(support.build_registry(self._config), params)
         stages = self._resolve_stages(params, registry)
         if not stages:
             yield support.message_chunk(
@@ -122,6 +129,13 @@ class CliPipelineBlueprint(CliDeliberationBase):
             )
             return
 
+        from swarm.core.workdir import WorkdirEscapeError
+
+        try:
+            workdir = support.resolve_workdir(params)
+        except WorkdirEscapeError as e:
+            yield support.message_chunk(str(e), final=True)
+            return
         names = ", ".join(n for n, _ in stages)
         yield support.progress_chunk(f"_Pipeline of {len(stages)} stage(s): {names}…_")
 

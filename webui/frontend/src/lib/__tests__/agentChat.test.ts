@@ -1,19 +1,37 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { __resetRailPreviewScopeForTests } from '../railPreviewScope'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   AGENT_CONVERSATION_EVENT,
   DEFAULT_AGENT_ID,
   activeTaskSessionCount,
   agentChatHref,
+  rememberVerifiedAgentConversation,
+  forgetMissingAgentConversation,
   agentIdFromBlueprint,
   compactAgentThread,
   startContextFromHere,
   conversationIdForAgent,
   conversationIdForTask,
   fetchAgentThread,
+  parseThreadMessage,
   listTaskSessions,
   peekConversationIdForAgent,
   setConversationIdForAgent,
 } from '../agentChat'
+
+it('preserves a typed transport failure as a status event across HTTP reload', () => {
+  expect(parseThreadMessage({
+    role: 'status',
+    kind: 'transport_error',
+    content: 'Provider request failed',
+    transport_event_id: 'message-response-verification',
+  })).toMatchObject({
+    role: 'status',
+    kind: 'transport_error',
+    transport_event_id: 'message-response-verification',
+    content: 'Provider request failed',
+  })
+})
 
 describe('agentIdFromBlueprint', () => {
   it('maps empty / whitespace to _default', () => {
@@ -25,7 +43,10 @@ describe('agentIdFromBlueprint', () => {
 })
 
 describe('conversationIdForAgent', () => {
+  const owner = 'a'.repeat(48)
+  beforeEach(() => __resetRailPreviewScopeForTests(owner))
   afterEach(() => {
+    __resetRailPreviewScopeForTests()
     window.localStorage.clear()
   })
 
@@ -39,30 +60,50 @@ describe('conversationIdForAgent', () => {
   it('peeks a stored id without minting', () => {
     expect(peekConversationIdForAgent('codey')).toBeNull()
     const minted = conversationIdForAgent('codey')
-    expect(peekConversationIdForAgent('codey')).toBe(minted)
+    expect(peekConversationIdForAgent('codey')).toBeNull()
+    expect(conversationIdForAgent('codey')).toBe(minted)
   })
 
   it('persists a selected session id and rehydrates it after remount', () => {
-    setConversationIdForAgent('codey', 'sess-notes')
+    rememberVerifiedAgentConversation('codey', 'sess-notes', owner)
     expect(peekConversationIdForAgent('codey')).toBe('sess-notes')
     expect(conversationIdForAgent('codey')).toBe('sess-notes')
     expect(agentChatHref('codey')).toBe('/chat?blueprint=codey&session=sess-notes')
     expect(agentChatHref('stewie')).toBe('/chat?blueprint=stewie')
     expect(agentChatHref('team:demo')).toBe('/chat?team=demo')
     expect(agentChatHref('remote:omb')).toBe('/chat?remote=omb')
-    setConversationIdForAgent('team:demo', 'sess-team')
+    rememberVerifiedAgentConversation('team:demo', 'sess-team', owner)
     expect(agentChatHref('team:demo')).toBe('/chat?team=demo&session=sess-team')
     expect(agentChatHref('team:demo')).not.toMatch(/blueprint=/)
-    setConversationIdForAgent('remote:omb', 'sess-remote')
+    rememberVerifiedAgentConversation('remote:omb', 'sess-remote', owner)
     expect(agentChatHref('remote:omb')).toBe('/chat?remote=omb&session=sess-remote')
     expect(agentChatHref('remote:omb')).not.toMatch(/blueprint=/)
   })
 
   it('keeps the selected id after the module-level helpers are called again (unmount)', () => {
-    setConversationIdForAgent('cli_agent', 'cli-cli_agent-abc')
+    rememberVerifiedAgentConversation('cli_agent', 'cli-cli_agent-abc', owner)
     expect(peekConversationIdForAgent('cli_agent')).toBe('cli-cli_agent-abc')
     expect(conversationIdForAgent('cli_agent')).toBe('cli-cli_agent-abc')
     expect(agentChatHref('cli_agent')).toContain('session=cli-cli_agent-abc')
+  })
+
+  it('ignores old browser-wide pointers and never restores a different owner’s session', () => {
+    localStorage.setItem('swarm_agent_chat:support', 'legacy')
+    expect(agentChatHref('support')).toBe('/chat?blueprint=support')
+    rememberVerifiedAgentConversation('support', 'owner-a-chat', owner)
+    expect(agentChatHref('support')).toContain('session=owner-a-chat')
+    __resetRailPreviewScopeForTests('b'.repeat(48))
+    expect(agentChatHref('support')).toBe('/chat?blueprint=support')
+    rememberVerifiedAgentConversation('support', 'delayed-owner-a', owner)
+    expect(peekConversationIdForAgent('support')).toBeNull()
+  })
+
+  it('forgets only the rejected pointer and preserves a newer selection', () => {
+    rememberVerifiedAgentConversation('support', 'newer', owner)
+    forgetMissingAgentConversation('support', 'older', owner)
+    expect(peekConversationIdForAgent('support')).toBe('newer')
+    forgetMissingAgentConversation('support', 'newer', owner)
+    expect(peekConversationIdForAgent('support')).toBeNull()
   })
 
   it('emits AGENT_CONVERSATION_EVENT when the selected id is stored', () => {
@@ -315,6 +356,19 @@ describe('fetchAgentThread', () => {
     expect(String(fetchMock.mock.calls[0][0])).toContain('conversation_id=sess-worker-2')
   })
 
+  it('accepts the remote storage owner only for the exact conversation', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok:true, status:200, json:async () => ({
+        agent_id:'remote_harness', conversation_id:'remote-a',
+        messages:[{role:'user',content:'hello'}],
+      }),
+    }))
+    const options = {verifySelection:true}
+    expect((await fetchAgentThread('remote:hermes','remote-a',options)).confirmedAddress).toBe(true)
+    await expect(fetchAgentThread('remote:hermes','remote-b',options)).rejects.toThrow('verify')
+    await expect(fetchAgentThread('cli_agent','remote-a',options)).rejects.toThrow('verify')
+  })
+
   it('surfaces session_missing so Chat does not swap transcripts', async () => {
     vi.stubGlobal(
       'fetch',
@@ -445,7 +499,11 @@ describe('compactAgentThread', () => {
     expect(result.summary.parent_summary_id).toBe(1)
     expect(result.summaries).toHaveLength(2)
     expect(fetchMock).toHaveBeenCalled()
-    const [url, init] = fetchMock.mock.calls[0]
+    const postCall = fetchMock.mock.calls.find(
+      (call) => (call[1] as RequestInit | undefined)?.method === 'POST',
+    )
+    expect(postCall).toBeTruthy()
+    const [url, init] = postCall as [string, RequestInit]
     expect(String(url)).toBe('/chat/compact/')
     expect(init.method).toBe('POST')
   })
@@ -490,7 +548,10 @@ describe('compactAgentThread', () => {
       spanEnd: 0,
       throughMessageId: 12,
     })
-    const body = JSON.parse(String(fetchMock.mock.calls[0][1].body))
+    const postCall = fetchMock.mock.calls.find(
+      (call) => (call[1] as RequestInit | undefined)?.method === 'POST',
+    )
+    const body = JSON.parse(String((postCall?.[1] as RequestInit | undefined)?.body))
     expect(body.through_message_id).toBe(12)
     expect(body.span_end).toBe(0)
   })
@@ -526,7 +587,10 @@ describe('compactAgentThread', () => {
     expect(result.warning).toBe(true)
     expect(result.applied).toBe(false)
     expect(result.start_offset).toBe(2)
-    const body = JSON.parse(String(fetchMock.mock.calls[0][1].body))
+    const postCall = fetchMock.mock.calls.find(
+      (call) => (call[1] as RequestInit | undefined)?.method === 'POST',
+    )
+    const body = JSON.parse(String((postCall?.[1] as RequestInit | undefined)?.body))
     expect(body.start_offset).toBe(2)
     expect(body.confirm).toBe(false)
   })

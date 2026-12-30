@@ -153,10 +153,9 @@ describe('REQ-213 ChatPage compacted-card context menu', () => {
     })
     expect(await screen.findByText('prior question')).toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Add' }))
-    await act(async () => {
-      fireEvent.click(screen.getByRole('menuitem', { name: 'Compact' }))
-    })
+    fireEvent.click(screen.getByRole('button', { name: 'Context window usage' }))
+    const compact = await screen.findByRole('button', { name:'Compact' })
+    await act(async () => { fireEvent.click(compact) })
 
     const card = await screen.findByTestId('chat-summary')
     expect(screen.getByText('outer digest')).toBeInTheDocument()

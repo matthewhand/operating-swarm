@@ -8,6 +8,7 @@
     "role": "engineer",
     "avatar_shape": "hexagon",
     "avatar_color": "#2563eb",
+    "avatar_body_shape": "",
     "avatar_path": "/avatars/bee/bee-profile-worker.svg"
   },
   "memories": [

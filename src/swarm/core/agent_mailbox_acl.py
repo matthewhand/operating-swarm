@@ -1,4 +1,4 @@
-"""Persisted peer-mailbox ACL (REQ-162 / #573).
+"""Persisted peer-mailbox ACL (REQ-162).
 
 Per-agent **or** per-role whitelist XOR blacklist. Entries target:
 
@@ -6,7 +6,7 @@ Per-agent **or** per-role whitelist XOR blacklist. Entries target:
 * ``team`` — a composition roster id (every member of that team)
 * ``role`` — a canonical role (``support``, ``gate``, ``skeptic``,
   ``chief_of_staff``, ``engineer``, ``suggestions``, ``default``)
-* ``section`` — members of a CoS rail section (Issue #219)
+* ``section`` — members of a CoS rail section
 
 Support (and CoS) default to **whitelist everything** (allow-all). Other
 roles default to an empty **blacklist** (no extra cut on top of the team
@@ -41,6 +41,7 @@ from swarm.core.agent_roles import (
     CANONICAL_ROLES,
     ROLE_ALIASES,
     ROLE_CHIEF_OF_STAFF,
+    ROLE_PRIMARY,
     ROLE_SUPPORT,
     is_chief_of_staff,
     normalize_agent_role,
@@ -82,9 +83,20 @@ _cache: dict[str, Any] | None = None
 
 
 def is_allow_all_role(role: Any) -> bool:
-    """Support and Chief of Staff are the open door (same-kind allow-all)."""
+    """The mailbox-wide roles: Primary, Support and Chief of Staff.
+
+    ``primary`` is here because it *absorbed* Support's inbox scope — the same
+    job under a new name. Without it the seat kept ``can_manage_agent_lifecycle``
+    while ``list_agents`` reported only its own team, so the tooling Primary was
+    supposed to own was split across two owners.
+    """
     canonical = normalize_agent_role(role)
-    return canonical == ROLE_SUPPORT or canonical == ROLE_CHIEF_OF_STAFF or is_chief_of_staff(role)
+    return (
+        canonical == ROLE_PRIMARY
+        or canonical == ROLE_SUPPORT
+        or canonical == ROLE_CHIEF_OF_STAFF
+        or is_chief_of_staff(role)
+    )
 
 
 def mailbox_acl_path() -> Path:

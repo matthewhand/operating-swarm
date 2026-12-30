@@ -1,4 +1,4 @@
-"""REQ-882 / #279: public demo flags. No LLM, no local shells."""
+"""REQ-882: public demo flags. No LLM, no local shells."""
 
 from __future__ import annotations
 

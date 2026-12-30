@@ -4,23 +4,33 @@
  *
  * startFreshCliSession / retryCliSession / clearCliSessionHistory (#499
  * recovery surface), interruptRunningTurn (#198 enter-to-interrupt), the
- * SUGGESTION_CHIP_EVENT listener, and saveEditedMessage (optimistic edit +
- * WS edit frame + PATCH, with the #6xx cli_session_reset toast). Threads,
+ * SUGGESTION_CHIP_EVENT listener, and the save-only edit path. Threads,
  * ws and refs stay page-owned.
+ *
+ * There is no reaction writer here. Reactions are agent-to-operator
+ * acknowledgements, so the operator has no frame to send and no optimistic
+ * toggle to roll back.
  */
-import { useCallback, useEffect } from 'react'
+import { useCallback, useEffect, useRef } from 'react'
 import { agentIdFromBlueprint, clearAgentThread, patchAgentMessage, setConversationIdForAgent, DEFAULT_AGENT_ID } from '../../lib/agentChat'
-import { buildCancelTurnFrame, buildChatWsEditFrame, buildChatWsReactionFrame, canPersistReactionFrame, newConversationId } from '../../lib/chatWs'
+import {
+  buildCancelTurnFrame,
+  buildChatWsReactionFrame,
+  canPersistReactionFrame,
+  newConversationId,
+} from '../../lib/chatWs'
 import { toggleUserReaction } from '../../lib/messageReactions'
 import { turnIndexFromDisplay } from '../../lib/transcriptReconstruct'
+import { parseReplyLink } from '../../lib/replyLinks'
 import { SUGGESTION_CHIP_EVENT, suggestionChipText } from '../../lib/chatQueue'
+
 import type { ChatMessage } from './chatMessages'
 
 export interface UseChatTurnOpsOptions {
   selectedBlueprint: string | null
   setSearchParams: (updater: (prev: URLSearchParams) => URLSearchParams) => void
   messages: ChatMessage[]
-  submitUserText: (text: string) => void
+  submitUserText: (text: string, resendKey?: string, retry?: ChatMessage | null) => void
   conversationId: string
   threadKey: string
   threads: Record<string, ChatMessage[]>
@@ -53,6 +63,20 @@ export function useChatTurnOps(opts: UseChatTurnOpsOptions) {
     addToast,
   } = opts
 
+  // The #499 recovery wipe is fired and forgotten: it clears the pane locally
+  // and persists `clear` without waiting. That write has no reader left once
+  // the pane unmounts, so the pane's lifetime is its signal — aborted on cleanup,
+  // and never aborted while the pane is alive, because the operator asked for it.
+  const wipeRef = useRef<AbortController | null>(null)
+  useEffect(() => {
+    const controller = new AbortController()
+    wipeRef.current = controller
+    return () => {
+      wipeRef.current = null
+      controller.abort()
+    }
+  }, [])
+
   const startFreshCliSession = useCallback(() => {
     const agent = agentIdFromBlueprint(selectedBlueprint)
     const minted = newConversationId()
@@ -68,14 +92,14 @@ export function useChatTurnOps(opts: UseChatTurnOpsOptions) {
   const retryCliSession = useCallback(() => {
     const lastUser = [...messages].reverse().find((row) => row.role === 'user')
     const text = (lastUserTextRef.current || lastUser?.text || '').trim()
-    if (text) submitUserText(text)
-  }, [messages, submitUserText])
+    if (text) submitUserText(lastUser?.text || text, undefined, lastUser || null)
+  }, [lastUserTextRef, messages, submitUserText])
 
   const clearCliSessionHistory = useCallback(() => {
     const agent = agentIdFromBlueprint(selectedBlueprint)
     const previousId = conversationId
     setThreads((prev) => ({ ...prev, [threadKey]: [] }))
-    void clearAgentThread(agent, previousId).catch(() => undefined)
+    void clearAgentThread(agent, previousId, { signal: wipeRef.current?.signal }).catch(() => undefined)
     startFreshCliSession()
   }, [conversationId, selectedBlueprint, startFreshCliSession, threadKey])
 
@@ -142,51 +166,50 @@ export function useChatTurnOps(opts: UseChatTurnOpsOptions) {
     }
   }, [submitUserText])
 
+  const savingEdits = useRef(new Set<string>())
   const saveEditedMessage = useCallback(
     async (index: number, nextText: string) => {
-      if (!messagesEditable) return
+      if (!messagesEditable || savingEdits.current.has(threadKey)) return
       const current = threads[threadKey] ?? []
       const target = current[index]
-      if (!target || target.streaming) return
-      setThreads((prev) => {
-        const list = prev[threadKey] ?? []
-        if (!list[index]) return prev
-        const next = list.slice()
-        next[index] = { ...next[index], text: nextText, edited: true }
-        return { ...prev, [threadKey]: next }
-      })
-      setEditingKey(null)
+      const cid = conversationIdRef.current
+      if (!target || target.streaming || current.some(row => row.streaming) || !cid) return
       const turnIndex = turnIndexFromDisplay(current, index)
-      const ws = wsRef.current
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(buildChatWsEditFrame(turnIndex, nextText))
-      }
+      savingEdits.current.add(threadKey)
       try {
-        const patched = await patchAgentMessage(
-          agentIdFromBlueprint(selectedBlueprint),
-          {
-            index: turnIndex,
-            content: nextText,
-            conversation_id: conversationIdRef.current,
-          },
-        )
-        if (patched.cli_session_reset) {
+        const patched = await patchAgentMessage(agentIdFromBlueprint(selectedBlueprint), {
+          index: turnIndex, message_id: target.replyLink?.id,
+          expected_content: target.text, content: nextText, conversation_id: cid,
+        })
+        if (patched.conversation_id !== cid || conversationIdRef.current !== cid) return
+        const byId = new Map(patched.messages.map(row => [parseReplyLink(row.reply_link)?.id, row]))
+        setThreads(prev => ({
+          ...prev,
+          [threadKey]: (prev[threadKey] ?? []).map(row => {
+            const saved = row.replyLink?.id ? byId.get(row.replyLink.id) : undefined
+            if (row.key === target.key) return { ...row, text: saved?.content ?? nextText, edited: saved?.edited ?? true }
+            return saved?.stale_after_edit ? { ...row, staleAfterEdit: true } : row
+          }),
+        }))
+        setEditingKey(null)
+        if (patched.kind === 'cli' && patched.cli_session_reset) {
           addToast({
             type: 'info',
-            title: 'CLI session restarted',
-            message:
-              'A message was edited and the CLI session cannot rewind. The next message starts a fresh session.',
+            title: 'CLI session cleared',
+            message: 'The next message will start a fresh CLI session.',
           })
         }
       } catch {
-        addToast({
+        if (conversationIdRef.current === cid) addToast({
           type: 'error',
           title: 'Could not save edit',
-          message: 'The message was updated in this view, but persist failed.',
+          message: 'Reload the conversation to check the saved message before retrying.',
         })
+      } finally {
+        savingEdits.current.delete(threadKey)
       }
     },
-    [addToast, messagesEditable, selectedBlueprint, threadKey, threads],
+    [addToast, conversationIdRef, messagesEditable, selectedBlueprint, setEditingKey, setThreads, threadKey, threads],
   )
 
   const toggleMessageReaction = useCallback(
@@ -219,6 +242,13 @@ export function useChatTurnOps(opts: UseChatTurnOpsOptions) {
     [addToast, threadKey, threads, wsRef],
   )
 
-
-  return { startFreshCliSession, retryCliSession, clearCliSessionHistory, interruptRunningTurn, saveEditedMessage, toggleMessageReaction }
+  return {
+    startFreshCliSession,
+    retryCliSession,
+    clearCliSessionHistory,
+    interruptRunningTurn,
+    saveEditedMessage,
+    toggleMessageReaction,
+  }
 }
+

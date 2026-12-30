@@ -1,0 +1,252 @@
+{
+  "format": "oswarm-model-replay/v1",
+  "provenance": "local-model-synthetic-prompt",
+  "model_revision": "recorded-local/fd9d86fbd332a100/v1",
+  "recording": {
+    "model": "fixture-local-model",
+    "provider": "llamacpp",
+    "model_identity_sha256": "fd9d86fbd332a1007b2e58175ddc52b043b2c7854441fb6c869694755761db9e",
+    "seed": 17,
+    "temperature": 0,
+    "max_tokens_per_call": 256
+  },
+  "cases": [
+    {
+      "path": "/v1/chat/completions",
+      "request": {
+        "messages": [
+          {
+            "content": "Use ask_user exactly once to ask 'Which color?' with choices red,blue and other 'Other'. After tool returns, respond only with the chosen color.",
+            "role": "system"
+          },
+          {
+            "role": "user",
+            "content": "Ask me which color to use."
+          }
+        ],
+        "model": "fixture-local-model",
+        "max_tokens": 256,
+        "parallel_tool_calls": false,
+        "stream": false,
+        "temperature": 0.0,
+        "tool_choice": {
+          "type": "function",
+          "function": {
+            "name": "ask_user"
+          }
+        },
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "ask_user",
+              "description": "Ask the human operator a multiple-choice question and wait for their answer.\n\nUse this when you must know the operator's pick before continuing (deploy\ntarget, which agent to configure, confirm a destructive plan). Do not use\nit for chit-chat. The last option is always a custom free-text field.",
+              "parameters": {
+                "properties": {
+                  "ask": {
+                    "description": "Short question shown to the operator.",
+                    "title": "Ask",
+                    "type": "string"
+                  },
+                  "choices": {
+                    "default": "",
+                    "description": "JSON array of strings, or a comma-separated list.",
+                    "title": "Choices",
+                    "type": "string"
+                  },
+                  "other": {
+                    "default": "Other",
+                    "description": "Placeholder for the custom free-text last option.",
+                    "title": "Other",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "ask",
+                  "choices",
+                  "other"
+                ],
+                "title": "ask_user_args",
+                "type": "object",
+                "additionalProperties": false
+              }
+            }
+          }
+        ],
+        "seed": 17
+      },
+      "request_key": "e3bc8b514e21f1b60719aa04e4ec04fc7af1a6a587650dc6fe28f6be9ac03f1f",
+      "status": 200,
+      "response_type": "json",
+      "response": {
+        "choices": [
+          {
+            "finish_reason": "length",
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "I'll ask which color you'd like to use.",
+              "reasoning_content": "Use ask_user exactly once to ask 'Which color?' with choices red,blue and other 'Other'. After tool returns, respond only with the chosen color.\n\nWe need to follow instruction: Use ask_user exactly once to ask 'Which color?' with choices red,blue and other 'Other'. After tool returns, respond only with the chosen color.\n\nSo we must call ask_user.\n\nParameters: ask: \"Which color?\" choices: \"red,blue\" ? Or JSON array? Description: JSON array of strings, or a comma-separated list. Safer to use \"red,blue\" or '[\"red\", \"blue\"]' ? Example? Probably comma-separated list works. The instruction says choices red,blue. Use that.\n\nother: 'Other'\n\nWe need to invoke tool.\n\n",
+              "tool_calls": [
+                {
+                  "type": "function",
+                  "function": {
+                    "name": "ask_user",
+                    "arguments": "{\"ask\":\"Which color?\",\"choices\":\"red,blue\",\"other\":\"Other\"}"
+                  },
+                  "id": "Fo2FOz1Zxfl6wO8Hg6q3BOXqGQrF4wAz"
+                }
+              ]
+            }
+          }
+        ],
+        "created": 1798536544,
+        "model": "fixture-local-model",
+        "system_fingerprint": "b1-b4db4eb",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 256,
+          "prompt_tokens": 855,
+          "total_tokens": 1111,
+          "prompt_tokens_details": {
+            "cached_tokens": 850
+          }
+        },
+        "id": "chatcmpl-RCpI8yQxfa600SXnro1Ur4IwYU83vXGp",
+        "timings": {
+          "cache_n": 850,
+          "prompt_n": 5,
+          "prompt_ms": 169.782,
+          "prompt_per_token_ms": 33.9564,
+          "prompt_per_second": 29.44952939652024,
+          "predicted_n": 256,
+          "predicted_ms": 4292.92,
+          "predicted_per_token_ms": 16.83498039215686,
+          "predicted_per_second": 59.400128583807756,
+          "draft_n": 287,
+          "draft_n_accepted": 213
+        }
+      }
+    },
+    {
+      "path": "/v1/chat/completions",
+      "request": {
+        "messages": [
+          {
+            "content": "Use ask_user exactly once to ask 'Which color?' with choices red,blue and other 'Other'. After tool returns, respond only with the chosen color.",
+            "role": "system"
+          },
+          {
+            "role": "user",
+            "content": "Ask me which color to use."
+          },
+          {
+            "role": "assistant",
+            "content": "I'll ask which color you'd like to use.",
+            "tool_calls": [
+              {
+                "id": "Fo2FOz1Zxfl6wO8Hg6q3BOXqGQrF4wAz",
+                "type": "function",
+                "function": {
+                  "name": "ask_user",
+                  "arguments": "{\"ask\":\"Which color?\",\"choices\":\"red,blue\",\"other\":\"Other\"}"
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "Fo2FOz1Zxfl6wO8Hg6q3BOXqGQrF4wAz",
+            "content": "blue"
+          }
+        ],
+        "model": "fixture-local-model",
+        "max_tokens": 256,
+        "parallel_tool_calls": false,
+        "stream": false,
+        "temperature": 0.0,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "ask_user",
+              "description": "Ask the human operator a multiple-choice question and wait for their answer.\n\nUse this when you must know the operator's pick before continuing (deploy\ntarget, which agent to configure, confirm a destructive plan). Do not use\nit for chit-chat. The last option is always a custom free-text field.",
+              "parameters": {
+                "properties": {
+                  "ask": {
+                    "description": "Short question shown to the operator.",
+                    "title": "Ask",
+                    "type": "string"
+                  },
+                  "choices": {
+                    "default": "",
+                    "description": "JSON array of strings, or a comma-separated list.",
+                    "title": "Choices",
+                    "type": "string"
+                  },
+                  "other": {
+                    "default": "Other",
+                    "description": "Placeholder for the custom free-text last option.",
+                    "title": "Other",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "ask",
+                  "choices",
+                  "other"
+                ],
+                "title": "ask_user_args",
+                "type": "object",
+                "additionalProperties": false
+              }
+            }
+          }
+        ],
+        "seed": 17
+      },
+      "request_key": "0fc27f59d86acc297dcc1ab8904471056b1230fe5c8c239b0b0a4a4ef06b75ee",
+      "status": 200,
+      "response_type": "json",
+      "response": {
+        "choices": [
+          {
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "blue",
+              "reasoning_content": "We need to respond only with chosen color. Tool returned blue. So respond only with \"blue\"."
+            }
+          }
+        ],
+        "created": 1798536546,
+        "model": "fixture-local-model",
+        "system_fingerprint": "b1-b4db4eb",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 31,
+          "prompt_tokens": 969,
+          "total_tokens": 1000,
+          "prompt_tokens_details": {
+            "cached_tokens": 850
+          }
+        },
+        "id": "chatcmpl-aApI5B54UqDT0hAUZXEhMVcsLkYn1Ydl",
+        "timings": {
+          "cache_n": 850,
+          "prompt_n": 119,
+          "prompt_ms": 462.159,
+          "prompt_per_token_ms": 3.8836890756302522,
+          "prompt_per_second": 257.48714187108766,
+          "predicted_n": 31,
+          "predicted_ms": 830.564,
+          "predicted_per_token_ms": 27.685466666666667,
+          "predicted_per_second": 36.12003409731219,
+          "draft_n": 56,
+          "draft_n_accepted": 22
+        }
+      }
+    }
+  ]
+}

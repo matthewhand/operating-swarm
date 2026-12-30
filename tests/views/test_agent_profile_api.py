@@ -33,6 +33,7 @@ def test_get_defaults_include_rail_header_fields(api_client):
     assert body["role"] == ""
     assert body["avatar_shape"] == "circle"
     assert body["avatar_color"] == ""
+    assert body["avatar_body_shape"] == ""
     assert body["avatar_path"] is None
     assert body["profile"]["avatar_shape"] == "circle"
     assert body["pack"]["profile"]["avatar_shape"] == "circle"
@@ -50,6 +51,7 @@ def test_settings_get_exposes_the_same_identity_fields(api_client):
         "role",
         "avatar_shape",
         "avatar_color",
+        "avatar_body_shape",
         "avatar_path",
         "profile",
     ):
@@ -64,7 +66,12 @@ def test_create_update_read_via_profile_api(api_client):
             "display_name": "Bee",
             "description": "Short storefront blurb",
             "title": "Guide",
-            "role": "support",
+            # An ASSIGNABLE role: #1762 refuses a new retired-role assignment, and
+            # this test is about the create/update/read round trip, not the gate.
+            # The refusal itself is pinned by
+            # `tests/core/test_role_wiring_optin_1762.py`, and re-pinned at this
+            # API boundary by the test just below.
+            "role": "advisor",
             "avatar_shape": "hexagon",
             "avatar_color": "#F59E0B",
             "avatar_path": "/avatars/bee/missing.png",
@@ -76,7 +83,7 @@ def test_create_update_read_via_profile_api(api_client):
     assert body["display_name"] == "Bee"
     assert body["description"] == "Short storefront blurb"
     assert body["title"] == "Guide"
-    assert body["role"] == "support"
+    assert body["role"] == "advisor"
     assert body["avatar_shape"] == "hexagon"
     assert body["avatar_color"] == "#f59e0b"
     assert body["avatar_path"] == "/avatars/bee/missing.png"
@@ -97,7 +104,25 @@ def test_create_update_read_via_profile_api(api_client):
 
     settings = api_client.get("/v1/agents/bee/settings/")
     assert settings.json()["display_name"] == "Honey Bee"
-    assert settings.json()["profile"]["role"] == "support"
+    assert settings.json()["profile"]["role"] == "advisor"
+
+
+def test_a_new_seat_cannot_be_given_a_retired_role_here_either(api_client):
+    """#1762 at the profile boundary, which is a second door into the same write.
+
+    `PUT /v1/agents/<id>/profile/` funnels into the same settings write, so the
+    retired-role refusal has to answer here too — this is the door a storefront
+    template arrives through, and it is how the shipped template fixture was
+    found broken.
+    """
+    refused = api_client.put(
+        "/v1/agents/bee/profile/",
+        {"display_name": "Bee", "role": "support"},
+        format="json",
+    )
+    assert refused.status_code == 400
+    message = str(refused.json().get("error") or refused.json().get("detail") or refused.json())
+    assert "Support" in message and "retired" in message and "Primary" in message
 
 
 def test_settings_patch_accepts_flat_and_nested_profile(api_client):
@@ -119,6 +144,38 @@ def test_settings_patch_accepts_flat_and_nested_profile(api_client):
     assert flat.json()["description"] == "Lobby greeter"
     assert flat.json()["display_name"] == "Desk"
     assert flat.json()["avatar_color"] == "#112233"
+
+
+def test_avatar_body_shape_round_trips_and_rejects_unknown(api_client):
+    patched = api_client.patch(
+        "/v1/agents/bee/profile/",
+        {"avatar_body_shape": "capsule"},
+        format="json",
+    )
+    assert patched.status_code == 200
+    assert patched.json()["avatar_body_shape"] == "capsule"
+    assert patched.json()["profile"]["avatar_body_shape"] == "capsule"
+    assert patched.json()["pack"]["profile"]["avatar_body_shape"] == "capsule"
+
+    read = api_client.get("/v1/agents/bee/profile/")
+    assert read.json()["avatar_body_shape"] == "capsule"
+
+    cleared = api_client.patch(
+        "/v1/agents/bee/profile/",
+        {"avatar_body_shape": ""},
+        format="json",
+    )
+    assert cleared.status_code == 200
+    assert cleared.json()["avatar_body_shape"] == ""
+
+    refused = api_client.patch(
+        "/v1/agents/bee/profile/",
+        {"avatar_body_shape": "hexagon"},
+        format="json",
+    )
+    assert refused.status_code == 400
+    assert "avatar_body_shape" in refused.json()["error"]
+    assert api_client.get("/v1/agents/bee/profile/").json()["avatar_body_shape"] == ""
 
 
 def test_invalid_shape_and_color_are_400(api_client):

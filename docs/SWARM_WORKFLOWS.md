@@ -76,7 +76,7 @@ a formal vote; the coordinator (or graph) selects the next persona via:
 - shared `@function_tool` / MCP tools  
 
 Worked **forced sequence** (BA → Engineer → Tester) and **circular skeptic**
-graphs, plus the API vs CLI vs remote limit: [openai-agents-handoff-graphs](./examples/openai-agents-handoff-graphs/README.md) (REQ-156). Only API / blueprint seats get that graph.  
+graphs, plus the API vs CLI vs remote limit: internal reference omitted from source export (REQ-156). Only API / blueprint seats get that graph.  
 
 **Code surfaces**
 
@@ -214,8 +214,8 @@ seats, not unrestricted shell). Soft panel failure skips specialist writes.
 
 | Example | Live openai-agents Runner? | Link |
 |---------|----------------------------|------|
-| **Simple consensus vs consensus→team** (`consensus_only` / `consensus_then_team`; both under **A**, not global **B**) | No | [`moa-consensus-vs-team`](./examples/moa-consensus-vs-team/README.md) |
-| **MoA orchestrator surface + scripted specialists** | No by default (optional live Agents separate) | [`moa-orchestrator`](./examples/moa-orchestrator/README.md) |
+| **Simple consensus vs consensus→team** (`consensus_only` / `consensus_then_team`; both under **A**, not global **B**) | No | internal reference omitted from source export |
+| **MoA orchestrator surface + scripted specialists** | No by default (optional live Agents separate) | internal reference omitted from source export |
 
 | Asset type | What it proves |
 |------------|----------------|

@@ -6,8 +6,8 @@ from django.urls import resolve
 
 def test_blueprint_tools_and_config_options_urls_accept_trailing_slash():
     """Slash + no-slash twins (same pattern as /v1/responses and /v1/chat/completions)."""
-    assert resolve("/v1/blueprints/cli_fusion/tools").url_name == "blueprint-tools"
-    assert resolve("/v1/blueprints/cli_fusion/tools/").url_name == "blueprint-tools-slash"
+    assert resolve("/v1/blueprints/moa/tools").url_name == "blueprint-tools"
+    assert resolve("/v1/blueprints/moa/tools/").url_name == "blueprint-tools-slash"
     assert resolve("/v1/config-options").url_name == "config-options-api-no-slash"
     assert resolve("/v1/config-options/").url_name == "config-options-api"
     assert resolve("/v1/skills").url_name == "skills-api-no-slash"
@@ -25,8 +25,8 @@ def _no_host_config(monkeypatch):
 
 @pytest.mark.django_db
 def test_blueprint_with_tool_requirements_resolves_to_non_auth(client):
-    data = client.get("/v1/blueprints/whiskeytango_foxtrot/tools").json()
-    assert data["blueprint"] == "whiskeytango_foxtrot"
+    data = client.get("/v1/blueprints/jeeves/tools").json()
+    assert data["blueprint"] == "jeeves"
     # declared: browser mandatory, web_search optional
     assert data["requirements"]["browser"] == "mandatory"
     assert data["ok"] is True

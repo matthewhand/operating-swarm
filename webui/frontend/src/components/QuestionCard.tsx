@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react'
-import type { DecisionQuestion } from '../lib/decisionQuestion'
+import type { DecisionQuestion, QuestionTerminalState } from '../lib/decisionQuestion'
 
 /**
  * User-answerable decision card: multiple-choice chips plus a last open-string.
@@ -9,10 +9,16 @@ export function QuestionCard({
   question,
   disabled = false,
   onChoose,
+  onCancel,
+  state,
+  settling = false,
 }: {
   question: DecisionQuestion
   disabled?: boolean
-  onChoose: (value: string) => void
+  onChoose: (value: string) => boolean | void
+  onCancel?: () => boolean | void
+  state?: QuestionTerminalState
+  settling?: boolean
 }) {
   const [other, setOther] = useState('')
 
@@ -20,13 +26,13 @@ export function QuestionCard({
     event.preventDefault()
     const value = other.trim()
     if (!value || disabled) return
-    onChoose(value)
+    if (onChoose(value) === false) return
     setOther('')
   }
 
   return (
     <div
-      className={`os-question-card${disabled ? ' os-question-card--answered' : ''}`}
+      className={`os-question-card${disabled && !settling ? ' os-question-card--answered' : ''}`}
       role="radiogroup"
       aria-label={question.ask}
       data-testid="question-card"
@@ -70,6 +76,11 @@ export function QuestionCard({
           Send
         </button>
       </form>
+      {onCancel && <button type="button" className="os-question-choice" disabled={disabled} onClick={onCancel}>Cancel question</button>}
+      {(state || settling) && <p role="status" className="text-xs opacity-75 mt-1">
+        {state === 'answered' ? 'Answered' : state === 'cancelled' ? 'Cancelled' :
+          state === 'timed_out' ? 'Timed out' : state === 'interrupted' ? 'Interrupted' : 'Awaiting confirmation…'}
+      </p>}
     </div>
   )
 }

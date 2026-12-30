@@ -1,7 +1,7 @@
 /**
- * #1244 — the avatar motion preference must (a) respect system reduce by
- * default, (b) let the operator opt back in, and (c) mirror that choice onto
- * the document root for the CSS reduced-motion gate.
+ * Avatar motion defaults to always, including when the OS asks for reduced
+ * motion, and that choice is mirrored onto the document root. An explicit
+ * saved `system` value is what honours the OS flag and clears the attribute.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
@@ -52,43 +52,44 @@ describe('#1244 avatar motion preference', () => {
     })
   })
 
-  it('defaults to "system" and leaves the root attribute absent', () => {
+  it('defaults to "always" and sets the root attribute', () => {
     stubMatchMedia(false)
-    expect(loadAvatarMotionPreference()).toBe('system')
-    expect(applyAvatarMotionPreference()).toBe('system')
-    expect(document.documentElement).not.toHaveAttribute(AVATAR_MOTION_ATTRIBUTE)
-    expect(avatarMotionForced()).toBe(false)
-  })
-
-  it('honours system reduced motion by default', () => {
-    stubMatchMedia(true)
-    expect(systemPrefersReducedMotion()).toBe(true)
-    expect(prefersReducedMotion()).toBe(true)
-  })
-
-  it('the opt-in overrides system reduce and mirrors onto <html>', () => {
-    stubMatchMedia(true)
-    expect(saveAvatarMotionPreference('always')).toBe('always')
-    expect(localStorage.getItem(AVATAR_MOTION_STORAGE_KEY)).toBe('always')
+    expect(loadAvatarMotionPreference()).toBe('always')
+    expect(applyAvatarMotionPreference()).toBe('always')
     expect(document.documentElement).toHaveAttribute(AVATAR_MOTION_ATTRIBUTE, 'always')
     expect(avatarMotionForced()).toBe(true)
-    // System still asks for reduce, but the explicit opt-in wins.
-    expect(systemPrefersReducedMotion()).toBe(true)
-    expect(prefersReducedMotion()).toBe(false)
   })
 
-  it('reverts to system and clears the root attribute', () => {
+  it('animates by default even when system asks for reduced motion', () => {
     stubMatchMedia(true)
-    saveAvatarMotionPreference('always')
+    expect(systemPrefersReducedMotion()).toBe(true)
+    expect(prefersReducedMotion()).toBe(false)
+    // The CSS gate keys off the attribute, not off prefersReducedMotion().
+    expect(applyAvatarMotionPreference()).toBe('always')
+    expect(document.documentElement).toHaveAttribute(AVATAR_MOTION_ATTRIBUTE, 'always')
+  })
+
+  it('honours explicit system preference when saved', () => {
+    stubMatchMedia(true)
     expect(saveAvatarMotionPreference('system')).toBe('system')
     expect(localStorage.getItem(AVATAR_MOTION_STORAGE_KEY)).toBe('system')
     expect(document.documentElement).not.toHaveAttribute(AVATAR_MOTION_ATTRIBUTE)
+    expect(avatarMotionForced()).toBe(false)
     expect(prefersReducedMotion()).toBe(true)
   })
 
-  it('treats unknown stored values as "system"', () => {
+  it('can explicitly re-enable always', () => {
+    stubMatchMedia(true)
+    saveAvatarMotionPreference('system')
+    expect(saveAvatarMotionPreference('always')).toBe('always')
+    expect(localStorage.getItem(AVATAR_MOTION_STORAGE_KEY)).toBe('always')
+    expect(document.documentElement).toHaveAttribute(AVATAR_MOTION_ATTRIBUTE, 'always')
+    expect(prefersReducedMotion()).toBe(false)
+  })
+
+  it('treats unknown stored values as "always"', () => {
     localStorage.setItem(AVATAR_MOTION_STORAGE_KEY, 'nonsense')
-    expect(loadAvatarMotionPreference()).toBe('system')
-    expect(applyAvatarMotionPreference()).toBe('system')
+    expect(loadAvatarMotionPreference()).toBe('always')
+    expect(applyAvatarMotionPreference()).toBe('always')
   })
 })

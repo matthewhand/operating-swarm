@@ -1,4 +1,4 @@
-"""Alibaba Open Code Review (`ocr`) as a CLI reviewer seat (#1363).
+"""Alibaba Open Code Review (`ocr`) as a CLI reviewer seat.
 
 ``ocr review --format json`` is a local review tool, not a hosted model.
 The CLI uses whatever OpenAI- or Anthropic-compatible endpoint the operator

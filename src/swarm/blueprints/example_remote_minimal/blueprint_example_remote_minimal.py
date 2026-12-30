@@ -1,7 +1,7 @@
 """example_remote_minimal — the smallest Remote-kind recipe (one harness).
 
 Read this file top-to-bottom; it is a worked tour of the remote extension
-point (REQ-920 / #539; SDK docs: REQ-921 / #540).
+point (REQ-920; SDK docs: REQ-921).
 
 Base: RemoteKindBase (``swarm.core.kind_bases``). Why: the transcript and
 the brain live on a REMOTE harness (OpenMausBot, Hermes, Rakazo, Herdr,
@@ -68,7 +68,7 @@ class ExampleRemoteMinimalBlueprint(RemoteKindBase):
     REMOTE_ID: ClassVar[str] = "example-remote"
 
     #: What this seat tells the operator when the remote is not configured.
-    #: Honest, actionable, and never a dump of raw JSON (#663's friendly
+    #: Honest, actionable, and never a dump of raw JSON (friendly
     #: remote errors apply here too).
     CONFIG_ERROR_HINT: ClassVar[str] = (
         "Remote 'example-remote' is not configured yet. Add it under "

@@ -1,4 +1,4 @@
-import { useState, useId, useMemo, useRef, useEffect } from 'react'
+import { useState, useId, useMemo, useEffect } from 'react'
 import { Terminal, Bot, Globe, Layers, Plus, ExternalLink, Edit3, X } from 'lucide-react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Modal, Button, Alert } from './DaisyUI'
@@ -26,9 +26,16 @@ import {
   type AgentWorkspaceFields,
 } from '../lib/agentWorkspace'
 import { saveAgentSettings } from '../lib/agentSettings'
+import { sanitizeSpecialty } from '../lib/agentSpecialty'
+import AgentIdentityForm, {
+  emptyAgentIdentityValues,
+  validateAgentIdentity,
+  type AgentIdentityOptions,
+  type AgentIdentityValues,
+} from './AgentIdentityForm'
 import AgentWorkspaceBinding from './AgentWorkspaceBinding'
 import { RemoteSelect } from './RemoteSelect'
-import { addAgentRemoteImpls, configuredRemotes } from '../lib/remotes'
+import { addAgentRemoteImpls, configuredRemotes, isOrcaKind, isSendEligible } from '../lib/remotes'
 import { remotesListForSelect, saveAgentRemoteBinding } from '../lib/agentRemote'
 import {
   agentCliProvider,
@@ -47,6 +54,8 @@ import {
   type CliRemoteEndpoint,
 } from '../lib/cliRemote'
 import { discoveredCliNames } from '../lib/cliAgents'
+import { BLUEPRINTS_STALE_TIME_MS } from '../lib/blueprintsCatalog'
+import { openSettingsSheet } from './settings/kernel'
 
 export type AgentKind = 'cli' | 'api' | 'remote' | 'blueprint'
 
@@ -91,8 +100,6 @@ export default function AddAgentWizard({
 }: AddAgentWizardProps) {
   const queryClient = useQueryClient()
   const titleId = useId()
-  const firstInputRef = useRef<HTMLInputElement>(null)
-
   const [selectedKind, setSelectedKind] = useState<AgentKind>('cli')
   const [mode, setMode] = useState<'create' | 'edit'>('create')
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null)
@@ -101,12 +108,10 @@ export default function AddAgentWizard({
   const [error, setError] = useState<string | null>(null)
 
   // CLI fields
-  const [cliName, setCliName] = useState('')
   const [cliCommand, setCliCommand] = useState('')
   const [cliFolder, setCliFolder] = useState('')
   const [cliGithubRepo, setCliGithubRepo] = useState('')
   const [cliWorkspacesEnabled, setCliWorkspacesEnabled] = useState(false)
-  const [cliDescription, setCliDescription] = useState('')
   const [cliRemoteBox, setCliRemoteBox] = useState('')
   const [cliRemoteHost, setCliRemoteHost] = useState('')
   const [cliRemotePort, setCliRemotePort] = useState('')
@@ -115,15 +120,20 @@ export default function AddAgentWizard({
   const [folderError, setFolderError] = useState<string | null>(null)
   const [repoError, setRepoError] = useState<string | null>(null)
 
-  // API fields
-  const [apiName, setApiName] = useState('')
-  const [apiDescription, setApiDescription] = useState('')
-  const [apiPrompt, setApiPrompt] = useState('')
+  // #2096 — THE IDENTITY DRAFT. One draft for the name, the specialty and the
+  // system instruction across every kind, because those three fields now come
+  // from `AgentIdentityForm` and the wizard no longer has a per-kind copy of
+  // any of them. Three `*Description` states and three `*Prompt` states used to
+  // live here; a fourth kind would have needed a fifth and a sixth, and the
+  // order the operator met them in would have differed per tab.
+  const [identity, setIdentity] = useState<AgentIdentityValues>(emptyAgentIdentityValues)
+
+  // The name and the system instruction are in `identity` above, not here —
+  // they are the shared body's fields, so a tab that does not render one still
+  // carries it. That is what makes switching tabs non-destructive.
+
 
   // Blueprint fields (first-class kind; same shape as API)
-  const [bpName, setBpName] = useState('')
-  const [bpDescription, setBpDescription] = useState('')
-  const [bpPrompt, setBpPrompt] = useState('')
 
   // Remote fields
   const [remoteKind, setRemoteKind] = useState('omb')
@@ -137,6 +147,7 @@ export default function AddAgentWizard({
   const blueprintsQuery = useQuery({
     queryKey: ['blueprints'],
     queryFn: fetchBlueprints,
+    staleTime: BLUEPRINTS_STALE_TIME_MS,
     enabled: isOpen,
     retry: 1,
   })
@@ -176,8 +187,13 @@ export default function AddAgentWizard({
     retry: 1,
   })
   const remotesCatalog = remotesListForSelect(remotesQuery.data)
-  const configuredRemoteRows = configuredRemotes(remotesCatalog)
+  const configuredRemoteRows = configuredRemotes(remotesCatalog).filter((remote) => isSendEligible(remote))
   const remoteImpls = addAgentRemoteImpls(remotesQuery.data)
+  const orcaSetup = selectedKind === 'remote' && isOrcaKind(remoteKind)
+  const orcaRemotes = configuredRemotes(remotesCatalog).filter(
+    (remote) => isOrcaKind(remote.kind || remote.id),
+  )
+  const orcaRemoteId = orcaRemotes.find((remote) => remote.assigned_chats?.length)?.id ?? orcaRemotes[0]?.id
   const cliRemoteCatalog = cliQuery.data?.remote
   const cliRemoteBoxes = cliQuery.data?.remote_boxes ?? []
   const cliRemoteCapable = isRemoteCapableCli(cliCommand, cliRemoteCatalog)
@@ -197,28 +213,109 @@ export default function AddAgentWizard({
     if (companies.length === 1) setCompanyId(companies[0].id)
   }, [companies, companyId])
 
+  // #2096 — WHICH FIELDS A MINTED SEAT HAS. Declared once, here, and passed
+  // into the shared body; the body has no per-kind branch of its own. Every
+  // `false` below is a statement, not an omission:
+  //
+  //  - `avatar`, `role`, `skills`: all three are stored against an agent id
+  //    that `createCustomBlueprint` has not returned yet. The body renders
+  //    them for the edit host because a seat being patched already has one.
+  //  - `effort`: a live binding on a discovered model family. There is no
+  //    family to discover on a seat that does not exist.
+  //  - `inference`: namespace isolation (#1352). The inference namespace is
+  //    not this surface's to offer, and an existing test asserts no kind tab
+  //    leaks a model or provider selector into the wizard.
+  //  - `sandbox`: containment is chosen on a seat that runs. A minted seat
+  //    starts on the installation default and the edit pane changes it.
+  //  - `workspace`: the CLI tab binds its folder at mint time through
+  //    `AgentWorkspaceBinding`, which also carries the repo and the worktree
+  //    toggle — create-time concerns this field has no room for. The field
+  //    itself is the same one the edit host renders.
+  //  - `name`: a remote seat is named by the implementation it connects to.
+  //
+  // `instruction` is the one field that varies by kind, and it varies for a
+  // real reason: a CLI seat has no system prompt, and an API or blueprint seat
+  // does.
+  const identityOptions = useMemo<AgentIdentityOptions>(
+    () => ({
+      name: selectedKind !== 'remote',
+      avatar: false,
+      role: false,
+      effort: false,
+      inference: false,
+      instruction: selectedKind === 'api' || selectedKind === 'blueprint',
+      workspace: false,
+      skills: false,
+      sandbox: false,
+      nameRequired: mode === 'create',
+    }),
+    [selectedKind, mode],
+  )
+
+  // #2096 — host chrome, not a field definition: the wording and the testid of
+  // the ONE name row differ per seat kind, so the body takes them as arguments
+  // rather than growing a per-kind branch of its own.
+  const identityNameField = useMemo(
+    () =>
+      selectedKind === 'blueprint'
+        ? {
+            label: 'Blueprint Name',
+            placeholder: 'e.g. Release Captain',
+            testId: 'input-blueprint-name',
+          }
+        : selectedKind === 'api'
+          ? {
+              label: 'Agent Name',
+              placeholder: 'e.g. Research Analyst',
+              testId: 'input-api-name',
+            }
+          : { label: 'Agent Name', placeholder: 'e.g. Claude Code CLI', testId: 'input-cli-name' },
+    [selectedKind],
+  )
+
+  const focusIdentityFirstField = () => {
+    // #2096 — the shared body owns its fields, so the wizard cannot hold a ref
+    // to "the first input" any more; it asks for the one that is first by
+    // design. Both call sites below used to fire on a ref that pointed at
+    // whichever name input the tab happened to render — and on the remote tab
+    // at the base-URL field, which is not an identity field at all.
+    const first = document.querySelector<HTMLInputElement>('[data-testid="agent-identity-specialty"]')
+    if (!first) return
+    // `preventScroll`, then reveal it here rather than leaving it to the UA.
+    // `focus()` scrolls the focused element into view, but how far is the UA's
+    // choice, and inside the `wizard` dialog's own scroll region it stops short
+    // at enlarged text in a short window — enough to show the top of the input
+    // and leave the rest of it below the fold.
+    //
+    // `block: 'center'`, and not the 'nearest' that sounds right: 'nearest'
+    // lands the field's bottom exactly ON the region's bottom edge, and the
+    // validation line under the Company select appears a frame later when that
+    // field's query settles, pushing the bottom of this input back under the
+    // fold. Centred, the same line costs nothing — there is measured slack of
+    // more than a hundred pixels in every case this is checked at.
+    //
+    // `behavior: 'instant'` is stated rather than left to `auto` because `auto`
+    // defers to a `scroll-behavior: smooth` on any ancestor: this reveal must
+    // not be able to animate, so `prefers-reduced-motion` needs no branch.
+    first.focus({ preventScroll: true })
+    first.scrollIntoView({ block: 'center', behavior: 'instant' })
+  }
+
   const resetFormFields = () => {
     setError(null)
     setFolderError(null)
     setRepoError(null)
     setSubmitting(false)
-    setCliName('')
+    setIdentity(emptyAgentIdentityValues())
     setCliCommand('')
     setCliFolder('')
     setCliGithubRepo('')
     setCliWorkspacesEnabled(false)
-    setCliDescription('')
     setCliRemoteBox('')
     setCliRemoteHost('')
     setCliRemotePort('')
     setCliRemoteUsername('')
     setCliRemoteAuthEnv('')
-    setApiName('')
-    setApiDescription('')
-    setApiPrompt('')
-    setBpName('')
-    setBpDescription('')
-    setBpPrompt('')
     setRemoteKind('omb')
     setRemoteBaseUrl('')
     setRemoteApiKey('')
@@ -244,37 +341,6 @@ export default function AddAgentWizard({
     if (mode === 'edit') {
       resetFormFields()
       setMode('create')
-    }
-  }
-
-  const KINDS: AgentKind[] = ['cli', 'api', 'blueprint', 'remote']
-
-  const handleTabKeyDown = (e: React.KeyboardEvent<HTMLButtonElement>, kind: AgentKind) => {
-    const currentIndex = KINDS.indexOf(kind)
-    let nextIndex = currentIndex
-
-    if (e.key === 'ArrowRight') {
-      e.preventDefault()
-      nextIndex = (currentIndex + 1) % KINDS.length
-    } else if (e.key === 'ArrowLeft') {
-      e.preventDefault()
-      nextIndex = (currentIndex - 1 + KINDS.length) % KINDS.length
-    } else if (e.key === 'Home') {
-      e.preventDefault()
-      nextIndex = 0
-    } else if (e.key === 'End') {
-      e.preventDefault()
-      nextIndex = KINDS.length - 1
-    }
-
-    if (nextIndex !== currentIndex) {
-      const nextKind = KINDS[nextIndex]
-      handleSelectKind(nextKind)
-      // The browser focus will follow standard roving tabindex rules if we focus the new tab
-      setTimeout(() => {
-        const nextTab = document.getElementById(`tab-kind-${nextKind}`)
-        nextTab?.focus()
-      }, 0)
     }
   }
 
@@ -403,9 +469,7 @@ export default function AddAgentWizard({
   const handleStartAddNew = () => {
     resetFormFields()
     setMode('create')
-    setTimeout(() => {
-      firstInputRef.current?.focus()
-    }, 0)
+    setTimeout(focusIdentityFirstField, 0)
   }
 
   // Aggregate blueprint agents (first-class kind)
@@ -455,14 +519,21 @@ export default function AddAgentWizard({
     setEditingAgentId(agent.id)
     setEditingAgentName(agent.name)
     setMode('edit')
+    // #2096 — the one identity draft, hydrated from the row this tab edits.
+    // The blueprint's one-line description IS the seat's specialty (the wizard
+    // wrote both from the same sentence at create time), so this is one read
+    // rather than two sources to reconcile.
+    setIdentity((current) => ({
+      ...current,
+      name: agent.name,
+      specialty: sanitizeSpecialty(agent.description),
+    }))
     if (selectedKind === 'cli') {
       const stored = loadAgentWorkspace(agent.id)
-      setCliName(agent.name)
       setCliCommand(agent.command || '')
       setCliFolder(agent.folder || stored.folder)
       setCliGithubRepo(agent.githubRepo || stored.githubRepo)
       setCliWorkspacesEnabled(stored.workspacesEnabled)
-      setCliDescription(agent.description || '')
       const remote = agent.remote || loadAgentEdit(agent.id).remote
       setCliRemoteBox(remote?.box || '')
       setCliRemoteHost(remote?.host || '')
@@ -470,19 +541,9 @@ export default function AddAgentWizard({
       setCliRemoteUsername(remote?.username || '')
       setCliRemoteAuthEnv(remote?.password_env || '')
     } else if (selectedKind === 'api' || selectedKind === 'blueprint') {
-      if (selectedKind === 'blueprint') {
-        setBpName(agent.name)
-        setBpDescription(agent.description || '')
-        setBpPrompt(agent.prompt || '')
-      } else {
-        setApiName(agent.name)
-        setApiDescription(agent.description || '')
-        setApiPrompt(agent.prompt || '')
-      }
+      setIdentity((current) => ({ ...current, instructions: agent.prompt || '' }))
     }
-    setTimeout(() => {
-      firstInputRef.current?.focus()
-    }, 0)
+    setTimeout(focusIdentityFirstField, 0)
   }
 
   const handleCancelEdit = () => {
@@ -520,6 +581,21 @@ export default function AddAgentWizard({
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault()
     setError(null)
+    if (orcaSetup) {
+      handleClose()
+      openSettingsSheet({ section: 'remotes', remoteId: orcaRemoteId, addRemote: !orcaRemoteId })
+      return
+    }
+    // #2096 — the shared validator, run on the shared draft, so a seat minted
+    // here is held to exactly the rules the edit pane holds a patched seat to.
+    // The name is the only rule that bites at mint time, and it bites because
+    // `nameRequired` is true for a create and false for a patch.
+    const identityProblems = validateAgentIdentity(identity, identityOptions)
+    if (identityProblems.name) {
+      setError(identityProblems.name)
+      return
+    }
+    const specialty = sanitizeSpecialty(identity.specialty)
 
     if (selectedKind === 'cli' && cliFolder.trim() && !isValidFolderPath(cliFolder)) {
       setFolderError(FOLDER_FORMAT_ERROR)
@@ -548,11 +624,11 @@ export default function AddAgentWizard({
         : ''
 
       if (selectedKind === 'cli') {
-        const name = cliName.trim()
+        const name = identity.name.trim()
         const command = cliCommand.trim()
         const folder = cliFolder.trim()
         const githubRepo = cliGithubRepo.trim()
-        const description = cliDescription.trim()
+        const description = specialty
         if (!name) throw new Error('Agent name is required')
         if (!command) throw new Error('CLI command or binary is required')
         const remote = cliRemoteCapable
@@ -597,7 +673,7 @@ ${folderComment}`
             workspacesEnabled: false,
             ...(remote ? { remote } : { remote: undefined }),
           })
-          await saveAgentSettings(created.id, { folder })
+          await saveAgentSettings(created.id, { folder, specialty })
 
           await queryClient.invalidateQueries({ queryKey: ['blueprints'] })
           await queryClient.invalidateQueries({ queryKey: ['custom-blueprints'] })
@@ -613,7 +689,7 @@ ${folderComment}`
             workspacesEnabled: false,
             ...(remote ? { remote } : { remote: undefined }),
           })
-          await saveAgentSettings(editingAgentId, { folder })
+          await saveAgentSettings(editingAgentId, { folder, specialty })
 
           try {
             await updateCustomBlueprint(editingAgentId, {
@@ -637,9 +713,13 @@ ${folderComment}`
         }
       } else if (selectedKind === 'api' || selectedKind === 'blueprint') {
         const isBp = selectedKind === 'blueprint'
-        const name = (isBp ? bpName : apiName).trim()
-        const description = (isBp ? bpDescription : apiDescription).trim()
-        const prompt = (isBp ? bpPrompt : apiPrompt).trim()
+        const name = identity.name.trim()
+        // One sentence, two destinations: the seat's specialty is the signal routing
+        // reads, and the blueprint record needs a one-line summary for the manage
+        // list. They are written from the same text at mint time, so a seat never
+        // has two answers to "what is this agent for".
+        const description = specialty
+        const prompt = identity.instructions.trim()
         if (!name) throw new Error('Agent name is required')
 
         if (mode === 'create') {
@@ -657,6 +737,11 @@ ${folderComment}`
           })
 
           saveAgentEdit(created.id, { name })
+          // #2096 — the seat exists now, so the line the operator typed first
+          // can finally be written to the store a routing prompt reads. Before
+          // this there was no id to write it against, which is why the field
+          // could not be part of the seat at all.
+          await saveAgentSettings(created.id, { specialty })
 
           await queryClient.invalidateQueries({ queryKey: ['blueprints'] })
           await queryClient.invalidateQueries({ queryKey: ['custom-blueprints'] })
@@ -850,17 +935,13 @@ ${folderComment}`
           aria-label="Agent kinds"
         >
           <button
-            id="tab-kind-cli"
             type="button"
             role="tab"
             aria-selected={selectedKind === 'cli'}
-            aria-controls="panel-kind-content"
-            tabIndex={selectedKind === 'cli' ? 0 : -1}
             className={`tab gap-2 flex-1 font-semibold text-xs sm:text-sm transition ${
               selectedKind === 'cli' ? 'tab-active' : ''
             }`}
             onClick={() => handleSelectKind('cli')}
-            onKeyDown={(e) => handleTabKeyDown(e, 'cli')}
             data-testid="kind-option-cli"
           >
             <Terminal className="h-4 w-4" aria-hidden="true" />
@@ -868,17 +949,13 @@ ${folderComment}`
           </button>
 
           <button
-            id="tab-kind-api"
             type="button"
             role="tab"
             aria-selected={selectedKind === 'api'}
-            aria-controls="panel-kind-content"
-            tabIndex={selectedKind === 'api' ? 0 : -1}
             className={`tab gap-2 flex-1 font-semibold text-xs sm:text-sm transition ${
               selectedKind === 'api' ? 'tab-active' : ''
             }`}
             onClick={() => handleSelectKind('api')}
-            onKeyDown={(e) => handleTabKeyDown(e, 'api')}
             data-testid="kind-option-api"
           >
             <Bot className="h-4 w-4" aria-hidden="true" />
@@ -886,17 +963,13 @@ ${folderComment}`
           </button>
 
           <button
-            id="tab-kind-blueprint"
             type="button"
             role="tab"
             aria-selected={selectedKind === 'blueprint'}
-            aria-controls="panel-kind-content"
-            tabIndex={selectedKind === 'blueprint' ? 0 : -1}
             className={`tab gap-2 flex-1 font-semibold text-xs sm:text-sm transition ${
               selectedKind === 'blueprint' ? 'tab-active' : ''
             }`}
             onClick={() => handleSelectKind('blueprint')}
-            onKeyDown={(e) => handleTabKeyDown(e, 'blueprint')}
             data-testid="kind-option-blueprint"
           >
             <Layers className="h-4 w-4" aria-hidden="true" />
@@ -904,17 +977,13 @@ ${folderComment}`
           </button>
 
           <button
-            id="tab-kind-remote"
             type="button"
             role="tab"
             aria-selected={selectedKind === 'remote'}
-            aria-controls="panel-kind-content"
-            tabIndex={selectedKind === 'remote' ? 0 : -1}
             className={`tab gap-2 flex-1 font-semibold text-xs sm:text-sm transition ${
               selectedKind === 'remote' ? 'tab-active' : ''
             }`}
             onClick={() => handleSelectKind('remote')}
-            onKeyDown={(e) => handleTabKeyDown(e, 'remote')}
             data-testid="kind-option-remote"
           >
             <Globe className="h-4 w-4" aria-hidden="true" />
@@ -928,7 +997,6 @@ ${folderComment}`
           </Alert>
         ) : null}
 
-        <div id="panel-kind-content" role="tabpanel" aria-labelledby={`tab-kind-${selectedKind}`}>
         {/* Tab content: 1. Existing List (Manage) */}
         <hr className="border-base-300" data-testid="manage-surface-divider" />
         <div className="space-y-3" data-testid="manage-agent-surface">
@@ -1011,7 +1079,7 @@ ${folderComment}`
               </p>
               <p className="mt-1 text-xs text-base-content/60">
                 {selectedKind === 'remote'
-                  ? `Connect Hermes, ${OPENMOUSBOT_LABEL}, Rakazo, Herdr, or an OS-peer — implementations of Remote, not extra kinds.`
+                  ? `Connect Hermes, ${OPENMOUSBOT_LABEL}, Rakazo, Herdr, or nested open-swarm — implementations of Remote, not extra kinds.`
                   : `Get started by creating your first ${kindLabel} agent below.`}
               </p>
               <Button
@@ -1039,6 +1107,7 @@ ${folderComment}`
                 value={pickedRemoteId}
                 onChange={setPickedRemoteId}
                 label="Remote"
+                sendableOnly
               />
               <div className="max-h-36 overflow-y-auto space-y-1.5 pr-1">
                 {visibleRemotes.map((row) => (
@@ -1174,36 +1243,38 @@ ${folderComment}`
         {/* Tab content: 2. Create / Edit Section */}
         <div className="border-t border-base-300 pt-3.5">
           <form onSubmit={handleSubmit} className="space-y-3.5" data-testid="add-agent-form">
-            <div className="space-y-1" data-testid="company-attach-field">
-              <label className="block text-xs font-medium text-base-content/80" htmlFor="add-agent-company">
-                Company <span className="text-error">*</span>
-              </label>
-              <select
-                id="add-agent-company"
-                className="select select-sm select-bordered w-full"
-                value={companyId}
-                onChange={(e) => setCompanyId(e.target.value)}
-                aria-label="Company"
-                data-testid="select-company"
-              >
-                <option value="">
-                  {companies.length === 0 ? 'Create a Company first…' : 'Select a Company…'}
-                </option>
-                {companies.map((row) => (
-                  <option key={row.id} value={row.id}>
-                    {row.name || row.slug}
+            {!orcaSetup && (
+              <div className="space-y-1" data-testid="company-attach-field">
+                <label className="block text-xs font-medium text-base-content/80" htmlFor="add-agent-company">
+                  Company <span className="text-error">*</span>
+                </label>
+                <select
+                  id="add-agent-company"
+                  className="select select-sm select-bordered w-full"
+                  value={companyId}
+                  onChange={(e) => setCompanyId(e.target.value)}
+                  aria-label="Company"
+                  data-testid="select-company"
+                >
+                  <option value="">
+                    {companies.length === 0 ? 'Create a Company first…' : 'Select a Company…'}
                   </option>
-                ))}
-              </select>
-              {mode === 'create' && companiesQuery.isFetched && companies.length === 0 ? (
-                <p className="text-[11px] text-error" data-testid="company-required-hint">
-                  Company is required when creating a new bot.
-                </p>
-              ) : null}
-            </div>
+                  {companies.map((row) => (
+                    <option key={row.id} value={row.id}>
+                      {row.name || row.slug}
+                    </option>
+                  ))}
+                </select>
+                {mode === 'create' && companiesQuery.isFetched && companies.length === 0 ? (
+                  <p className="text-[11px] text-error" data-testid="company-required-hint">
+                    Company is required when creating a new bot.
+                  </p>
+                ) : null}
+              </div>
+            )}
             <div className="flex items-center justify-between">
               <h4 className="text-xs font-bold uppercase tracking-wider text-base-content/70">
-                {mode === 'edit'
+                {orcaSetup ? 'Orca connection' : mode === 'edit'
                   ? `Edit ${
                       selectedKind === 'cli' ? 'CLI' : selectedKind === 'blueprint' ? 'Blueprint' : 'API'
                     } Agent: ${editingAgentName}`
@@ -1230,25 +1301,30 @@ ${folderComment}`
               ) : null}
             </div>
 
+            {/* #2096 — THE SHARED BODY. `AgentConfigSidepane` renders this
+                exact component in its right-docked sheet; what differs between
+                the two hosts is the chrome around it and what submit does, not
+                the fields, their order, the disclosure or the validation. What
+                is left in the per-kind blocks below is what identity is NOT:
+                the fields that describe how a seat is MINTED — which binary,
+                which remote, which company — which the edit pane has no
+                counterpart for, because a seat being patched already has all
+                of it. */}
+            {!orcaSetup && (
+              <AgentIdentityForm
+                values={identity}
+                onChange={setIdentity}
+                options={identityOptions}
+                nameField={identityNameField}
+                errors={validateAgentIdentity(identity, identityOptions)}
+                autoFocusFirstField
+                moreHeading="Seat"
+                data-testid="add-agent-identity"
+              />
+            )}
+
             {selectedKind === 'cli' ? (
               <>
-                <div className="space-y-1">
-                  <label className="block text-xs font-medium text-base-content/80">
-                    Agent Name <span className="text-error">*</span>
-                  </label>
-                  <input
-                    ref={firstInputRef}
-                    type="text"
-                    className="input input-sm input-bordered w-full"
-                    placeholder="e.g. Claude Code CLI"
-                    value={cliName}
-                    onChange={(e) => setCliName(e.target.value)}
-                    required
-                    autoFocus
-                    aria-label="Agent name"
-                    data-testid="input-cli-name"
-                  />
-                </div>
                 <div className="space-y-1">
                   <label className="block text-xs font-medium text-base-content/80">
                     Command or Executable <span className="text-error">*</span>
@@ -1315,19 +1391,6 @@ ${folderComment}`
                     }
                   }}
                 />
-                <div className="space-y-1">
-                  <label className="block text-xs font-medium text-base-content/80">
-                    Description (optional)
-                  </label>
-                  <input
-                    type="text"
-                    className="input input-sm input-bordered w-full text-xs"
-                    placeholder="Brief description of what this agent does"
-                    value={cliDescription}
-                    onChange={(e) => setCliDescription(e.target.value)}
-                    aria-label="Description"
-                  />
-                </div>
                 {cliRemoteCapable ? (
                   <fieldset
                     className="space-y-2 rounded-box border border-base-300 p-3"
@@ -1441,50 +1504,6 @@ ${folderComment}`
 
             {selectedKind === 'api' ? (
               <>
-                <div className="space-y-1">
-                  <label className="block text-xs font-medium text-base-content/80">
-                    Agent Name <span className="text-error">*</span>
-                  </label>
-                  <input
-                    ref={firstInputRef}
-                    type="text"
-                    className="input input-sm input-bordered w-full"
-                    placeholder="e.g. Research Analyst"
-                    value={apiName}
-                    onChange={(e) => setApiName(e.target.value)}
-                    required
-                    autoFocus
-                    aria-label="Agent name"
-                    data-testid="input-api-name"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="block text-xs font-medium text-base-content/80">
-                    Description (optional)
-                  </label>
-                  <input
-                    type="text"
-                    className="input input-sm input-bordered w-full text-xs"
-                    placeholder="e.g. Specialized in technical analysis and summaries"
-                    value={apiDescription}
-                    onChange={(e) => setApiDescription(e.target.value)}
-                    aria-label="Description"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="block text-xs font-medium text-base-content/80">
-                    System Instructions / Prompt
-                  </label>
-                  <textarea
-                    className="textarea textarea-sm textarea-bordered w-full font-mono text-xs"
-                    rows={3}
-                    placeholder="You are an expert AI assistant..."
-                    value={apiPrompt}
-                    onChange={(e) => setApiPrompt(e.target.value)}
-                    aria-label="System prompt"
-                    data-testid="input-api-prompt"
-                  />
-                </div>
                 <AgentWorkspaceBinding
                   kind="api"
                   value={emptyWorkspaceFields()}
@@ -1495,50 +1514,6 @@ ${folderComment}`
 
             {selectedKind === 'blueprint' ? (
               <>
-                <div className="space-y-1">
-                  <label className="block text-xs font-medium text-base-content/80">
-                    Blueprint Name <span className="text-error">*</span>
-                  </label>
-                  <input
-                    ref={firstInputRef}
-                    type="text"
-                    className="input input-sm input-bordered w-full"
-                    placeholder="e.g. Release Captain"
-                    value={bpName}
-                    onChange={(e) => setBpName(e.target.value)}
-                    required
-                    autoFocus
-                    aria-label="Blueprint name"
-                    data-testid="input-blueprint-name"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="block text-xs font-medium text-base-content/80">
-                    Description (optional)
-                  </label>
-                  <input
-                    type="text"
-                    className="input input-sm input-bordered w-full text-xs"
-                    placeholder="e.g. Coordinates releases across services"
-                    value={bpDescription}
-                    onChange={(e) => setBpDescription(e.target.value)}
-                    aria-label="Description"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="block text-xs font-medium text-base-content/80">
-                    System Instructions / Prompt
-                  </label>
-                  <textarea
-                    className="textarea textarea-sm textarea-bordered w-full font-mono text-xs"
-                    rows={3}
-                    placeholder="You are a blueprint agent..."
-                    value={bpPrompt}
-                    onChange={(e) => setBpPrompt(e.target.value)}
-                    aria-label="System prompt"
-                    data-testid="input-blueprint-prompt"
-                  />
-                </div>
                 <AgentWorkspaceBinding
                   kind="blueprint"
                   value={emptyWorkspaceFields()}
@@ -1565,42 +1540,50 @@ ${folderComment}`
                         {impl.label}
                       </option>
                     ))}
+                    <option value="orca">Orca</option>
                   </select>
                 </div>
-                <div className="space-y-1">
-                  <label className="block text-xs font-medium text-base-content/80">
-                    Base URL {remoteKind === 'herdr' ? '(optional — local Herdr)' : <span className="text-error">*</span>}
-                  </label>
-                  <input
-                    ref={firstInputRef}
-                    type="url"
-                    className="input input-sm input-bordered w-full font-mono text-xs"
-                    placeholder="http://localhost:8000"
-                    value={remoteBaseUrl}
-                    onChange={(e) => setRemoteBaseUrl(e.target.value)}
-                    aria-label="Base URL"
-                    data-testid="input-remote-url"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="block text-xs font-medium text-base-content/80">
-                    API Key / Token (optional)
-                  </label>
-                  <input
-                    type="password"
-                    className="input input-sm input-bordered w-full text-xs"
-                    placeholder="Optional authorization token"
-                    value={remoteApiKey}
-                    onChange={(e) => setRemoteApiKey(e.target.value)}
-                    aria-label="API Key"
-                    data-testid="input-remote-key"
-                  />
-                </div>
-                <AgentWorkspaceBinding
-                  kind="remote"
-                  value={emptyWorkspaceFields()}
-                  onChange={() => undefined}
-                />
+                {orcaSetup ? (
+                  <p className="text-sm text-base-content/70">
+                    Connect the local Orca runtime in Remote settings to check inventory and open chats assigned to your account.
+                  </p>
+                ) : (
+                  <>
+                    <div className="space-y-1">
+                      <label className="block text-xs font-medium text-base-content/80">
+                        Base URL {remoteKind === 'herdr' ? '(optional — local Herdr)' : <span className="text-error">*</span>}
+                      </label>
+                      <input
+                        type="url"
+                        className="input input-sm input-bordered w-full font-mono text-xs"
+                        placeholder="http://localhost:8000"
+                        value={remoteBaseUrl}
+                        onChange={(e) => setRemoteBaseUrl(e.target.value)}
+                        aria-label="Base URL"
+                        data-testid="input-remote-url"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block text-xs font-medium text-base-content/80">
+                        API Key / Token (optional)
+                      </label>
+                      <input
+                        type="password"
+                        className="input input-sm input-bordered w-full text-xs"
+                        placeholder="Optional authorization token"
+                        value={remoteApiKey}
+                        onChange={(e) => setRemoteApiKey(e.target.value)}
+                        aria-label="API Key"
+                        data-testid="input-remote-key"
+                      />
+                    </div>
+                    <AgentWorkspaceBinding
+                      kind="remote"
+                      value={emptyWorkspaceFields()}
+                      onChange={() => undefined}
+                    />
+                  </>
+                )}
               </>
             ) : null}
 
@@ -1620,7 +1603,7 @@ ${folderComment}`
                 size="sm"
                 loading={submitting}
                 disabled={Boolean(
-                  folderError ||
+                  orcaSetup ? remotesQuery.isPending : folderError ||
                     repoError ||
                     (mode === 'create' &&
                       companiesQuery.isFetched &&
@@ -1628,7 +1611,7 @@ ${folderComment}`
                 )}
                 data-testid="submit-create-agent"
               >
-                {mode === 'edit'
+                {orcaSetup ? 'Open Remote settings' : mode === 'edit'
                   ? 'Save Changes'
                   : selectedKind === 'remote' && configuredRemoteRows.length > 0 && !remoteBaseUrl
                   ? 'Connect Selected'
@@ -1636,7 +1619,6 @@ ${folderComment}`
               </Button>
             </div>
           </form>
-        </div>
         </div>
         </div>
       </div>

@@ -49,7 +49,15 @@ def test_header_carries_no_clipping_utility():
     # #1130: the className is a template literal now (mobile scroll-to-hide
     # appends `os-chat-header--hidden` conditionally), so the pin matches the
     # element and its class list rather than one exact string.
-    assert re.search(r'<header className=\{?[' "`\"]os-chat-header", tsx), tsx[:200]
+    #
+    # Matched on the `<header>` TAG, not on a `className` attribute: the tag also
+    # carries a `ref` now (the band publishes its measured cluster extent from
+    # one), and an anchor that requires `className` to be the FIRST attribute
+    # reports "the header element is gone" for a header that is right there. The
+    # claim is that the band exists and clips nothing, so the tag is the subject.
+    header_tag = re.search(r"<header\b[^>]*>", tsx)
+    assert header_tag, f"no <header> element in the chat surface: {tsx[:200]}"
+    assert "os-chat-header" in header_tag.group(0), header_tag.group(0)
     assert "os-chat-header overflow-hidden" not in tsx
 
 

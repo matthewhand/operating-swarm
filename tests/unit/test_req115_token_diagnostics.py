@@ -8,7 +8,10 @@ def test_req115_token_diagnostics_modal_component_exists():
     content = modal_ts.read_text(encoding="utf-8")
 
     assert "Session Token Diagnostics" in content
-    assert "diag-session-id" in content
+    assert "diag-session-id" not in content
+    assert "conversationId?.trim()" in content
+    assert "Copy Conversation ID" in content
+    assert "copyTextToClipboard(copyId)" in content
     assert "diag-context-usage" in content
     assert "diag-input-tokens" in content
     assert "diag-output-tokens" in content

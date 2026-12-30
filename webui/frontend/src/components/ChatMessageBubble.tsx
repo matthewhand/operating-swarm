@@ -1,12 +1,22 @@
 import {
+  Children,
+  Fragment,
+  isValidElement,
   memo,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
+  type CSSProperties,
   type KeyboardEvent,
   type ReactNode,
 } from 'react'
+import { foregroundOnAvatarFill, parseComposerColour, useSeatAvatarColour } from '../lib/composerTargetTint'
+import {
+  loadComposerTargetTintEnabled,
+  subscribeComposerTargetTint,
+} from '../lib/composerTargetTintPrefs'
 import { Textarea, LoadingDots } from './DaisyUI'
 import { renderSafeMarkdown } from '../lib/markdown'
 import { renderMarkdownSafe } from '../lib/markdownSafe'
@@ -31,13 +41,20 @@ import {
   streamingAffordanceClass,
   type BubbleTheme,
 } from '../lib/bubbleTheme'
-import { AlertCircle, Brain, ChevronRight, RotateCcw } from 'lucide-react'
+import { AlertCircle, Brain, ChevronLeft, ChevronRight, RotateCcw } from 'lucide-react'
 import { STREAM_REPLIES_CHANGED_EVENT, streamingPartialEnabled } from '../lib/streamReplies'
 import { splitLeadingQuote } from '../lib/replyQuote'
-import { extractThinkingBlock } from '../lib/messageArtifacts'
+import { parseMessageArtifacts } from '../lib/messageArtifactsMemo'
 import { QuotedReply } from './QuotedReply'
 import { SpecialStatusCard } from './SpecialCards'
 import { stripVoiceNoteMarkdown, voiceNoteSources } from '../lib/voiceNotes'
+import {
+  collectOsMsgImages,
+  mountImageStack,
+  type ChatImageGalleryState,
+  type ChatImageItem,
+} from '../lib/chatImageGallery'
+import { OverlayFocusTrap } from './OverlayFocusTrap'
 
 export interface ChatMessageBubbleProps {
   role: 'user' | 'assistant' | 'system' | 'status'
@@ -69,6 +86,8 @@ export interface ChatMessageBubbleProps {
   isHerdr?: boolean
   /** #1168: server never confirmed this optimistic send — offer resend. */
   sendFailed?: boolean
+  /** Distinguishes a client refusal from a socket that never confirmed. */
+  sendFailure?: 'dropped' | 'refused'
   /** #1168: resend a lost send (same text, same row). */
   onResend?: () => void
   /** #1411: this turn is only an emoji reaction — no text body. */
@@ -90,6 +109,7 @@ export const ChatBubbleBody = memo(
     thinkingOpen,
     onToggleThinking,
     isHerdr,
+    hasSupplementalContent = false,
   }: {
     text: string
     streaming: boolean
@@ -100,12 +120,17 @@ export const ChatBubbleBody = memo(
     thinkingOpen?: boolean
     onToggleThinking?: (open?: boolean) => void
     isHerdr?: boolean
+    hasSupplementalContent?: boolean
   }) {
     const mdRef = useRef<HTMLDivElement | null>(null)
     const expandedIndicesRef = useRef<Set<number>>(new Set())
+    const unwrappedIndicesRef = useRef(new Set<number>())
     const [, setStreamEpoch] = useState(0)
-    // REQ-1320: click-to-expand lightbox for inline transcript images.
-    const [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null)
+    // Click-to-expand gallery for inline transcript images (stack when 2+).
+    const [gallery, setGallery] = useState<ChatImageGalleryState | null>(null)
+    const touchStartX = useRef<number | null>(null)
+    const galleryCloseRef = useRef<HTMLButtonElement | null>(null)
+    const stackFocusRef = useRef<HTMLElement | null>(null)
     useEffect(() => {
       const onChange = () => setStreamEpoch((n) => n + 1)
       window.addEventListener(STREAM_REPLIES_CHANGED_EVENT, onChange)
@@ -128,7 +153,10 @@ export const ChatBubbleBody = memo(
     const transcriptText = stripVoiceNoteMarkdown(displayText)
     const quoted = splitLeadingQuote(transcriptText)
     const contentText = quoted ? quoted.body : transcriptText
-    const { body: cleanedText, thinking } = extractThinkingBlock(contentText)
+    // Memoized on the text itself, and shared with the transcript row that asks
+    // the same question of the same turn — so a re-render of a turn whose text
+    // has not changed re-reads one record instead of re-parsing the message.
+    const { body: cleanedText, thinking } = parseMessageArtifacts(contentText)
     const { prose, card } = parseSupportNlBlueprintFence(cleanedText)
     const { prose: proseAfterRoutine, card: routineCard } = parseSupportNlRoutineFence(prose)
     const { prose: proseAfterSeating, card: seatingCard } =
@@ -141,17 +169,34 @@ export const ChatBubbleBody = memo(
       const root = mdRef.current
       if (!root) return
       // Set up code-copy and collapsible code fence controls (REQ-127, REQ-117)
-      setupCodeFenceControls(root, expandedIndicesRef.current)
+      setupCodeFenceControls(root, expandedIndicesRef.current, undefined, unwrappedIndicesRef.current)
+
+      const openGallery = (items: ChatImageItem[], index: number) => {
+        if (!items.length) return
+        const stack = root.querySelector('[data-testid="chat-image-stack"]') as HTMLElement | null
+        stackFocusRef.current = stack || (document.activeElement as HTMLElement | null)
+        setGallery({ items, index: Math.max(0, Math.min(index, items.length - 1)) })
+      }
+
+      // 2+ images -> compact stack with count badge; click opens gallery.
+      mountImageStack(root, openGallery)
+
       const onClick = (event: globalThis.MouseEvent) => {
-        // REQ-1320: clicking any inline transcript image opens the lightbox.
         const target = event.target as HTMLElement | null
+        if (target?.closest?.('[data-testid="chat-image-stack"]')) {
+          return
+        }
         const img =
           target && target.tagName === 'IMG'
             ? (target as HTMLImageElement)
             : (target?.closest?.('img.os-msg-image') as HTMLImageElement | null)
-        if (img?.getAttribute('src')) {
+        if (img?.getAttribute('src') && !img.closest('.os-msg-image-stack')) {
           event.preventDefault()
-          setLightbox({ src: img.src, alt: img.alt || '' })
+          stackFocusRef.current = img
+          const all = collectOsMsgImages(root)
+          const src = img.getAttribute('src') || img.src
+          const index = Math.max(0, all.findIndex((item) => item.src === src))
+          openGallery(all.length ? all : [{ src, alt: img.alt || '' }], index === -1 ? 0 : index)
           return
         }
         handleSettingsLinkClick(event)
@@ -161,20 +206,49 @@ export const ChatBubbleBody = memo(
     }, [displayText])
 
     useEffect(() => {
-      if (!lightbox) return undefined
+      if (!gallery) return undefined
+      const focusClose = window.setTimeout(() => {
+        galleryCloseRef.current?.focus()
+      }, 0)
+      return () => window.clearTimeout(focusClose)
+    }, [gallery])
+
+    useEffect(() => {
+      if (!gallery) return undefined
       const onKeyDown = (event: globalThis.KeyboardEvent) => {
-        if (event.key === 'Escape') setLightbox(null)
+        if (event.key === 'Escape') {
+          setGallery(null)
+          return
+        }
+        if (event.key === 'ArrowRight') {
+          event.preventDefault()
+          setGallery((prev) =>
+            prev && prev.items.length > 1
+              ? { ...prev, index: (prev.index + 1) % prev.items.length }
+              : prev,
+          )
+          return
+        }
+        if (event.key === 'ArrowLeft') {
+          event.preventDefault()
+          setGallery((prev) =>
+            prev && prev.items.length > 1
+              ? { ...prev, index: (prev.index - 1 + prev.items.length) % prev.items.length }
+              : prev,
+          )
+        }
       }
       document.addEventListener('keydown', onKeyDown)
       return () => document.removeEventListener('keydown', onKeyDown)
-    }, [lightbox])
+    }, [gallery])
 
     if (
       audioSrcs.length === 0 &&
       (transcriptText.length === 0 || (prose.length === 0 && !thinking))
     ) {
+      if (!streaming && hasSupplementalContent) return null
       return streaming ? (
-        <LoadingDots size="sm" />
+        <span data-reply-dots=""><LoadingDots size="sm" /></span>
       ) : (
         <span className="opacity-60">(empty response)</span>
       )
@@ -245,32 +319,115 @@ export const ChatBubbleBody = memo(
       </details>
     ) : null
 
-    const lightboxEl = lightbox ? (
-      <div
-        className="os-msg-lightbox"
-        role="dialog"
-        aria-modal="true"
-        aria-label="Image preview"
-        data-testid="chat-image-lightbox"
-        onClick={() => setLightbox(null)}
-      >
-        <button
-          type="button"
-          className="os-msg-lightbox__close"
-          aria-label="Close image preview"
-          data-testid="chat-image-lightbox-close"
-          onClick={() => setLightbox(null)}
+    const activeItem = gallery ? gallery.items[gallery.index] : null
+    const galleryCount = gallery?.items.length ?? 0
+    const showGalleryNav = galleryCount > 1
+
+    const closeGallery = () => {
+      setGallery(null)
+      const restore = stackFocusRef.current
+      if (restore && typeof restore.focus === 'function') {
+        window.setTimeout(() => restore.focus(), 0)
+      }
+    }
+
+    const stepGallery = (delta: number) => {
+      setGallery((prev) => {
+        if (!prev || prev.items.length < 2) return prev
+        const next = (prev.index + delta + prev.items.length) % prev.items.length
+        return { ...prev, index: next }
+      })
+    }
+
+    const lightboxEl = gallery && activeItem ? (
+      <OverlayFocusTrap initialFocus={() => galleryCloseRef.current}>
+        <div
+          className="os-msg-lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label={showGalleryNav ? "Image gallery" : "Image preview"}
+          data-testid="chat-image-lightbox"
+          onClick={closeGallery}
+          onTouchStart={(event) => {
+            touchStartX.current = event.changedTouches[0]?.clientX ?? null
+          }}
+          onTouchEnd={(event) => {
+            const start = touchStartX.current
+            touchStartX.current = null
+            if (start == null || !showGalleryNav) return
+            const end = event.changedTouches[0]?.clientX
+            if (end == null) return
+            const dx = end - start
+            if (Math.abs(dx) < 40) return
+            stepGallery(dx < 0 ? 1 : -1)
+          }}
         >
-          ×
-        </button>
-        <img
-          className="os-msg-lightbox__img"
-          src={lightbox.src}
-          alt={lightbox.alt}
-          data-testid="chat-image-lightbox-img"
-          onClick={(event) => event.stopPropagation()}
-        />
-      </div>
+          <button
+            type="button"
+            ref={galleryCloseRef}
+            className="os-msg-lightbox__close"
+            aria-label="Close image gallery"
+            data-testid="chat-image-lightbox-close"
+            onClick={(event) => {
+              event.stopPropagation()
+              closeGallery()
+            }}
+          >
+            ×
+          </button>
+          {showGalleryNav ? (
+            <button
+              type="button"
+              className="os-msg-lightbox__nav os-msg-lightbox__nav--prev"
+              aria-label="Previous image"
+              data-testid="chat-image-lightbox-prev"
+              onClick={(event) => {
+                event.stopPropagation()
+                stepGallery(-1)
+              }}
+            >
+              <ChevronLeft className="h-5 w-5" aria-hidden="true" />
+            </button>
+          ) : null}
+          <div
+            className="os-msg-lightbox__stage"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <img
+              className="os-msg-lightbox__img"
+              src={activeItem.src}
+              alt={activeItem.alt}
+              data-testid="chat-image-lightbox-img"
+            />
+            <div className="os-msg-lightbox__meta" data-testid="chat-image-lightbox-meta">
+              {showGalleryNav ? (
+                <span data-testid="chat-image-lightbox-position">
+                  {gallery!.index + 1} / {galleryCount}
+                </span>
+              ) : null}
+              {activeItem.alt ? (
+                <span className="os-msg-lightbox__alt" data-testid="chat-image-lightbox-alt">
+                  {activeItem.alt}
+                </span>
+              ) : null}
+            </div>
+          </div>
+          {showGalleryNav ? (
+            <button
+              type="button"
+              className="os-msg-lightbox__nav os-msg-lightbox__nav--next"
+              aria-label="Next image"
+              data-testid="chat-image-lightbox-next"
+              onClick={(event) => {
+                event.stopPropagation()
+                stepGallery(1)
+              }}
+            >
+              <ChevronRight className="h-5 w-5" aria-hidden="true" />
+            </button>
+          ) : null}
+        </div>
+      </OverlayFocusTrap>
     ) : null
 
     const audioEl =
@@ -335,8 +492,20 @@ export const ChatBubbleBody = memo(
     prev.seatId === next.seatId &&
     prev.thinkingOpen === next.thinkingOpen &&
     prev.onToggleThinking === next.onToggleThinking &&
-    prev.isHerdr === next.isHerdr,
+    prev.isHerdr === next.isHerdr &&
+    prev.hasSupplementalContent === next.hasSupplementalContent,
 )
+
+function hasBubbleChildren(children: ReactNode): boolean {
+  // Conditional nulls, empty arrays and empty fragments do not supply content.
+  return Children.toArray(children).some((child) => {
+    if (typeof child === 'string') return child.trim().length > 0
+    if (isValidElement<{ children?: ReactNode }>(child) && child.type === Fragment) {
+      return hasBubbleChildren(child.props.children)
+    }
+    return true
+  })
+}
 
 export function ChatMessageBubble({
   role,
@@ -360,6 +529,7 @@ export function ChatMessageBubble({
   onToggleThinking,
   isHerdr,
   sendFailed,
+  sendFailure,
   onResend,
   reactionOnly = false,
 }: ChatMessageBubbleProps) {
@@ -367,7 +537,20 @@ export function ChatMessageBubble({
   const textareaRef = useRef<HTMLTextAreaElement | null>(null)
   /** #521: last measured height of the rendered bubble, in px. */
   const bubbleRef = useRef<HTMLDivElement | null>(null)
-  const bubbleHeightRef = useRef(0)
+  const bubbleHeightRef = useRef<number>(0)
+  const [tintEnabled, setTintEnabled] = useState(loadComposerTargetTintEnabled)
+  useEffect(() => subscribeComposerTargetTint(setTintEnabled), [])
+  const seatColour = useSeatAvatarColour(seatId)
+
+  const userBubbleTint = useMemo(() => {
+    if (role !== 'user' || !tintEnabled || !seatColour) return null
+    const parsed = parseComposerColour(seatColour)
+    if (!parsed || parsed.a <= 0) return null
+    return {
+      bg: seatColour,
+      fg: foregroundOnAvatarFill(parsed),
+    }
+  }, [role, tintEnabled, seatColour])
 
   useEffect(() => {
     if (editing) {
@@ -413,7 +596,12 @@ export function ChatMessageBubble({
 
   const speaker = role === 'user' ? 'You' : agentName
   const themeDef = getBubbleTheme(theme)
-  const timeLabel = themeDef.formatTimestamp(ts)
+  /* The theme decides whether this row carries a clock at all, and it is the
+     theme's own declaration rather than a check here: a renderer that tested
+     `theme === 'irc'` would put a per-message time back on every theme the next
+     time one is added, and nothing would say so. `showTimestamp` defaults to
+     false, so an undeclared theme is silent. IRC and trajectory opt in. */
+  const timeLabel = themeDef.showTimestamp ? themeDef.formatTimestamp(ts) : ''
   const timeEl = timeLabel ? (
     <time className="os-bubble-time" dateTime={ts} data-testid="bubble-time">
       {timeLabel}
@@ -492,6 +680,7 @@ export function ChatMessageBubble({
             <button
               type="button"
               className="btn btn-primary btn-xs"
+              title="Save the edit without sending a message"
               onClick={() => onSaveEdit(draft)}
             >
               Save
@@ -502,10 +691,26 @@ export function ChatMessageBubble({
         <div
           ref={bubbleRef}
           className={`chat-bubble select-text ${
-            role === 'user' ? 'bg-neutral text-neutral-content' : 'bg-base-200 text-base-content'
+            role === 'user'
+              ? userBubbleTint
+                ? ''
+                : 'bg-neutral text-neutral-content'
+              : 'bg-base-200 text-base-content'
           }${reactionOnly ? ' os-reaction-only-bubble' : ''}`}
           data-testid="chat-bubble"
           data-reaction-only={reactionOnly ? 'true' : undefined}
+          data-tinted={userBubbleTint ? 'true' : undefined}
+          style={
+            userBubbleTint
+              ? ({
+                  backgroundColor: userBubbleTint.bg,
+                  color: userBubbleTint.fg,
+                  '--os-user-bubble-bg': userBubbleTint.bg,
+                  '--os-user-bubble-fg': userBubbleTint.fg,
+                } as CSSProperties &
+                  Record<'--os-user-bubble-bg' | '--os-user-bubble-fg', string>)
+              : undefined
+          }
         >
           {reactionOnly ? (
             <div className="os-reaction-only" data-testid="reaction-only-bubble" aria-label="Reaction only">
@@ -539,6 +744,7 @@ export function ChatMessageBubble({
               thinkingOpen={thinkingOpen}
               onToggleThinking={onToggleThinking}
               isHerdr={isHerdr}
+              hasSupplementalContent={hasBubbleChildren(children)}
             />
           )}
           {reactionOnly ? null : children}
@@ -549,7 +755,11 @@ export function ChatMessageBubble({
             >
               <div className="flex items-center gap-1.5 text-error font-medium">
                 <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>Not sent — the connection dropped.</span>
+                <span>
+                  {sendFailure === 'refused'
+                    ? 'Not sent — the route was not ready. The draft is still here.'
+                    : 'Not sent — the connection dropped.'}
+                </span>
               </div>
               <button
                 type="button"

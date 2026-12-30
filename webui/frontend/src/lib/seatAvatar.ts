@@ -56,6 +56,23 @@ export const SEAT_AVATAR_SRC_FIELDS = [
   'src',
 ] as const
 
+/** One of the four spellings above, as a literal union. */
+export type SeatAvatarSrcField = (typeof SEAT_AVATAR_SRC_FIELDS)[number]
+
+/**
+ * A row that may carry a seat's face, typed against the four spellings above.
+ *
+ * The resolver takes `unknown` because most call sites hold a heterogeneous
+ * roster row. This is for the *caller that owns the row's type* — it lets a
+ * component declare "my rows carry a face somewhere in here" and hand the whole
+ * row to {@link seatAvatarSrc}, instead of copying one field into a narrower
+ * prop of its own and losing the rest. #1869: that copy is how the Add Bot menu
+ * came to resolve a face by a path of its own.
+ */
+export type SeatAvatarRow = {
+  [Field in SeatAvatarSrcField]?: string | null
+}
+
 /**
  * The one avatar-URL resolver. Returns the first non-blank string among
  * {@link SEAT_AVATAR_SRC_FIELDS}, or `null` so an absent face falls through to

@@ -21,6 +21,7 @@ _spec.loader.exec_module(ci_gates)
 # drives main() cannot strip DATABASE_URL out from under the rest of the suite.
 _MAIN_TOUCHED_ENV = (
     "SWARM_SKIP_DOTENV",
+    "SWARM_SKIP_CONFIG_MIGRATE",
     "DJANGO_ALLOW_ASYNC_UNSAFE",
     "DATABASE_URL",
     "POSTGRES_HOST",
@@ -89,7 +90,7 @@ def test_missing_npm_fails_the_frontend_gate(monkeypatch):
 
 def test_barebones_reinstalls_even_when_the_venv_exists(tmp_path, monkeypatch):
     venv = tmp_path / "venv"
-    py = venv / "bin" / "python"
+    py = ci_gates.venv_python(venv)
     py.parent.mkdir(parents=True)
     py.write_text("", encoding="utf-8")
     calls: list[list[str]] = []
@@ -117,7 +118,7 @@ def test_barebones_creates_a_missing_venv_before_install(tmp_path, monkeypatch):
     def fake_run(argv, **_kwargs):
         calls.append(list(argv))
         if list(argv)[:2] == ["uv", "venv"]:
-            py = venv / "bin" / "python"
+            py = ci_gates.venv_python(venv)
             py.parent.mkdir(parents=True, exist_ok=True)
             py.write_text("", encoding="utf-8")
         return subprocess.CompletedProcess(argv, 0)
@@ -268,12 +269,59 @@ def test_barebones_foreign_skips_with_a_reason_on_an_old_uv(monkeypatch):
 def test_barebones_foreign_runs_on_a_new_enough_uv(monkeypatch):
     monkeypatch.setattr(ci_gates, "uv_version_output", lambda: "uv 0.12.5 (x86_64-unknown-linux-gnu)")
     monkeypatch.setattr(ci_gates.platform, "machine", lambda: "x86_64")
+    # The emulator and sysroot are present on this host: the gate must RUN, not
+    # take the missing-prerequisite SKIP below.
+    monkeypatch.setattr(ci_gates, "find_qemu", lambda _target: Path("/usr/bin/qemu-aarch64-static"))
+    monkeypatch.setattr(ci_gates, "locate_sysroot", lambda _target: Path("/usr/aarch64-linux-gnu"))
     monkeypatch.setattr(ci_gates, "prepare_foreign_barebones", lambda _target: Path("/tmp/wrap/python"))
     monkeypatch.setattr(ci_gates, "_run", lambda *_a, **_k: (0, "PASS (0s)"))
     rc, detail = ci_gates.run_barebones_foreign()
     assert rc == ci_gates.PASS_RC
     assert detail.startswith("PASS ")
     assert "aarch64 barebones import" in detail
+
+
+@pytest.mark.parametrize("host_platform", ["linux", "darwin", "win32"])
+@pytest.mark.parametrize(
+    ("qemu", "sysroot"),
+    [
+        (None, Path("/usr/aarch64-linux-gnu")),
+        (Path("/usr/bin/qemu-aarch64-static"), None),
+        (None, None),
+    ],
+    ids=["no-qemu", "no-sysroot", "neither"],
+)
+def test_barebones_foreign_skips_when_qemu_or_sysroot_is_missing(monkeypatch, host_platform, qemu, sysroot):
+    # Missing prerequisites are a SKIP on every host platform, not only win32,
+    # and the remedy is named. A SKIP is never reported as a PASS or a FAIL.
+    monkeypatch.setattr(ci_gates.sys, "platform", host_platform)
+    monkeypatch.setattr(ci_gates, "uv_version_output", lambda: "uv 0.12.5 (x86_64-unknown-linux-gnu)")
+    monkeypatch.setattr(ci_gates.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(ci_gates, "find_qemu", lambda _target: qemu)
+    monkeypatch.setattr(ci_gates, "locate_sysroot", lambda _target: sysroot)
+
+    def unreachable(*_args, **_kwargs):
+        raise AssertionError("a host without qemu/sysroot must not start preparing the foreign venv")
+
+    monkeypatch.setattr(ci_gates, "prepare_foreign_barebones", unreachable)
+    monkeypatch.setattr(ci_gates, "_run", unreachable)
+    rc, detail = ci_gates.run_barebones_foreign()
+    assert rc == ci_gates.SKIP_RC
+    assert rc != ci_gates.PASS_RC
+    assert rc != ci_gates.FAIL_RC
+    assert detail.startswith("SKIP ")
+    assert "qemu-aarch64-static" in detail
+    assert "QEMU_LD_PREFIX" in detail
+
+
+def test_venv_python_follows_the_platform_layout(monkeypatch):
+    venv = Path("venv-root")
+    monkeypatch.setattr(ci_gates.sys, "platform", "win32")
+    assert ci_gates.venv_python(venv) == venv / "Scripts" / "python.exe"
+    monkeypatch.setattr(ci_gates.sys, "platform", "linux")
+    assert ci_gates.venv_python(venv) == venv / "bin" / "python"
+    monkeypatch.setattr(ci_gates.sys, "platform", "darwin")
+    assert ci_gates.venv_python(venv) == venv / "bin" / "python"
 
 
 def test_a_missing_uv_is_still_a_failure_not_a_skip(monkeypatch):

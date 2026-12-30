@@ -1,6 +1,8 @@
-import { X, Activity, MessageSquare, Wrench, Layers, ArrowDownLeft, ArrowUpRight } from 'lucide-react'
+import { useState } from 'react'
+import { Copy, Minimize2, X, Activity, MessageSquare, Wrench, Layers, ArrowDownLeft, ArrowUpRight } from 'lucide-react'
+import { copyTextToClipboard } from '../lib/clipboard'
 import { Modal } from './DaisyUI/Modal'
-import { CONTEXT_METER_TOKENS, formatMeterLabel, formatTokenCount } from '../lib/chatMeter'
+import { formatMeterLabel, formatTokenCount } from '../lib/chatMeter'
 import {
   lastEventLabel,
   strategyLabel,
@@ -13,6 +15,8 @@ export interface TokenDiagnosticsModalProps {
   onClose: () => void
   agentName?: string
   conversationId?: string | null
+  onCompact?: () => void
+  snapshot?: import('../lib/contextUsage').ContextUsage | null
   tokenCount: number
   contextMax?: number | null
   inputTokens?: number | null
@@ -33,6 +37,8 @@ export function TokenDiagnosticsModal({
   agentName,
   conversationId,
   tokenCount,
+  onCompact,
+  snapshot,
   contextMax = null,
   inputTokens,
   outputTokens,
@@ -45,8 +51,21 @@ export function TokenDiagnosticsModal({
   contextStrategy = 'compress',
   lastContextEvent = null,
 }: TokenDiagnosticsModalProps) {
-  const meterMax = contextMax != null && contextMax > 0 ? contextMax : CONTEXT_METER_TOKENS
-  const tokenPct = Math.min(100, Math.round((Math.max(0, tokenCount) / meterMax) * 100))
+  const [copyResult, setCopyResult] = useState<{ id: string; text: string } | null>(null)
+  const copyId = conversationId?.trim()
+  const copyStatus = copyResult?.id === copyId ? copyResult?.text : ''
+  const copyConversationId = async () => {
+    if (!copyId) return
+    const result = await copyTextToClipboard(copyId)
+    setCopyResult({ id: copyId, text: result === 'copied' ? 'Copied' : 'Could not copy' })
+  }
+  // A diagnostics fallback is not evidence of the selected route's window.
+  if (snapshot !== undefined) {
+    contextMax = snapshot?.window ?? null
+    tokenCount = snapshot?.tokens ?? tokenCount
+  }
+  const meterMax = contextMax != null && contextMax > 0 ? contextMax : null
+  const tokenPct = meterMax ? Math.round((Math.max(0, tokenCount) / meterMax) * 100) : 0
   const usageLabel =
     contextMax != null && contextMax > 0
       ? `${formatMeterLabel(tokenCount, contextMax)} (${tokenPct}%)`
@@ -85,12 +104,13 @@ export function TokenDiagnosticsModal({
               {agentName || '—'}
             </span>
           </div>
-          <div>
-            Session:{' '}
-            <span className="font-mono text-base-content" data-testid="diag-session-id">
-              {conversationId || '—'}
-            </span>
-          </div>
+          {copyId && <div className="flex flex-wrap items-center gap-2">
+            <button type="button" className="btn btn-ghost btn-sm min-h-8"
+              onClick={() => void copyConversationId()}>
+              <Copy size={14} aria-hidden="true" />Copy Conversation ID
+            </button>
+            <span role="status">{copyStatus}</span>
+          </div>}
         </div>
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-base-content/70">
           <div>
@@ -110,32 +130,52 @@ export function TokenDiagnosticsModal({
 
         {/* Context Window Meter */}
         <div className="rounded-lg border border-base-300 bg-base-200/50 p-3 space-y-2">
-          <div className="flex items-center justify-between text-xs">
-            <span className="font-medium text-base-content">Context Window Usage</span>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-medium text-base-content">Stored context</span>
             <span className="tabular-nums font-semibold text-base-content" data-testid="diag-context-usage">
-              {usageLabel}
+              {snapshot === null ? 'Usage unavailable' : usageLabel}
             </span>
           </div>
-          <div className="h-2 w-full overflow-hidden rounded-full bg-base-300">
+          {snapshot === null && <p className="text-xs">No context snapshot yet.</p>}
+          {snapshot && <p className="text-xs">
+            {snapshot.estimate ? 'Stored context estimate (chars/4).' : 'Reported stored context.'}
+            {' '}The next request can differ, especially for a focused reply.
+          </p>}
+          {snapshot && snapshot.last_output > 0 && <p className="text-xs">
+            Last assistant message{snapshot.estimate ? ' estimate' : ''}: {formatTokenCount(snapshot.last_output)} tok.
+          </p>}
+          {snapshot && meterMax && <p className="text-xs text-base-content/70">Limit from model metadata.</p>}
+          {meterMax && <div className="h-2 w-full overflow-hidden rounded-full bg-base-300">
             <div
               className="h-full rounded-full bg-primary transition-all duration-300"
               style={{ width: `${Math.min(100, Math.max(tokenCount > 0 ? 2 : 0, tokenPct))}%` }}
               role="progressbar"
-              aria-valuenow={tokenCount}
+              aria-valuenow={Math.min(tokenCount, meterMax)}
               aria-valuemin={0}
               aria-valuemax={meterMax}
               aria-label="Context usage bar"
             />
-          </div>
+          </div>}
+          {onCompact && <button type="button" className="btn btn-sm btn-outline mt-2"
+            title="Summarise this conversation and reclaim context" onClick={() => {
+              onClose()
+              onCompact()
+            }} data-testid="composer-compact-button"><Minimize2 size={15} aria-hidden />Compact</button>}
         </div>
 
-        {/* Diagnostics Breakdown Grid */}
+        <div className="space-y-1">
+          <h3 className="text-sm font-semibold">Loaded conversation totals</h3>
+          <p className="text-xs text-base-content/70">
+            Token counts below estimate loaded message text at about four characters per token.
+            Provider-reported usage is unavailable here.
+          </p>
+        </div>
         <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
           {/* Input Tokens */}
           <div className="rounded-lg border border-base-300 bg-base-200/40 p-3 flex flex-col justify-between">
             <div className="flex items-center gap-1.5 text-xs text-base-content/70">
               <ArrowDownLeft className="h-3.5 w-3.5 text-info shrink-0" aria-hidden="true" />
-              <span>Input (Prompt)</span>
+              <span>User text</span>
             </div>
             <div className="mt-2">
               <span className="text-lg font-bold tabular-nums" data-testid="diag-input-tokens">
@@ -152,7 +192,7 @@ export function TokenDiagnosticsModal({
           <div className="rounded-lg border border-base-300 bg-base-200/40 p-3 flex flex-col justify-between">
             <div className="flex items-center gap-1.5 text-xs text-base-content/70">
               <ArrowUpRight className="h-3.5 w-3.5 text-success shrink-0" aria-hidden="true" />
-              <span>Output (Completion)</span>
+              <span>Assistant text</span>
             </div>
             <div className="mt-2">
               <span className="text-lg font-bold tabular-nums" data-testid="diag-output-tokens">
@@ -208,7 +248,7 @@ export function TokenDiagnosticsModal({
                 {messageCount}
               </span>
             </div>
-            <div className="text-[11px] text-base-content/50 mt-0.5">Total turns in session</div>
+            <div className="text-[11px] text-base-content/50 mt-0.5">Loaded messages</div>
           </div>
 
           {/* Estimated Cost */}
@@ -225,11 +265,6 @@ export function TokenDiagnosticsModal({
             <div className="text-[11px] text-base-content/50 mt-0.5">Not tracked</div>
           </div>
         </div>
-
-        {/* Privacy Note */}
-        <p className="text-[11px] text-base-content/50 leading-normal">
-          Breakdown metrics are honest counts scoped to this conversation session. Prompt text is not shown to prevent accidental exposure of secrets or personal data.
-        </p>
 
         {/* Actions */}
         <div className="flex justify-end pt-2 border-t border-base-300">

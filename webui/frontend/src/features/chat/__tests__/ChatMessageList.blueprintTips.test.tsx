@@ -3,6 +3,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { ChatMessageList } from '../ChatMessageList'
 import {
   OPENAI_AGENTS_TIP_STORAGE_KEY,
+  OPENAI_AGENTS_TEAM_TIP_STORAGE_KEY,
   TEAM_BLUEPRINT_TIP_STORAGE_KEY,
 } from '../../../lib/blueprintTips'
 import { __resetUserPrefsCacheForTests } from '../../../lib/userPrefs'
@@ -105,5 +106,59 @@ describe('#1252 chat blueprint tip integration', () => {
     expect(await screen.findByTestId('openai-agents-tip')).toBeInTheDocument()
     // The dismissed key is independent from the team key.
     expect(localStorage.getItem(OPENAI_AGENTS_TIP_STORAGE_KEY)).toBeNull()
+  })
+
+  it('shows the openai-agents-team tip when chatting with an openai-agents team', async () => {
+    stubFetch()
+    renderList({
+      teamFromUrl: 'team-oa',
+      selectedAgentName: 'AI Squad',
+      selectedTeam: {
+        id: 'team-oa',
+        members: [
+          { id: 'agent-1', kind: 'api', source: 'blueprint:agent1' },
+          { id: 'agent-2', kind: 'api', source: 'blueprint:agent2' },
+        ],
+      },
+    })
+    expect(await screen.findByTestId('openai-agents-team-tip')).toBeInTheDocument()
+    expect(screen.getByText('Talking to an openai-agents team')).toBeInTheDocument()
+    expect(screen.queryByTestId('team-blueprint-tip')).not.toBeInTheDocument()
+  })
+
+  it('openai-agents-team never-show-again persists and is respected across remounts', async () => {
+    const fetchMock = stubFetch()
+    const first = renderList({
+      teamFromUrl: 'team-oa',
+      selectedTeam: {
+        id: 'team-oa',
+        members: [{ id: 'agent-1', kind: 'api', source: 'blueprint:agent1' }],
+      },
+    })
+    fireEvent.click(await screen.findByTestId('openai-agents-team-tip-never'))
+    fireEvent.click(screen.getByTestId('openai-agents-team-tip-dismiss'))
+    await waitFor(() => {
+      expect(screen.queryByTestId('openai-agents-team-tip')).not.toBeInTheDocument()
+    })
+    expect(localStorage.getItem(OPENAI_AGENTS_TEAM_TIP_STORAGE_KEY)).toBe('1')
+    const patch = fetchMock.mock.calls.find(
+      (call) =>
+        String(call[0]).includes('/v1/preferences/') &&
+        (call[1] as RequestInit | undefined)?.method === 'PATCH',
+    )
+    expect(patch).toBeTruthy()
+
+    first.unmount()
+    __resetUserPrefsCacheForTests()
+    renderList({
+      teamFromUrl: 'team-oa',
+      selectedTeam: {
+        id: 'team-oa',
+        members: [{ id: 'agent-1', kind: 'api', source: 'blueprint:agent1' }],
+      },
+    })
+    await waitFor(() => {
+      expect(screen.queryByTestId('openai-agents-team-tip')).not.toBeInTheDocument()
+    })
   })
 })

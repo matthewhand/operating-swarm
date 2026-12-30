@@ -1,4 +1,4 @@
-"""Operator control plane API (#1360).
+"""Operator control plane API.
 
 Not a seat kind. Budgets, execution locks, revisioned approval gates, and
 secret-scrubbed org packs live here.
@@ -26,6 +26,7 @@ from rest_framework import status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from swarm.auth import api_permission_classes
 
 from swarm.core.operator_plane import (
     ApprovalError,
@@ -95,7 +96,8 @@ def _call(fn):
 class OperatorPlaneAPIView(APIView):
     """GET /v1/operator-plane/ — budgets, locks, and gates. Not a seat."""
 
-    permission_classes = PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_operator_plane_summary",
@@ -112,7 +114,8 @@ class OperatorPlaneAPIView(APIView):
 class OperatorPlaneBudgetsAPIView(APIView):
     """GET/PUT /v1/operator-plane/budgets/"""
 
-    permission_classes = PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_operator_plane_budgets_list",
@@ -154,7 +157,8 @@ class OperatorPlaneBudgetsAPIView(APIView):
 class OperatorPlaneBudgetChargeAPIView(APIView):
     """POST /v1/operator-plane/budgets/charge/"""
 
-    permission_classes = PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_operator_plane_budgets_charge",
@@ -184,7 +188,8 @@ class OperatorPlaneBudgetChargeAPIView(APIView):
 class OperatorPlaneBudgetResetAPIView(APIView):
     """POST /v1/operator-plane/budgets/reset/"""
 
-    permission_classes = PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_operator_plane_budgets_reset",
@@ -206,7 +211,8 @@ class OperatorPlaneBudgetResetAPIView(APIView):
 
 
 class OperatorPlaneTaskCheckoutAPIView(APIView):
-    permission_classes = PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_operator_plane_task_checkout",
@@ -232,7 +238,8 @@ class OperatorPlaneTaskCheckoutAPIView(APIView):
 
 
 class OperatorPlaneTaskReleaseAPIView(APIView):
-    permission_classes = PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_operator_plane_task_release",
@@ -257,7 +264,8 @@ class OperatorPlaneTaskReleaseAPIView(APIView):
 
 
 class OperatorPlaneGatesAPIView(APIView):
-    permission_classes = PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_operator_plane_gates_list",
@@ -318,7 +326,8 @@ class OperatorPlaneGatesAPIView(APIView):
 
 
 class OperatorPlaneExportAPIView(APIView):
-    permission_classes = PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_operator_plane_org_export",
@@ -337,7 +346,8 @@ class OperatorPlaneExportAPIView(APIView):
 
 
 class OperatorPlaneImportAPIView(APIView):
-    permission_classes = PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_operator_plane_org_import",

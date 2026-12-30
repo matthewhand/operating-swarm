@@ -111,6 +111,18 @@ describe('#856 slice L — ChatOverlays', () => {
     expect(setReplyTarget).toHaveBeenCalled()
   })
 
+  it('does not mount a subagent history overlay', () => {
+    render(
+      <ChatOverlays
+        {...(base({
+          subagentHistoryOpen: true,
+          subagentParentId: 'codey',
+        }) as any)}
+      />,
+    )
+    expect(screen.queryByTestId('subagent-history-pane')).toBeNull()
+  })
+
   it('mounts TokenDiagnostics, Generations, and SessionPicker with ChatPage props', () => {
     render(
       <ChatOverlays

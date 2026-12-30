@@ -1,5 +1,6 @@
 # src/swarm/middleware.py
 import asyncio  # Import asyncio
+import inspect
 import ipaddress
 import logging
 import os
@@ -7,6 +8,7 @@ import time
 
 from asgiref.sync import sync_to_async
 from django.conf import settings
+from django.http import JsonResponse
 from django.utils.decorators import sync_and_async_middleware
 from django.utils.functional import SimpleLazyObject
 
@@ -33,6 +35,46 @@ def _response_size(response):
     except Exception:
         return None
     return None
+
+
+class ApiErrorResponseMiddleware:
+    """Use a JSON envelope for framework errors on machine-facing routes."""
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        response = self.get_response(request)
+        if response.status_code < 400 or response.streaming:
+            return response
+        if response.get("Content-Type", "").split(";", 1)[0].lower() != "text/html":
+            return response
+        match = getattr(request, "resolver_match", None)
+        if not (
+            request.path_info.startswith(("/v1/", "/api/"))
+            or getattr(getattr(match, "func", None), "session_json_api", False)
+        ):
+            return response
+
+        message = {
+            400: "Invalid request.",
+            401: "Please sign in and try again.",
+            403: "Access denied. Refresh the page or sign in and try again.",
+            404: "API endpoint or resource not found.",
+            405: "Method not allowed.",
+            429: "Too many requests.",
+        }.get(response.status_code)
+        if message is None:
+            message = (
+                "The server could not complete the request."
+                if response.status_code >= 500 else response.reason_phrase
+            )
+        error = JsonResponse({"error": message}, status=response.status_code)
+        for name, value in response.items():
+            if name.lower() not in {"content-type", "content-length", "content-encoding", "etag"}:
+                error[name] = value
+        error.cookies.update(response.cookies)
+        return error
 
 
 class ContentSecurityPolicyMiddleware:
@@ -101,7 +143,7 @@ def AsyncAuthMiddleware(get_response):
         return response
 
     # Return the correct function based on whether get_response is async or sync
-    if asyncio.iscoroutinefunction(get_response):
+    if inspect.iscoroutinefunction(get_response):
         return async_middleware
     else:
         # Provide a synchronous wrapper that evaluates lazy user and then
@@ -157,6 +199,10 @@ def swarm_allow_anonymous(
     phone on the same network can use the operator UI and websockets without
     a password. Production (DEBUG=False) and the pytest suite stay gated.
     """
+    # An explicit network list replaces implicit debug preview for both
+    # browser and socket entry. Logging out must leave the user signed out.
+    if bool(os.environ.get("SWARM_TRUSTED_LOGIN_NETWORKS", "").strip()):
+        return False
     raw = os.environ.get("SWARM_ALLOW_ANONYMOUS", "").strip().lower()
     if raw in {"0", "false", "no", "n", "off"}:
         return False
@@ -176,17 +222,38 @@ def swarm_allow_anonymous(
     return bool(debug) and is_lan_or_loopback(client_ip)
 
 
+# The one Django account AllowAnonymousPreviewMiddleware logs every anonymous
+# visitor into. Room APIs reject this principal by this name; do not mint a
+# second spelling.
+PREVIEW_USERNAME = "swarm-anon-preview"
+
+
+def is_shared_preview_user(user) -> bool:
+    """Shared preview and trusted logins cannot own private resources."""
+    get_username = getattr(user, "get_username", None)
+    if not callable(get_username):
+        return False
+    return get_username() == PREVIEW_USERNAME or getattr(user, "swarm_shared_login", False) is True
+
+
 def get_or_create_preview_user():
     from django.contrib.auth import get_user_model
     User = get_user_model()
     user, created = User.objects.get_or_create(
-        username="swarm-anon-preview",
+        username=PREVIEW_USERNAME,
         defaults={"email": "anon-preview@localhost"},
     )
-    if created or user.has_usable_password():
+    # Only a newly minted preview account is passwordless. Clearing a password
+    # that already exists would turn a visit to the login form into a reset.
+    if created:
         user.set_unusable_password()
         user.save(update_fields=["password"])
     return user
+
+
+_STATELESS_HEALTH_PATHS = frozenset(
+    {"/health", "/health/", "/v1/health", "/v1/health/", "/healthz", "/healthz/"}
+)
 
 
 class AllowAnonymousPreviewMiddleware:
@@ -200,6 +267,11 @@ class AllowAnonymousPreviewMiddleware:
         self.get_response = get_response
 
     def __call__(self, request):
+        if getattr(request, "path", "") in _STATELESS_HEALTH_PATHS:
+            return self.get_response(request)
+        from swarm.trusted_login import enforce_network
+
+        enforce_network(request)
         ip = (request.META.get("REMOTE_ADDR") or "").strip() or None
         if swarm_allow_anonymous(ip):
             user = getattr(request, "user", None)
@@ -210,7 +282,7 @@ class AllowAnonymousPreviewMiddleware:
         return self.get_response(request)
 
 
-# #1342 escape hatch. Anonymous preview on a host that looks public is a
+# escape hatch. Anonymous preview on a host that looks public is a
 # legitimate thing to want (a public demo, a kiosk), so the guard below does
 # not forbid it — but it must not happen by accident, so enabling it on a
 # DEBUG=false deployment takes a second, deliberate, greppable opt-in.
@@ -228,7 +300,7 @@ def anonymous_preview_forced_by_env() -> list[str]:
 
     Only the *explicit* switches count. The DEBUG+LAN/loopback and pytest
     allowances are already closed when ``DJANGO_DEBUG`` is false, so they can
-    never hand a session out on the public path the #1342 guard protects.
+    never hand a session out on the public path the guard protects.
     """
     forced: list[str] = []
     if _truthy_env("SWARM_ALLOW_ANONYMOUS"):
@@ -255,7 +327,7 @@ def _describe_allowed_hosts() -> str:
 
 
 def assert_public_anonymous_allowed() -> None:
-    """#1342: refuse anonymous preview on a public (``DEBUG=false``) host.
+    """refuse anonymous preview on a public (``DEBUG=false``) host.
 
     :class:`AllowAnonymousPreviewMiddleware` hands any unauthenticated caller a
     full logged-in session, and that session satisfies ``HasValidTokenOrSession``
@@ -312,7 +384,7 @@ def assert_public_anonymous_allowed() -> None:
 
 
 class RequestTelemetryMiddleware:
-    """#800: observe every request into the burst-telemetry window.
+    """observe every request into the burst-telemetry window.
 
     Purely observational — it never short-circuits or mutates responses.
     The 429 exception handler reads the window back for forensics.

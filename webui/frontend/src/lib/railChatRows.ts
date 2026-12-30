@@ -26,6 +26,9 @@ export const RAIL_CHAT_ROW_PREFIX = 'chat:'
 export const RAIL_CHAT_ROWS_STORAGE_KEY = 'swarm_rail_chat_rows'
 export const RAIL_CHAT_ROWS_EVENT = 'swarm:rail-chat-rows'
 
+/** What a chat with no title of its own is called, on every surface. */
+export const NEW_CHAT_LABEL = 'New chat'
+
 export interface RailChatRow {
   /** `chat:<agentId>:<sessionId>` — the rail id, unique and stable. */
   id: string
@@ -75,6 +78,58 @@ export function railChatRowHref(row: Pick<RailChatRow, 'agentId' | 'sessionId'>)
   return `/chat?${params.toString()}`
 }
 
+/**
+ * The label for "start a chat with this seat".
+ *
+ * This used to be the literal "New session" on every surface, which named the
+ * mechanism instead of its subject: two seats in the rail offered two
+ * identical strings, so the menu could not say what it was about to open. A
+ * seat name turns it into the one thing that identifies the destination, and
+ * because the string is built here the rail menu, the session picker and the
+ * "+ Add bot" list cannot drift into three vocabularies.
+ *
+ * A seat the caller cannot name gets the honest generic label — an empty
+ * interpolation would render a leading space and the word "chat", which is a
+ * worse lie than a generic label because it claims to name something.
+ */
+export function newChatLabel(seatName: string | null | undefined): string {
+  const name = (seatName || '').trim()
+  return name ? `${name} chat` : NEW_CHAT_LABEL
+}
+
+/**
+ * The chat row a seat URL is actually showing, or `null`.
+ *
+ * `?blueprint=<seat>&session=<session>` names BOTH rows: the pane loads the
+ * seat, and the session says which of that seat's discussions it is showing.
+ * So a plain id comparison matched the seat row AND its own chat row, and a
+ * new chat left the operator with two highlighted rows and no way to tell
+ * which one had focus.
+ *
+ * They are not two answers to one question, so they must not compete. The
+ * chat row is strictly more specific — a seat plus a session narrows to one
+ * row — so it SUPERSEDES the seat's claim to currency. The seat keeps its
+ * row, its place in the order, its face and its name: what it gives up is
+ * "this is the page you are on", which is the thing that was actually
+ * ambiguous. Blank either side means the URL named no chat, and the seat
+ * row's own currency is then the correct answer — including the case of a
+ * `?session=` the rail has no row for, which is a stale link and not a
+ * reason to leave nothing selected.
+ */
+export function chatRowForSelection(
+  rows: readonly RailChatRow[],
+  seatId: string,
+  sessionId: string,
+): RailChatRow | null {
+  const seat = (seatId || '').trim()
+  const session = (sessionId || '').trim()
+  if (!seat || !session) return null
+  for (const row of rows) {
+    if (row.agentId === seat && row.sessionId === session) return row
+  }
+  return null
+}
+
 function isChatRow(value: unknown): value is RailChatRow {
   if (!value || typeof value !== 'object') return false
   const row = value as Partial<RailChatRow>
@@ -94,7 +149,7 @@ function normalize(row: RailChatRow): RailChatRow {
     id: row.id,
     agentId: parsed?.agentId ?? row.agentId,
     sessionId: parsed?.sessionId ?? row.sessionId,
-    title: (row.title || '').trim() || 'New chat',
+    title: (row.title || '').trim() || NEW_CHAT_LABEL,
     createdAt: Number.isFinite(row.createdAt) ? row.createdAt : Date.now(),
   }
 }

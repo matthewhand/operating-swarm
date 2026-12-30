@@ -79,3 +79,19 @@ def test_the_host_read_is_uncached_on_purpose():
         }
     )
     assert second.inference_ready is True
+
+
+def test_host_capabilities_and_enumerate_seats_never_probe_acp(monkeypatch):
+    """Catalog polls and roster reads must never spawn ACP handshake subprocesses."""
+    from swarm.core import acp_capability, seat_doctor, vanilla_seats
+
+    def _forbid_probe(*_args, **_kwargs):
+        raise AssertionError("ACP handshake probe must not run during roster/host_capabilities")
+
+    monkeypatch.setattr(acp_capability, "probe_installed_handshakes", _forbid_probe)
+    monkeypatch.setattr(acp_capability, "probe_acp_capability_sync", _forbid_probe)
+
+    caps = vanilla_seats.host_capabilities({})
+    assert isinstance(caps.resolved_profiles, frozenset)
+    seats = seat_doctor.enumerate_seats({})
+    assert isinstance(seats, list)

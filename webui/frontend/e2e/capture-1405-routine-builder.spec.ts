@@ -108,7 +108,7 @@ async function stubApis(page: import('@playwright/test').Page) {
       }),
     ),
   )
-  await page.route('**/health**', (route) => route.fulfill(json({ status: 'ok' })))
+  await page.route(/\/health(?:\/|\?|$)/, (route) => route.fulfill(json({ status: 'ok' })))
   await page.route('**/v1/test-schedules**', (route) =>
     route.fulfill(json({ object: 'test_schedule_list', schedules: [], failure_count: 0 })),
   )
@@ -143,7 +143,7 @@ async function stubApis(page: import('@playwright/test').Page) {
       json({
         available: false,
         provider: 'none',
-        reason: 'provider_not_daytona',
+        reason: 'no_sandbox_configured',
         display: null,
         sandbox: null,
       }),

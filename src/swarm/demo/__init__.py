@@ -1,4 +1,4 @@
-"""Public demo mode (REQ-882 / #279): mocked inference, no paid LLMs."""
+"""Public demo mode (REQ-882): mocked inference, no paid LLMs."""
 
 from swarm.demo.engine import (
     DemoFrame,

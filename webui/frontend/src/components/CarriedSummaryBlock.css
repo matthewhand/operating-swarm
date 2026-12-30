@@ -90,7 +90,7 @@
   border: 1px solid color-mix(in srgb, var(--color-base-content) 12%, transparent);
   background: color-mix(in srgb, var(--color-base-200) 70%, transparent);
   color: color-mix(in srgb, var(--color-base-content) 82%, transparent);
-  font-family: var(--font-mono, ui-monospace, monospace);
+  font-family: var(--os-font-mono);
   font-size: 0.7rem;
   line-height: 1.5;
   white-space: pre-wrap;

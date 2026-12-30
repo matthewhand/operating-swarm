@@ -1,4 +1,4 @@
-"""Scoped workspace library (issue #1311).
+"""Scoped workspace library.
 
 ``personal | team | org`` recipes live in ``SharedLibraryItem``. The on-disk
 blueprint library stays the default personal catalog. Org and team rows are

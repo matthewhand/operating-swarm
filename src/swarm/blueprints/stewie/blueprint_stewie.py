@@ -88,9 +88,8 @@ class StewieBlueprint(BlueprintBase):
             self._config = {}
 
     metadata: ClassVar[dict[str, Any]] = {
-        "name": "stewie", # Standardized name
+        "name": "StewieBlueprint", # Standardized name
         "title": "Stewie / ChaosCrew WP Manager",
-        "category": "cms",
         "description": "Manages WordPress content using Stewie (main agent) and other helpers as tools.",
         "version": "2.0.0", # Incremented version
         "author": "Operating Swarm Team (Refactored)",
@@ -101,15 +100,12 @@ class StewieBlueprint(BlueprintBase):
 
     # Caches
     _openai_client_cache: dict[str, AsyncOpenAI] = {}
-    _model_instance_cache: dict[str, Model] = {}
+    _model_instance_cache: dict[tuple[str, str, str], Model] = {}
 
     # --- Model Instantiation Helper --- (Standard helper)
     def _get_model_instance(self, profile_name: str) -> Model:
         """Retrieves or creates an LLM Model instance."""
         # Use canonical config/profile loader from BlueprintBase
-        if profile_name in self._model_instance_cache:
-            logger.debug(f"Using cached Model instance for profile '{profile_name}'.")
-            return self._model_instance_cache[profile_name]
         logger.debug(f"Creating new Model instance for profile '{profile_name}'.")
         # Try both config styles: llm[profile_name] and llm['profiles'][profile_name]
         profile_data = None
@@ -136,21 +132,50 @@ class StewieBlueprint(BlueprintBase):
         if not profile_data:
             logger.critical(f"LLM profile '{profile_name}' (or 'default') not found in config. llm_config keys: {list(llm_config.keys())}")
             raise ValueError(f"Missing LLM profile configuration for '{profile_name}' or 'default'.")
-        # Use OpenAI client config from env (already set by framework)
-        model_name = profile_data.get("model", os.getenv("LITELLM_MODEL") or os.getenv("DEFAULT_LLM") or "gpt-3.5-turbo")
-        base_url = profile_data.get("base_url") or os.getenv("LITELLM_BASE_URL") or os.getenv("OPENAI_BASE_URL")
-        api_key = profile_data.get("api_key") or os.getenv("LITELLM_API_KEY") or os.getenv("OPENAI_API_KEY")
-        client_cache_key = f"{base_url}:{api_key}"
+        from swarm.core.config_loader import get_resolved_llm_profile
+        from swarm.core.llm_provider import (
+            is_privategpt_provider,
+            openai_sdk_provider,
+            profile_client_kwargs,
+        )
+
+        profile_data = get_resolved_llm_profile({"llm": {"selected": profile_data}}, "selected")
+        model_name = profile_data.get("model")
+        if not isinstance(model_name, str) or not model_name.strip() or "${" in model_name:
+            raise ValueError(f"Missing 'model' in profile '{profile_name}'.")
+        if is_privategpt_provider(profile_data.get("provider")):
+            from swarm.core.privategpt_client import cached_privategpt_model
+
+            if not hasattr(self, "_model_instance_cache"):
+                self._model_instance_cache = {}
+            return cached_privategpt_model(
+                self._model_instance_cache, profile_name, profile_data
+            )
+        client_kwargs = profile_client_kwargs(profile_data)
+        base_url = client_kwargs["base_url"]
+        api_key = client_kwargs["api_key"]
+        # Never put a raw credential in a dict key. This one was
+        # f"{base_url}:{api_key}": the dict lives for the life of the process
+        # and turns up in tracebacks and cache dumps, so the secret sat in
+        # plaintext in something that outlived the turn. client_identity
+        # separates credentials without storing one.
+        from swarm.core.client_identity import client_identity
+        sdk_provider = openai_sdk_provider(profile_data.get("provider"))
+        client_cache_key = client_identity(sdk_provider, base_url, "chat", api_key)
+        # Profile names are mutable configuration, not model identities.
+        model_cache_key = (profile_name, model_name, client_cache_key)
+        if model_cache_key in self._model_instance_cache:
+            return self._model_instance_cache[model_cache_key]
         if client_cache_key not in self._openai_client_cache:
             try:
-                self._openai_client_cache[client_cache_key] = AsyncOpenAI(base_url=base_url, api_key=api_key)
+                self._openai_client_cache[client_cache_key] = AsyncOpenAI(**client_kwargs)
             except Exception as e:
                 raise ValueError(f"Failed to init OpenAI client: {e}") from e
         client = self._openai_client_cache[client_cache_key]
         logger.debug(f"Instantiating OpenAIChatCompletionsModel(model='{model_name}') for '{profile_name}'.")
         try:
             model_instance = OpenAIChatCompletionsModel(model=model_name, openai_client=client)
-            self._model_instance_cache[profile_name] = model_instance
+            self._model_instance_cache[model_cache_key] = model_instance
             return model_instance
         except Exception as e:
             raise ValueError(f"Failed to init LLM provider: {e}") from e
@@ -221,14 +246,13 @@ class StewieBlueprint(BlueprintBase):
         ``super().run(...)`` generator, which broke ``async for`` consumers
         (the API layer) with "'async for' requires an object with __aiter__".
         """
-        # Patch: Always provide a minimal valid config for tests if missing
-        if not self._config:
-            self._config = {'llm': {'default': {'model': 'gpt-mock', 'provider': 'openai'}}, 'llm_profile': 'default'}
         messages = messages or []
         instruction = messages[-1].get("content", "") if messages else ""
         if os.environ.get("SWARM_TEST_MODE"):
             yield {"messages": [{"role": "assistant", "content": f"[TEST-MODE] Stewie here. What the deuce do you want with: '{instruction}'?"}]}
             return
+        if not self._config:
+            raise ValueError("Configure an LLM profile before running Stewie.")
         async for chunk in self._run_non_interactive(instruction, **kwargs):
             yield chunk
 

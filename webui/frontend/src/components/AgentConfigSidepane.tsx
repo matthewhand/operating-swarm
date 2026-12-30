@@ -1,31 +1,51 @@
 /**
- * #1258 — standalone agent configuration sidepane.
+ * The standalone agent configuration sidepane — the edit host for the agent
+ * form.
  *
- * #1447: this is the only config surface. Computer Control dropped its Agent
- * tab so Routines stay a schedule surface. This sheet owns seat identity
- * (name, role), routing (provider/model profile), the bound working folder,
- * attached skills, per-agent sandbox opt-in (#719), and — for API seats —
- * the system instruction. Persistence reuses the canonical agent-edit path
- * (`saveAgentEdit`), so the rail, navbar and editors all observe one source
- * of truth through `AGENT_EDITS_CHANGED_EVENT`.
+ * This file is CHROME. The fields, their order, the Advanced disclosure and
+ * the validation all live in `AgentIdentityForm`, which `AddAgentWizard`
+ * hosts in its popup; this host docks the same body on the right and patches
+ * the seat it was handed. That split is the point of #2096: the pane's field
+ * order encodes a user-first hierarchy, and a duplicated form would be a
+ * second place that hierarchy could be wrong — invisibly, until someone
+ * created an agent one way and edited it the other.
+ *
+ * What stays here, and why:
+ *  - the header, which carries the seat's FACE beside its name so the panel is
+ *    self-identifying the moment it opens (#2094). `AgentAvatar` takes the
+ *    agentId directly and resolves the same face the rail row and the chat
+ *    header show, so this cannot drift from them.
+ *  - submit semantics: a patch of one existing seat, through the canonical
+ *    `saveAgentEdit` path, so the rail, navbar and editors all observe one
+ *    source of truth through `AGENT_EDITS_CHANGED_EVENT`.
+ *
+ * Two settings here do NOT wait for Save, and both are values every seat that
+ * renders the agent already reads, so keeping either chooser on this surface is
+ * what makes "one answer per agent" true — a chooser anywhere else would be a
+ * second answer to the same question:
+ *
+ *  - the avatar, stored against the agent id alone (`avatarThemeByAgent`);
+ *  - effort (REQ-866), a live routing binding written through the same change a
+ *    sibling model variant emits, so the routing chip cannot report a different
+ *    effort than the one this pane shows.
  */
-import { useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { apiPatch, fetchLlmProfiles, fetchSkills } from '../lib/api'
 import type { AgentRole, LlmProfile, SkillRecord } from '../lib/api'
 import { loadAgentEdit, saveAgentEdit } from '../lib/agentEdits'
-import { FOLDER_FORMAT_ERROR, isValidFolderPath } from '../lib/agentFolder'
+import { sanitizeSpecialty } from '../lib/agentSpecialty'
+import { fetchAgentSettings, type AgentSettings } from '../lib/agentSettings'
+import type { EffortToken } from '../lib/routingPath'
 import { Modal } from './DaisyUI'
-
-const ROLE_OPTIONS: Array<{ value: string; label: string }> = [
-  { value: 'default', label: 'Worker (default)' },
-  { value: 'support', label: 'support' },
-  { value: 'gate', label: 'gate' },
-  { value: 'skeptic', label: 'skeptic' },
-  { value: 'chief_of_staff', label: 'cos' },
-  { value: 'engineer', label: 'engineer' },
-  { value: 'suggestions', label: 'suggestions' },
-  { value: 'advisor', label: 'advisor' },
-]
+import AgentAvatar from './AgentAvatar'
+import { SANDBOX_INHERIT } from './SandboxChooser'
+import AgentIdentityForm, {
+  ALL_AGENT_IDENTITY_OPTIONS,
+  emptyAgentIdentityValues,
+  validateAgentIdentity,
+  type AgentIdentityOptions,
+  type AgentIdentityValues,
+} from './AgentIdentityForm'
 
 export interface AgentConfigSidepaneProps {
   agentId: string
@@ -34,14 +54,27 @@ export interface AgentConfigSidepaneProps {
   instructions?: string | null
   provider?: string | null
   model?: string | null
-  /** Folder picker applies to local-bound seats only (#1257). */
+  /** Folder picker applies to local-bound seats only. */
   workspaceEditable?: boolean
+  /**
+   * The effort in force for this seat, resolved by the owner from the model ids
+   * the seat exposes.
+   */
+  effort?: EffortToken | null
+  /**
+   * Every effort discovered for this seat's model family, low → high. Empty (or
+   * absent) means the seat has no effort dimension, and the control must not
+   * appear rather than appear dead.
+   */
+  effortOptions?: readonly EffortToken[]
+  /**
+   * Applies the pick. Effort is a live routing binding, not staged config, so
+   * this fires on change rather than on Save — and it is the SAME routing
+   * binding a sibling model variant writes, so this pane keeps no copy.
+   */
+  onEffortChange?: (effort: EffortToken) => void
   onClose: () => void
-}
-
-function profileLabel(profile: LlmProfile): string {
-  const name = profile.name || profile.id
-  return profile.model ? `${name} · ${profile.model}` : name
+  onOpenAdvancedSettings?: () => void
 }
 
 export function AgentConfigSidepane({
@@ -52,41 +85,85 @@ export function AgentConfigSidepane({
   provider = null,
   model = null,
   workspaceEditable = false,
+  effort = null,
+  effortOptions,
+  onEffortChange,
   onClose,
+  onOpenAdvancedSettings,
 }: AgentConfigSidepaneProps) {
   const isApi = (agentKind ?? 'api') === 'api'
   const isRemote = agentKind === 'remote'
 
-  const [name, setName] = useState(agentName)
-  const [role, setRole] = useState<AgentRole>('default')
-  const [folder, setFolder] = useState('')
-  const [skills, setSkills] = useState<string[]>([])
-  const [profileOverride, setProfileOverride] = useState('')
-  const [instructionDraft, setInstructionDraft] = useState(instructions || '')
+  const [values, setValues] = useState<AgentIdentityValues>(() => ({
+    ...emptyAgentIdentityValues(),
+    name: agentName,
+    instructions: instructions || '',
+  }))
+  const [initialSpecialty, setInitialSpecialty] = useState('')
   const [initialInstructions, setInitialInstructions] = useState(instructions || '')
+  const [initialSandbox, setInitialSandbox] = useState(values.sandbox)
   const [profiles, setProfiles] = useState<LlmProfile[]>([])
   const [skillCatalog, setSkillCatalog] = useState<SkillRecord[]>([])
   const [saving, setSaving] = useState(false)
   const [saved, setSaved] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  // #719 / #1447: per-agent sandbox opt-in lives on config, not Routines.
-  const [sandboxChoice, setSandboxChoice] = useState<string>('settings')
-  const [initialSandbox, setInitialSandbox] = useState<string>('settings')
+
+  // Which fields this seat has. A CLI or remote seat has no system instruction
+  // and no sandbox opt-in, so the body does not render them — decided here,
+  // once, and passed in, rather than the body growing a per-kind branch.
+  const options = useMemo<AgentIdentityOptions>(
+    () => ({
+      ...ALL_AGENT_IDENTITY_OPTIONS,
+      instruction: isApi,
+      sandbox: isApi,
+      workspace: workspaceEditable,
+      skills: !isRemote,
+      effort: !isRemote,
+      // A patch may leave a seat's display name empty; only a create mints one.
+      nameRequired: false,
+    }),
+    [isApi, isRemote, workspaceEditable],
+  )
+
+  const validation = useMemo(() => validateAgentIdentity(values, options), [values, options])
 
   // Hydrate from the canonical edit record whenever the seat changes.
   useEffect(() => {
     const edit = loadAgentEdit(agentId)
-    setName(edit.name || agentName)
-    setRole((edit.role as AgentRole) || 'default')
-    setFolder(edit.folder || '')
-    setSkills([...(edit.skills ?? [])])
-    setProfileOverride(edit.profileOverride || edit.llmOverride || '')
-    setInstructionDraft(instructions || '')
+    setValues({
+      ...emptyAgentIdentityValues(),
+      specialty: '',
+      name: edit.name || agentName,
+      role: (edit.role as AgentRole) || 'default',
+      folder: edit.folder || '',
+      skills: [...(edit.skills ?? [])],
+      profileOverride: edit.profileOverride || edit.llmOverride || '',
+      instructions: instructions || '',
+      sandbox: emptyAgentIdentityValues().sandbox,
+    })
+    setInitialSpecialty('')
     setInitialInstructions(instructions || '')
-    setSandboxChoice('settings')
-    setInitialSandbox('settings')
+    setInitialSandbox(emptyAgentIdentityValues().sandbox)
     setError(null)
     setSaved(false)
+
+    // The specialty is durable per-agent settings rather than a local edit, so
+    // it is read from the store the same way the routing reader will read it —
+    // sanitised, so the field shows the string a routing prompt would see.
+    let cancelled = false
+    void fetchAgentSettings(agentId)
+      .then((settings: AgentSettings) => {
+        if (cancelled) return
+        const specialty = sanitizeSpecialty(settings.specialty)
+        setInitialSpecialty(specialty)
+        setValues((current) => ({ ...current, specialty }))
+      })
+      .catch(() => {
+        /* An agent with no stored specialty is normal; the field stays empty. */
+      })
+    return () => {
+      cancelled = true
+    }
   }, [agentId, agentName, provider, model, instructions])
 
   // Catalog fetches run only while the pane is mounted (it mounts on open).
@@ -113,76 +190,87 @@ export function AgentConfigSidepane({
     }
   }, [isRemote])
 
-  const profileOptions = useMemo(
-    () =>
-      profiles.filter(
-        (profile) =>
-          profile.id !== undefined && profile.id !== null && String(profile.id).length > 0,
-      ),
-    [profiles],
-  )
-
-  const reset = () => {
+  const reset = useCallback(() => {
     const edit = loadAgentEdit(agentId)
-    setName(edit.name || agentName)
-    setRole((edit.role as AgentRole) || 'default')
-    setFolder(edit.folder || '')
-    setSkills([...(edit.skills ?? [])])
-    setProfileOverride(
-      edit.profileOverride || edit.llmOverride || '',
-    )
-    setInstructionDraft(instructions || '')
-    setSandboxChoice(initialSandbox)
+    setValues({
+      ...emptyAgentIdentityValues(),
+      specialty: initialSpecialty,
+      name: edit.name || agentName,
+      role: (edit.role as AgentRole) || 'default',
+      folder: edit.folder || '',
+      skills: [...(edit.skills ?? [])],
+      profileOverride: edit.profileOverride || edit.llmOverride || '',
+      instructions: instructions || '',
+      sandbox: initialSandbox,
+    })
     setError(null)
-  }
-
-  const toggleSkill = (skillName: string) => {
-    setSkills((prev) =>
-      prev.includes(skillName) ? prev.filter((name) => name !== skillName) : [...prev, skillName],
-    )
-  }
+  }, [agentId, agentName, initialSpecialty, initialSandbox, instructions])
 
   const save = async () => {
     if (!agentId || saving) return
-    if (folder.trim() && !isValidFolderPath(folder)) {
-      setError(FOLDER_FORMAT_ERROR)
+    // The shared validator, not a copy of its rules. A pane that re-derived
+    // them could disagree with the form it is wrapping.
+    const problems = validateAgentIdentity(values, options)
+    if (problems.name || problems.workspace) {
+      setError(problems.workspace ?? problems.name ?? null)
       return
     }
     setSaving(true)
     setError(null)
     setSaved(false)
+    // The one save that may NOT be swallowed. The instruction and the sandbox
+    // are best-effort below because their local edit record is already saved;
+    // the specialty has no local mirror at all, so a failure here means the line
+    // the operator wrote is simply not there — and reporting "Saved" next to
+    // that is the exact failure this field was added to avoid.
+    let specialtyFailed = false
     try {
       saveAgentEdit(agentId, {
-        name,
-        role,
+        name: values.name,
+        role: values.role,
         roleOverridden: true,
-        folder,
-        skills,
-        profileOverride,
+        folder: values.folder,
+        skills: values.skills,
+        profileOverride: values.profileOverride,
       })
+      if (values.specialty !== initialSpecialty) {
+        try {
+          await apiPatch(`/v1/agents/${encodeURIComponent(agentId)}/settings/`, {
+            specialty: values.specialty,
+          })
+          setInitialSpecialty(values.specialty)
+        } catch (err) {
+          specialtyFailed = true
+          setError(err instanceof Error ? err.message : 'Could not save the specialty.')
+        }
+      }
       if (isApi) {
         const body: Record<string, unknown> = {}
-        if (instructionDraft !== initialInstructions) {
-          body.instructions = instructionDraft
+        if (values.instructions !== initialInstructions) {
+          body.instructions = values.instructions
         }
-        if (sandboxChoice !== initialSandbox) {
+        if (values.sandbox !== initialSandbox) {
           body.sandbox =
-            sandboxChoice === 'settings'
+            values.sandbox === SANDBOX_INHERIT
               ? { provider: 'none', _clear: true }
-              : { provider: sandboxChoice }
+              : { provider: values.sandbox }
         }
         if (Object.keys(body).length > 0) {
           try {
             await apiPatch(`/v1/blueprints/custom/${encodeURIComponent(agentId)}/`, body)
-            if (body.instructions !== undefined) setInitialInstructions(instructionDraft)
-            if (body.sandbox !== undefined) setInitialSandbox(sandboxChoice)
+            if (body.instructions !== undefined) setInitialInstructions(values.instructions)
+            if (body.sandbox !== undefined) setInitialSandbox(values.sandbox)
           } catch {
             /* instruction / sandbox persistence is best-effort; local edits already saved */
           }
         }
       }
-      setSaved(true)
-      window.setTimeout(() => setSaved(false), 2000)
+      // No "Saved" beside a failed specialty write: the button would be
+      // claiming a durability the field does not have.
+      if (!specialtyFailed) {
+        setSaved(true)
+        window.setTimeout(() => setSaved(false), 2000)
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not save.')
     } finally {
@@ -200,164 +288,47 @@ export function AgentConfigSidepane({
       aria-label="Agent configuration"
     >
       <div className="flex min-h-0 flex-1 flex-col gap-3" data-testid="agent-config-sidepane">
-        <header className="flex items-center gap-2">
+        <header className="flex items-center gap-3">
+          <AgentAvatar agentId={agentId} alt="" size="md" className="shrink-0" />
           <div className="min-w-0 flex-1">
             <h2
               className="truncate text-base font-semibold"
               data-testid="agent-config-name-heading"
             >
-              {name || agentName}
+              {values.name || agentName}
             </h2>
-            {agentKind ? (
-              <span className="badge badge-sm badge-ghost mt-0.5" data-testid="agent-config-kind">
-                {agentKind}
-              </span>
-            ) : null}
+            <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+              {agentKind ? (
+                <span className="badge badge-sm badge-ghost" data-testid="agent-config-kind">
+                  {agentKind}
+                </span>
+              ) : null}
+              {isApi && (provider || model) ? (
+                <span
+                  className="badge badge-sm badge-ghost font-mono"
+                  data-testid="agent-config-identity-provider"
+                >
+                  {[provider, model].filter(Boolean).join(' / ')}
+                </span>
+              ) : null}
+            </div>
           </div>
         </header>
 
-        <label className="form-control block">
-          <span className="mb-1 block text-sm font-medium">Agent name</span>
-          <input
-            type="text"
-            className="input input-sm input-bordered w-full"
-            aria-label="Agent name"
-            data-testid="agent-config-name-input"
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') {
-                event.preventDefault()
-                void save()
-              }
-            }}
-            onFocus={(event) => event.stopPropagation()}
-            onPaste={(event) => event.stopPropagation()}
-          />
-        </label>
-
-        <label className="form-control block">
-          <span className="mb-1 block text-sm font-medium">Role</span>
-          <select
-            className="select select-sm select-bordered w-full"
-            aria-label="Role"
-            data-testid="agent-config-role"
-            value={role}
-            onChange={(event) => setRole(event.target.value as AgentRole)}
-          >
-            {ROLE_OPTIONS.map((option) => (
-              <option key={option.value} value={option.value}>
-                {option.label}
-              </option>
-            ))}
-          </select>
-        </label>
-
-        {isApi ? (
-          <label className="form-control block">
-            <span className="mb-1 block text-sm font-medium">Provider / model</span>
-            <select
-              className="select select-sm select-bordered w-full"
-              aria-label="Provider and model"
-              data-testid="agent-config-profile"
-              value={profileOverride}
-              onChange={(event) => setProfileOverride(event.target.value)}
-            >
-              <option value="">Use default inference</option>
-              {profileOptions.map((profile) => (
-                <option key={profile.id} value={profile.id}>
-                  {profileLabel(profile)}
-                </option>
-              ))}
-            </select>
-            <p className="mt-1 text-xs text-base-content/60">
-              Provider and model follow the selected inference profile.
-              {provider || model
-                ? ` Currently: ${[provider, model].filter(Boolean).join('/')}.`
-                : ''}
-            </p>
-          </label>
-        ) : null}
-
-        {workspaceEditable ? (
-          <label className="form-control block">
-            <span className="mb-1 block text-sm font-medium">Working folder</span>
-            <input
-              type="text"
-              className="input input-sm input-bordered w-full"
-              aria-label="Working folder"
-              data-testid="agent-config-folder"
-              placeholder="/path/to/project"
-              value={folder}
-              onChange={(event) => setFolder(event.target.value)}
-              onFocus={(event) => event.stopPropagation()}
-              onPaste={(event) => event.stopPropagation()}
-            />
-          </label>
-        ) : null}
-
-        {!isRemote ? (
-          <fieldset className="form-control" data-testid="agent-config-skills">
-            <legend className="mb-1 text-sm font-medium">Skills</legend>
-            {skillCatalog.length === 0 ? (
-              <p className="text-xs text-base-content/60">No skills available.</p>
-            ) : (
-              <div className="max-h-40 space-y-1 overflow-auto rounded-box border border-base-300 p-2">
-                {skillCatalog.map((skill) => (
-                  <label
-                    key={skill.name}
-                    className="flex cursor-pointer items-center gap-2 text-sm"
-                  >
-                    <input
-                      type="checkbox"
-                      className="checkbox checkbox-sm"
-                      checked={skills.includes(skill.name)}
-                      onChange={() => toggleSkill(skill.name)}
-                    />
-                    <span className="truncate">{skill.name}</span>
-                  </label>
-                ))}
-              </div>
-            )}
-          </fieldset>
-        ) : null}
-
-        {isApi ? (
-          <label className="form-control block">
-            <span className="mb-1 block text-sm font-medium">System instruction</span>
-            <textarea
-              className="textarea textarea-bordered w-full text-sm"
-              rows={5}
-              aria-label="System instruction"
-              data-testid="agent-config-instructions"
-              value={instructionDraft}
-              onChange={(event) => setInstructionDraft(event.target.value)}
-              onFocus={(event) => event.stopPropagation()}
-              onPaste={(event) => event.stopPropagation()}
-            />
-          </label>
-        ) : null}
-
-        {isApi ? (
-          <label className="form-control block">
-            <span className="mb-1 block text-sm font-medium">Sandbox tools</span>
-            <select
-              className="select select-sm select-bordered w-full"
-              aria-label="Sandbox tools"
-              data-testid="sandbox-opt-in"
-              value={sandboxChoice}
-              onChange={(event) => setSandboxChoice(event.target.value)}
-            >
-              <option value="settings">Follow global Settings</option>
-              <option value="daytona">Daytona (opt in)</option>
-              <option value="none">None (opt out)</option>
-            </select>
-            <span className="mt-1 block text-[11px] text-base-content/50">
-              Opt in attaches code/file tools to this agent alone; the global
-              provider stays untouched.
-            </span>
-          </label>
-        ) : null}
+        <AgentIdentityForm
+          values={values}
+          onChange={setValues}
+          options={options}
+          agentId={agentId}
+          nameField={{ label: 'Agent name', testId: 'agent-config-name-input' }}
+          effort={effort}
+          effortOptions={effortOptions}
+          onEffortChange={onEffortChange}
+          profiles={profiles}
+          skillCatalog={skillCatalog}
+          currentInference={{ provider, model }}
+          errors={validation}
+        />
 
         {error ? (
           <p className="text-sm text-error" role="alert">
@@ -365,12 +336,18 @@ export function AgentConfigSidepane({
           </p>
         ) : null}
 
+        {onOpenAdvancedSettings ? (
+          <button type="button" className="btn btn-ghost min-h-11 self-start" onClick={onOpenAdvancedSettings}>
+            Advanced settings
+          </button>
+        ) : null}
+
         <div className="mt-auto flex items-center gap-2">
           <button
             type="button"
             className="btn btn-primary btn-sm"
             data-testid="agent-config-save"
-            disabled={saving}
+            disabled={saving || Boolean(validation.name || validation.workspace)}
             onClick={() => void save()}
           >
             {saving ? 'Saving…' : saved ? 'Saved' : 'Save changes'}

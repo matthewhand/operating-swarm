@@ -79,7 +79,7 @@ function installProofFetch(): () => void {
       return jsonResponse({ object: 'routine_list', agent_id: 'codey', routines: [] })
     }
     if (url.includes('/sandbox-display')) {
-      return jsonResponse({ provider: 'none', display: null, reason: 'provider_not_daytona', available: false })
+      return jsonResponse({ provider: 'none', display: null, reason: 'no_sandbox_configured', available: false })
     }
     if (url.includes('/llm-profiles')) {
       return jsonResponse({
@@ -220,7 +220,7 @@ export function BadgePillProof1715() {
   return (
     <QueryClientProvider client={client}>
       <div
-        className="min-h-screen bg-base-100 text-base-content"
+        className="os-app-viewport-min bg-base-100 text-base-content"
         data-testid="badge-pill-1715-proof"
         data-proof-theme={theme}
         data-proof-folder={folder}

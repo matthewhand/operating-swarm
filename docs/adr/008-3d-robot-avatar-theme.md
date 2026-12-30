@@ -3,7 +3,7 @@
 - **Status:** Accepted — Phase 0 ADR shipped; **Phases 1–3 implemented** (theme enabled in pickers, lazy WebGL pose-player, 2×2 body/head combo catalog, status→clip wire). See CHANGELOG / FEATURE_STATUS.
 - **Date:** 2026-09-06 (amends the 2026-09-04 look-only draft that landed via [#675](https://github.com/matthewhand/open-swarm/pull/675))
 - **Issue:** [#667](https://github.com/matthewhand/open-swarm/issues/667) (REQ-194)
-- **Reachy report:** [reachy-3d-avatar-inspiration.md](../reports/reachy-3d-avatar-inspiration.md)
+- **Reachy report:** internal reference omitted from source export
 - **Related:** [#662](https://github.com/matthewhand/open-swarm/issues/662) (REQ-188C-3 one avatar-theme store — **closed**), [#346](https://github.com/matthewhand/open-swarm/issues/346) (REQ-34 Blobs, closed), [#540](https://github.com/matthewhand/open-swarm/issues/540) (REQ-144 Django prefs), [ADR-001](../ADR-001-primary-ui.md), [ADR-002](./002-config-ownership.md)
 - **Inspiration (external):** [matthewhand/reachy-subconscious-expression-app](https://github.com/matthewhand/reachy-subconscious-expression-app) — [PR #10](https://github.com/matthewhand/reachy-subconscious-expression-app/pull/10) cited on #667. Public corroboration: [pollen-robotics/reachy-mini-desktop-app](https://github.com/pollen-robotics/reachy-mini-desktop-app).
 - **Supersedes:** the 2026-09-04 draft’s **iframe-first** host path and **AnimationMixer / bone-name** rig. Those were parked as “pending Reachy audit.” The audit (PR #10 via #667) is now in the report.
@@ -12,7 +12,7 @@
 
 1. **Theme key** = the existing Rail store `swarm_avatar_theme` (value `robot3d`). No second persist key for the theme. Combo pick is a **sub-key** only while the theme is `robot3d`.
 2. **Host path** = **lazy `import()` of an extractable pose-player** on the **chat header** (one WebGL context). Do **not** iframe Glance. Do **not** add `three` to the chat graph until `robot3d` is selected.
-3. **Playback** = baked `MiniPose` sequences (or a pose stream), **not** `THREE.AnimationMixer` skeletal clips. See the [Reachy report](../reports/reachy-3d-avatar-inspiration.md).
+3. **Playback** = baked `MiniPose` sequences (or a pose stream), **not** `THREE.AnimationMixer` skeletal clips. See the internal reference omitted from source export.
 4. **Mix-and-match** (Phase 2) = `MiniPose` + head **attach offsets**, not bone-name swap.
 5. Custom uploaded 2D `avatar_path` still wins. No Neon. No secrets.
 
@@ -47,7 +47,7 @@ Evidence below is from `origin/main` at writing (`869aace9` and this branch). No
 
 | 2026-09-04 draft | After PR #10 / this amend |
 |---|---|
-| Sibling Reachy audit still pending | Report landed: [reachy-3d-avatar-inspiration.md](../reports/reachy-3d-avatar-inspiration.md) |
+| Sibling Reachy audit still pending | Report landed: internal reference omitted from source export |
 | Iframe → extractable viewer as Phase 1 pick | **Lazy WebGL on chat header.** Iframe of Glance is **rejected**. Same-origin iframe of the *extracted* player is a fallback only if the lazy module pollutes the SPA |
 | Clips = AnimationMixer / bone names | Clips = **`MiniPose` frame lists** (or pose stream) |
 | Phase 2 = shared `bones[]` + guessed URDF names | Phase 2 = **attach offsets** + the same MiniPose fields |
@@ -233,7 +233,7 @@ No Neon. No new env secrets. Viewer config is public static + the Rail theme key
 
 ## 8. Rig contract (pointer)
 
-Normative `MiniPose`, clip JSON, mix-and-match rules, and `Robot3dRigManifest` live in the [Reachy report §2](../reports/reachy-3d-avatar-inspiration.md). This ADR does not re-guess Pollen bone strings.
+Normative `MiniPose`, clip JSON, mix-and-match rules, and `Robot3dRigManifest` live in the internal reference omitted from source export. This ADR does not re-guess Pollen bone strings.
 
 Phase 1 ships one `kind: 'full'` mesh that already plays `idle` / `working`. Phase 2 must not land a second body or head until the manifest validator passes.
 

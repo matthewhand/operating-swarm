@@ -1,14 +1,22 @@
-import { lazy, Suspense, useCallback, useState } from 'react'
+import { SessionInbox, type InboxProps } from '../features/chat/workspace/SessionInbox'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { History } from 'lucide-react'
 import { useNavigate } from 'react-router-dom'
 import type { SessionPickerSession } from './SessionPicker'
 
 const SessionPicker = lazy(() => import('./SessionPicker'))
-import { createAgentSession, loadPickerSessions } from '../lib/agentSessions'
-import { setConversationIdForAgent } from '../lib/agentChat'
+import {
+  createAgentSession,
+  loadPickerSessions,
+  osSessionListState,
+  type OsSessionListState,
+} from '../lib/agentSessions'
+import { peekConversationIdForAgent } from '../lib/agentChat'
+import { apiSessionKey, rememberSession } from '../lib/selectedSessionLabel'
 import { sessionHref } from '../lib/scaleOutSessions'
 
 export interface ApiSessionSwitcherProps {
+  inbox?: InboxProps
   agentId: string
   agentName?: string
 }
@@ -22,37 +30,115 @@ export interface ApiSessionSwitcherProps {
  * affordance. This is the same chrome backed by the swarm-owned session API
  * the rail already uses (`loadPickerSessions` / `createAgentSession`).
  */
-export default function ApiSessionSwitcher({ agentId, agentName }: ApiSessionSwitcherProps) {
+import { getAgentDraft, isDraftsInitialized } from '../features/chat/usePerAgentDraft'
+import { listTaskSessions } from '../lib/agentChat'
+
+export default function ApiSessionSwitcher({ agentId, agentName, inbox }: ApiSessionSwitcherProps) {
   const navigate = useNavigate()
   const [open, setOpen] = useState(false)
   const [sessions, setSessions] = useState<readonly SessionPickerSession[] | null>(null)
+  const [listState, setListState] = useState<OsSessionListState>(() =>
+    osSessionListState({ loading: true }),
+  )
+  // A seat swap (the URL carries `agent=`) must not leave the previous seat's
+  // rows on screen, and a response for the previous seat must not land in the
+  // new one. `agentId` is the identity here, so it is the generation key.
+  const loadSeq = useRef(0)
+  const agentIdRef = useRef(agentId)
+  agentIdRef.current = agentId
   const label = (agentName || '').trim() || 'API agent'
 
-  const loadPicker = useCallback(async () => {
-    if (!agentId) return
-    setOpen(true)
+  useEffect(() => {
+    loadSeq.current += 1
     setSessions(null)
-    try {
-      setSessions(await loadPickerSessions(agentId))
-    } catch {
-      setSessions([])
-    }
+    setListState(osSessionListState({ loading: true }))
+    setOpen(false)
   }, [agentId])
+
+  const inline = Boolean(inbox)
+  // A same-seat history navigation must also supersede a pending selection.
+  const source = inbox?.source
+  const currentSource = useRef(source)
+  currentSource.current = source
+  const loadPicker = useCallback(async () => {
+    const requestedAgent = agentId
+    if (!requestedAgent) return
+    const seq = ++loadSeq.current
+    setOpen(!inline)
+    setSessions(null)
+    setListState(osSessionListState({ loading: true }))
+    try {
+      const rows = await loadPickerSessions(requestedAgent, {
+        strict: true,
+        keep: id => !isDraftsInitialized() || id === currentSource.current ||
+          id === new URLSearchParams(window.location.search).get('session') ||
+          id === peekConversationIdForAgent(requestedAgent) ||
+          listTaskSessions(requestedAgent).includes(id) || Boolean(getAgentDraft(requestedAgent, id)),
+      })
+      if (seq !== loadSeq.current || agentIdRef.current !== requestedAgent) return
+      for (const row of rows) rememberSession(apiSessionKey(requestedAgent, row.id), row)
+      setSessions(rows)
+      setListState(osSessionListState({ rows }))
+    } catch (err) {
+      if (seq !== loadSeq.current || agentIdRef.current !== requestedAgent) return
+      // Previously `setSessions([])`, which rendered as "no sessions yet": a
+      // failed /v1/agents/<id>/sessions/ read announced that this seat has no
+      // conversations. It has not been established either way.
+      setSessions([])
+      setListState(
+        osSessionListState({
+          error:
+            err instanceof Error && err.message ? err.message : 'Could not load sessions',
+        }),
+      )
+    }
+  }, [inline, agentId])
 
   const resume = useCallback(
     (sessionId: string) => {
-      setConversationIdForAgent(agentId, sessionId)
       navigate(sessionHref(agentId, sessionId))
     },
     [agentId, navigate],
   )
 
   const startNew = useCallback(async () => {
-    const created = await createAgentSession(agentId)
-    if (created?.id) resume(created.id)
+    const requestedAgent = agentId
+    try {
+      const created = await createAgentSession(requestedAgent)
+      if (created?.id && agentIdRef.current === requestedAgent) {
+        resume(created.id)
+        setOpen(false)
+      }
+    } catch (err) {
+      setListState(
+        osSessionListState({
+          error:
+            err instanceof Error && err.message ? err.message : 'Could not create session',
+        }),
+      )
+    }
   }, [agentId, resume])
 
+  useEffect(() => {
+    if (!inline) return
+    void loadPicker()
+    return () => { loadSeq.current += 1 }
+  }, [inline, loadPicker])
+
   if (!agentId) return null
+  if (inbox) return (
+    <SessionInbox {...inbox} state={listState} rows={sessions ?? []} onRefresh={loadPicker}
+      onOpen={(row) => { resume(row.id); return true }}
+      onNew={async () => {
+        const seq = loadSeq.current
+        const canCommit = () => seq === loadSeq.current && currentSource.current === source
+        const created = await createAgentSession(agentId, { canCommit })
+        if (!created?.id || !canCommit()) return false
+        void loadPicker()
+        resume(created.id)
+        return true
+      }} />
+  )
 
   return (
     <>
@@ -76,6 +162,8 @@ export default function ApiSessionSwitcher({ agentId, agentName }: ApiSessionSwi
         open={open}
         title={label}
         sessions={sessions ?? []}
+        listState={listState}
+        currentSessionId={peekConversationIdForAgent(agentId) ?? ''}
         onClose={() => setOpen(false)}
         onNewSession={() => {
           void startNew()

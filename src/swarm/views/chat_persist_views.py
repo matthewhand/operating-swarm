@@ -14,13 +14,13 @@ import json
 import logging
 from datetime import datetime, timezone
 
-from django.contrib.auth.decorators import login_required
 from django.http import HttpResponse, JsonResponse
 from django.utils.http import content_disposition_header
 from django.views.decorators.cache import never_cache
 from django.views.decorators.csrf import ensure_csrf_cookie
 from django.views.decorators.http import require_http_methods
 
+from swarm.auth import session_json_required
 from swarm.core import chat_attachments, chat_store
 from swarm.core.agent_kind import can_edit_agent_messages, classify_agent_kind
 from swarm.core.chat_compact import (
@@ -34,12 +34,43 @@ from swarm.core.thread_load import public_messages as _public_messages
 from swarm.models import ConversationSummary
 
 
+def _conversation_owned_by_other(user, conversation_id: str) -> bool:
+    """True when *conversation_id* belongs to a different Django user."""
+    cid = (conversation_id or "").strip()
+    if not cid:
+        return False
+    from swarm.models import ChatConversation
+
+    rows = list(
+        ChatConversation.objects.filter(conversation_id=cid)
+        .values_list("student_id", flat=True)[:1]
+    )
+    if not rows:
+        return False
+    owner_id = rows[0]
+    # A row with no owner is not this caller. Treating NULL like "missing"
+    # let a later get_or_create_session claim the transcript.
+    if owner_id is None:
+        return True
+    if not getattr(user, "is_authenticated", False):
+        return True
+    user_id = getattr(user, "id", None)
+    return user_id is None or owner_id != user_id
+
+
 def _usage_payload(*, user, agent: str, conversation_id: str, turns=None, model_id: str | None = None):
-    """#215: read-only usage snapshot. Failures stay off the main action path."""
+    """read-only usage snapshot. Failures stay off the main action path."""
     from swarm.core.context_usage import usage_snapshot
 
     cid = (conversation_id or "").strip()
     agent_id = chat_store.normalize_agent_id(agent)
+    if _conversation_owned_by_other(user, cid):
+        return usage_snapshot(
+            conversation_id="",
+            agent_id=agent_id,
+            turns=[],
+            model_id=model_id,
+        )
     rows = turns
     if rows is None:
         loaded = load_thread(
@@ -68,15 +99,17 @@ def _user_key(user) -> str:
     return chat_store.user_key_for(user)
 
 
-def _json_body(request) -> dict:
+def _json_body(request) -> dict | None:
     content_type = request.content_type or ""
-    if "application/json" in content_type:
+    if content_type == "application/json":
         try:
-            payload = json.loads(request.body.decode() or "{}")
+            payload = json.loads(request.body)
         except (UnicodeDecodeError, json.JSONDecodeError):
-            return {}
-        return payload if isinstance(payload, dict) else {}
-    return {}
+            return None
+        return payload if isinstance(payload, dict) else None
+    if content_type in {"application/x-www-form-urlencoded", "multipart/form-data"}:
+        return {}
+    return None if request.body else {}
 
 
 def _summaries_for(*conversation_ids: str) -> tuple[str, list[dict]]:
@@ -139,12 +172,12 @@ def _sync_django_and_memory(
             touch_session(chat, messages, agent_id=agent_id)
         except Exception:
             logger.exception("Failed to touch Django session %s", cid)
-        # #731: background semantic retitle when the title is still raw.
+        # background semantic retitle when the title is still raw.
         from swarm.core.agent_sessions import schedule_session_retitle
         schedule_session_retitle(chat, messages=messages)
 
 
-@login_required
+@session_json_required
 @ensure_csrf_cookie
 @never_cache
 @require_http_methods(["GET", "POST", "PATCH"])
@@ -153,6 +186,15 @@ def chat_thread(request):
     from swarm.core.agent_settings import is_new_chat_per_task
     from swarm.core.session_policy import list_active_task_sessions, resolve_on_mode_conversation
 
+    body = {}
+    if request.method in ("PATCH", "POST"):
+        body = _json_body(request)
+        if body is None:
+            return JsonResponse({"error": "Expected a JSON object."}, status=400)
+
+    if (body_cid := body.get("conversation_id")) is not None and not isinstance(body_cid, str):
+        return JsonResponse({"error": "conversation_id must be a string."}, status=400)
+
     agent_raw = request.GET.get("agent")
     agent = chat_store.normalize_agent_id(agent_raw)
     if agent_raw and str(agent_raw).startswith(("remote:", "remote-")):
@@ -160,19 +202,53 @@ def chat_thread(request):
         # SPA status appends) persist their transcripts under the remote_harness
         # blueprint agent — the id the chat websocket send frame uses — not the
         # rail id. Map here so GET hydrate / POST append land on the same thread
-        # file the websocket reads and writes (issue #131).
+        # file the websocket reads and writes.
         agent = "remote_harness"
     user_key = _user_key(request.user)
     default_cid = chat_store.conversation_id_for(request.user, agent)
     conversation_id = default_cid
     requested_cid = (request.GET.get("conversation_id") or "").strip()
-    if request.method in ("PATCH", "POST"):
-        body = _json_body(request)
-        if isinstance(body.get("conversation_id"), str) and body["conversation_id"].strip():
-            requested_cid = body["conversation_id"].strip()
+    if body_cid is not None:
+        requested_cid = body_cid.strip() or requested_cid
+    # Old one-agent hydrate/append/edit code has no member selector. The owner
+    # gets an explicit refusal rather than a derived JSON cache written into
+    # the shared timeline. Anyone else gets the ordinary missing-thread path:
+    # naming the room would tell them an id they do not own is a live room.
+    # The derived default id is not a request for that room. When a room was
+    # bound to it, open the same single-seat stand-in the session list uses.
+    from swarm.models import ChatConversation
+    if not requested_cid and ChatConversation.objects.filter(
+        conversation_id=default_cid, student=request.user, room__isnull=False,
+    ).exists():
+        from swarm.core.agent_sessions import ensure_default_session, existing_default_session
+
+        resolve_default = existing_default_session if request.method == "GET" else ensure_default_session
+        seat = resolve_default(request.user, agent)
+        if seat is None:
+            return JsonResponse({"error": "room_route_required"}, status=409)
+        default_cid = seat.conversation_id
+        conversation_id = default_cid
+    probe = requested_cid or default_cid
+    if agent == "remote_harness" and probe:
+        from swarm.core.native_session_history import NativeHistoryUnavailable, check_cached_native_access
+
+        try:
+            check_cached_native_access(request.user, agent_raw, probe)
+        except NativeHistoryUnavailable as exc:
+            if str(exc) == "private_native":
+                return JsonResponse({"error": "private_native_history",
+                                     "detail": "Sign in as owner to read provider history."}, status=403)
+            return JsonResponse({"error": "native_instance_mismatch",
+                                 "detail": "Reopen the conversation from its original provider instance."}, status=409)
+    if probe and ChatConversation.objects.filter(
+        conversation_id=probe, student=request.user, room__isnull=False,
+    ).exists():
+        return JsonResponse({"error": "room_route_required"}, status=409)
     fresh_task = is_new_chat_per_task(agent)
     # REQ-171C-4 / C-H7: mint or refuse reuse before loading the old Django row.
-    minted = resolve_on_mode_conversation(request.user, agent, requested_cid)
+    minted = resolve_on_mode_conversation(
+        request.user, agent, requested_cid, persist=request.method != "GET",
+    )
     session_id = ""
     session_missing = False
     if minted is not None:
@@ -194,7 +270,7 @@ def chat_thread(request):
                 IN_MEMORY_CONVERSATIONS.pop(ck, None)
                 IN_MEMORY_UI_EVENTS.pop(ck, None)
 
-    # #1319: newest-first hydration paging. Only GET honours ?limit/?before;
+    # newest-first hydration paging. Only GET honours ?limit/?before;
     # append/edit (POST/PATCH) always load the full thread so a bounded page
     # can never drop older turns from the persisted transcript.
     page_limit = None
@@ -225,26 +301,18 @@ def chat_thread(request):
     )
     record = loaded.record
     turns, events = list(loaded.turns), list(loaded.events)
+    foreign_requested = bool(
+        requested_cid and _conversation_owned_by_other(request.user, requested_cid)
+    )
+    if foreign_requested:
+        turns, events = [], []
+        session_missing = True
 
     is_herdr = bool(
         (agent_raw and str(agent_raw).startswith(("remote:herdr", "remote-herdr")))
         or (requested_cid and requested_cid.startswith("remote-herdr"))
     )
-    # #1228: a TrueForge session created on the harness itself has no local
-    # rows — hydrate from GET /api/v1/sessions/{sid}/turns like the herdr
-    # pane-text backfill below. Local rows always win; the harness is only
-    # consulted on a genuine miss.
-    is_trueforge = bool(
-        (agent_raw and str(agent_raw).startswith(("remote:trueforge", "remote-trueforge")))
-        or (requested_cid and requested_cid.startswith("remote-trueforge"))
-    )
-    tf_session_target = ""
-    if is_trueforge:
-        if requested_cid and requested_cid.startswith("remote-trueforge-"):
-            tf_session_target = requested_cid[len("remote-trueforge-") :]
-        elif requested_cid:
-            tf_session_target = requested_cid
-    if is_herdr:
+    if not foreign_requested and is_herdr:
         from swarm.core.remotes import (
             read_herdr_recent,
             read_herdr_recent_raw,
@@ -268,6 +336,7 @@ def chat_thread(request):
                             "content": recent,
                             "raw_response": raw_recent,
                             "ts": datetime.now(timezone.utc).isoformat(),
+                            "rail_time_unknown": True,
                         }
                     ]
                 elif flush_requested and turns and turns[-1].get("content") != recent:
@@ -277,6 +346,7 @@ def chat_thread(request):
                             "content": recent,
                             "raw_response": raw_recent,
                             "ts": datetime.now(timezone.utc).isoformat(),
+                            "rail_time_unknown": True,
                         }
                     )
         for item in turns:
@@ -284,56 +354,26 @@ def chat_thread(request):
                 if not item.get("raw_response"):
                     item["raw_response"] = item["content"]
                 item["content"] = sanitize_herdr_response(item["content"])
-    if is_trueforge and tf_session_target and not turns:
-        from swarm.core.remote_impls.trueforge import read_trueforge_recent_turns
+    if (
+        request.method == "GET" and not foreign_requested
+        and not turns and not page_before and minted is None
+        and requested_cid and str(agent_raw).startswith(("remote:", "remote-"))
+    ):
+        from swarm.core.native_session_history import NativeHistoryUnavailable, native_session_history
 
-        hydrated = read_trueforge_recent_turns(
-            "trueforge",
-            tf_session_target,
-            timeout=12.0,
-        )
-        if hydrated:
-            turns = [
-                {
-                    "role": row["role"],
-                    "content": row["content"],
-                    "ts": datetime.now(timezone.utc).isoformat(),
-                }
-                for row in hydrated
-            ]
-    # Hermes sessions are created on the gateway and resume by session_id, so a
-    # session picked from the navbar History has no local rows until the first
-    # send. Hydrate its real transcript (GET /api/sessions/{sid}/messages);
-    # local rows always win, the harness is only consulted on a genuine miss.
-    hermes_remote_name = ""
-    hermes_session_target = ""
-    if agent_raw and str(agent_raw).startswith(("remote:hermes", "remote-hermes")):
-        hermes_remote_name = (
-            str(agent_raw).replace("remote:", "", 1).replace("remote-", "", 1)
-        )
-    elif requested_cid and requested_cid.startswith("remote-hermes"):
-        hermes_remote_name = "hermes"
-    if hermes_remote_name:
-        prefix = f"remote-{hermes_remote_name}-"
-        if requested_cid and requested_cid.startswith(prefix):
-            hermes_session_target = requested_cid[len(prefix) :]
-    if hermes_remote_name and hermes_session_target and not turns:
-        from swarm.core.remote_impls.hermes import read_hermes_recent_turns
-
-        hydrated = read_hermes_recent_turns(
-            hermes_remote_name,
-            hermes_session_target,
-            timeout=12.0,
-        )
-        if hydrated:
-            turns = [
-                {
-                    "role": row["role"],
-                    "content": row["content"],
-                    "ts": datetime.now(timezone.utc).isoformat(),
-                }
-                for row in hydrated
-            ]
+        try:
+            turns = native_session_history(request.user, str(agent_raw), requested_cid, page_limit)
+        except NativeHistoryUnavailable as exc:
+            kind = str(exc)
+            if kind == "private_native":
+                return JsonResponse({"error":"private_native_history","detail":"Sign in as owner to read provider history."},status=403)
+            if kind not in {"openmuse","trueforge"}:
+                raise
+            title = "OpenMuse" if kind == "openmuse" else "TrueForge"
+            return JsonResponse({
+                "error": f"{kind}_history_unavailable",
+                "detail": f"History could not be loaded. Retry or open the session in {title}.",
+            }, status=502)
     if (
         minted is None
         and requested_cid
@@ -348,8 +388,13 @@ def chat_thread(request):
         conversation_id = requested_cid
     elif minted is None and record and record.get("conversation_id") and not fresh_task:
         conversation_id = record["conversation_id"]
+    if foreign_requested:
+        session_missing = True
+        turns, events = [], []
     # REQ-105: never fall back to another conversation's compact tree.
-    if minted is not None:
+    if foreign_requested:
+        summaries = []
+    elif minted is not None:
         summaries = [summary_to_dict(row) for row in list_summaries(conversation_id)]
     elif requested_cid:
         summaries = [summary_to_dict(row) for row in list_summaries(requested_cid)]
@@ -363,12 +408,15 @@ def chat_thread(request):
     sessions = list_active_task_sessions(user_key, agent) if fresh_task else []
     kind = classify_agent_kind(agent_raw or agent)
     session_title = ""
-    if not session_missing:
+    conversation_persisted = None
+    if not session_missing and not foreign_requested:
         try:
-            from swarm.core.agent_sessions import get_or_create_session
-
-            row = get_or_create_session(request.user, conversation_id, agent_id=agent)
-            session_title = row.title or ""
+            stored_title = ChatConversation.objects.filter(
+                student=request.user, conversation_id=conversation_id, agent_id=agent,
+                room__isnull=True, trashed_at__isnull=True, purged_at__isnull=True,
+            ).values_list("title", flat=True).first()
+            conversation_persisted = stored_title is not None
+            session_title = stored_title or ""
         except Exception:
             session_title = ""
 
@@ -388,6 +436,7 @@ def chat_thread(request):
         "agent_id": agent,
         "conversation_id": conversation_id,
         "session_title": session_title,
+        "conversation_persisted": conversation_persisted,
         "kind": kind,
         "server_managed_context": server_managed,
         # REQ-808: CLI threads are editable too (edit restarts the provider
@@ -399,36 +448,48 @@ def chat_thread(request):
         "messages": _thread_payload_messages(turns, events),
         "turns": _public_messages(turns),
         "ui_events": _public_messages(events),
-        # #1319: older-page cursor for newest-first hydration.
+        # older-page cursor for newest-first hydration.
         "has_more": loaded.has_more,
         "cursor": loaded.next_cursor,
         "summaries": summaries if not (fresh_task and not requested_cid) else [],
         "context_meta": {},
     }
-    try:
-        from swarm.core.context_cull_policy import last_context_event_for_popup, load_context_meta
-
-        meta = load_context_meta(conversation_id)
-        if not meta.get("last_event"):
-            meta["last_event"] = last_context_event_for_popup(conversation_id)
-        payload["context_meta"] = meta
-    except Exception:
+    if foreign_requested:
         payload["context_meta"] = {"start_offset": 0, "last_event": None}
+    else:
+        try:
+            from swarm.core.context_cull_policy import last_context_event_for_popup, load_context_meta
+
+            meta = load_context_meta(conversation_id)
+            if not meta.get("last_event"):
+                meta["last_event"] = last_context_event_for_popup(conversation_id)
+            payload["context_meta"] = meta
+        except Exception:
+            payload["context_meta"] = {"start_offset": 0, "last_event": None}
     if request.method == "GET":
+        from swarm.core.rail_preview_owner import rail_preview_owner
+
+        owner = rail_preview_owner(request.user) if not session_missing and not foreign_requested else None
+        if owner is not None:
+            payload["rail_cache_scope"] = owner
         response = JsonResponse(payload)
-        response["Cache-Control"] = "no-cache, no-store, must-revalidate, max-age=0"
+        response["Cache-Control"] = "private, no-cache, no-store, must-revalidate, max-age=0"
         response["Pragma"] = "no-cache"
         return response
 
     if request.method == "POST":
-        body = _json_body(request)
         if str(body.get("action") or "").strip().lower() == "clear":
+            if foreign_requested:
+                return JsonResponse({"error": "Forbidden."}, status=403)
             try:
                 from swarm.core.chat_repository import clear_thread
 
                 clear_thread(request.user, conversation_id, agent_id=agent)
+            except PermissionError:
+                return JsonResponse({"error": "Forbidden."}, status=403)
             except OSError:
                 logger.exception("Failed to clear canonical chat for %s/%s", user_key, agent)
+                return JsonResponse({"error": "Could not clear the local conversation."}, status=503)
             _sync_django_and_memory(
                 request.user,
                 [],
@@ -500,6 +561,26 @@ def chat_thread(request):
                         conversation_id,
                         current_turns[-1],
                     )
+            except PermissionError:
+                # The ownership decision is already made, in one owner:
+                # ``get_or_create_session`` refuses to hand another account a row
+                # that belongs to someone else. Letting that refusal escape
+                # answered **500** and logged a traceback carrying this server's
+                # absolute paths, which inverts the convention this route already
+                # follows two branches above: a read of another account's
+                # conversation is invisible (200, empty), so a *write* to one must
+                # be forbidden (403) rather than reported as a server fault. The
+                # refusal is unchanged; only the status it travelled as was wrong.
+                logger.info(
+                    "Refused a thread write to %s/%s for a conversation this "
+                    "account does not own",
+                    user_key,
+                    agent,
+                )
+                return JsonResponse(
+                    {"error": "This conversation belongs to another account."},
+                    status=403,
+                )
             except OSError:
                 logger.exception("Failed to append canonical chat for %s/%s", user_key, agent)
                 return JsonResponse(
@@ -524,104 +605,67 @@ def chat_thread(request):
             return JsonResponse(payload)
         return JsonResponse({"error": "message must be provided."}, status=400)
 
+    if request.method == "PATCH" and foreign_requested:
+        return JsonResponse(
+            {"error": "This conversation belongs to another account."},
+            status=403,
+        )
     if not can_edit_agent_messages(agent_raw or agent):
         return JsonResponse(
             {"error": "Edits are only allowed on API-agent threads."},
             status=403,
         )
-    body = _json_body(request)
     index = body.get("index")
     content = body.get("content")
     if type(index) is not int:
         return JsonResponse({"error": "index must be an integer."}, status=400)
     if not isinstance(content, str):
         return JsonResponse({"error": "content must be a string."}, status=400)
-    current_turns = list(turns)
-    if index < 0 or index >= len(current_turns):
+    from swarm.core.message_edits import edit_saved_message, publish_edit
+    from swarm.core.reply_threads import clean_link
+
+    key = body.get("message_id")
+    if key is not None:
+        matches = [i for i, turn in enumerate(turns) if clean_link(turn.get("reply_link")).get("id") == key]
+        if not isinstance(key, str) or len(matches) != 1:
+            return JsonResponse({"error": "No message with that identity."}, status=404)
+        index = matches[0]
+    if index < 0 or index >= len(turns):
         return JsonResponse({"error": "No message at that index."}, status=404)
-    updated = dict(current_turns[index])
-    updated["content"] = content
-    updated["edited"] = True
-    current_turns[index] = updated
-    from swarm.core.chat_repository import sync_transcript
-
+    source = turns[index]
+    expected = body.get("expected_content")
+    if expected is not None and (
+        not isinstance(expected, str) or (source.get("content") or "").strip() != expected.strip()
+    ):
+        return JsonResponse({"error": "This message changed. Reload before editing it."}, status=409)
     try:
-        sync_transcript(
-            request.user,
-            conversation_id,
-            current_turns,
-            agent_id=agent,
-            ui_events=events,
-            session_id=conversation_id if conversation_id != default_cid else "",
-        )
-        _sync_django_and_memory(
-            request.user,
-            current_turns,
-            [conversation_id],
-            agent_id=agent,
-            ui_events=events,
-        )
+        cli_reset = edit_saved_message(request.user, conversation_id, agent, source, index, content)
+        current_turns, events = publish_edit(request.user, conversation_id, agent)
+        if cli_reset:
+            payload["kind"] = "cli"
+            payload["session_reset"] = True
+            payload["cli_session_reset"] = True
+    except LookupError:
+        return JsonResponse({"error": "No editable message in this conversation."}, status=404)
+    except ValueError as exc:
+        return JsonResponse({"error": str(exc)}, status=409)
     except OSError:
-        logger.exception("Failed to persist edited chat for %s/%s", user_key, agent)
-        return JsonResponse(
-            {"error": "Could not persist the edit. See server logs."},
-            status=500,
-        )
-    # REQ-808: CLI-thread edit → clear cli_sessions + settings mirror + watch
-    from swarm.core.cli_sessions import clear_cli_session, put_cli_session
-    from swarm.core import chat_store as cs
-
-    # Clear any stored CLI session ids for the edited thread
-    user_key_local = _user_key(request.user)
-    # Determine which CLIs were involved in the thread (from turns)
-    involved_clis: set[str] = set()
-    for turn in current_turns:
-        role = turn.get("role", "")
-        # Check for cli_name in turn metadata or content
-        if isinstance(turn.get("content"), dict):
-            cli = turn["content"].get("cli_name") or turn["content"].get("name")
-            if cli:
-                involved_clis.add(cli)
-        # Also check top-level cli_name
-        cli = turn.get("cli_name")
-        if cli:
-            involved_clis.add(cli)
-
-    # Clear cli_sessions for each involved CLI. Scope the clear to THIS
-    # conversation: since #1690 the id lives on the conversation's own record
-    # (``<agent>__<conversation_id>.json``), so a clear that omits the
-    # conversation id lands on the agent's default file and leaves the id the
-    # next turn is about to resume still in place (#1690). ``conversation_id``
-    # is already resolved above (requested → record → default).
-    for cli_name in involved_clis:
-        clear_cli_session(
-            user_key=user_key_local,
-            agent_id=agent,
-            cli_name=cli_name,
-            conversation_id=conversation_id,
-        )
-
-    # Mirror: also clear any session-level flags that should reset on edit
-    # (e.g. session_reset status line, cli_session_reset toast)
-    # The frontend will read these from the response payload
-    payload["session_reset"] = True
-    payload["cli_session_reset"] = True
-
-    # Edit already went through ChatRepository above. Memory is updated there.
+        logger.exception("Failed to refresh edited chat for %s/%s", user_key, agent)
+        return JsonResponse({"error": "Could not confirm the edit. Reload the conversation."}, status=503)
     payload["messages"] = _thread_payload_messages(current_turns, events)
     payload["turns"] = _public_messages(current_turns)
     payload["ui_events"] = _public_messages(events)
     return JsonResponse(payload)
 
 
-@login_required
+@session_json_required
 @ensure_csrf_cookie
 @require_http_methods(["GET"])
 def chat_raw_context(request):
-    """#224: exactly what the model sees for one conversation — read-only.
+    """exactly what the model sees for one conversation — read-only.
 
     Reuses the production context builder (``context_for_conversation``), so
-    the payload is the honest splice: spliced summary trees (with the #214
+    the payload is the honest splice: spliced summary trees (with the
     include-in-context state marked), uncovered raw turns, and the cull
     offset. No fabrication; no transcript mutation.
     """
@@ -632,6 +676,18 @@ def chat_raw_context(request):
     requested_cid = (request.GET.get("conversation_id") or "").strip()
     if not requested_cid:
         return JsonResponse({"error": "conversation_id required"}, status=400)
+    if _conversation_owned_by_other(request.user, requested_cid):
+        return JsonResponse(
+            {
+                "conversation_id": requested_cid,
+                "agent_id": agent,
+                "context": [],
+                "summaries_included": [],
+                "summaries_excluded": [],
+                "cull_offset": 0,
+                "raw_turn_count": 0,
+            }
+        )
     loaded = load_thread(
         request.user,
         agent,
@@ -671,11 +727,11 @@ def chat_raw_context(request):
     )
 
 
-@login_required
+@session_json_required
 @ensure_csrf_cookie
 @require_http_methods(["GET"])
 def chat_context_usage(request):
-    """#215: per-seat context-window usage — read-only estimate.
+    """per-seat context-window usage — read-only estimate.
 
     Tokens of current model context (messages + spliced summaries +
     system/instructions + tool-schema overhead) against the seat's declared
@@ -734,6 +790,19 @@ def chat_attachment_upload(request):
     name = chat_attachments.safe_display_name(getattr(uploaded, "name", "") or "file")
     content_type = (getattr(uploaded, "content_type", None) or "").strip()[:255]
     conversation_id = (request.POST.get("conversation_id") or "").strip()[:255]
+    if conversation_id:
+        from swarm.models import ChatConversation
+
+        existing = (
+            ChatConversation.objects.filter(conversation_id=conversation_id)
+            .only("student_id")
+            .first()
+        )
+        if existing is not None and existing.student_id != request.user.pk:
+            return JsonResponse(
+                {"error": "This conversation belongs to another account."},
+                status=403,
+            )
     data = uploaded.read()
     if len(data) > chat_attachments.MAX_ATTACHMENT_BYTES:
         return JsonResponse(
@@ -767,7 +836,7 @@ def chat_attachment_upload(request):
 
 @require_http_methods(["GET"])
 def chat_attachment_content(request, attachment_id):
-    """Owner-only bytes for a stored attachment (#1322 audio bubbles).
+    """Owner-only bytes for a stored attachment (audio bubbles).
 
     Same session gate as upload. Inline playback, no secrets in the body.
     Another user's id is 404 so existence is not leaked.
@@ -805,11 +874,16 @@ def chat_attachment_content(request, attachment_id):
     return response
 
 
-@login_required
+@session_json_required
 @require_http_methods(["POST"])
 def chat_compact(request):
     """LLM-summarise the current backlog (or a selected span) into a nested summary."""
     payload = _json_body(request)
+    if payload is None:
+        return JsonResponse({"error": "Expected a JSON object."}, status=400)
+    for key in ("agent", "agent_id", "conversation_id"):
+        if payload.get(key) is not None and not isinstance(payload[key], str):
+            return JsonResponse({"error": f"{key} must be a string."}, status=400)
     agent = chat_store.normalize_agent_id(
         payload.get("agent") or payload.get("agent_id") or request.POST.get("agent_id")
     )
@@ -876,15 +950,17 @@ def chat_compact(request):
     return JsonResponse(payload)
 
 
-@login_required
+@session_json_required
 @require_http_methods(["POST"])
 def chat_summary_toggle_context(request):
-    """#214: toggle a summary's include_in_context (default True keeps today's behavior).
+    """toggle a summary's include_in_context (default True keeps today's behavior).
 
     Unticked = the summary (and the raw span it replaced) stops feeding model
     context — a lightweight "new chat". The transcript row is untouched.
     """
     payload = _json_body(request)
+    if payload is None:
+        return JsonResponse({"error": "Expected a JSON object."}, status=400)
     summary_id = payload.get("summary_id")
     try:
         summary_id = int(summary_id)
@@ -898,7 +974,7 @@ def chat_summary_toggle_context(request):
     except ConversationSummary.DoesNotExist:
         return JsonResponse({"error": "Summary not found."}, status=404)
     owner = row.conversation.student
-    if owner is not None and request.user.pk != owner.pk:
+    if owner is None or request.user.pk != owner.pk:
         return JsonResponse({"error": "Not your conversation."}, status=403)
     row.include_in_context = include
     row.save(update_fields=["include_in_context"])
@@ -915,11 +991,16 @@ def chat_summary_toggle_context(request):
     return JsonResponse(body)
 
 
-@login_required
+@session_json_required
 @require_http_methods(["POST"])
 def chat_context_start(request):
     """REQ-121: start chat context from a chosen message (cull mode)."""
     payload = _json_body(request)
+    if payload is None:
+        return JsonResponse({"error": "Expected a JSON object."}, status=400)
+    for key in ("agent", "agent_id", "conversation_id"):
+        if payload.get(key) is not None and not isinstance(payload[key], str):
+            return JsonResponse({"error": f"{key} must be a string."}, status=400)
     agent = chat_store.normalize_agent_id(
         payload.get("agent") or payload.get("agent_id") or request.POST.get("agent_id")
     )
@@ -953,7 +1034,11 @@ def chat_context_start(request):
     except (TypeError, ValueError):
         return JsonResponse({"error": "start_offset must be an integer."}, status=400)
 
-    from swarm.core.context_cull_policy import preview_start_from_here
+    from swarm.core.context_cull_policy import (
+        FOREIGN_CONVERSATION,
+        FOREIGN_CONVERSATION_INFO,
+        preview_start_from_here,
+    )
 
     result = preview_start_from_here(
         user=request.user,
@@ -987,23 +1072,36 @@ def chat_context_start(request):
         return JsonResponse({"error": result.info or "Unknown message id.", **body}, status=400)
     if result.reason == "missing_start":
         return JsonResponse({"error": result.info or "start_offset required.", **body}, status=400)
+    if result.reason == FOREIGN_CONVERSATION:
+        # The refusal is `ensure_transcript`'s, carried out by
+        # `preview_start_from_here`; only the status is added here. It is the
+        # same 403 the rest of this route family already uses for a
+        # cross-account write — `/chat/thread/` append (A-098),
+        # `/chat/compact/`, `/chat/summary/toggle-context/` — so this route
+        # stops being the one member of the family that answered 200 and
+        # mutated somebody else's row.
+        return JsonResponse(
+            {"error": result.info or FOREIGN_CONVERSATION_INFO, **body},
+            status=403,
+        )
     return JsonResponse(body)
 
 
-@login_required
+@session_json_required
 @require_http_methods(["POST"])
 def chat_retention_action(request):
     """Archive / restore / empty-trash on the canonical database threads."""
-    action = (request.POST.get("action") or "").strip()
-    raw_agent = request.POST.get("agent_id")
-    if not action and request.body:
-        try:
-            body_data = json.loads(request.body)
-            if isinstance(body_data, dict):
-                action = (body_data.get("action") or "").strip()
-                raw_agent = body_data.get("agent_id")
-        except (ValueError, TypeError):
-            pass
+    if request.content_type == "application/json":
+        body = _json_body(request)
+        if body is None:
+            return JsonResponse({"error": "Expected a JSON object."}, status=400)
+    else:
+        body = request.POST
+    action = body.get("action")
+    raw_agent = body.get("agent_id")
+    if not isinstance(action, str) or (raw_agent is not None and not isinstance(raw_agent, str)):
+        return JsonResponse({"success": False, "error": "Unknown action or invalid agent."}, status=400)
+    action = action.strip()
 
     if action not in _ALLOWED_ACTIONS:
         return JsonResponse({"success": False, "error": "Unknown action."}, status=400)

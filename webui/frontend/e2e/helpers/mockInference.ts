@@ -65,13 +65,19 @@ async function stubChatApis(page: Page): Promise<void> {
       body: JSON.stringify(EMPTY_LIST),
     })
   })
-  await page.route('**/health**', async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ status: 'ok' }),
-    })
-  })
+  // Pathname predicate, not a `**/health**` glob: that glob also matches the
+  // built `health-*.js` / `healthThrottle-*.js` chunks and answers a module
+  // script with JSON, which blanks the page. Only the API path is health.
+  await page.route(
+    (url) => url.pathname === '/health' || url.pathname.startsWith('/health/'),
+    async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ status: 'ok' }),
+      })
+    },
+  )
 }
 
 /**

@@ -206,7 +206,7 @@ class SafetyVerdict:
     raw: str = ""
     always_allowed: bool = False
     channel: str = CHANNEL_API
-    # #1312: audit-friendly command-allowlist context.
+    # audit-friendly command-allowlist context.
     reason: str = ""
     code: str = ""
     command_outcome: str = ""
@@ -337,7 +337,7 @@ def approve_pending_tool_call(
     Always-allowed tool name on this agent: approved, no prompt.
     Wired + concerned: ``elicit_fn`` is called; missing elicit → denied.
 
-    #1312: a per-agent exact-command allowlist runs first. ``deny`` is final —
+    a per-agent exact-command allowlist runs first. ``deny`` is final —
     it cannot be overridden by ``Always allow``. ``ask`` forces elicitation.
     """
     args = arguments or {}
@@ -639,7 +639,7 @@ async def approve_pending_tool_call_async(
         always_allow=always_allow,
         safety_assigned=safety_assigned,
     )
-    # #1312: an allowlist `deny` is final — never elicit an override.
+    # an allowlist `deny` is final — never elicit an override.
     if preview.command_outcome == command_allowlist.OUTCOME_DENY:
         return preview
     force_concern = preview.command_outcome == command_allowlist.OUTCOME_ASK

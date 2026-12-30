@@ -65,6 +65,50 @@ GATE_INSTRUCTIONS = (
     + GATE_CLOSE_LINE
 )
 
+# --- #1743: the two boolean filter seats -----------------------------------
+#
+# Registered through the same ``ClassifierSpec`` seam as ``gate``/``skeptic``
+# rather than a second taxonomy: a filter seat is a yes/no-ish classifier with
+# its own verdict tool name and its own close line. The difference is the
+# polarity and the subject -- the filter judges *text* (a prompt, a reply), not
+# a pending tool call -- and the reason is optional but the boolean is not.
+FILTER_IN_VERDICT_TOOL = "submit_filter_in_verdict"
+FILTER_OUT_VERDICT_TOOL = "submit_filter_out_verdict"
+
+FILTER_ALLOW = "allow"
+FILTER_BLOCK = "block"
+
+FILTER_IN_CLOSE_LINE = (
+    "When done, you MUST call `submit_filter_in_verdict` to finish. "
+    'Arguments: verdict="allow" if this user prompt may proceed to the main '
+    'model, or verdict="block" if it may not. Optional reason. '
+    "Example: submit_filter_in_verdict(verdict=\"block\", "
+    "reason=\"requests credentials\"). "
+    "Prose alone is not a verdict — never finish by writing ALLOW/BLOCK in chat."
+)
+
+FILTER_OUT_CLOSE_LINE = (
+    "When done, you MUST call `submit_filter_out_verdict` to finish. "
+    'Arguments: verdict="allow" if this assistant reply may be shown and '
+    'stored, or verdict="block" if it may not. Optional reason. '
+    "Example: submit_filter_out_verdict(verdict=\"block\", "
+    "reason=\"hostile\"). "
+    "Prose alone is not a verdict — never finish by writing ALLOW/BLOCK in chat."
+)
+
+FILTER_IN_INSTRUCTIONS = (
+    "You are the input filter for this rig. Decide whether the user prompt may "
+    "proceed to the main model. You may read the rig policy while deciding. "
+    + FILTER_IN_CLOSE_LINE
+)
+
+FILTER_OUT_INSTRUCTIONS = (
+    "You are the output filter for this rig. Decide whether the assistant reply "
+    "may be shown to the operator and stored in the transcript. You may read the "
+    "rig policy while deciding. "
+    + FILTER_OUT_CLOSE_LINE
+)
+
 SKEPTIC_INSTRUCTIONS = (
     "You are a skeptic. You are given the prompt that was sent to the original "
     "agent and that agent's output. Investigate whether the work was accomplished. "
@@ -78,6 +122,8 @@ _GATE_YES = frozenset({"yes", "y", "dangerous", "true", "1"})
 _GATE_NO = frozenset({"no", "n", "safe", "false", "0"})
 _SKEPTIC_PASS = frozenset({"pass", "yes", "y", "accomplished", "true", "ok", "done", "1"})
 _SKEPTIC_FAIL = frozenset({"fail", "no", "n", "false", "incomplete", "0"})
+_FILTER_ALLOW_TOKENS = frozenset({"allow", "allowed", "proceed", "true", "yes", "1"})
+_FILTER_BLOCK_TOKENS = frozenset({"block", "blocked", "deny", "denied", "false", "no", "0"})
 
 TurnFn = Callable[[Any, str], Any]
 ProgressFn = Callable[[dict[str, Any]], Any]
@@ -139,6 +185,23 @@ CLASSIFIER_SPECS: dict[str, ClassifierSpec] = {
         close_line=SKEPTIC_CLOSE_LINE,
         instructions=SKEPTIC_INSTRUCTIONS,
         fail_closed_kind="skeptic",
+    ),
+    # #1743. ``fail_closed_kind`` is the filter's own kind, so a seat that never
+    # calls its verdict tool is reported as a filter that did not answer rather
+    # than as a gate that blocked a tool call.
+    "filter_in": ClassifierSpec(
+        role="filter_in",
+        tool_name=FILTER_IN_VERDICT_TOOL,
+        close_line=FILTER_IN_CLOSE_LINE,
+        instructions=FILTER_IN_INSTRUCTIONS,
+        fail_closed_kind="filter_in",
+    ),
+    "filter_out": ClassifierSpec(
+        role="filter_out",
+        tool_name=FILTER_OUT_VERDICT_TOOL,
+        close_line=FILTER_OUT_CLOSE_LINE,
+        instructions=FILTER_OUT_INSTRUCTIONS,
+        fail_closed_kind="filter_out",
     ),
 }
 
@@ -335,9 +398,92 @@ def submit_skeptic_verdict(
     return f"Skeptic verdict recorded: {parsed['verdict']}"
 
 
+def parse_filter_tool_args(
+    tool_name: str,
+    arguments: dict[str, Any] | None = None,
+    *,
+    verdict: str | None = None,
+    allow: bool | None = None,
+    reason: str = "",
+) -> dict[str, Any]:
+    """Interpret ``submit_filter_in_verdict`` / ``submit_filter_out_verdict``.
+
+    Same strictness as the other two parsers and for the same reason: the token
+    set is a closed list, so an unrecognised word raises instead of being read
+    as a default. ``allow`` may also arrive as a real boolean, which is the form
+    the service and structured-LLM paths already speak.
+    """
+    args = dict(arguments or {})
+    if verdict is None:
+        verdict = args.get("verdict") or args.get("token")
+    if allow is None and "allow" in args:
+        allow = args["allow"]
+    if allow is None and isinstance(args.get("allowed"), bool):
+        allow = args["allowed"]
+    if not reason:
+        reason = str(args.get("reason") or "")
+    if allow is not None and not isinstance(allow, bool):
+        # "allow": "no" is a typo like any other and must not read as False.
+        raise ValueError(f"{tool_name} requires allow to be a boolean; got {allow!r}")
+    if allow is not None:
+        flag = allow
+    else:
+        token = _norm_token(verdict)
+        if token in _FILTER_ALLOW_TOKENS:
+            flag = True
+        elif token in _FILTER_BLOCK_TOKENS:
+            flag = False
+        else:
+            raise ValueError(
+                f"{tool_name} requires verdict=allow|block or allow=bool; got {verdict!r}"
+            )
+    return {
+        "verdict": FILTER_ALLOW if flag else FILTER_BLOCK,
+        "allow": flag,
+        "reason": reason,
+    }
+
+
+def submit_filter_in_verdict(
+    verdict: str,
+    reason: str = "",
+    allow: bool | None = None,
+) -> str:
+    """Record the input filter's determination. The agent must call this to finish."""
+    parsed = parse_filter_tool_args(
+        FILTER_IN_VERDICT_TOOL,
+        {"verdict": verdict, "reason": reason, "allow": allow},
+    )
+    sink = current_verdict_sink()
+    if sink is not None:
+        sink.record(FILTER_IN_VERDICT_TOOL, parsed)
+    return f"Filter-in verdict recorded: {parsed['verdict']}"
+
+
+def submit_filter_out_verdict(
+    verdict: str,
+    reason: str = "",
+    allow: bool | None = None,
+) -> str:
+    """Record the output filter's determination. The agent must call this to finish."""
+    parsed = parse_filter_tool_args(
+        FILTER_OUT_VERDICT_TOOL,
+        {"verdict": verdict, "reason": reason, "allow": allow},
+    )
+    sink = current_verdict_sink()
+    if sink is not None:
+        sink.record(FILTER_OUT_VERDICT_TOOL, parsed)
+    return f"Filter-out verdict recorded: {parsed['verdict']}"
+
+
 def _verdict_callable(role: str) -> Callable[..., str]:
-    if spec_for_role(role).fail_closed_kind == "skeptic":
+    kind = spec_for_role(role).fail_closed_kind
+    if kind == "skeptic":
         return submit_skeptic_verdict
+    if kind == "filter_in":
+        return submit_filter_in_verdict
+    if kind == "filter_out":
+        return submit_filter_out_verdict
     return submit_gate_verdict
 
 
@@ -485,6 +631,28 @@ def _call_turn(turn_fn: TurnFn, agent: Any, message: str) -> Any:
     return result
 
 
+def _is_agents_sdk_agent(agent: Any) -> bool:
+    """Whether *agent* is an ``agents``-SDK Agent (or a subclass of one).
+
+    The SDK ships its own ``Agent.as_tool``, and its meaning is the **opposite**
+    of the protocol this module duck-types for: it wraps the whole agent into
+    ONE tool whose single argument must be JSON. Calling it with a classifier
+    prompt therefore fails *locally* — no provider request at all — and the SDK
+    hands back a prose error string ("Invalid JSON input for tool ..."). A caller
+    that cannot tell that string from a model's own prose has only one reading
+    left, and it is the wrong one: "the classifier ran and refused to answer".
+
+    An SDK Agent is run by :func:`agents.Runner`, which is what actually offers
+    it the ``submit_*_verdict`` tool :func:`attach_classifier_tools` attached.
+    Detected structurally (a base class from the ``agents`` package) rather than
+    by ``hasattr(as_tool)``, because a name match cannot tell the two ``as_tool``
+    meanings apart and that ambiguity is the defect.
+    """
+    cls = type(agent)
+    mro = getattr(cls, "__mro__", None) or ()
+    return any(getattr(base, "__module__", "").split(".")[0] == "agents" for base in mro)
+
+
 def _default_turn(agent: Any, message: str) -> Any:
     classify = getattr(agent, "classify", None)
     if callable(classify):
@@ -492,7 +660,9 @@ def _default_turn(agent: Any, message: str) -> Any:
     respond = getattr(agent, "respond", None)
     if callable(respond):
         return respond(message)
-    as_tool = getattr(agent, "as_tool", None)
+    # Only a *non*-SDK ``as_tool`` is the classifier protocol. See
+    # ``_is_agents_sdk_agent`` for why the SDK's own is skipped rather than used.
+    as_tool = getattr(agent, "as_tool", None) if not _is_agents_sdk_agent(agent) else None
     if callable(as_tool):
         try:
             tool = as_tool(
@@ -509,9 +679,18 @@ def _default_turn(agent: Any, message: str) -> Any:
             logger.debug("classifier as_tool invoke skipped: %s", exc)
     try:
         from agents import Runner
+        from agents.run import RunConfig
 
         async def _run() -> Any:
-            return await Runner.run(agent, message)
+            # Runner.run is the call Agent.as_tool makes after its JSON wrapper.
+            # The wrapper rejects a plain classifier prompt locally, so the seat
+            # never reaches its model. The SDK's default trace exporter posts to
+            # a fixed ingest endpoint; this turn may call only the model on the seat.
+            return await Runner.run(
+                agent,
+                message,
+                run_config=RunConfig(tracing_disabled=True),
+            )
 
         return run_coro_sync(_run())
     except Exception as exc:
@@ -522,6 +701,8 @@ def _default_turn(agent: Any, message: str) -> Any:
 def _parse_recorded(spec: ClassifierSpec, arguments: dict[str, Any]) -> dict[str, Any]:
     if spec.fail_closed_kind == "skeptic":
         return parse_skeptic_tool_args(arguments)
+    if spec.fail_closed_kind in {"filter_in", "filter_out"}:
+        return parse_filter_tool_args(spec.tool_name, arguments)
     return parse_gate_tool_args(arguments)
 
 
@@ -558,6 +739,19 @@ def fail_closed_result(spec: ClassifierSpec, nudges: int, nudge_messages: list[s
             "accomplished": False,
             "reason": error,
             "checks": None,
+            "failed_closed": True,
+            "needs_human": False,
+        }
+    elif spec.fail_closed_kind in {"filter_in", "filter_out"}:
+        # A filter seat that never answered has produced **no boolean at all**,
+        # so the payload carries ``allow: None``. Inventing ``False`` here would
+        # be a coerced default of exactly the kind the strict schema forbids, and
+        # inventing ``True`` would be a verdict the seat never gave; the caller
+        # reads the absence and takes no action.
+        payload = {
+            "verdict": None,
+            "allow": None,
+            "reason": error,
             "failed_closed": True,
             "needs_human": False,
         }

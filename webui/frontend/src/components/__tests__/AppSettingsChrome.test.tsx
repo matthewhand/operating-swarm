@@ -3,7 +3,12 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import App from '../../App'
 
+afterEach(() => {
+  window.history.replaceState({}, '', '/')
+})
+
 async function renderApp() {
+  window.history.replaceState({}, '', '/chat')
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -21,9 +26,11 @@ async function renderApp() {
       <App />
     </QueryClientProvider>,
   )
-  // #1629: the chat surface is a lazy chunk now; wait for the first painted
-  // frame (including ChatHeader) instead of racing the dynamic import.
-  await screen.findByRole('button', { name: 'Open settings' })
+  // The chat surface is a lazy chunk now; wait for the first painted frame
+  // instead of racing the dynamic import. The composer is the marker that
+  // belongs to that frame — the rail (and its settings gear) paints eagerly,
+  // so waiting on the gear would return before chat exists.
+  await screen.findByRole('textbox', { name: 'Chat message' })
   await waitFor(() => {
     expect(document.querySelector('[data-testid="os-agent-rail"]')).not.toBeNull()
   })
@@ -35,12 +42,12 @@ describe('#816 sidepane placement', () => {
     localStorage.clear()
   })
 
-  it('settings sheet mirrors to the opposite edge of the rail', async () => {
+  it('global settings stays centered with the rail on either edge', async () => {
     localStorage.setItem('swarm_rail_side', 'right')
     await renderApp()
     fireEvent.click(screen.getByRole('button', { name: 'Open settings' }))
     const dialog = await screen.findByRole('dialog', { name: 'Settings', hidden: true })
-    expect(dialog).toHaveClass('modal-start')
+    expect(dialog.className).not.toMatch(/modal-(start|end)/)
   })
 
   it('the rail layout flips when the preference is right', async () => {
@@ -72,7 +79,7 @@ describe('SPA settings chrome (REQ-19)', () => {
     vi.unstubAllGlobals()
   })
 
-  it('opens a modal-end sheet from the gear and keeps Settings out of Grok chrome', async () => {
+  it('opens a centered dialog from the gear and keeps Settings out of Grok chrome', async () => {
     await renderApp()
 
     // 322 chrome: left rail + chat, no product top-nav / mobile dock.
@@ -82,7 +89,7 @@ describe('SPA settings chrome (REQ-19)', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Open settings' }))
     const dialog = await screen.findByRole('dialog', { name: 'Settings', hidden: true })
-    expect(dialog).toHaveClass('modal-end')
+    expect(dialog.className).not.toMatch(/modal-(start|end)/)
     expect(dialog).toHaveClass('modal-open')
     expect(screen.getByRole('navigation', { name: 'Settings sections' })).toBeInTheDocument()
     // REQ-48: Settings is a sheet over chat, not a route that unmounts the composer.

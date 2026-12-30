@@ -103,7 +103,7 @@ async function stubAgentApis(page: import('@playwright/test').Page) {
       }),
     })
   })
-  await page.route('**/health**', async (route) => {
+  await page.route(/\/health(?:\/|\?|$)/, async (route) => {
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
@@ -136,20 +136,28 @@ async function stubAgentApis(page: import('@playwright/test').Page) {
   })
 }
 
+async function hiddenMenuRow(page: import('@playwright/test').Page, count: number) {
+  const menu=page.getByTestId('os-rail-footer-more')
+  if(await menu.getAttribute('aria-expanded')!=='true') await menu.click()
+  return page.getByRole('group',{name:'Rail actions'}).getByRole('button',{name:`Hidden Agents ${count} (${count} hidden)`})
+}
+
 test('Grok chrome is left rail + chat, not a top-nav product shell', async ({ page }) => {
   const jsErrors: string[] = []
   page.on('pageerror', (e) => jsErrors.push(e.message))
+  await page.addInitScript(() => localStorage.setItem('swarm_theme', 'dark'))
   await stubAgentApis(page)
-  await page.goto('/')
+  // Bare `/` renders the passive provider overview; `/chat` renders the chat chrome.
+  await page.goto('/chat')
 
   const rail = page.getByRole('navigation', { name: 'Agent list' })
-  await expect(pinGrid(page).getByRole('link', { name: /Support/ })).toBeVisible()
+  await expect(pinGrid(page).getByRole('link', { name: /OS Bot/ })).toBeVisible()
   await expect(rail.getByRole('link', { name: /Codey/ })).toBeVisible()
   // Scope hidden-agent assertions by id: the seeded demo teams include a
   // "Demo SDLC Skeptic Loop" whose row name also matches /Skeptic/.
   await expect(rail.locator('a[data-agent-id="gate"]')).toHaveCount(0)
   await expect(rail.locator('a[data-agent-id="skeptic"]')).toHaveCount(0)
-  await expect(page.getByRole('button', { name: 'Hidden Agents 2' })).toBeVisible()
+  await expect((await hiddenMenuRow(page, 2))).toBeVisible()
   await expect(page.getByLabel('Pinned agents')).toBeVisible()
   await expect(page.getByRole('button', { name: /Plugins/i })).toBeVisible()
   await expect(page.getByLabel('Hostname')).toBeVisible()
@@ -158,10 +166,10 @@ test('Grok chrome is left rail + chat, not a top-nav product shell', async ({ pa
   await expect(page.getByRole('link', { name: /^Home$/ })).toHaveCount(0)
   await expect(page.getByRole('link', { name: /^Chat$/ })).toHaveCount(0)
 
-  await expect(page.getByRole('heading', { name: 'Support' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'OS Bot' })).toBeVisible()
   await expect(page.getByRole('textbox', { name: 'Chat message' })).toHaveAttribute(
     'placeholder',
-    'Message Support',
+    'Message OS Bot',
   )
   // "Add agent" in the rail also matches /Add/, so scope to the composer dock.
   await expect(page.getByTestId('chat-bottom-dock').getByRole('button', { name: 'Add' })).toBeVisible()
@@ -192,7 +200,7 @@ test('left-rail Search opens the command palette overlay, not an in-place filter
     'Search',
   )
   await expect(palette.getByRole('tab', { name: 'All' })).toHaveAttribute('aria-selected', 'true')
-  for (const tab of ['Messages', 'Agents', 'Teams', 'Files', 'Links', 'Routines', 'Actions']) {
+  for (const tab of ['Messages', 'Agents', 'Rigs', 'Files', 'Links', 'Routines', 'Actions']) {
     await expect(palette.getByRole('tab', { name: tab })).toBeVisible()
   }
   await expect(list.getByRole('link', { name: /Codey/ })).toBeVisible()
@@ -227,7 +235,7 @@ test('chat header Computer control icon opens thumbnail + Routines pane (REQ-80)
   await trigger.click()
   const dialog = page.getByRole('dialog', { name: 'Computer control' })
   await expect(dialog).toBeVisible()
-  const thumbnail = dialog.getByTestId('agent-screen-thumbnail')
+  const thumbnail = dialog.getByTestId('desktop-pool-screen-pane')
   const routines = dialog.getByRole('heading', { name: 'Routines' })
   await expect(thumbnail).toBeVisible()
   await expect(routines).toBeVisible()
@@ -266,13 +274,13 @@ test('right-click hide from sidebar persists across reload; unhide restores', as
   await expect(list.getByRole('link', { name: /Codey/ })).toHaveCount(0)
   await expect(list.getByRole('link', { name: /Stewie/ })).toBeVisible()
 
-  await page.getByRole('button', { name: 'Hidden Agents 3' }).click()
+  await (await hiddenMenuRow(page, 3)).click()
   const hidden = hiddenPalette(page)
   await expect(hidden).toBeVisible()
   await hidden.getByRole('button', { name: /Unhide Codey/i }).click()
   await page.keyboard.press('Escape')
   await expect(hidden).toHaveCount(0)
-  await expect(page.getByRole('button', { name: 'Hidden Agents 2' })).toBeVisible()
+  await expect((await hiddenMenuRow(page, 2))).toBeVisible()
   await expect(list.getByRole('link', { name: /Codey/ })).toBeVisible()
   expect(jsErrors, `uncaught JS errors: ${jsErrors.join(' | ')}`).toHaveLength(0)
 })
@@ -320,15 +328,16 @@ test('drag any rail row onto Hidden, including Support; Unhide restores; no Hide
   const list = page.getByRole('navigation', { name: 'Agent list' })
   const zone = page.getByRole('region', { name: 'Hidden Agents' })
   // REQ-26 first load already seeded gate + skeptic.
-  await expect(page.getByRole('button', { name: 'Hidden Agents 2' })).toBeVisible()
+  await expect((await hiddenMenuRow(page, 2))).toBeVisible()
+  await page.keyboard.press('Escape')
   await expect(page.getByRole('button', { name: /Hide all/i })).toHaveCount(0)
 
   const pins = pinGrid(page)
-  const support = pins.getByRole('link', { name: /Support/ })
+  const support = pins.getByRole('link', { name: /OS Bot/ })
   await html5Drag(support, zone, 'highlight')
   await expect(zone).toHaveAttribute('data-drag-over', 'true')
   await html5Drag(support, zone, 'drop')
-  await expect(pins.getByRole('link', { name: /Support/ })).toHaveCount(0)
+  await expect(pins.getByRole('link', { name: /OS Bot/ })).toHaveCount(0)
   await expect
     .poll(() => page.evaluate(() => localStorage.getItem('swarm_hidden_agents')))
     .toBe(JSON.stringify(['gate', 'skeptic', 'support']))
@@ -340,33 +349,34 @@ test('drag any rail row onto Hidden, including Support; Unhide restores; no Hide
     .poll(() => page.evaluate(() => localStorage.getItem('swarm_hidden_agents')))
     .toBe(JSON.stringify(['gate', 'skeptic', 'support', 'codey']))
 
-  await expect(page.getByRole('button', { name: 'Hidden Agents 4' })).toBeVisible()
+  await expect((await hiddenMenuRow(page, 4))).toBeVisible()
   await expect(page.getByRole('button', { name: /Hide all/i })).toHaveCount(0)
-  await page.getByRole('button', { name: 'Hidden Agents 4' }).click()
+  await (await hiddenMenuRow(page, 4)).click()
   const dialog = hiddenPalette(page)
   await expect(dialog).toBeVisible()
-  await dialog.getByRole('button', { name: /Unhide Support/i }).click()
+  await dialog.getByRole('button', { name: /Unhide OS Bot/i }).click()
   await dialog.getByRole('button', { name: /Unhide Codey/i }).click()
   await page.keyboard.press('Escape')
   await expect(dialog).toHaveCount(0)
-  await expect(pins.getByRole('link', { name: /Support/ })).toBeVisible()
+  await expect(pins.getByRole('link', { name: /OS Bot/ })).toBeVisible()
   await expect(list.getByRole('link', { name: /Codey/ })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Hidden Agents 2' })).toBeVisible()
+  await expect((await hiddenMenuRow(page, 2))).toBeVisible()
 })
 
 test('first load seeds Hidden with gate and skeptic; Unhide persists', async ({ page }) => {
   await stubAgentApis(page)
-  await page.goto('/')
+  // Bare `/` renders the passive provider overview; `/chat` renders the chat chrome.
+  await page.goto('/chat')
 
   const list = page.getByRole('navigation', { name: 'Agent list' })
-  await expect(pinGrid(page).getByRole('link', { name: /Support/ })).toBeVisible()
+  await expect(pinGrid(page).getByRole('link', { name: /OS Bot/ })).toBeVisible()
   await expect(list.locator('a[data-agent-id="gate"]')).toHaveCount(0)
   await expect(list.locator('a[data-agent-id="skeptic"]')).toHaveCount(0)
   await expect
     .poll(() => page.evaluate(() => localStorage.getItem('swarm_hidden_agents')))
     .toBe(JSON.stringify(['gate', 'skeptic']))
 
-  await page.getByRole('button', { name: 'Hidden Agents 2' }).click()
+  await (await hiddenMenuRow(page, 2)).click()
   const dialog = hiddenPalette(page)
   await expect(dialog).toBeVisible()
   await dialog.getByRole('button', { name: /Unhide Safety/i }).click()
@@ -380,7 +390,7 @@ test('first load seeds Hidden with gate and skeptic; Unhide persists', async ({ 
   await page.reload()
   await expect(list.locator('a[data-agent-id="gate"]')).toBeVisible()
   await expect(list.locator('a[data-agent-id="skeptic"]')).toHaveCount(0)
-  await expect(page.getByRole('button', { name: 'Hidden Agents 1' })).toBeVisible()
+  await expect((await hiddenMenuRow(page, 1))).toBeVisible()
 })
 
 test('row menu opens an agent-scoped editor; Blueprint picker persists; Edit blueprint lands on the list', async ({
@@ -389,12 +399,13 @@ test('row menu opens an agent-scoped editor; Blueprint picker persists; Edit blu
   const jsErrors: string[] = []
   page.on('pageerror', (e) => jsErrors.push(e.message))
   await stubAgentApis(page)
-  await page.goto('/')
+  // Bare `/` renders the passive provider overview; `/chat` renders the chat chrome.
+  await page.goto('/chat')
 
   const list = page.getByRole('navigation', { name: 'Agent list' })
   // The hover pencils were deliberately removed from rail rows (#694), so the
   // agent-scoped editor is reached from the row context menu now.
-  const support = pinGrid(page).getByRole('link', { name: /Support/ })
+  const support = pinGrid(page).getByRole('link', { name: /OS Bot/ })
   await expect(support).toBeVisible()
   // REQ-26 seeds gate/skeptic as Hidden on first load; Support stays visible.
   await expect(list.locator('a[data-agent-id="gate"]')).toHaveCount(0)
@@ -411,9 +422,12 @@ test('row menu opens an agent-scoped editor; Blueprint picker persists; Edit blu
   await expect(editor.getByRole('button', { name: 'Remotes' })).toHaveCount(0)
   await expect(editor.getByRole('button', { name: 'System' })).toHaveCount(0)
   await expect(editor.getByRole('navigation', { name: 'Settings sections' })).toHaveCount(0)
-  const picker = editor.getByLabel('Blueprint')
+  await editor.getByRole('tab', { name: 'Model / Provider' }).click()
+  const picker = editor.getByTestId('blueprint-recipe-trigger')
   await expect(picker).toBeVisible()
-  await picker.selectOption('codey')
+  await picker.click()
+  const recipeDialog = page.getByRole('dialog', { name: 'Blueprint recipes' })
+  await recipeDialog.getByRole('option', { name: /Codey/ }).click()
   await expect
     .poll(() => page.evaluate(() => localStorage.getItem('swarm_agent_edits')))
     .toContain('"blueprintId":"codey"')

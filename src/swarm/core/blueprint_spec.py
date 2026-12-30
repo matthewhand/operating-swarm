@@ -58,17 +58,16 @@ BLUEPRINT_AGENT_BRIEF = (
 )
 
 
-# Shipped preset bots (#1311). Recipes only: provider, model, and plugins.
+# Shipped preset bots. Role, instructions and plugins only; the chosen or
+# configured API profile supplies the provider/model at creation time.
 # Presets stay undeletable catalog rows; create_agent(preset_id=...) materializes one rail seat.
 PRESET_BOTS = (
     {
         "id": "preset-support",
         "name": "Support",
-        "description": "First-run onboarder. Create a team, add a remote, wire a CLI.",
+        "description": "First-run onboarder. Teaches rigs, roles, and the four harnesses; creates a team from natural language.",
         "kind": "api",
         "role": "support",
-        "provider": "openai",
-        "model": "gpt-4o-mini",
         "plugins": ["support-tools"],
         "instructions": (
             "Help the operator stand up a working roster. Never ask for raw "
@@ -81,8 +80,6 @@ PRESET_BOTS = (
         "description": "Gather sources, cite claims, and hand off a linked brief.",
         "kind": "api",
         "role": "default",
-        "provider": "openai",
-        "model": "gpt-4o",
         "plugins": ["web-search"],
         "instructions": (
             "Research the assigned question. Link every claim. Do not publish "
@@ -95,8 +92,6 @@ PRESET_BOTS = (
         "description": "Check a draft against sources and list only blocking issues.",
         "kind": "api",
         "role": "skeptic",
-        "provider": "openai",
-        "model": "gpt-4o-mini",
         "plugins": ["repo-reader"],
         "instructions": (
             "Review the draft against the cited sources. List only blocking "

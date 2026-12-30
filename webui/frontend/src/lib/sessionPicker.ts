@@ -34,6 +34,14 @@ export interface MemberSession {
    * inference profile) is never listed.
    */
   provider?: string
+  /**
+   * #1876 — this row is a STAND-IN for the seat, not an agent the harness named.
+   *
+   * A remote whose harness reported no agents still gets one row so its rail row
+   * has a face (#747). Flagged here so nothing downstream can mistake it for a
+   * harness-reported agent; absent on every real one.
+   */
+  synthetic?: boolean
 }
 
 export function facesFromSessions(sessions: MemberSession[]): StackFace[] {
@@ -119,11 +127,26 @@ export function sessionsForRemote(remote: RemoteEntry): MemberSession[] {
   if (!remote.agents.length && remote.capabilities?.sessions) {
     return []
   }
+  // #1876: a remote whose harness reported NO agents still needs a face on its
+  // rail row (#747), so the stand-in stays — but it is a stand-in, and it says
+  // so. It was previously indistinguishable from a harness-named agent: same
+  // shape, the seat's own name on it, and an href naming a session the harness
+  // never advertised. An agent name has to come from the harness; where a
+  // fallback is unavoidable it must be visibly one.
   const agents: RemoteAgent[] = remote.agents.length
     ? remote.agents
-    : [{ id: remote.id, name: remote.title, startedAt: 0 }]
+    : [
+        {
+          id: remote.id,
+          name: `${remote.title || remote.id} (seat)`,
+          startedAt: 0,
+          // The catalog lists local bindings. Native bots are loaded separately.
+          snippet: remote.capabilities?.list ? 'Browse in Fleet' : 'No agent binding',
+        },
+      ]
   return agents.map((agent, index) => {
     const startedAt = parseStartedAt(agent.startedAt ?? agent.started_at, index)
+    const synthetic = !remote.agents.length
     return {
       id: `${remote.id}:${agent.id}`,
       groupId: remote.id,
@@ -133,9 +156,14 @@ export function sessionsForRemote(remote: RemoteEntry): MemberSession[] {
       snippet: agent.snippet || [agent.role, agent.status].filter(Boolean).join(' · '),
       status: memberStatus(agent),
       startedAt,
-      href: `/chat?remote=${encodeURIComponent(remote.id)}&session=${encodeURIComponent(agent.id)}`,
+      // A stand-in names no session: it must not offer to resume one the
+      // harness never listed.
+      href: synthetic
+        ? `/chat?remote=${encodeURIComponent(remote.id)}`
+        : `/chat?remote=${encodeURIComponent(remote.id)}&session=${encodeURIComponent(agent.id)}`,
       role: agent.role,
       avatarSrc: seatAvatarSrc(agent),
+      ...(synthetic ? { synthetic: true as const } : {}),
     }
   })
 }

@@ -1,0 +1,27 @@
+.os-sprite-avatar {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  vertical-align: middle;
+  overflow: hidden;
+}
+.os-avatar-sprite {
+  display: block;
+  width: var(--sprite-width);
+  height: 100%;
+  background-image: var(--sprite-atlas);
+  background-size: var(--sprite-atlas-size);
+  background-position: var(--sprite-poster) var(--sprite-row);
+  background-repeat: no-repeat;
+}
+.os-avatar-sprite[data-sprite-animated="true"] {
+  animation: os-sprite-frames var(--sprite-duration) var(--sprite-steps) var(--sprite-repeat);
+}
+@keyframes os-sprite-frames {
+  from { background-position-x: 0; }
+  to { background-position-x: var(--sprite-end); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .os-avatar-sprite[data-sprite-animated="true"] { animation: none !important; }
+}

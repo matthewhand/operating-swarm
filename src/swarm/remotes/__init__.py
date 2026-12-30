@@ -1,4 +1,4 @@
-"""#812 — polymorphic remote adapters (strangler slice 1).
+"""polymorphic remote adapters (strangler slice 1).
 
 ``swarm.core.remotes`` remains the single source of truth for config
 persistence and the legacy implementations; this package layers a registry
@@ -8,7 +8,7 @@ per-harness suites pin — behavior unchanged, dispatch polymorphic.
 """
 
 
-# #857: public SDK surface — adapters + registry; persistence stays in
+# public SDK surface — adapters + registry; persistence stays in
 # ``swarm.core.remotes``.
 __all__ = [
     "RemoteAdapter",

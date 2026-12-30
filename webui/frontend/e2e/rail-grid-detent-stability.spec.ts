@@ -1,116 +1,56 @@
-/**
- * #1262 follow-up — the pinned grid must not drift while the rail is dragged.
- *
- * `.os-fav-grid` is `repeat(auto-fill, 5.25rem)` + `justify-content: center`,
- * so the track block re-centres on every sub-pixel rail-width change. When the
- * drag free-tracked between detents the centred tiles visibly slid sideways.
- * The drag now quantizes each frame to the nearest detent
- * (`RAIL_DETENT_ALWAYS`), so two pointer positions inside the same detent
- * produce the same width — and therefore the same tile x — while crossing a
- * detent boundary reflows the columns.
- *
- * jsdom has no layout, so this is a pixel-geometry spec against the built SPA.
- */
+/** Browser proof of the current two-column labelled floor and left-anchored
+ * pinned tracks. Pointer drag at and beyond a pin-count detent must not drift
+ * the tiles relative to the rail: the grid reflows only at the next detent. */
 import { test, expect, type Page } from '@playwright/test'
+import { railFixture } from './helpers/railFixture'
 
-const BLUEPRINTS = {
-  object: 'list',
-  data: [
-    { id: 'support', object: 'blueprint', name: 'Support', description: 'Helper', installed: true, compiled: true, rail: true },
-    { id: 'codey', object: 'blueprint', name: 'Codey', description: 'Code assistant', installed: true, compiled: true, rail: true },
-    { id: 'poet', object: 'blueprint', name: 'Poet', description: 'Words', installed: true, compiled: true, rail: true },
-  ],
-}
-
-async function stubApis(page: Page) {
-  await page.route('**/v1/blueprints**', (route) =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(BLUEPRINTS) }),
-  )
-  for (const pattern of ['**/v1/models**', '**/v1/teams**']) {
-    await page.route(pattern, (route) =>
-      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ object: 'list', data: [] }) }),
-    )
-  }
-  await page.route('**/v1/remotes**', (route) =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ object: 'list', kinds: [], configured: [], data: [] }) }),
-  )
-  await page.route('**/health**', (route) =>
-    route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ status: 'ok' }) }),
-  )
-  await page.route('**/chat/thread**', (route) =>
-    route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({ agent_id: 'support', conversation_id: 'grid-detent-e2e', messages: [], summaries: [] }),
-    }),
-  )
-}
+test.use({ serviceWorkers: 'block' })
 
 function gridSnapshot(page: Page) {
   return page.evaluate(() => {
-    const grid = document.querySelector('.os-fav-grid') as HTMLElement
-    const rail = document.querySelector('[data-testid="os-agent-rail"]') as HTMLElement
-    const cs = getComputedStyle(grid)
+    const grid=document.querySelector('.os-fav-grid') as HTMLElement
+    const rail=document.querySelector('[data-testid="os-agent-rail"]') as HTMLElement
+    const rect=rail.getBoundingClientRect()
+    const cs=getComputedStyle(grid)
     return {
-      railWidth: +rail.getBoundingClientRect().width.toFixed(1),
+      railWidth: +rect.width.toFixed(1),
       justifyContent: cs.justifyContent,
       justifyItems: cs.justifyItems,
-      columns: cs.gridTemplateColumns.split(' ').length,
-      tileLefts: Array.from(grid.querySelectorAll('.os-fav-tile')).map((t) =>
-        +t.getBoundingClientRect().left.toFixed(2),
-      ),
+      columns: cs.gridTemplateColumns.split(' ').filter(n=>parseFloat(n)>0).length,
+      tileLefts: Array.from(grid.querySelectorAll('.os-fav-tile')).map(t=>+(t.getBoundingClientRect().left-rect.left).toFixed(2)),
     }
   })
 }
 
-test('#1262 pinned grid only reflows at detent changes during a drag', async ({ page }) => {
-  await page.setViewportSize({ width: 1440, height: 900 })
-  await page.addInitScript(() => {
-    localStorage.setItem('swarm_rail_width', '118')
-    localStorage.setItem('swarm_pinned_agents', JSON.stringify([
-      { id: 'support', name: 'Support' },
-      { id: 'codey', name: 'Codey' },
-      { id: 'poet', name: 'Poet' },
-    ]))
-  })
-  await stubApis(page)
-  await page.goto('/chat')
-  await expect(page.getByTestId('os-agent-rail')).toBeVisible()
-  await expect(page.locator('.os-fav-grid')).toBeVisible()
-  await page.waitForTimeout(300)
-
-  // The live grid is centred as a block.
-  const initial = await gridSnapshot(page)
-  expect(initial.justifyContent, 'grid block is centred').toBe('center')
-  expect(initial.justifyItems, 'tiles are centred in their tracks').toBe('center')
-
-  const hb = await page.getByTestId('rail-resize-handle').boundingBox()
-  if (!hb) throw new Error('resize handle has no box')
-  const startX = hb.x + hb.width / 2
-  const y = hb.y + hb.height / 2
-  const dragTo = async (offset: number) => {
-    await page.mouse.move(startX, y)
+for(const side of ['left','right'] as const) test(`pinned grid detents and free tracking, ${side}`,async({page,baseURL})=>{
+  await page.setViewportSize({width:1440,height:900})
+  await railFixture(page,baseURL!,side,204)
+  const rail=page.getByTestId('os-agent-rail')
+  await expect(rail).toBeVisible()
+  await expect(page.locator('.os-fav-grid .os-fav-tile')).toHaveCount(3)
+  const initial=await gridSnapshot(page)
+  expect(initial.justifyContent,'grid block is anchored to the start').toBe('start')
+  expect(initial.justifyItems,'tiles are centred in each track').toBe('center')
+  expect(initial.columns,'labelled rail starts at two columns').toBe(2)
+  const handle=page.getByRole('separator',{name:'Resize agent sidebar'})
+  const direction=side==='right'?-1:1
+  const drag=async(offset:number)=>{
+    const box=(await handle.boundingBox())!
+    const x=box.x+box.width/2, y=box.y+box.height/2
+    await page.mouse.move(x,y)
     await page.mouse.down()
-    await page.mouse.move(startX + offset, y, { steps: 4 })
-    const snap = await gridSnapshot(page)
+    await page.mouse.move(x+direction*offset,y,{steps:5})
     await page.mouse.up()
-    return snap
+    return gridSnapshot(page)
   }
-
-  // Two pointer positions inside the 1-col detent gap (its reflow boundary is
-  // the 118↔210 midpoint, 164). Both must resolve to the SAME width and the
-  // SAME tile x — no incremental drift.
-  const a = await dragTo(20)
-  const b = await dragTo(40)
-  expect(a.railWidth, 'first in-gap drag stays on the 1-col detent').toBe(118)
-  expect(b.railWidth, 'second in-gap drag stays on the 1-col detent').toBe(118)
-  expect(b.tileLefts, 'tiles do not drift within a detent').toEqual(a.tileLefts)
-  expect(a.justifyContent).toBe('center')
-
-  // Crossing the boundary is allowed to reflow (2 columns) — movement is only
-  // at detent changes, not continuous.
-  const c = await dragTo(60)
-  expect(c.railWidth, 'past the midpoint steps to the 2-col detent').toBe(210)
-  expect(c.columns, 'column count reflows at the detent').toBe(2)
-  expect(c.justifyContent).toBe('center')
+  const a=await drag(18), b=await drag(38)
+  expect(a.railWidth,'first move stays at detent').toBe(initial.railWidth)
+  expect(b.railWidth,'second move stays at detent').toBe(initial.railWidth)
+  expect(b.tileLefts,'tiles do not drift within a detent').toEqual(a.tileLefts)
+  const c=await drag(60)
+  expect(c.railWidth,'crossing midpoint increases rail width').toBeGreaterThan(initial.railWidth)
+  expect(c.columns,'crossing midpoint fits three tracks').toBe(3)
+  const d=await drag(16)
+  expect(d.railWidth,'free tracking above three pins').toBeGreaterThan(c.railWidth)
+  expect(d.tileLefts,'start anchor preserves tile offsets when free tracking').toEqual(c.tileLefts)
 })

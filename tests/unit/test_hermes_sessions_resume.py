@@ -34,7 +34,10 @@ class _Router(BaseHTTPRequestHandler):
 
     def _handle(self, method: str) -> None:
         key = (method, self.path.split("?", 1)[0])
-        status_body = type(self).routes.get(key, (404, {"error": "no route"}))
+        if self.headers.get("Authorization") == "Bearer hermes-secret":
+            status_body = type(self).routes.get(key, (404, {"error": "no route"}))
+        else:
+            status_body = (401, {"error": "authorization required"})
         if callable(status_body):
             status_body = status_body()
         status, body = status_body
@@ -145,12 +148,15 @@ def test_hermes_send_carries_session_id_and_resumes_same_session(hermes_http):
     assert router.posts[1].get("session_id") == SID
 
 
-def test_read_hermes_recent_turns_maps_user_and_assistant_only(hermes_http):
+@pytest.mark.parametrize("base_path", ["", "/v1"])
+def test_read_hermes_recent_turns_maps_user_and_assistant_only(hermes_http, base_path):
     host, port, router = hermes_http
     router.routes = _routes()
     from swarm.core.remote_impls.hermes import read_hermes_recent_turns
 
-    turns = read_hermes_recent_turns("hermes", SID, config=_cfg(host, port), timeout=2.0)
+    cfg = _cfg(host, port)
+    cfg["remotes"]["hermes"]["base_url"] += base_path
+    turns = read_hermes_recent_turns("hermes", SID, config=cfg, timeout=2.0)
     assert turns == [
         {"role": "user", "content": "Remember ZEBRA-42"},
         {"role": "assistant", "content": "STORED"},
@@ -163,3 +169,144 @@ def test_read_hermes_recent_turns_is_honest_when_unreachable(hermes_http):
     from swarm.core.remote_impls.hermes import read_hermes_recent_turns
 
     assert read_hermes_recent_turns("hermes", SID, config=_cfg(host, port), timeout=2.0) == []
+
+
+def test_named_profile_and_explicit_session_are_independent(hermes_http):
+    host, port, router = hermes_http
+    spec = _cfg(host, port)["remotes"]["hermes"]
+    spec.update(kind="hermes", base_url=spec["base_url"] + "/p/worker")
+    conf = {"remotes": {"hermes-worker": spec}}
+    router.routes = {("POST", "/p/worker/v1/runs"): _routes()[("POST", "/v1/runs")]}
+    refused = remotes_core.operate(
+        "hermes-worker",
+        "send",
+        prompt="check",
+        target="other",
+        session_id=SID,
+        config=conf,
+    )
+    assert not refused.ok and refused.gap == "hermes_target_mismatch"
+    assert not router.posts
+    result = remotes_core.operate(
+        "hermes-worker", "send", prompt="check", target=SID, session_id=SID, config=conf
+    )
+    assert result.ok and result.remote == "hermes-worker"
+    assert router.posts == [{"input": "check", "session_id": SID}]
+
+
+def test_mirrored_target_cannot_restore_session_in_fresh_task_mode(
+    hermes_http, monkeypatch
+):
+    host, port, router = hermes_http
+    router.routes = _routes()
+    monkeypatch.setattr(
+        "swarm.core.session_policy.should_resume_external_session", lambda _: False
+    )
+    result = remotes_core.operate(
+        "hermes",
+        "send",
+        prompt="fresh",
+        target=SID,
+        session_id=SID,
+        config=_cfg(host, port),
+    )
+    assert result.ok
+    assert router.posts == [{"input": "fresh"}]
+
+
+def test_named_hermes_model_is_independent_and_revalidated(hermes_http):
+    host, port, router = hermes_http
+    router.routes = _routes()
+    cfg = {"remotes": {"studio": {**_cfg(host, port)["remotes"]["hermes"], "kind": "hermes"}}}
+    router.routes[("GET", "/v1/models")] = (200, {"data": [{"id": "a"}, {"id": "b"}, {"name": "hidden"}]})
+    cfg["remotes"]["studio"]["models"] = ["b"]
+    assert remotes_core.operate("studio", "models", config=cfg).data == {"models": ["b"], "required": True}
+    params = dict(prompt="hello", session_id=SID, target=SID, config=cfg)
+    assert not remotes_core.operate("studio", "send", **params).ok
+    assert not remotes_core.operate("studio", "send", remote_model="a", **params).ok
+    assert remotes_core.operate("studio", "send", remote_model="b", **params).ok
+    router.routes[("GET", "/v1/models")] = (200, {"data": [{"id": "a"}]})
+    assert not remotes_core.operate("studio", "send", remote_model="b", **params).ok
+    assert router.posts == [{"input": "hello", "session_id": SID, "model": "b"}]
+
+
+def test_hermes_list_does_not_mask_inaccessible_sessions(hermes_http):
+    host, port, router = hermes_http
+    router.routes = _routes()
+    router.routes[("GET", "/api/sessions")] = (403, {"detail": "denied"})
+    result = remotes_core.operate("hermes", "list", config=_cfg(host, port))
+    assert not result.ok and result.gap == "hermes_sessions_unavailable"
+
+
+@pytest.mark.parametrize("location", ["session_id", "sessionId", "message"])
+def test_hermes_history_rejects_conflicting_ids(hermes_http, location):
+    from swarm.core.remote_impls.hermes import read_hermes_recent_turns
+
+    host, port, router = hermes_http
+    body = {"data": [{"role": "user", "content": "unrelated"}]}
+    if location == "message":
+        body["data"][0]["session_id"] = "other"
+    else:
+        body[location] = "other"
+    router.routes = {("GET", f"/api/sessions/{SID}/messages"): (200, body)}
+    assert read_hermes_recent_turns("hermes", SID, config=_cfg(host, port)) == []
+
+
+def test_hermes_refuses_foreign_session_without_replaying(hermes_http):
+    host, port, router = hermes_http
+    router.routes = {("POST", "/v1/runs"): (409, {"error": {"code": "permission_denied"}})}
+    result = remotes_core.operate("hermes", "send", prompt="check", session_id=SID, config=_cfg(host, port))
+    assert not result.ok and result.http_status == 409
+    assert "original client" in result.detail and host not in result.detail
+    assert router.posts == [{"input": "check", "session_id": SID}]
+
+
+@pytest.mark.parametrize("status", [201, 404, 503])
+def test_hermes_creates_on_exact_named_profile_without_fallback(hermes_http, status):
+    host, port, router = hermes_http
+    spec = _cfg(host, port)["remotes"]["hermes"]
+    spec.update(kind="hermes", base_url=spec["base_url"] + "/p/worker")
+    conf = {"remotes": {"nemohermes": spec}}
+    router.routes = {("POST", "/p/worker/api/sessions"): lambda: (
+        status, {"session": {"id": router.posts[-1]["id"]}}
+    )}
+    result = remotes_core.operate("nemohermes", "create-session", config=conf)
+    assert result.remote == "nemohermes" and len(router.posts) == 1
+    assert result.ok is (status == 201)
+    if result.ok:
+        assert result.data["session_id"] == router.posts[0]["id"]
+
+
+def test_exact_hermes_composer_does_not_mint_in_fresh_task_mode(hermes_http, monkeypatch):
+    host, port, router = hermes_http
+    router.routes = _routes()
+    monkeypatch.setattr("swarm.core.session_policy.should_resume_external_session", lambda _: False)
+    result = remotes_core.operate(
+        "hermes", "send", prompt="check", target=SID, session_id=SID,
+        config=_cfg(host, port), exact_hermes_session=True,
+    )
+    assert result.ok
+    assert router.posts == [{"input": "check", "session_id": SID}]
+
+
+@pytest.mark.parametrize("mode", ["exact", "mismatch", "missing", "fabric", "expired", "vanished"])
+def test_hermes_diagnostic_only_sends_to_existing_api_session(hermes_http, mode):
+    host, port, router = hermes_http
+    spec = _cfg(host, port)["remotes"]["hermes"]
+    spec.update(kind="hermes", base_url=spec["base_url"] + "/p/worker")
+    conf = {"remotes": {"nemohermes": spec}}
+    path = "/p/worker/api/sessions/" + SID
+    router.routes = {
+        ("GET", path): (404 if mode == "missing" else 200, {"session": {
+            "id": "different" if mode == "mismatch" else SID,
+            "source": "fabric" if mode == "fabric" else "api_server",
+            "ended_at": 123 if mode == "expired" else None,
+        }}),
+        ("POST", path + "/chat"): (404 if mode == "vanished" else 200, {
+            "session_id": SID, "status": "completed",
+        }),
+    }
+    result = remotes_core.operate("nemohermes", "diagnostic-send", prompt="harmless test",
+                                 session_id=SID, target=SID, config=conf)
+    assert result.ok is (mode == "exact")
+    assert router.posts == ([{"message": "harmless test"}] if mode in ("exact", "vanished") else [])

@@ -7,6 +7,7 @@ lockable. No secrets. No LiteLLM catalog. No Neon.
 
 from helpers.source_surface import chat_surface, sidebar_surface
 
+import re
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -24,11 +25,31 @@ DOCS = REPO / "docs" / "qa" / "ISSUE-163-section-internal-talk.md"
 CHANGELOG = REPO / "CHANGELOG.md"
 CI = REPO / ".github" / "workflows" / "issue163-section-talk.yml"
 
+#: A committed token SHAPE, not a token PREFIX.
+#:
+#: This used to be a bare ``"ghp_" not in text``, which is not a secret guard —
+#: it is a prefix check, and it went red on prose rather than on a credential:
+#: ``badgeWorkspace.ts`` documents the redaction it performs by writing the
+#: example ``https://user:ghp_xxx@github.com/org/repo``. A rule that fires on a
+#: placeholder gets switched off rather than fixed, which is the same fate as a
+#: test that keeps being called "pre-existing".
+#:
+#: The shapes are the ones this repo already uses for the same job, taken from
+#: ``tests/contracts/repository/test_tracked_files_sanitization.py``: a GitHub classic PAT is
+#: ``ghp_`` plus at least 20 payload characters, and a fine-grained PAT is
+#: ``github_pat_`` plus at least 20. Nothing a real token looks like falls
+#: through, and no redaction example, fixture or ellipsis does.
+GITHUB_TOKEN_SHAPES = (
+    re.compile(r"\bghp_[A-Za-z0-9]{20,}"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}"),
+)
+
 
 def _no_secrets(text: str) -> None:
-    lowered = text.lower()
-    assert "ghp_" not in lowered
-    assert "github_pat_" not in lowered
+    for pattern in GITHUB_TOKEN_SHAPES:
+        assert not pattern.search(text), (
+            f"{pattern.pattern} matched; a real GitHub token is committed"
+        )
 
 
 def test_docs_name_lock_and_team_of_one():

@@ -133,19 +133,24 @@ describe('#1445 header clears off chat, including Settings', () => {
     expect(header).toHaveTextContent('AnythingLLM')
     expect(header).not.toHaveTextContent('navbar showed a bare name')
 
+    // Settings is rail chrome, so the gear is not a header control any more —
+    // it lives in the rail footer, which stays mounted under the sheet and is
+    // what the closing click hands focus back to.
     const gear = screen.getByRole('button', { name: 'Open settings' })
     gear.focus()
     fireEvent.click(gear)
     const settings = await screen.findByRole('dialog', { name: 'Settings', hidden: true })
     expect(settings).toHaveClass('modal-open')
-    // Hidden, not unmounted. A detached node is also "not visible", so the
-    // in-document check is what locks the gear in the tree for focus restore.
-    expect(header).toBeInTheDocument()
-    expect(header).not.toBeVisible()
-    expect(screen.queryByRole('button', { name: 'Open settings' })).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Open settings', hidden: true })).toBe(gear)
+    // Dropped from the DOM entirely. A `hidden` wrapper still matches queryBy*
+    // and would leak the stale AnythingLLM identity beside the sheet — and now
+    // that the opener lives in the rail there is nothing in the header holding
+    // focus to keep it alive for.
+    expect(screen.queryByTestId('selected-agent-header')).not.toBeInTheDocument()
+    expect(document.querySelector('header.os-chat-header')).toBeNull()
     // Chat stays mounted under the sheet — only the header clears.
     expect(screen.getByRole('textbox', { name: 'Chat message' })).toBeInTheDocument()
+    // The rail gear that opened the sheet is still in the tree for focus restore.
+    expect(screen.getByRole('button', { name: 'Open settings', hidden: true })).toBe(gear)
     expect(window.location.pathname).toBe('/chat')
 
     fireEvent.click(within(settings).getByRole('button', { name: /^Close$/ }))

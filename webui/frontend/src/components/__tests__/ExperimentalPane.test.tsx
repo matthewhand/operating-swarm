@@ -61,7 +61,7 @@ describe('#1230 Experimental settings pane', () => {
     expect(screen.getByTestId('experimental-pane')).toBeInTheDocument()
     const openai = screen.getByTestId('experimental-toggle-openai_agents')
     expect(openai).not.toBeChecked()
-    expect(screen.getByTestId('experimental-toggle-daytona')).not.toBeChecked()
+    expect(screen.getByTestId('experimental-toggle-robot3d')).not.toBeChecked()
     expect(screen.getByTestId('experimental-toggle-robot3d')).not.toBeChecked()
     // The pre-existing chat-message-actions experiment ships on for review.
     expect(screen.getByTestId('experimental-toggle-chat_message_actions')).toBeChecked()
@@ -70,10 +70,10 @@ describe('#1230 Experimental settings pane', () => {
   it('persists a toggle to localStorage and the prefs values bag', async () => {
     const fetchMock = stubFetch()
     renderPane()
-    const toggle = screen.getByTestId('experimental-toggle-daytona')
+    const toggle = screen.getByTestId('experimental-toggle-robot3d')
     fireEvent.click(toggle)
 
-    expect(localStorage.getItem('swarm_experimental_daytona')).toBe('on')
+    expect(localStorage.getItem('swarm_experimental_robot3d')).toBe('on')
     expect(toggle).toBeChecked()
 
     await waitFor(() => {
@@ -84,7 +84,7 @@ describe('#1230 Experimental settings pane', () => {
       )
       expect(patch).toBeTruthy()
       const body = JSON.parse(String((patch?.[1] as RequestInit).body || '{}'))
-      expect(body.values.experimental_flags.daytona).toBe(true)
+      expect(body.values.experimental_flags.robot3d).toBe(true)
     })
   })
 
@@ -126,7 +126,12 @@ describe('#1230 Experimental tab in SettingsSheet', () => {
     render(
       <QueryClientProvider client={client}>
         <ToastProvider>
-          <SettingsSheet isOpen onClose={vi.fn()} initialSection="experimental" />
+          <SettingsSheet
+            isOpen
+            onClose={vi.fn()}
+            initialSection="experimental"
+            initialSurface="operator"
+          />
         </ToastProvider>
       </QueryClientProvider>,
     )

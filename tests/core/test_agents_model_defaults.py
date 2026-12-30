@@ -22,11 +22,14 @@ def test_apply_agent_model_defaults_sets_env_model(monkeypatch):
 
     from swarm.core.blueprint_base import apply_agent_model_defaults
 
+    _clear_model_env(monkeypatch)
+    monkeypatch.setenv("LITELLM_BASE_URL", "http://127.0.0.1:32199/v1")
+    monkeypatch.setenv("LITELLM_API_KEY", "test-local-key")
     monkeypatch.setenv("LITELLM_MODEL", "orchestration-model")
     agent = Agent(name="A", instructions="i")
     assert agent.model is None  # SDK default state before the fix
     apply_agent_model_defaults(agent)
-    assert agent.model == "orchestration-model"
+    assert agent.model.model == "orchestration-model"
 
 
 def test_apply_agent_model_defaults_uses_chat_route(monkeypatch):
@@ -35,15 +38,15 @@ def test_apply_agent_model_defaults_uses_chat_route(monkeypatch):
 
     from swarm.core.blueprint_base import apply_agent_model_defaults
 
-    monkeypatch.delenv("LITELLM_MODEL", raising=False)
-    monkeypatch.delenv("DEFAULT_LLM", raising=False)
+    _clear_model_env(monkeypatch)
     monkeypatch.setattr(
-        "swarm.core.blueprint_base._resolve_framework_chat_model",
-        lambda: "default-chat-model",
+        "swarm.core.blueprint_base._resolve_framework_chat_profile",
+        lambda _: {"provider": "openai_compat", "model": "default-chat-model",
+                   "base_url": "http://127.0.0.1:32199/v1", "api_key": "test-key"},
     )
     agent = Agent(name="A", instructions="i")
     apply_agent_model_defaults(agent)
-    assert agent.model == "default-chat-model"
+    assert agent.model.model == "default-chat-model"
 
 
 def test_apply_agent_model_defaults_respects_explicit_model(monkeypatch):
@@ -51,10 +54,13 @@ def test_apply_agent_model_defaults_respects_explicit_model(monkeypatch):
 
     from swarm.core.blueprint_base import apply_agent_model_defaults
 
+    _clear_model_env(monkeypatch)
+    monkeypatch.setenv("LITELLM_BASE_URL", "http://127.0.0.1:32199/v1")
+    monkeypatch.setenv("LITELLM_API_KEY", "test-local-key")
     monkeypatch.setenv("LITELLM_MODEL", "orchestration-model")
     agent = Agent(name="A", instructions="i", model="explicit-model")
     apply_agent_model_defaults(agent)
-    assert agent.model == "explicit-model"
+    assert agent.model.model == "explicit-model"
 
 
 @pytest.mark.asyncio
@@ -86,6 +92,9 @@ async def test_api_kind_base_applies_defaults_to_starting_agent(monkeypatch):
         def create_starting_agent(self, mcp_servers):
             return FakeAgent()
 
+    _clear_model_env(monkeypatch)
+    monkeypatch.setenv("LITELLM_BASE_URL", "http://127.0.0.1:32199/v1")
+    monkeypatch.setenv("LITELLM_API_KEY", "test-local-key")
     monkeypatch.setenv("LITELLM_MODEL", "orchestration-model")
     monkeypatch.setattr("agents.Runner", FakeRunner, raising=False)
     monkeypatch.setattr("swarm.core.kind_bases.Runner", FakeRunner, raising=False)
@@ -95,4 +104,109 @@ async def test_api_kind_base_applies_defaults_to_starting_agent(monkeypatch):
     async for chunk in bp.run([{"role": "user", "content": "hi"}]):
         chunks.append(chunk)
     assert chunks and chunks[0]["messages"][0]["content"] == "pong"
-    assert captured["model"] == "orchestration-model"
+    assert captured["model"].model == "orchestration-model"
+
+
+def _clear_model_env(monkeypatch):
+    for key in (
+        "OPENAI_COMPAT_API_BASE", "OPENAI_COMPAT_API_KEY", "OPENAI_COMPAT_MODEL",
+        "LITELLM_MODEL", "LITELLM_BASE_URL", "LITELLM_API_KEY", "LITELLM_MASTER_KEY",
+        "OPENAI_MODEL", "OPENAI_BASE_URL", "OPENAI_API_KEY", "DEFAULT_LLM",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
+def test_unconfigured_bare_sdk_agent_fails_before_dispatch(monkeypatch):
+    from agents import Agent
+    from swarm.core import blueprint_base, llm_task_routing
+
+    _clear_model_env(monkeypatch)
+    monkeypatch.setattr(llm_task_routing, "load_swarm_config", lambda: {})
+    agent = Agent(name="No provider")
+    with pytest.raises(ValueError, match="Configure"):
+        blueprint_base.apply_agent_model_defaults(agent)
+    assert agent.model is None
+
+
+def test_named_route_constructs_exact_provider_client(monkeypatch):
+    from agents import Agent
+    from swarm.core import blueprint_base, llm_task_routing
+    from types import SimpleNamespace
+
+    _clear_model_env(monkeypatch)
+    # Deliberately unrelated ambient API key. The named route has its own tuple.
+    monkeypatch.setenv("OPENAI_API_KEY", "test-unrelated-ambient")
+    config = {"llm": {"stored": {
+        "provider": "openai_compat", "model": "private-selected",
+        "base_url": "http://127.0.0.1:32199/v1", "api_key": "test-named-key",
+    }}, "settings": {"default_llm_profile": "stored"}}
+    monkeypatch.setattr(llm_task_routing, "load_swarm_config", lambda: config)
+    monkeypatch.setattr(llm_task_routing, "resolve_chat_model", lambda _: SimpleNamespace(profile="stored", used_fallback=False))
+    agent = Agent(name="Named")
+    blueprint_base.apply_agent_model_defaults(agent)
+    assert agent.model.model == "private-selected"
+    assert str(agent.model._client.base_url).rstrip("/") == "http://127.0.0.1:32199/v1"
+    assert agent.model._client.api_key == "test-named-key"
+
+
+def test_incomplete_litellm_cannot_borrow_openai_credentials(monkeypatch):
+    from agents import Agent
+    from swarm.core import blueprint_base, llm_task_routing
+
+    _clear_model_env(monkeypatch)
+    monkeypatch.setattr(llm_task_routing, "load_swarm_config", lambda: {})
+    monkeypatch.setenv("OPENAI_API_KEY", "test-unrelated-ambient")
+    monkeypatch.setenv("LITELLM_BASE_URL", "http://127.0.0.1:32199/v1")
+    monkeypatch.setenv("LITELLM_MODEL", "explicit-local")
+    with pytest.raises(ValueError, match="Configure"):
+        blueprint_base.apply_agent_model_defaults(Agent(name="Incomplete"))
+
+
+def test_explicit_named_profile_wins_over_unrelated_generic_connection(monkeypatch):
+    from agents import Agent
+    from swarm.core import blueprint_base, llm_task_routing
+
+    _clear_model_env(monkeypatch)
+    monkeypatch.setenv("OPENAI_COMPAT_API_BASE", "http://127.0.0.1:32198/v1")
+    monkeypatch.setenv("OPENAI_COMPAT_API_KEY", "test-unrelated")
+    monkeypatch.setenv("OPENAI_COMPAT_MODEL", "ambient-model")
+    config = {"llm": {"named": {
+        "provider": "openai_compat", "model": "private-selected",
+        "base_url": "http://127.0.0.1:32199/v1", "api_key": "test-exact-named",
+    }}}
+    monkeypatch.setattr(llm_task_routing, "load_swarm_config", lambda: config)
+    agent = Agent(name="Named", model="named")
+    blueprint_base.apply_agent_model_defaults(agent)
+    assert agent.model.model == "private-selected"
+    assert agent.model._client.api_key == "test-exact-named"
+
+
+def test_grok_string_model_never_inherits_environment_client(monkeypatch):
+    from agents import Agent
+    from swarm.core import blueprint_base, llm_task_routing
+
+    _clear_model_env(monkeypatch)
+    monkeypatch.setenv("LITELLM_BASE_URL", "http://127.0.0.1:32199/v1")
+    monkeypatch.setenv("LITELLM_API_KEY", "test-local-key")
+    monkeypatch.setattr(llm_task_routing, "load_swarm_config", lambda: {})
+    with pytest.raises(ValueError, match="Grok"):
+        blueprint_base.apply_agent_model_defaults(Agent(name="Blocked", model="grok-4.7"))
+
+
+@pytest.mark.parametrize("policy", [{"enabled": False}, {"model_ids": ["other-model"]}])
+def test_explicit_named_profile_respects_connection_policy(monkeypatch, policy):
+    from agents import Agent
+    from swarm.core import blueprint_base, llm_task_routing
+
+    _clear_model_env(monkeypatch)
+    monkeypatch.setenv("OPENAI_COMPAT_API_BASE", "http://127.0.0.1:32198/v1")
+    monkeypatch.setenv("OPENAI_COMPAT_API_KEY", "test-unrelated")
+    monkeypatch.setenv("OPENAI_COMPAT_MODEL", "ambient-model")
+    config = {"llm": {"named": {
+        "provider": "openai_compat", "model": "private-selected",
+        "base_url": "http://127.0.0.1:32199/v1", "api_key": "test-exact-named",
+        **policy,
+    }}}
+    monkeypatch.setattr(llm_task_routing, "load_swarm_config", lambda: config)
+    with pytest.raises(ValueError, match="enabled LLM"):
+        blueprint_base.apply_agent_model_defaults(Agent(name="Named", model="named"))

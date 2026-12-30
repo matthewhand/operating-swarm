@@ -1,13 +1,14 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, render, screen, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import { ToastProvider } from '../../components/DaisyUI'
 import { RailChromeProvider } from '../../components/RailChrome'
 import ChatPage from '../ChatPage'
-import { declarations, rule } from '../../lib/__tests__/helpers/cssRules'
+import { declarations, rule, ruleBodies } from '../../lib/__tests__/helpers/cssRules'
+import { revealNavbarTools } from '../../lib/__tests__/helpers/navbarTools'
 
 class MockWebSocket {
   static instances: MockWebSocket[] = []
@@ -66,6 +67,9 @@ function stubGlobals() {
     'fetch',
     vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
       const url = String(input)
+        if (url.includes('/activity/?capability=1')) {
+          return { ok: true, status: 200, json: async () => ({ supported: true, computer_supported: true }) } as Response
+        }
       if (url.includes('/v1/llm-profiles')) {
         return { ok: true, status: 200, json: async () => PROFILES } as Response
       }
@@ -105,6 +109,7 @@ function renderChat(entry: string, narrow = false) {
           value={{
             narrow,
             railOpen: false,
+            railSide: 'left',
             openRail: () => undefined,
             closeRail: () => undefined,
           }}
@@ -155,7 +160,30 @@ describe('REQ-865: responsive navbar element prioritization (#255)', () => {
 
     const identity = header.querySelector('.os-chat-header__identity')
     expect(identity).toHaveClass('min-w-0')
-    expect(identity).toHaveClass('flex-1')
+    // `flex-1` was a proxy for two separate properties, and #2118 removed one of
+    // them on purpose. The slot still shrinks — `min-w-0` above plus shrink-1
+    // here is what lets it give way so the controls keep their size on a phone
+    // — but it no longer GROWS, because a slot that absorbs every spare pixel
+    // takes the band's slack first and pins whatever sits between it and the
+    // controls against them. The slack now goes to `.os-chat-header__controls`'
+    // own `margin-left: auto`, which is where the #1879 chain already expected
+    // it to be.
+    //
+    // The class cannot tell grow from shrink, so both halves are stated as the
+    // numbers they are: the utility says shrink, and the rule that actually
+    // wins over the utility resolves to grow-0.
+    expect(identity).toHaveClass('shrink')
+    expect(identity).not.toHaveClass('flex-1')
+    // eslint-disable-next-line testing-library/no-node-access -- the slot's resolved flex behaviour is the claim
+    const identityCss = readFileSync(resolve(process.cwd(), 'src/index.css'), 'utf8')
+    // `.os-chat-header__identity` has several rules — the collapsed-rail nudge
+    // declares only `transition` — so this reads the ONE that sets `flex` rather
+    // than whichever happens to come first.
+    const flexRules = ruleBodies(identityCss, '.os-chat-header__identity')
+      .map((body) => declarations(body).flex)
+      .filter((value): value is string => Boolean(value))
+    expect(flexRules.length, 'no .os-chat-header__identity rule declares `flex`').toBe(1)
+    expect(flexRules[0]).toBe('0 1 auto')
 
     const card = screen.getByTestId('selected-agent-header')
     const avatarBtn = screen.getByTestId('header-avatar-generations')
@@ -195,10 +223,20 @@ describe('REQ-865: responsive navbar element prioritization (#255)', () => {
     expect(controls).toHaveClass('gap-1')
     expect(controls).toHaveClass('sm:gap-2')
 
-    expect(await screen.findByTestId('navbar-routing-picker')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Computer control' })).toBeInTheDocument()
-    expect(screen.getByTestId('theme-toggle-btn')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Open settings' })).toHaveClass('shrink-0')
+    expect(screen.queryByTestId('navbar-routing-picker')).toBeNull()
+    revealNavbarTools()
+    const dock = await screen.findByRole('button',{name:'Expand agent panel'})
+    expect(dock.closest('.os-chat-header__controls')?.lastElementChild).toBe(dock.parentElement)
+    expect(dock).toHaveAttribute('aria-expanded','false')
+    fireEvent.click(dock)
+    expect(dock).toHaveAttribute('aria-expanded','true')
+    fireEvent.click(await screen.findByText('Advanced', { selector: 'summary' }))
+    expect(await screen.findByRole('button', { name: 'Computer control' })).toBeInTheDocument()
+    expect(screen.queryByTestId('theme-toggle-btn')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('os-navbar-settings-btn')).toBeNull()
+    expect(
+      within(header).queryByRole('button', { name: 'Open settings' }),
+    ).not.toBeInTheDocument()
 
     // #773: no navbar token meter — the composer badge is the one meter.
     expect(screen.queryByTestId('token-meter-button')).toBeNull()
@@ -240,7 +278,7 @@ describe('REQ-865: responsive navbar element prioritization (#255)', () => {
     expect(screen.queryByRole('button', { name: 'Open agent list' })).not.toBeInTheDocument()
   })
 
-  it('mounts CLI routing picker in the composer, and session switcher in the navbar controls cluster', async () => {
+  it('keeps CLI session selection in header and excludes mixed routing from composer', async () => {
     renderChat('/chat?blueprint=cli_agent&mode=cli&cli=grok', true)
     await act(async () => {
       MockWebSocket.instances[0]?.open()
@@ -251,14 +289,19 @@ describe('REQ-865: responsive navbar element prioritization (#255)', () => {
     expect(controls).toHaveClass('shrink-0')
 
     const composer = screen.getByRole('textbox', { name: 'Chat message' }).closest('.os-composer')
-    const cliPicker = await screen.findByTestId('navbar-routing-picker')
-    expect(cliPicker).toHaveAttribute('data-seat-kind', 'cli')
-    expect(composer).toContainElement(cliPicker)
+    expect(composer?.querySelector('[data-testid="navbar-routing-picker"]')).toBeNull()
 
     const sessionSwitcher = await screen.findByTestId('os-cli-session-switcher')
     expect(controls).toContainElement(sessionSwitcher)
-    expect(screen.getByRole('button', { name: 'Computer control' })).toBeInTheDocument()
-    expect(screen.getByTestId('theme-toggle-btn')).toBeInTheDocument()
+    revealNavbarTools()
+    const dock = await screen.findByRole('button',{name:'Expand agent panel'})
+    expect(dock.closest('.os-chat-header__controls')?.lastElementChild).toBe(dock.parentElement)
+    expect(dock).toHaveAttribute('aria-expanded','false')
+    fireEvent.click(dock)
+    expect(dock).toHaveAttribute('aria-expanded','true')
+    fireEvent.click(await screen.findByText('Advanced', { selector: 'summary' }))
+    expect(screen.queryByRole('button', { name: 'Computer control' })).not.toBeInTheDocument()
+    expect(screen.queryByTestId('theme-toggle-btn')).not.toBeInTheDocument()
   })
 
   it('defines the identity fade mask in index.css', () => {

@@ -14,7 +14,14 @@ def test_adr004_exists_and_picks_tanstack_virtual():
     assert "ADR-004" in text
     assert "REQ-163" in text
     assert "#575" in text
-    assert "Proposed" in text
+    # The status was "Proposed (look-only)" when this was written. It is now
+    # "Partly superseded" — the library was chosen, never installed, and the
+    # transcript was windowed by hand instead. Pinning the *current* status is
+    # stricter than pinning "Proposed": it fails if the record silently reverts to
+    # claiming a decision that was never implemented, and it fails if the amendment
+    # is deleted along with the supersession.
+    assert "Partly superseded" in text
+    assert "amended" in text.lower()
     assert "@tanstack/react-virtual" in text
     assert "3.14" in text
     assert "anchorTo" in text

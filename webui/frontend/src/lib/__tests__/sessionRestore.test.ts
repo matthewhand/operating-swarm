@@ -70,8 +70,8 @@ describe('withRestoredSession', () => {
 
 describe('missingSessionNotice (#794)', () => {
   it('is honest and never claims restore', () => {
-    expect(missingSessionNotice('sess-gone')).toBe('Stored session sess-gone is gone')
-    expect(missingSessionNotice('')).toBe(MISSING_SESSION_TEXT)
+    expect(missingSessionNotice()).toBe(MISSING_SESSION_TEXT)
+    expect(missingSessionNotice()).not.toContain('sess-gone')
     expect(isRestoreStatusText('Stored session sess-gone is gone')).toBe(true)
     expect(isRestoreStatusText('Stored session is gone')).toBe(true)
   })

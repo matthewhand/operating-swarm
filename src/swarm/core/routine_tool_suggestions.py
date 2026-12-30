@@ -1,4 +1,4 @@
-"""Heuristic missing-tool suggestions from routine instructions (#1410).
+"""Heuristic missing-tool suggestions from routine instructions.
 
 Scans Agent Instructions (and optionally a GitHub ``pull_request`` trigger)
 for implied capabilities. Returns canned, token-free suggestions for tools
@@ -11,10 +11,10 @@ excerpts and token-shaped strings never appear in the payload.
 Slack is not suggested: there is no routine tool id for it, and a
 made-up ``slack`` slug would be handed to the plugin allowlist.
 
-Single source of truth (#1669)
+Single source of truth
 ------------------------------
-**This module owns the rule set.** #1410 shipped the same two rules a second
-time in ``webui/frontend/src/lib/routineToolSuggestions.ts``; #1669 demoted
+**This module owns the rule set.** shipped the same two rules a second
+time in ``webui/frontend/src/lib/routineToolSuggestions.ts``; demoted
 that file to a *mirror* of the ``SUGGESTION_RULES`` table below and nothing
 else. The mirror has to exist — the composer needs an answer per keystroke
 and ``routineToolCatalog.ts`` needs a label map synchronously — but it is
@@ -27,7 +27,7 @@ apply/confirm mutator (which is the drift direction that actually bit).
 Consequences for editors: change a pattern or a reason HERE first, then
 mirror it. The ranking layer below lives here and only here.
 
-#1454 adds the *ranking* layer used when the catalog is large (1000+
+adds the *ranking* layer used when the catalog is large (1000+
 plugin/MCP/built-in rows). Handing a small on-device or WebGPU model a flat
 catalog of 1000 tools is counter-productive, so the builder shortlists by
 confidence instead of dumping instructions. The layer is deliberately split:
@@ -47,7 +47,7 @@ A **hand-weighted lexical-overlap score in [0, 1]** — not a calibrated
 probability, and never produced by a language model here. Use it to shortlist,
 never as "the model is 90% sure".
 
-* ``1.00`` — the instructions *explicitly name* the tool: a #1410 rule matched,
+* ``1.00`` — the instructions *explicitly name* the tool: a rule matched,
   or the tool id / label appears as a contiguous phrase in the instructions.
 * up to :data:`HEURISTIC_CEILING` (``0.90``) — everything else:
   ``id_coverage * 0.50 + label_coverage * 0.25 + description_coverage * 0.15``.
@@ -64,7 +64,7 @@ Limits, stated honestly:
 * Coverage is an unweighted bag-of-words over the tool's own text, so a long
   description containing common words can lift a weak match.
 * The weights are hand-set, not fitted and not cross-validated.
-* The #1410 built-in hints are regexes, not semantics.
+* The built-in hints are regexes, not semantics.
 * ``catalog=None`` ranks nothing on purpose: composing the live catalog reads
   MCP/plugin state. Callers pass
   ``routine_tools.compose_routine_picker_catalog(config)``; when that is
@@ -91,7 +91,7 @@ _TOKENISH_RE = re.compile(
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 _WORD_RE = re.compile(r"[a-z0-9]+")
 
-# --- #1454 ranking weights. Hand-set, documented, not calibrated. ------------
+# --- ranking weights. Hand-set, documented, not calibrated. ------------------
 NAMED_CONFIDENCE = 1.0
 WEIGHT_ID_COVERAGE = 0.50
 WEIGHT_LABEL_COVERAGE = 0.25
@@ -236,7 +236,7 @@ def _rule_matches(rule: Mapping[str, Any], text: str) -> bool:
 
 
 # --------------------------------------------------------------------------
-# #1454 — deterministic ranking over a large catalog
+# deterministic ranking over a large catalog
 # --------------------------------------------------------------------------
 
 
@@ -396,7 +396,7 @@ def scorer_view(rows: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
 def named_tool_ids(scan_text: str, rows: Sequence[Mapping[str, Any]]) -> frozenset[str]:
     """Ids the scan text explicitly names.
 
-    "Named" means a #1410 rule matched, or the tool id / label appears as a
+    "Named" means a rule matched, or the tool id / label appears as a
     contiguous topical phrase. Computed independently of any scorer so the
     explicit-name pin cannot be moved by a model.
     """
@@ -536,7 +536,7 @@ def rank_tools_by_confidence(
     Ordering is total and deterministic: ``(-confidence, id)``. Nothing is
     dropped silently:
 
-    * tools already on the routine (``tools``) are excluded — no nag (#1410).
+    * tools already on the routine (``tools``) are excluded — no nag.
     * a tool the instructions *explicitly name* is pinned: it is kept even when
       it falls outside ``top_n`` (the row gets ``pinned=True``), so the returned
       list can legitimately exceed ``top_n``.
@@ -591,7 +591,7 @@ def rank_tools_by_confidence(
                 "reason": _named_reason(row) if is_named else MATCHED_REASON,
                 "destructive": destructive,
                 "requires_confirm": destructive,
-                # #1410 invariant, unchanged: nothing is ever auto-enabled.
+                # invariant, unchanged: nothing is ever auto-enabled.
                 "auto_enable": False,
                 "scorer": scorer_label,
             }

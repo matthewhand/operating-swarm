@@ -1,20 +1,26 @@
 /**
- * Navbar routing path (REQ-200 / #676).
+ * Navbar routing path (REQ-200).
  *
  * One control joins agent → model → effort. Effort is parsed from discovered
  * model ids (suffix low/medium/high) — never invented, never "You"/"Default".
  */
+import type { SeatKindName } from './api/types'
 
 export const EFFORT_TOKENS = ['low', 'medium', 'high'] as const
 export type EffortToken = (typeof EFFORT_TOKENS)[number]
 
-/** Mystery labels removed by REQ-186 — never show these as routing pills. */
+/** Mystery labels removed from routing pills — never show these. */
 export const HIDDEN_ROUTING_LABELS = new Set(['you', 'default'])
 
 export const ROUTING_PATH_SEP = ' / '
 
-/** '#755': team seats route through the same picker — the member is the agent. */
-export type RoutingSeatKind = 'cli' | 'remote' | 'api' | 'blueprint' | 'team'
+/**
+ * The seat a routing pill points at. Team seats route through the same picker —
+ * the member is the agent — so the set is exactly what a catalog row publishes
+ * as `seat_kind`, which is the canonical vocabulary plus `blueprint`. Aliased
+ * rather than relisted: five literals written twice is two vocabularies.
+ */
+export type RoutingSeatKind = SeatKindName
 
 export type RoutingDimension = 'agent' | 'model' | 'effort'
 
@@ -162,4 +168,85 @@ export function routingFaceParts(path: RoutingPath, models: Iterable<string>): s
   const family = families.find((row) => row.base === path.modelBase)
   if (family && familyHasEffort(family) && path.effort) parts.push(path.effort)
   return parts.filter(Boolean)
+}
+
+/**
+ * What effort a seat can bind, derived from the model ids that seat exposes.
+ *
+ * The composer control is provider-only, so agent config is where an operator
+ * picks effort. That makes "which efforts exist" a shared fact rather than a
+ * component's private guess: this reads the same discovered ids the routing chip
+ * reads, so the config control and the chip cannot disagree about the options.
+ *
+ * `null` means the seat has no effort dimension at all — a control built from
+ * this must not appear rather than appear disabled-for-everyone.
+ */
+export interface EffortBinding {
+  /** Model base the variants belong to (never carries an effort suffix). */
+  modelBase: string
+  /** The effort currently in force: the remembered one when it exists. */
+  effort: EffortToken
+  /** Every effort discovered for this family, low → high. */
+  variants: EffortToken[]
+}
+
+export function effortBindingForSeat(
+  models: Iterable<string>,
+  boundModel?: string | null,
+  preferredEffort?: string | null,
+): EffortBinding | null {
+  const families = groupModelsByFamily(models)
+  if (families.length === 0) return null
+  const wanted = (boundModel || '').trim()
+  const wantedBase = wanted ? parseModelEffort(wanted).base : ''
+  const family = (wantedBase && families.find((row) => row.base === wantedBase)) || families[0]
+  if (!family || !familyHasEffort(family)) return null
+  // Same precedence the routing chip resolves with: the remembered effort wins,
+  // then the effort the bound model id itself carries, then the family default.
+  const effort = defaultEffortForFamily(
+    family,
+    preferredEffort || parseModelEffort(wanted).effort,
+  )
+  if (!effort) return null
+  return { modelBase: family.base, effort, variants: [...family.efforts] }
+}
+
+/**
+ * The route change an effort pick produces — byte-for-byte the change a
+ * sibling model variant emits from the routing palette.
+ *
+ * One shape, one writer. Agent config has no private effort channel: it builds
+ * this and hands it to the same routing binding, so a pick made on either
+ * surface persists the same record, updates the same `?model=` channel, and
+ * reports the same status line.
+ */
+export function effortRouteChange(opts: {
+  agent: string
+  binding: EffortBinding
+  effort: EffortToken
+  /** The model id the seat currently routes with (empty when none is bound). */
+  boundModel: string
+}): {
+  changed: 'effort'
+  agent: string
+  model: string
+  modelBase: string
+  effort: EffortToken
+  previous: RoutingPath
+} {
+  const { binding } = opts
+  const bound = parseModelEffort(opts.boundModel)
+  return {
+    changed: 'effort',
+    agent: opts.agent,
+    model: composeModelId(binding.modelBase, opts.effort),
+    modelBase: binding.modelBase,
+    effort: opts.effort,
+    previous: {
+      agent: opts.agent,
+      model: opts.boundModel,
+      modelBase: bound.base || binding.modelBase,
+      effort: binding.effort,
+    },
+  }
 }

@@ -3,7 +3,6 @@ import { render, screen, act } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import { ToastProvider } from '../../components/DaisyUI'
-import { saveAgentEdit } from '../../lib/agentEdits'
 import ChatPage from '../ChatPage'
 
 class MockWebSocket {
@@ -66,69 +65,11 @@ describe('navbar workspace subtitle (#65)', () => {
       MockWebSocket.instances[0]?.open()
     })
     const card = screen.getByTestId('selected-agent-header')
-    expect(card).toHaveTextContent('Support')
+    expect(card.querySelector('h1')).toHaveTextContent('OS Bot')
     expect(screen.queryByTestId('os-navbar-workspace-subtitle')).not.toBeInTheDocument()
     const title = card.querySelector('h1')
     expect(title).toHaveClass('os-navbar-identity-label')
     expect(title).not.toHaveClass('truncate')
-  })
-
-  it('renders a muted folder — branch subtitle under the agent name', async () => {
-    saveAgentEdit('support', {
-      folder: '/home/dev/very/long/path/to/open-swarm-private',
-      gitBranch: 'main',
-    })
-    renderChat('/chat?blueprint=support')
-    await act(async () => {
-      MockWebSocket.instances[0]?.open()
-    })
-    const subtitle = screen.getByTestId('os-navbar-workspace-subtitle')
-    expect(subtitle.tagName).toBe('BUTTON')
-    expect(subtitle).toHaveClass('os-navbar-identity-subtitle')
-    // #1257: leading ellipsis keeps the rightmost 32 chars of the folder.
-    expect(subtitle).toHaveTextContent(
-      '.../long/path/to/open-swarm-private — branch: main',
-    )
-    // Tooltip keeps the complete, un-truncated path.
-    expect(subtitle).toHaveAttribute(
-      'title',
-      '/home/dev/very/long/path/to/open-swarm-private — branch: main',
-    )
-    const card = screen.getByTestId('selected-agent-header')
-    expect(card.querySelector('h1')).toHaveTextContent('Support')
-    expect(card.querySelector('.os-navbar-identity-text')).toContainElement(subtitle)
-  })
-
-  it('clicking the subtitle opens the folder/agent settings flow', async () => {
-    saveAgentEdit('support', { folder: '/tmp/proj' })
-    renderChat('/chat?blueprint=support')
-    await act(async () => {
-      MockWebSocket.instances[0]?.open()
-    })
-    const openSpy = vi.fn()
-    window.addEventListener('swarm:open-agent-editor', openSpy)
-    screen.getByTestId('os-navbar-workspace-subtitle').click()
-    window.removeEventListener('swarm:open-agent-editor', openSpy)
-    expect(openSpy).toHaveBeenCalledTimes(1)
-  })
-
-  it('reveals an unset "Select folder" affordance that opens the folder flow', async () => {
-    // A CLI seat: its editor destination really has the folder control, so the
-    // offer is honest. This used to run against `support` (an API seat) and
-    // assert the control was there — which was the #1713 dead end.
-    renderChat('/chat?blueprint=cli_codey')
-    await act(async () => {
-      MockWebSocket.instances[0]?.open()
-    })
-    expect(screen.queryByTestId('os-navbar-workspace-subtitle')).not.toBeInTheDocument()
-    const unset = screen.getByTestId('os-navbar-workspace-subtitle-unset')
-    expect(unset.tagName).toBe('BUTTON')
-    expect(unset).toHaveClass('os-navbar-identity-subtitle--unset')
-    const openSpy = vi.fn()
-    window.addEventListener('swarm:open-agent-editor', openSpy)
-    unset.click()
-    window.removeEventListener('swarm:open-agent-editor', openSpy)
-    expect(openSpy).toHaveBeenCalledTimes(1)
   })
 
   it('does NOT offer it on an API seat, whose editor has no folder control', async () => {
@@ -145,30 +86,5 @@ describe('navbar workspace subtitle (#65)', () => {
     expect(screen.queryByTestId('os-navbar-workspace-subtitle-unset')).toBeNull()
     // The subtitle row itself is untouched — only the unset button is gated.
     expect(screen.queryByTestId('os-navbar-workspace-subtitle')).toBeNull()
-  })
-
-  it('updates the subtitle when folder or branch changes', async () => {
-    renderChat('/chat?blueprint=support')
-    await act(async () => {
-      MockWebSocket.instances[0]?.open()
-    })
-    expect(screen.queryByTestId('os-navbar-workspace-subtitle')).not.toBeInTheDocument()
-
-    await act(async () => {
-      saveAgentEdit('support', { folder: '/tmp/proj' })
-    })
-    expect(screen.getByTestId('os-navbar-workspace-subtitle')).toHaveTextContent('/tmp/proj')
-
-    await act(async () => {
-      saveAgentEdit('support', { gitBranch: 'feat/x' })
-    })
-    expect(screen.getByTestId('os-navbar-workspace-subtitle')).toHaveTextContent(
-      '/tmp/proj — branch: feat/x',
-    )
-
-    await act(async () => {
-      saveAgentEdit('support', { folder: '', gitBranch: '' })
-    })
-    expect(screen.queryByTestId('os-navbar-workspace-subtitle')).not.toBeInTheDocument()
   })
 })

@@ -177,7 +177,7 @@ def test_chatbot_rejects_unsupported_provider(monkeypatch):
         bp._get_model_instance("cohere-profile")
 
 
-def test_named_profile_model_ignores_env_steal(monkeypatch):
+def test_named_profile_model_and_resolved_profile_ignore_env_defaults(monkeypatch):
     monkeypatch.setenv("LITELLM_MODEL", "auxiliary")
     monkeypatch.setenv("DEFAULT_LLM", "auxiliary")
     cfg = {
@@ -188,8 +188,46 @@ def test_named_profile_model_ignores_env_steal(monkeypatch):
     }
     resolved = get_resolved_llm_profile(cfg, "orchestration")
     assert resolved["provider"] == "litellm"
-    assert resolved["model"] == "auxiliary"  # env steal on the resolved copy
+    assert resolved["model"] == "orchestration"
     assert named_profile_model(cfg, "orchestration", resolved) == "orchestration"
+
+
+@pytest.mark.parametrize("provider", ["openai_compat", "openai_compatible", "openai-compatible"])
+def test_generic_alias_preserves_explicit_legacy_litellm_references(monkeypatch, provider):
+    """The alias migration changes defaults, not an operator's explicit references."""
+    monkeypatch.setenv("LITELLM_MODEL", "configured-model")
+    monkeypatch.setenv("LITELLM_BASE_URL", "https://configured.invalid/v1")
+    monkeypatch.setenv("LITELLM_API_KEY", "configured-key")
+    monkeypatch.setenv("OPENAI_COMPAT_MODEL", "other-model")
+    monkeypatch.setenv("OPENAI_COMPAT_API_BASE", "https://other.invalid/v1")
+    monkeypatch.setenv("OPENAI_COMPAT_API_KEY", "other-key")
+    config = {"llm": {"legacy": {
+        "provider": provider,
+        "model": "${LITELLM_MODEL}",
+        "base_url": "${LITELLM_BASE_URL}",
+        "api_key": "${LITELLM_API_KEY}",
+    }}}
+
+    resolved = get_resolved_llm_profile(config, "legacy")
+
+    assert normalize_chat_provider(resolved["provider"]) == "openai_compat"
+    assert resolved["model"] == "configured-model"
+    assert resolved["base_url"] == "https://configured.invalid/v1"
+    assert resolved["api_key"] == "configured-key"
+
+
+def test_generic_alias_does_not_inherit_implicit_litellm_defaults(monkeypatch):
+    """Profiles formerly relying on the alias need an explicit migration."""
+    monkeypatch.setenv("LITELLM_MODEL", "other-model")
+    monkeypatch.setenv("LITELLM_BASE_URL", "https://other.invalid/v1")
+    monkeypatch.setenv("LITELLM_API_KEY", "other-key")
+    config = {"llm": {"legacy": {"provider": "openai_compatible"}}}
+
+    resolved = get_resolved_llm_profile(config, "legacy")
+
+    assert not resolved.get("model")
+    assert not resolved.get("base_url")
+    assert not resolved.get("api_key")
 
 
 # --- #1745 — System1 is a model type, not a hidden OpenAI-compat base URL ---
@@ -313,3 +351,17 @@ def test_model_type_for_provider_prefers_explicit_type():
     assert model_type_for_provider("system1", "chat") == MODEL_TYPE_CHAT
     assert model_type_for_provider("system1", "") == MODEL_TYPE_CATEGORIZER
     assert model_type_for_provider(None, None) == MODEL_TYPE_CHAT
+
+
+@pytest.mark.parametrize("provider", ["ollama", "lmstudio", "vllm", "openwebui", "localai"])
+def test_local_default_key_is_scoped_to_its_endpoint(monkeypatch, provider):
+    from swarm.core.provider_vendors import vendor
+
+    spec = vendor(provider)
+    monkeypatch.setenv(spec.api_key_env_hint, "fixture-key")
+    primary = {"provider": provider, "base_url": spec.default_base_url}
+    other = {"provider": provider, "base_url": "https://other.example.invalid/v1"}
+    assert apply_provider_defaults(primary)["api_key"] == "fixture-key"
+    assert apply_provider_defaults(other)["api_key"] == ("ollama" if provider == "ollama" else "local-no-key")
+    other["api_key"] = "${" + spec.api_key_env_hint + "}"
+    assert apply_provider_defaults(other)["api_key"] == "fixture-key"

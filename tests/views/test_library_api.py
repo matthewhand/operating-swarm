@@ -19,8 +19,6 @@ from django.test import override_settings
 from rest_framework import status
 from rest_framework.test import APIClient
 
-from swarm.permissions import HasValidTokenOrSession
-from swarm.views.library_api import LibraryAPIView, LibraryDetailAPIView
 
 # =============================================================================
 # Fixtures
@@ -286,9 +284,7 @@ class TestLibraryRemoveView:
 class TestLibraryAPIAuth:
     """Auth behaviour for the library endpoints.
 
-    The views resolve their permission classes from ENABLE_API_AUTH at import
-    time (mirroring REST_FRAMEWORK DEFAULT_PERMISSION_CLASSES). These tests
-    pin the hardened permission class explicitly to exercise both outcomes.
+    Exercise the same request-time ENABLE_API_AUTH policy as the actual endpoints.
     """
 
     def _authed_user(self):
@@ -300,7 +296,7 @@ class TestLibraryAPIAuth:
     def test_auth_disabled_allows_anonymous(self, mock_get, api_client):
         """With auth disabled (no API token configured), anonymous access works."""
         mock_get.return_value = {"installed": [], "custom": []}
-        with patch.object(LibraryAPIView, "permission_classes", []):
+        with override_settings(ENABLE_API_AUTH=False):
             response = api_client.get("/v1/library/")
         assert response.status_code == status.HTTP_200_OK
 
@@ -308,9 +304,7 @@ class TestLibraryAPIAuth:
     def test_auth_enabled_rejects_anonymous(self, mock_get, api_client):
         """With HasValidTokenOrSession enforced, anonymous requests are denied."""
         mock_get.return_value = {"installed": [], "custom": []}
-        with patch.object(
-            LibraryAPIView, "permission_classes", [HasValidTokenOrSession]
-        ):
+        with override_settings(ENABLE_API_AUTH=True):
             response = api_client.get("/v1/library/")
         assert response.status_code in (
             status.HTTP_401_UNAUTHORIZED,
@@ -321,9 +315,7 @@ class TestLibraryAPIAuth:
     def test_auth_enabled_rejects_anonymous_delete(self, mock_get, api_client):
         """Mutating endpoints are denied for anonymous callers too."""
         mock_get.return_value = {"installed": [], "custom": []}
-        with patch.object(
-            LibraryDetailAPIView, "permission_classes", [HasValidTokenOrSession]
-        ):
+        with override_settings(ENABLE_API_AUTH=True):
             response = api_client.delete("/v1/library/anything/")
         assert response.status_code in (
             status.HTTP_401_UNAUTHORIZED,
@@ -336,9 +328,7 @@ class TestLibraryAPIAuth:
         """A valid static Bearer token grants access."""
         mock_get.return_value = {"installed": [], "custom": []}
         api_client.credentials(HTTP_AUTHORIZATION="Bearer test-token-123")
-        with patch.object(
-            LibraryAPIView, "permission_classes", [HasValidTokenOrSession]
-        ):
+        with override_settings(ENABLE_API_AUTH=True):
             response = api_client.get("/v1/library/")
         assert response.status_code == status.HTTP_200_OK
 
@@ -348,9 +338,7 @@ class TestLibraryAPIAuth:
         """An invalid static Bearer token is rejected."""
         mock_get.return_value = {"installed": [], "custom": []}
         api_client.credentials(HTTP_AUTHORIZATION="Bearer wrong-token")
-        with patch.object(
-            LibraryAPIView, "permission_classes", [HasValidTokenOrSession]
-        ):
+        with override_settings(ENABLE_API_AUTH=True):
             response = api_client.get("/v1/library/")
         assert response.status_code in (
             status.HTTP_401_UNAUTHORIZED,
@@ -362,8 +350,6 @@ class TestLibraryAPIAuth:
         """An authenticated session user grants access."""
         mock_get.return_value = {"installed": [], "custom": []}
         api_client.force_authenticate(user=self._authed_user())
-        with patch.object(
-            LibraryAPIView, "permission_classes", [HasValidTokenOrSession]
-        ):
+        with override_settings(ENABLE_API_AUTH=True):
             response = api_client.get("/v1/library/")
         assert response.status_code == status.HTTP_200_OK

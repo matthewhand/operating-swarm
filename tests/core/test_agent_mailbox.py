@@ -150,7 +150,7 @@ def test_team_agent_edge_is_mutual_and_same_kind():
 
 def test_send_message_delivers_attributed_transcript(tmp_path):
     ctx = _ctx("pat", user_key="u1", chat_base_dir=tmp_path)
-    result = ctx.send("cos", "please draft the brief")
+    result = ctx.send("cos", "please draft the brief", priority=True)
     assert result["ok"] is True
     assert result["delivered"] is True
     assert result["target_id"] == "cos"
@@ -170,19 +170,19 @@ def test_send_message_delivers_attributed_transcript(tmp_path):
 
 
 def test_send_unknown_id():
-    result = _ctx("pat").send("nobody", "hi")
+    result = _ctx("pat").send("nobody", "hi", priority=True)
     assert result["ok"] is False
     assert result["error"] == ERROR_UNKNOWN_ID
 
 
 def test_send_kind_guard_rejects_cli_teammate():
-    result = _ctx("ada").send("lee", "hi")
+    result = _ctx("ada").send("lee", "hi", priority=True)
     assert result["ok"] is False
     assert result["error"] == ERROR_KIND_MISMATCH
 
 
 def test_send_hidden_target():
-    result = _ctx("pat", hidden_ids=frozenset({"cos"})).send("cos", "hi")
+    result = _ctx("pat", hidden_ids=frozenset({"cos"})).send("cos", "hi", priority=True)
     assert result["ok"] is False
     assert result["error"] == ERROR_TARGET_HIDDEN
     listed = _ctx("pat", hidden_ids=frozenset({"cos"})).list_peers()
@@ -190,13 +190,13 @@ def test_send_hidden_target():
 
 
 def test_send_archived_target():
-    result = _ctx("pat", archived_ids=frozenset({"cos"})).send("cos", "hi")
+    result = _ctx("pat", archived_ids=frozenset({"cos"})).send("cos", "hi", priority=True)
     assert result["ok"] is False
     assert result["error"] == ERROR_TARGET_ARCHIVED
 
 
 def test_send_cross_team_denied():
-    result = _ctx("pat").send("ivy", "hi")
+    result = _ctx("pat").send("ivy", "hi", priority=True)
     assert result["ok"] is False
     assert result["error"] == ERROR_NOT_DISCOVERABLE
 
@@ -218,7 +218,7 @@ def test_empty_whitelist_hides_everyone_for_workers():
     acl = AclPolicy(mode="whitelist", entries=())
     ids = {row["id"] for row in _ctx("pat", acl=acl).list_peers()["agents"]}
     assert ids == set()
-    denied = _ctx("pat", acl=acl).send("support", "hi")
+    denied = _ctx("pat", acl=acl).send("support", "hi", priority=True)
     assert denied["ok"] is False
     assert denied["error"] == ERROR_NOT_DISCOVERABLE
 
@@ -245,9 +245,9 @@ def test_acl_blacklist_role_hides_matching_peers():
 
 def test_send_message_enforces_whitelist():
     acl = AclPolicy(mode="whitelist", entries=(AclEntry(kind="agent", id="support"),))
-    ok = _ctx("pat", acl=acl).send("support", "need a hand")
+    ok = _ctx("pat", acl=acl).send("support", "need a hand", priority=True)
     assert ok["ok"] is True
-    blocked = _ctx("pat", acl=acl).send("cos", "secret")
+    blocked = _ctx("pat", acl=acl).send("cos", "secret", priority=True)
     assert blocked["ok"] is False
     assert blocked["error"] == ERROR_NOT_DISCOVERABLE
 
@@ -263,9 +263,9 @@ LOCKED_OFFICE = parse_section_talk_state(
 def test_section_lock_limits_list_and_send():
     listed = _ctx("pat", section_talk=LOCKED_OFFICE).list_peers()
     assert {row["id"] for row in listed["agents"]} == {"cos"}
-    ok = _ctx("pat", section_talk=LOCKED_OFFICE).send("cos", "hi")
+    ok = _ctx("pat", section_talk=LOCKED_OFFICE).send("cos", "hi", priority=True)
     assert ok["ok"] is True
-    blocked = _ctx("pat", section_talk=LOCKED_OFFICE).send("support", "hi")
+    blocked = _ctx("pat", section_talk=LOCKED_OFFICE).send("support", "hi", priority=True)
     assert blocked["ok"] is False
     assert blocked["error"] == ERROR_SECTION_LOCKED
 
@@ -278,7 +278,7 @@ def test_section_lock_team_of_one_and_unlock():
         }
     )
     assert _ctx("pat", section_talk=solo).list_peers()["agents"] == []
-    denied = _ctx("pat", section_talk=solo).send("cos", "hi")
+    denied = _ctx("pat", section_talk=solo).send("cos", "hi", priority=True)
     assert denied["ok"] is False
     assert denied["error"] == ERROR_SECTION_LOCKED
     unlocked = parse_section_talk_state(
@@ -292,7 +292,7 @@ def test_section_lock_team_of_one_and_unlock():
 
 
 def test_section_lock_blocks_inbound_from_outsiders():
-    inbound = _ctx("support", section_talk=LOCKED_OFFICE).send("pat", "hi")
+    inbound = _ctx("support", section_talk=LOCKED_OFFICE).send("pat", "hi", priority=True)
     assert inbound["ok"] is False
     assert inbound["error"] == ERROR_SECTION_LOCKED
 
@@ -316,7 +316,7 @@ def test_send_redacts_secrets_in_store_and_logs(tmp_path, caplog):
     ctx = _ctx("pat", user_key="u1", chat_base_dir=tmp_path)
     secret = "sk-abcdefghijklmnopqrstuvwxyz123456"
     with caplog.at_level("INFO", logger="swarm.core.agent_mailbox"):
-        result = ctx.send("cos", secret)
+        result = ctx.send("cos", secret, priority=True)
     assert result["ok"] is True
     record = chat_store.load("u1", "cos", base_dir=tmp_path)
     stored = record["messages"][-1]["content"]
@@ -328,7 +328,7 @@ def test_send_redacts_secrets_in_store_and_logs(tmp_path, caplog):
 
 def test_tenant_user_key_does_not_write_other_user(tmp_path):
     ctx = _ctx("pat", user_key="u1", chat_base_dir=tmp_path)
-    ctx.send("cos", "private to u1")
+    ctx.send("cos", "private to u1", priority=True)
     assert chat_store.load("u2", "cos", base_dir=tmp_path) is None
     assert chat_store.load("u1", "cos", base_dir=tmp_path) is not None
 
@@ -373,7 +373,7 @@ def test_herdr_member_is_not_api_kind():
     }
     ids = {row["id"] for row in MailboxContext(caller_id="pat", rosters=rosters, relationships=[]).list_peers()["agents"]}
     assert "herd" not in ids
-    result = MailboxContext(caller_id="pat", rosters=rosters, relationships=[]).send("herd", "hi")
+    result = MailboxContext(caller_id="pat", rosters=rosters, relationships=[]).send("herd", "hi", priority=True)
     assert result["ok"] is False
     assert result["error"] == ERROR_KIND_MISMATCH
 
@@ -389,8 +389,87 @@ def test_cli_install_attaches_nothing():
 
 def test_send_message_surfaces_warning_without_user_key(tmp_path):
     ctx = _ctx("pat", user_key="", chat_base_dir=tmp_path)
-    result = ctx.send("cos", "unauthenticated message")
+    result = ctx.send("cos", "unauthenticated message", priority=True)
     assert result["ok"] is True
     assert result["delivered"] is False
     assert result["warning"] == "delivery_skipped_no_user_key"
+
+
+import pytest
+
+# Runtime contract, rather than a fake wake_handler: use the SDK's actual
+# schema/invocation and the server-owned durable job/receipt.
+@pytest.mark.django_db(transaction=True)
+def test_runtime_mailbox_sdk_dispatch_and_return_result(monkeypatch):
+    import asyncio
+    import json
+    from unittest.mock import AsyncMock, MagicMock
+    from agents.tool_context import ToolContext
+    from django.contrib.auth import get_user_model
+    from swarm.core import chat_jobs
+    from swarm.core.kind_bases import ApiKindBase
+    from swarm.models import ChatConversation, ChatJob, ChatMessage
+
+    owner = get_user_model().objects.create_user(username="mail-owner")
+    other = get_user_model().objects.create_user(username="mail-other")
+    parent = ChatConversation.objects.create(pk="peer-parent", student=owner, agent_id="support")
+    unrelated = ChatConversation.objects.create(pk="peer-unrelated", student=owner, agent_id="support")
+    foreign = ChatConversation.objects.create(pk="peer-foreign", student=other, agent_id="support")
+    bp = MagicMock(spec=ApiKindBase)
+    bp.approval_required = False
+    monkeypatch.setattr("swarm.views.utils.get_blueprint_instance", AsyncMock(return_value=bp))
+    monkeypatch.setattr("swarm.views.utils.validate_model_access", lambda *_: True)
+    spawn = MagicMock()
+    monkeypatch.setattr(chat_jobs, "spawn_job", spawn)
+    ctx = _ctx("support", owner=owner, conversation_id=parent.pk, runtime_bound=True)
+    tools = {t.name: t for t in ctx.as_function_tools()}
+    assert set(tools) == {"list_agents", "send_message", "message_status", "wait_message"}
+    assert set(tools["send_message"].params_json_schema["properties"]) == {"agent_id", "content", "priority"}
+
+    def invoke(name, args, call_id="call-unique"):
+        tc = ToolContext(context=None, tool_name=name, tool_call_id=call_id, tool_arguments=json.dumps(args))
+        return asyncio.run(tools[name].on_invoke_tool(tc, json.dumps(args)))
+
+    assert "cos" in {row["id"] for row in invoke("list_agents", {"kind":"api"})["agents"]}
+    args = {"agent_id":"cos", "content":"Reply with PEER-OK.", "priority":True}
+    first = invoke("send_message", args)
+    assert first["ok"] and first["status"] == "queued", first
+    second = invoke("send_message", args)
+    assert second["message_id"] == first["message_id"]
+    changed = invoke("send_message", {**args, "content":"Different task"})
+    assert changed["ok"] is False and changed["error"] == "dispatch_refused"
+    spawn.assert_called_once()
+    job = ChatJob.objects.get(pk=first["message_id"])
+    assert job.conversation.agent_id == "cos"
+    assert job.conversation.student_id == owner.pk
+    assert job.messages[-1]["content"] == "Message from agent support:\nReply with PEER-OK."
+    row = ChatMessage.objects.get(conversation=job.conversation, sender="user")
+    assert row.content == args["content"] and row.extra["name"] == "support"
+    assert len(job.conversation.ui_events) == 1
+    assert not ChatMessage.objects.filter(conversation=parent).exists()
+    chat_jobs.finish_job(job.pk, "completed", answer="PEER-OK")
+    receipt = invoke("wait_message", {"message_id":first["message_id"]})
+    assert receipt["status"] == "completed" and receipt["reply"] == "PEER-OK"
+    assert ChatMessage.objects.filter(conversation=job.conversation, sender="assistant").count() == 1
+    for wrong in (_ctx("support", owner=owner, conversation_id=unrelated.pk, runtime_bound=True),
+                  _ctx("support", owner=other, conversation_id=foreign.pk, runtime_bound=True),
+                  _ctx("pat", owner=owner, conversation_id=parent.pk, runtime_bound=True)):
+        from swarm.core.peer_mailbox_jobs import status
+        assert status(wrong, first["message_id"])["error"] == "message_not_found"
+    assert ChatJob.objects.count() == 1
+
+
+@pytest.mark.django_db
+def test_runtime_mailbox_refuses_hidden_and_ownerless_before_dispatch():
+    from django.contrib.auth import get_user_model
+    from swarm.models import ChatConversation, ChatJob
+
+    user = get_user_model().objects.create_user(username="mail-owner-guard")
+    chat = ChatConversation.objects.create(pk="peer-guard", student=user, agent_id="support")
+    ctx = _ctx("support", owner=user, conversation_id=chat.pk, runtime_bound=True,
+               hidden_ids=frozenset({"cos"}))
+    assert ctx.send("cos", "private", priority=True)["error"] == ERROR_TARGET_HIDDEN
+    ownerless = _ctx("support", runtime_bound=True)
+    assert ownerless.send("cos", "private", priority=True)["error"] == "owner_required"
+    assert ChatJob.objects.count() == 0
 

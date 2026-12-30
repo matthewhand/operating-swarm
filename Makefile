@@ -88,10 +88,12 @@ demo-build:
 	cd webui/frontend && npm run build:demo
 
 demo-serve:
-	$(PY) python scripts/serve_demo_site.py
+	@printf '%s\n' 'Historical demo hosting is not included in the public alpha source export.'
+	@exit 2
 
 demo-deploy:
-	$(PY) python scripts/deploy_demo_site.py
+	@printf '%s\n' 'Historical demo hosting is not included in the public alpha source export.'
+	@exit 2
 
 list-installed:
 	$(PY) $(CLI) list --installed

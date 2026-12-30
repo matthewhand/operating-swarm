@@ -1,11 +1,21 @@
 import { createContext, useContext } from 'react'
 import { X } from 'lucide-react'
+import type { RailSide } from '../lib/railSide'
 
-export const SWIPE_HINT_TEXT = 'Swipe from the left for the list'
+/** The one agents sidebar. Header controls point `aria-controls` at this id. */
+export const AGENTS_SIDEBAR_ID = 'os-agents-sidebar'
+
+/** The hint names the edge the rail is docked to, so the copy mirrors too. */
+export function swipeHintText(side: RailSide): string {
+  return side === 'right'
+    ? 'Swipe from the right for the list'
+    : 'Swipe from the left for the list'
+}
 
 export interface RailChromeValue {
   narrow: boolean
   railOpen: boolean
+  railSide: RailSide
   openRail: () => void
   closeRail: () => void
 }
@@ -13,6 +23,7 @@ export interface RailChromeValue {
 const RailChromeContext = createContext<RailChromeValue>({
   narrow: false,
   railOpen: true,
+  railSide: 'left',
   openRail: () => undefined,
   closeRail: () => undefined,
 })
@@ -25,15 +36,22 @@ export function useRailChrome(): RailChromeValue {
 
 export function SwipeHint({
   open,
+  side,
   onDismiss,
 }: {
   open: boolean
+  side: RailSide
   onDismiss: () => void
 }) {
   if (!open) return null
   return (
-    <div role="status" className="os-swipe-hint" data-testid="os-swipe-hint">
-      <p className="os-swipe-hint__text">{SWIPE_HINT_TEXT}</p>
+    <div
+      role="status"
+      className={`os-swipe-hint os-swipe-hint--${side}`}
+      data-testid="os-swipe-hint"
+      data-rail-side={side}
+    >
+      <p className="os-swipe-hint__text">{swipeHintText(side)}</p>
       <button
         type="button"
         className="btn btn-ghost btn-xs btn-circle shrink-0"

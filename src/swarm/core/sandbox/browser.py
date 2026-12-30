@@ -1,4 +1,4 @@
-"""#1200 — browser / computer control tools for sandbox backends.
+"""browser / computer control tools for sandbox backends.
 
 Adds a first-class ``sandbox_browser_*`` toolset (navigate, click, type, press,
 screenshot, accessibility snapshot) backed by Playwright + Chromium running

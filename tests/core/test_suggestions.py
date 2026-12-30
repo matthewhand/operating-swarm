@@ -18,12 +18,21 @@ def test_parse_suggestions_json_object_and_list():
         "Try a demo",
         "List risks",
     ]
-    assert parse_suggestions(["One", "Two"]) == ["One", "Two"]
+    # A bare array is the shape in-module owners hold; two of them is below the
+    # contract minimum and is dropped, never padded up to three.
+    assert parse_suggestions(["One", "Two", "Three"]) == ["One", "Two", "Three"]
+    assert parse_suggestions(["One", "Two"]) == []
 
 
-def test_parse_suggestions_json_string_and_newlines():
-    assert parse_suggestions('{"suggestions": ["Alpha", "Beta"]}') == ["Alpha", "Beta"]
-    assert parse_suggestions("- first\n- second") == ["first", "second"]
+def test_parse_suggestions_json_string_is_decoded_but_text_is_not_split():
+    # The permissive newline fallback this replaced turned "- first\n- second"
+    # into two clickable chips; text is no longer a chip source.
+    assert parse_suggestions('{"suggestions": ["Alpha", "Beta", "Gamma"]}') == [
+        "Alpha",
+        "Beta",
+        "Gamma",
+    ]
+    assert parse_suggestions("- first\n- second") == []
 
 
 def test_parse_suggestions_bad_or_empty_is_honest_omission():
@@ -31,17 +40,20 @@ def test_parse_suggestions_bad_or_empty_is_honest_omission():
     assert parse_suggestions("") == []
     assert parse_suggestions({"suggestions": []}) == []
     assert parse_suggestions({"nope": 1}) == []
-    assert parse_suggestions("not json and no lines") == ["not json and no lines"]
+    assert parse_suggestions("not json and no lines") == []
     assert parse_suggestions([None, "  ", ""]) == []
+    assert parse_suggestions(["Alpha", "Beta", 3]) == []
 
 
-def test_parse_suggestions_caps_and_dedupes():
+def test_parse_suggestions_bounds_to_four_and_dedupes():
     chips = parse_suggestions(
         ["Same", "same", "A" * 120, "Two", "Three", "Four", "Five", "Six"]
     )
-    assert chips[0] == "Same"
-    assert len(chips[2]) <= 80
-    assert len(chips) == 5
+    # More than the maximum is bounded by truncation, not by dropping the
+    # payload, and a case-insensitive duplicate never takes a chip slot.
+    assert chips == ["Same", "A" * 79 + "…", "Two", "Three"]
+    assert len(chips) == 4
+    assert len(chips[1]) <= 80
 
 
 def test_run_suggestions_test_mode_canned(monkeypatch):
@@ -56,8 +68,12 @@ def test_support_kickstart_orients_the_journey():
     chips = canned_kickstart("support")
     joined = " ".join(chips).lower()
     assert "create a team" in joined
-    assert "add a remote" in joined
-    assert "wire a cli" in joined
+    # Support starters teach the concepts; the setup shortcuts are demoted. Their
+    # reachability is pinned by the typed-text routing tests, not by the chips.
+    assert "rigs and roles" in joined
+    assert "harnesses" in joined
+    assert "add a remote" not in chips
+    assert "wire a cli" not in [c.lower() for c in chips]
     assert canned_kickstart("starter-support") == chips
     assert canned_kickstart("worker") != chips
     assert canned_kickstart() == list(
@@ -74,9 +90,9 @@ def test_run_suggestions_fail_soft_without_agent(monkeypatch):
 def test_run_suggestions_uses_suggest_fn():
     chips = run_suggestions(
         mode="kickstart",
-        suggest_fn=lambda _agent, _prompt: {"suggestions": ["Ping", "Pong"]},
+        suggest_fn=lambda _agent, _prompt: {"suggestions": ["Ping", "Pong", "Play"]},
     )
-    assert chips == ["Ping", "Pong"]
+    assert chips == ["Ping", "Pong", "Play"]
 
 
 def test_run_suggestions_suggest_fn_exception_is_omission():
@@ -108,10 +124,10 @@ def test_prod_run_invokes_wired_suggestions_agent(monkeypatch):
 
         def suggest(self, prompt):
             assert "follow-up" in prompt or "empty" in prompt or "Suggest" in prompt
-            return ["From specialist", "Second chip"]
+            return ["From specialist", "Second chip", "Third chip"]
 
     chips = run_suggestions(mode="kickstart", agents=[Stub()])
-    assert chips == ["From specialist", "Second chip"]
+    assert chips == ["From specialist", "Second chip", "Third chip"]
 
 
 def test_resolve_includes_specialist_for_cli_api_remote():

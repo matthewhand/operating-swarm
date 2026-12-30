@@ -1,4 +1,4 @@
-"""#812 — n8n adapter (slice 2). Workflow list + execution send with the
+"""n8n adapter (slice 2). Workflow list + execution send with the
 legacy short-timeout floor (``_N8N_SEND_TIMEOUT_S``).
 """
 

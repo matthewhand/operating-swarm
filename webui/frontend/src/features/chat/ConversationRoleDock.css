@@ -1,0 +1,98 @@
+/* The foreground identity remains centered. The two independently scrollable
+   lanes are equal width and never take over a navigation control. */
+.os-role-pipeline-frame {
+  position:absolute;
+  left:50%;
+  top:var(--os-top-chrome-h);
+  transform:translate(-50%,-87.5%);
+  z-index:31;
+  display:flex;
+  align-items:center;
+  width:max-content;
+  max-width:min(38rem,calc(100% - 2 * var(--os-navbar-band-left-end,0px) - 1rem),
+    calc(2 * var(--os-navbar-cluster-inset,100%) - 100% - 1rem));
+  gap:.25rem;
+}
+.os-role-pipeline-frame > .os-agent-pill {
+  position:static;
+  flex:0 1 auto;
+  max-width:min(55%,16rem);
+  min-width:0;
+  transform:none;
+}
+.os-role-pipeline-lane {
+  display:flex;
+  flex:1 1 0;
+  min-width:0;
+  max-width:12rem;
+  gap:.25rem;
+  overflow-x:auto;
+  scrollbar-width:none;
+  padding:.15rem;
+  scroll-snap-type:x proximity;
+}
+.os-role-pipeline-lane::-webkit-scrollbar {display:none}
+.os-role-pipeline-lane--input { justify-content:safe flex-end; }
+.os-role-stage-pill, .os-role-pipeline-add {
+  display:inline-flex; align-items:center; justify-content:center;
+  flex:none; position:relative; border:1px solid var(--color-base-300);
+  color:var(--color-base-content); background:var(--color-base-100);
+  border-radius:999px; width:2.25rem;height:2.25rem;
+}
+.os-role-pipeline-add { width:1.7rem; height:1.7rem; border-color:transparent; background:transparent; }
+.os-role-stage-pill { scroll-snap-align:center; }
+.os-role-stage-pill:focus-visible,.os-role-pipeline-add:focus-visible {outline:2px solid var(--color-primary);outline-offset:2px}
+.os-role-stage-indicator {position:absolute;bottom:.15rem;right:.15rem;width:.45rem;height:.45rem;border-radius:50%;background:var(--color-base-content);opacity:.35}
+.os-role-stage-pill[data-stage-status=running] {border-color:var(--color-primary)}
+.os-role-stage-pill[data-stage-status=running] .os-role-stage-indicator {background:var(--color-primary);opacity:1}
+.os-role-stage-pill[data-stage-status=queued] .os-role-stage-indicator {background:var(--color-warning);opacity:1}
+.os-role-stage-pill[data-stage-status=completed] .os-role-stage-indicator {background:var(--color-success);opacity:1}
+.os-role-stage-pill:is([data-stage-status=failed],[data-stage-status=interrupted]) .os-role-stage-indicator {background:var(--color-error);opacity:1}
+.os-role-pipeline-frame--retracted {opacity:0;pointer-events:none;transform:translate(-50%,-170%)}
+.os-role-direction {display:flex;gap:.75rem;margin-block-end:.5rem}
+.os-role-direction label {display:flex;align-items:center;gap:.4rem;min-height:44px}
+.os-role-config-list {max-height:10rem;overflow-y:auto}
+.os-role-config-row {display:flex;align-items:center;gap:.25rem;min-height:44px;border-bottom:1px solid var(--color-base-300)}
+.os-role-config-row>span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.os-role-config-row small{color:var(--color-base-content);opacity:.6}
+.os-role-config-row button{display:grid;place-items:center;width:44px;height:44px;flex:none}
+.os-role-config-row button:disabled{opacity:.25}
+@media (pointer:coarse) {
+  .os-role-stage-pill {width:2.75rem;height:2.75rem}
+  .os-role-pipeline-add {min-width:2rem;min-height:2rem}
+}
+html[data-viewport=mobile] .os-role-pipeline-frame {
+  left:calc((var(--os-navbar-band-left-end,0px) + var(--os-navbar-cluster-inset,100%))/2);
+  max-width:calc(var(--os-navbar-cluster-inset,100%) - var(--os-navbar-band-left-end,0px) - .25rem);
+}
+html[data-viewport=mobile] .os-role-pipeline-frame > .os-agent-pill {max-width:58%;padding-inline:.125rem;gap:.1rem}
+html[data-viewport=mobile] .os-role-pipeline-frame .os-navbar-identity-text {display:none}
+@media (prefers-reduced-motion:reduce) {
+  .os-role-pipeline-frame,.os-role-stage-pill,.os-role-stage-pill * {animation:none!important;transition:none!important}
+}
+
+/* The decorative ring uses the existing role badge palette. The sibling
+   avatar retains its own artwork, activity and accessibility settings. */
+.os-role-avatar-frame {
+  position:relative;
+  display:inline-grid;
+  flex:none;
+  border-radius:50%;
+}
+.os-role-avatar-frame > .os-role-avatar-ring {
+  position:absolute;
+  inset:0;
+  padding:0;
+  background:transparent;
+  border:1px solid color-mix(in srgb,currentColor 78%,var(--color-base-100));
+  pointer-events:none;
+}
+.os-role-avatar-frame > .os-role-avatar-ring[data-role-ring=fleet] {
+  border-style:dashed;
+}
+@media (pointer:coarse) {
+  .os-role-avatar-frame > .os-role-avatar-ring {
+    border-width:2px;
+    border-color:color-mix(in srgb,currentColor 92%,var(--color-base-100));
+  }
+}

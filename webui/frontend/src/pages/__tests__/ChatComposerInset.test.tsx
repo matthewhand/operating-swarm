@@ -247,7 +247,7 @@ describe('REQ #743: chat history never scrolls under floating composer', () => {
     const messages = screen.getByTestId('chat-messages-container')
     expect(scrollPane).toHaveAttribute('data-composer-inset', '68')
     expect(messages).toHaveClass('os-chat-messages')
-    expect(screen.getByText(/Message Support/i)).toBeInTheDocument()
+    expect(screen.getByText(/Message OS Bot/i)).toBeInTheDocument()
     expect(Number(scrollPane.getAttribute('data-composer-inset'))).toBeLessThan(120)
   })
 })

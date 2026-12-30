@@ -14,9 +14,9 @@
  *             (#1698 §A, #1706 §A). No rig → bare role, never a dangling `@`.
  *   `group` — a team roster or a remote bridge. Bottom is the SELECTED member's
  *             display name (#1706 §B) — deliberately NOT `role@rig`, because a
- *             group chat owns no role of its own (#1706 §D).
+ *             group owns no role of its own (#1706 §D).
  *   `chat`  — a dedicated chat session. Bottom is this chat's name, defaulting
- *             to `chat: <agent name>` (#1706 §C.9). Also never `role@rig`
+ *             to no bottom row when the name only repeats the agent. Never `role@rig`
  *             (#1698 §B.5).
  *
  * The role token is the operator badge word (`ROLE_BADGE_LABELS`, e.g.
@@ -54,7 +54,7 @@ export interface AgentPillLabelInput {
   selectedMemberName?: string | null
   /** True when this seat is a dedicated chat session rather than the home seat. */
   chatSession?: boolean
-  /** This chat's assigned name. Empty → the `chat: <agent name>` default. */
+  /** Explicit chat name; omit redundant default names from the identity pill. */
   chatName?: string | null
 }
 
@@ -133,7 +133,7 @@ export function resolveAgentPillLabels(input: AgentPillLabelInput): AgentPillLab
     return {
       mode: 'chat',
       top: agentName,
-      bottom: name || defaultChatName(agentName),
+      bottom: name === defaultChatName(agentName) || name === agentName ? '' : name,
       address: '',
       rig: '',
     }

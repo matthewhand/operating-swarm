@@ -1,0 +1,323 @@
+/* #2558 — compact parent-scoped subagent history. Lives in Edit Agent. */
+
+.os-agent-editor-panels .os-subagent-history {
+  padding: 0.15rem 0 0.5rem;
+  background: transparent;
+}
+
+.os-agent-editor-panels .os-subagent-run {
+  padding: 0.15rem 0 1rem;
+  margin: 0;
+  max-width: none;
+}
+
+.os-subagent-history {
+  flex: 0 0 auto;
+  width: 100%;
+  max-width: 100%;
+  padding: 0.35rem 0.75rem 0.65rem;
+  overflow-x: hidden;
+  background: var(--color-base-100);
+}
+
+.os-subagent-history__group {
+  margin: 0.15rem 0 0.35rem;
+}
+
+.os-subagent-history__heading {
+  display: flex;
+  align-items: baseline;
+  gap: 0.4rem;
+  margin: 0 0 0.2rem;
+  font-size: 0.72rem;
+  letter-spacing: 0.02em;
+  color: var(--fallback-bc, currentColor);
+  opacity: 0.55;
+  font-weight: 600;
+}
+
+.os-subagent-history__count {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.8;
+}
+
+.os-subagent-history__row {
+  display: grid;
+  grid-template-columns: 1.5rem minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 0.55rem 0.65rem;
+  width: 100%;
+  max-width: 100%;
+  padding: 0.28rem 0.15rem;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 0.4rem;
+}
+
+.os-subagent-history__row:hover {
+  background: color-mix(in oklab, var(--fallback-bc, currentColor) 6%, transparent);
+}
+
+.os-subagent-history__row:focus-visible {
+  background: color-mix(in oklab, var(--fallback-bc, currentColor) 6%, transparent);
+  outline: 2px solid var(--color-primary);
+  outline-offset: -2px;
+}
+
+.os-subagent-history__copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.05rem;
+}
+
+.os-subagent-history__name {
+  font-size: 0.86rem;
+  font-weight: 600;
+  line-height: 1.2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.os-subagent-history__status {
+  font-size: 0.72rem;
+  line-height: 1.25;
+  opacity: 0.58;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.os-subagent-history__time {
+  font-size: 0.7rem;
+  opacity: 0.45;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  padding-top: 0.12rem;
+}
+
+.os-subagent-glyph {
+  width: 1.55rem;
+  height: 1.55rem;
+  display: block;
+  flex: 0 0 auto;
+}
+
+.os-subagent-glyph--active {
+  animation: os-subagent-glyph-pulse 1.8s ease-in-out infinite;
+}
+
+.os-subagent-glyph--active[data-glyph-motion='spin'] {
+  animation: os-subagent-glyph-spin 6s linear infinite;
+}
+
+@keyframes os-subagent-glyph-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.72;
+    transform: scale(0.94);
+  }
+}
+
+@keyframes os-subagent-glyph-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .os-subagent-glyph--active,
+  .os-subagent-glyph--active[data-glyph-motion='spin'] {
+    animation: none;
+  }
+}
+
+.os-subagent-run {
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding: 0.75rem 0.85rem 1.5rem;
+  width: 100%;
+  max-width: 42rem;
+  margin: 0 auto;
+}
+
+.os-subagent-run__back {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin: 0 0 0.75rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  opacity: 0.7;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+
+.os-subagent-run__title {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  margin: 0 0 0.85rem;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.os-subagent-run__section {
+  margin: 0 0 0.85rem;
+}
+
+.os-subagent-run__label {
+  margin: 0 0 0.3rem;
+  font-size: 0.68rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  opacity: 0.5;
+  font-weight: 600;
+}
+
+.os-subagent-run__body {
+  margin: 0;
+  font-size: 0.88rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.os-subagent-run__tool {
+  margin: 0 0 0.45rem;
+  padding: 0.5rem 0.6rem;
+  border-radius: 0.5rem;
+  background: color-mix(in oklab, var(--fallback-bc, currentColor) 6%, transparent);
+}
+
+.os-subagent-run__tool-name {
+  font-size: 0.75rem;
+  font-weight: 600;
+  font-family: var(--os-font-mono);
+}
+
+.os-subagent-run__tool-out {
+  margin: 0.25rem 0 0;
+  font-size: 0.8rem;
+  opacity: 0.75;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.os-subagent-lifecycle {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  width: 100%;
+  max-width: 36rem;
+  margin: 0.35rem 0;
+  padding: 0.15rem 0.1rem;
+}
+
+.os-subagent-lifecycle__row {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  min-width: 0;
+}
+
+.os-subagent-lifecycle__glyphs {
+  display: flex;
+  align-items: center;
+  gap: 0.2rem;
+  flex: 0 0 auto;
+}
+
+.os-subagent-lifecycle__glyph {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  line-height: 0;
+}
+
+.os-subagent-lifecycle__text {
+  margin: 0;
+  min-width: 0;
+  font-size: 0.88rem;
+  line-height: 1.35;
+}
+
+.os-subagent-lifecycle__name {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.os-subagent-lifecycle__name:hover,
+.os-subagent-lifecycle__glyph:hover,
+.os-subagent-lifecycle__name:focus-visible,
+.os-subagent-lifecycle__glyph:focus-visible {
+  text-decoration: underline;
+  outline: none;
+}
+
+.os-collapsed-tools {
+  margin: 0 0 0 2.2rem;
+}
+
+.os-collapsed-tools__summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.15rem 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 0.78rem;
+  opacity: 0.62;
+  cursor: pointer;
+}
+
+.os-collapsed-tools__summary:disabled {
+  cursor: default;
+}
+
+.os-collapsed-tools__details {
+  margin: 0.2rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.os-collapsed-tools__details li {
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  margin: 0 0 0.3rem;
+  font-size: 0.75rem;
+}
+
+.os-collapsed-tools__name {
+  font-family: var(--os-font-mono);
+  font-weight: 600;
+}
+
+.os-collapsed-tools__out {
+  opacity: 0.7;
+  white-space: pre-wrap;
+}

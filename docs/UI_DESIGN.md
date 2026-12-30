@@ -7,6 +7,8 @@ Each rule states the rule, why it exists, where it is implemented, and **how to 
 because most of these are invisible to jsdom and were previously only folklore in code comments.
 
 Related: [ADR-001 primary UI](./ADR-001-primary-ui.md) (which framework owns which route).
+Chat-chrome staging — which surface owns provider identity and which owns seat identity —
+is mapped in internal reference omitted from source export.
 
 ---
 
@@ -26,6 +28,48 @@ or background outlines.
 Shared chrome (a group box, a card, a section shell) must be styled by a **single shared selector**.
 Hand-copying a border/background/radius into a second rule is how two visually identical things
 drift apart — the copy has no owner and no test. Extract a shared rule or a shared custom property.
+
+### A phone/tablet/desktop difference is a setting, never a hardcoded branch
+If the interface does something *differently* because the viewport is a phone, a tablet or a desktop,
+that difference is not allowed to be hardcoded. It ships as a per-tier preference in **Settings →
+Aesthetics → Responsive & Viewport**, next to the message-action visibility control and the composer
+routing picker, and each tier's default equals today's behaviour so nothing moves until someone
+flips it.
+
+Where the tiers live
+: `webui/frontend/src/lib/responsivePrefs.ts` is the one scheme — `MOBILE_MAX_PX` / `TABLET_MAX_PX`,
+  `viewportTierFromWidth()`, and the `data-viewport` attribute the shell stamps on `<html>`. A
+  `@media (max-width: …)` band or an `innerWidth` comparison carrying a width that is not one of
+  those two boundaries is a **second scheme**, and it is what this rule forbids: on a width between
+  the two boundaries the app would report one tier to itself and another to the operator.
+
+Where the preference is read
+: A control is *not* preference-driven because a media query wraps it. Declare the per-tier value in
+  `responsivePrefs.ts`, stamp the resolved value on an attribute (`data-rail-footer-mode`), and let
+  the stylesheet follow the attribute. A width band can only be turned off by making the window
+  narrower, which is not something an operator can do.
+
+Where it does NOT apply
+: A layout consequence of the box model, with no operator-visible variant to choose between. The rail
+  drawer is `position: fixed` and does not scroll, so its footer gets `min-height: 0` plus a
+  scrollport below the mobile tier. There is nothing there for a preference to choose between, and a
+  setting for it would be a dead knob.
+
+The first case
+: The rail footer. On a phone the six 2rem footer icons are hard to tap and take height the seat list
+  needs, so the mobile tier ships one large button that opens a curved popout of large icons; tablet
+  and desktop keep every row mounted. The preference is `DEFAULT_RAIL_FOOTER_MODE` in
+  `responsivePrefs.ts`, the control is `RailFooterModeControl`, and `RailFooterPopout.test.tsx` drives
+  it at a FIXED viewport width in both directions — a rail that resolved this from `window.innerWidth`
+  fails those cases.
+
+How to verify it
+: Two kinds of check, and the second is the one that catches the real defect.
+  1. *Structural*: with the viewport held constant, changing the preference must change which control
+     is mounted. This is what fails when someone "simplifies" the tier back into a media query.
+  2. *Measured*: drive Chromium against the BUILT stylesheet at both widths. jsdom has no layout
+     engine, so the size of the trigger and the popout's curve are not assertable in vitest — only
+     that the declarations exist and are on the right element.
 
 ---
 

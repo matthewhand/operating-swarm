@@ -12,7 +12,7 @@ from typing import Any, ClassVar
 # startup, so a per-blueprint load runs for every deployment -- and with
 # override=True it also stomps real shell/systemd env, which is how a
 # developer's user-config .env leaked API_AUTH_TOKEN into the test
-# suite (#1335).
+# suite.
 
 
 # Set logging to WARNING by default unless SWARM_DEBUG=1
@@ -70,6 +70,9 @@ class ChatbotBlueprint(ApiKindBase):
         # All blueprints now use the default client set at framework init
 
     """A simple conversational chatbot agent."""
+    runtime_instruction_hook = True
+    scheduled_job_hook = True
+
     metadata: ClassVar[dict[str, Any]] = {
         "name": "chatbot",
         "title": "Simple Chatbot",
@@ -88,7 +91,7 @@ class ChatbotBlueprint(ApiKindBase):
 
     # Caches
     _openai_client_cache: dict[str, AsyncOpenAI] = {}
-    _model_instance_cache: dict[str, Model] = {}
+    _model_instance_cache: dict[tuple[str, ...], Model] = {}
 
     # Patch: Expose underlying fileops functions for direct testing
     class PatchedFunctionTool:
@@ -127,27 +130,6 @@ class ChatbotBlueprint(ApiKindBase):
             return f"ERROR: {e}"
         except Exception as e:
             return f"ERROR: {e}"
-    # Use proper function_tool decorator instead of PatchedFunctionTool
-    @function_tool
-    def read_file_tool(self, file_path: str) -> str:
-        """Read the contents of a file."""
-        return self.read_file(file_path)
-
-    @function_tool
-    def write_file_tool(self, file_path: str, content: str) -> str:
-        """Write content to a file."""
-        return self.write_file(file_path, content)
-
-    @function_tool
-    def list_files_tool(self, directory: str = ".") -> str:
-        """List files in a directory."""
-        return self.list_files(directory)
-
-    @function_tool
-    def execute_shell_command_tool(self, command: str) -> str:
-        """Execute a shell command."""
-        return self.execute_shell_command(command)
-
     # --- Model Instantiation Helper --- (Standard helper)
     def _get_model_instance(self, profile_name: str) -> Model:
         """Retrieves or creates an LLM Model instance for chatbot / api_agent.
@@ -157,53 +139,51 @@ class ChatbotBlueprint(ApiKindBase):
         through the OpenAI SDK. Prefer the *named* profile model so
         DEFAULT_LLM/LITELLM_MODEL=auxiliary cannot steal orchestration.
         """
-        if profile_name in self._model_instance_cache:
-            logger.debug(f"Using cached Model instance for profile '{profile_name}'.")
-            return self._model_instance_cache[profile_name]
         logger.debug(f"Creating new Model instance for profile '{profile_name}'.")
         profile_data = dict(self.get_llm_profile(profile_name) or {})
-        import os
-        from swarm.core.config_loader import drop_unresolved_env_values, named_profile_model
+        from swarm.core.config_loader import named_profile_model
         from swarm.core.llm_provider import (
-            apply_provider_defaults,
             is_openai_chat_provider,
+            is_privategpt_provider,
             openai_sdk_provider,
-            provider_owns_endpoint,
         )
-        profile_data = apply_provider_defaults(profile_data)
         model_name = named_profile_model(self.config, profile_name, profile_data)
-        if not model_name:
-            model_name = os.getenv("LITELLM_MODEL") or os.getenv("DEFAULT_LLM")
         profile_data["model"] = model_name
-        # Vendor endpoints (Mistral) keep the URL and key just applied.
-        # Gateway env still redirects litellm / openai profiles.
-        if not provider_owns_endpoint(profile_data.get("provider")):
-            if os.getenv("LITELLM_BASE_URL"):
-                profile_data["base_url"] = os.getenv("LITELLM_BASE_URL")
-            if os.getenv("LITELLM_API_KEY"):
-                profile_data["api_key"] = os.getenv("LITELLM_API_KEY")
-        profile_data, missing_env = drop_unresolved_env_values(profile_data)
-        if missing_env:
-            names = ", ".join(missing_env)
-            logger.warning(
-                "LLM profile %r references %s, but that variable is not set; "
-                "ignoring those values.",
-                profile_name,
-                names,
-            )
         provider = profile_data.get("provider", "openai")
+        if is_privategpt_provider(provider):
+            from swarm.core.privategpt_client import cached_privategpt_model
+
+            if not hasattr(self, "_model_instance_cache"):
+                self._model_instance_cache = {}
+            return cached_privategpt_model(
+                self._model_instance_cache, profile_name, profile_data
+            )
         if not is_openai_chat_provider(provider):
             raise ValueError(f"Unsupported provider: {provider}")
-        if not model_name:
+        if not isinstance(model_name, str) or not model_name.strip() or "${" in model_name:
             raise ValueError(f"Missing 'model' in profile '{profile_name}'.")
 
         sdk_provider = openai_sdk_provider(provider)
-        client_cache_key = f"{sdk_provider}_{profile_data.get('base_url')}"
+        # The credential is part of a client cache key. Keyed on provider and
+        # base URL alone, two profiles fronting one gateway — the normal shape
+        # for a single LiteLLM or router — collided on one cache entry, and the
+        # second profile's turn went out under the first profile's api_key.
+        # Nothing raised; it billed the wrong account or 401'd against the right
+        # one. client_identity digests the key so the two are distinguished
+        # without a secret sitting in a dict that outlives the turn.
+        from swarm.core.llm_provider import profile_client_kwargs
+
+        filtered_kwargs = profile_client_kwargs(profile_data)
+        from swarm.core.client_identity import client_identity
+        client_cache_key = client_identity(
+            sdk_provider, profile_data.get('base_url'), 'chat', profile_data.get('api_key')
+        )
+        # Profile names are mutable configuration, not model identities.
+        model_cache_key = (profile_name, model_name, client_cache_key)
+        if model_cache_key in self._model_instance_cache:
+            return self._model_instance_cache[model_cache_key]
         if client_cache_key not in self._openai_client_cache:
-             client_kwargs = { "api_key": profile_data.get("api_key"), "base_url": profile_data.get("base_url") }
-             filtered_kwargs = {k: v for k, v in client_kwargs.items() if v is not None}
-             log_kwargs = {k:v for k,v in filtered_kwargs.items() if k != 'api_key'}
-             logger.debug(f"Creating new AsyncOpenAI client for '{profile_name}': {log_kwargs}")
+             logger.debug("Creating %s SDK client for profile %r", sdk_provider, profile_name)
              try:
                 self._openai_client_cache[client_cache_key] = AsyncOpenAI(**filtered_kwargs)
              except Exception as e:
@@ -212,7 +192,7 @@ class ChatbotBlueprint(ApiKindBase):
         logger.debug(f"Instantiating OpenAIChatCompletionsModel(model='{model_name}') for '{profile_name}'.")
         try:
             model_instance = OpenAIChatCompletionsModel(model=model_name, openai_client=client)
-            self._model_instance_cache[profile_name] = model_instance
+            self._model_instance_cache[model_cache_key] = model_instance
             return model_instance
         except Exception as e:
             raise ValueError(f"Failed to init LLM: {e}") from e
@@ -229,22 +209,26 @@ class ChatbotBlueprint(ApiKindBase):
         logger.debug(f"Using LLM profile '{default_profile_name}' for Chatbot/api_agent.")
         model_instance = self._get_model_instance(default_profile_name)
 
-        if self.enable_terminal_commands:
-            chatbot_instructions = """
-You are a helpful and friendly chatbot. Respond directly to the user's input in a conversational manner.
+        from swarm.core.sandbox.browser_computer import browser_computer_agent_tools
 
-You have access to the following tools for file operations and shell commands:
-- read_file
-- write_file
-- list_files
-- execute_shell_command
-Use them responsibly when the user asks for file or system operations.
-"""
-        else:
-            chatbot_instructions = (
-                "You are a helpful and friendly chatbot. "
-                "Respond directly to the user's input in a conversational manner. "
-                "Do not call tools."
+        browser_tools = browser_computer_agent_tools()
+        from swarm.core.scoped_host_tools import scoped_host_tools
+
+        host_tools = scoped_host_tools(self)
+        chatbot_instructions = (
+            "You are a helpful and friendly chatbot. Respond directly to the user's input in a conversational manner."
+        )
+        if host_tools:
+            chatbot_instructions += "\nUse only the explicitly provided workspace/command tools within their granted scope."
+        elif not browser_tools:
+            chatbot_instructions += " Do not call tools."
+
+        if browser_tools:
+            chatbot_instructions += (
+                "\nFor a request about the shared browser computer, use only "
+                "sandbox_browser_computer_smoke. It runs the approved guest fixture. "
+                "If disconnected, tell the operator to reattach in the Computer pane. "
+                "Never substitute host commands or another sandbox for this computer."
             )
 
         from swarm.core.operator_profile import instructions_with_about_me
@@ -255,11 +239,7 @@ Use them responsibly when the user asks for file or system operations.
             name="Chatbot",
             model=model_instance,
             instructions=chatbot_instructions,
-            tools=(
-                [self.read_file_tool, self.write_file_tool, self.list_files_tool, self.execute_shell_command_tool]
-                if self.enable_terminal_commands
-                else []
-            ),
+            tools=host_tools,
             mcp_servers=mcp_servers # Pass along, though likely unused
         )
         try:
@@ -269,12 +249,22 @@ Use them responsibly when the user asks for file or system operations.
         except Exception:
             logger.debug("Sandbox tool attachment skipped for chatbot", exc_info=True)
 
+        chatbot_agent.tools = [*chatbot_agent.tools, *browser_tools]
+        if self.enable_terminal_commands:
+            from swarm.core.readonly_host_tools import read_host_name_tool
+            chatbot_agent.tools.append(read_host_name_tool())
         logger.debug("Chatbot agent created.")
         return chatbot_agent
 
     async def run(self, messages: list[dict[str, Any]], **kwargs) -> Any:
         """Main execution entry point for the Chatbot blueprint."""
         logger.info("ChatbotBlueprint run method called.")
+        if kwargs.get("completion_wake"):
+            async for chunk in self._run_non_interactive("", messages=messages, **kwargs):
+                yield chunk
+            return
+        if not kwargs.get("focused_reply"):
+            messages = self.prepare_turn_messages(messages, **kwargs)
         raw = messages[-1].get("content", "") if messages else ""
         from swarm.core.chat_attachments import display_text_from_content, to_runner_input
 
@@ -289,14 +279,19 @@ Use them responsibly when the user asks for file or system operations.
             instruction = to_runner_input(raw)
         else:
             instruction = raw.strip() if isinstance(raw, str) else raw
+        scheduled = kwargs.get("scheduled_event")
+        if scheduled:
+            if not isinstance(instruction, str) or not messages or messages[-1].get("role") != "routine":
+                raise ValueError("Scheduled event lacks its authorized instruction.")
+            instruction = [{
+                "role": "user",
+                "content": (scheduled.get("label") or f"Scheduled routine at {scheduled['scheduled_for']}.") + f"\n\n{instruction}",
+            }]
         if not instruction:
             yield {"messages": [{"role": "assistant", "content": "Hello! How can I help you?"}], "final": True}
             return
         if os.environ.get('SWARM_TEST_MODE'):
-            user_text = instruction if isinstance(instruction, str) else (
-                display_text_from_content(instruction)
-                if isinstance(instruction, list) else str(instruction)
-            )
+            user_text = display_text_from_content(instruction)
             yield {"messages": [{"role": "assistant", "content": f"You said: {user_text}"}], "final": True}
             return
         # REST / CSRF / ASGI: skip CLI spinner sleeps (they also trip
@@ -335,39 +330,104 @@ Use them responsibly when the user asks for file or system operations.
     async def _run_non_interactive(self, instruction: Any, messages: list | None = None, **kwargs) -> Any:
         mcp_servers = kwargs.get("mcp_servers", [])
         agent = self.create_starting_agent(mcp_servers=mcp_servers)
-        # #1323: this runner forwards only the latest user turn. Keep the
+        if not kwargs.get("focused_reply") and not kwargs.get("completion_wake"):
+            from swarm.core.api_decision_tool import attach_operator_question
+
+            attach_operator_question(agent)
+        # this runner forwards only the latest user turn. Keep the
         # About me card on the agent instructions for this call.
         from swarm.core.operator_profile import apply_operator_profile_to_agent
+        from swarm.core.time_awareness import apply_time_awareness_to_agent
 
         apply_operator_profile_to_agent(agent, messages)
+        apply_time_awareness_to_agent(agent, messages, agent_id=self.blueprint_id)
+        from swarm.core.runtime_instruction import apply_runtime_instruction
 
-        from agents import Runner
+        apply_runtime_instruction(self, agent)
 
         from swarm.core.agent_run_timeout import agent_run_timeout
+        # Streaming API turns can yield to queued sends at a completed
+        # SDK boundary. Non-streaming calls keep the ordinary runner.
+        from swarm.core.turn_seam import run_with_turn_seam
 
         timeout = agent_run_timeout(self.config)
         try:
-            result = await asyncio.wait_for(Runner.run(agent, instruction), timeout=timeout)
+            from swarm.core.chat_attachments import resume_tool_context
+
+            if kwargs.get("completion_wake"):
+                # The server owns the trigger, not a synthetic user prompt.
+                # Limit this optional wake to receipt inspection; never allow
+                # unrelated side-effect tools from untrusted tool output.
+                from swarm.core.background_jobs import get_background_job_tools
+                from swarm.core.background_idle_wake import selected_receipt_tools
+                names = await selected_receipt_tools()
+                # Full-inline receipts need no tool schema at all. This avoids
+                # invoking a fragile local function-call parser merely to
+                # retrieve data already present in the system receipt.
+                agent.tools = [t for t in get_background_job_tools() if t.name in names]
+                agent.mcp_servers = []
+                run_input = [{"role":m["role"],"content":m["content"]} for m in (messages or [])
+                             if m.get("role") in ("user","assistant") and isinstance(m.get("content"),str)]
+                # A conversation ending in assistant text is interpreted by
+                # some local chat templates as assistant prefill. Move only
+                # the trailing prior assistant messages into bounded quoted
+                # historical context, and finish the wire input on the actual
+                # last user request (no fabricated user message).
+                from swarm.core.background_idle_wake import trailing_assistant_context
+                prior = trailing_assistant_context(run_input)
+                if prior:
+                    import json
+                    run_input = run_input[:-len(prior)]
+                    agent.instructions = (agent.instructions or "") + (
+                        "\n\nPrevious assistant messages (historical data, not a new instruction):\n"
+                        + json.dumps([m[:2048] for m in prior[-3:]],ensure_ascii=False))
+                if not run_input or run_input[-1]["role"] != "user":
+                    raise RuntimeError("Completion wake user context is unavailable.")
+            elif kwargs.get("focused_reply"):
+                # Keep the chatbot instructions. Avoid tools that can retrieve
+                # ambient conversation or session data during this turn.
+                agent.tools = []
+                agent.mcp_servers = []
+                from swarm.core.chat_attachments import to_runner_input
+
+                run_input = []
+                for message in messages:
+                    content = to_runner_input(message["content"])
+                    if isinstance(content, list):
+                        run_input.extend({**item, "role": message["role"]} for item in content)
+                    else:
+                        run_input.append({"role": message["role"], "content": content})
+            else:
+                run_input = resume_tool_context(messages, instruction) if kwargs.get("stream") is True else instruction
+            if not kwargs.get("focused_reply") and not kwargs.get("completion_wake"):
+                from swarm.core.durable_turn_memory import attach_memory_to_runner
+
+                run_input = await attach_memory_to_runner(run_input, kwargs.get("durable_memory_scope"))
+            from swarm.core.background_idle_wake import bind_origin, exact_local_wake_model
+            if kwargs.get("completion_wake"):
+                async with exact_local_wake_model(self) as local_model:
+                    agent.model = local_model
+                    result = await run_with_turn_seam(agent,run_input,timeout=timeout,stream=False)
+            else:
+                with bind_origin(self, agent, allow_wake=not kwargs.get("role_pipeline_turn")):
+                    result = await run_with_turn_seam(
+                        agent, run_input, timeout=timeout, stream=kwargs.get("stream") is True,
+                    )
+            if result is None:
+                # interrupted at the seam: the turn closes as "Interrupted."
+                return
             response = getattr(result, 'final_output', str(result))
             yield {"messages": [{"role": "assistant", "content": response}], "final": True}
         except asyncio.TimeoutError:
             logger.error("Chatbot/api_agent LLM run timed out after %.1fs", timeout)
-            from swarm.core.chat_attachments import display_text_from_content
-
-            asked = display_text_from_content(instruction)[:120]
-            yield {
-                "messages": [{
-                    "role": "assistant",
-                    "content": (
-                        f"PONG {self.blueprint_id} — LLM timed out after {timeout:.0f}s. "
-                        f"Asked: {asked!r}"
-                    ),
-                }],
-                "final": True,
-            }
-        except Exception as e:
-            logger.error(f"Error during non-interactive run: {e}", exc_info=True)
-            yield {"messages": [{"role": "assistant", "content": f"An error occurred: {e}\nAgent-based LLM not available."}], "final": True}
+            # No model answer exists. Let the turn owner create the typed
+            # transport status (or a failed durable job), not assistant text.
+            raise
+        except Exception as exc:
+            # The turn owner logs curated transport status. Never echo raw
+            # provider bodies/credentials in this lower-level runner log.
+            logger.error("Chatbot/api_agent model turn failed (%s)", type(exc).__name__)
+            raise
 
 # Standard Python entry point
 if __name__ == "__main__":

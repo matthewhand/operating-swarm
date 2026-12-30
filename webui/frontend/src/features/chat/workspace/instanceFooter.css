@@ -1,0 +1,90 @@
+.os-instance-footer[data-testid='sidebar-footer-container'] {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) repeat(3, auto);
+  align-items: center;
+}
+.os-instance-footer > * { grid-column: 1 / -1; }
+.os-instance-footer > :is(.os-instance-picker,.os-rail-hostname-row,.os-rail-footer-more,[data-testid=os-rail-settings-button]) {
+  grid-column: auto;
+  grid-row: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  min-height: 44px;
+}
+.os-instance-footer > :is(.os-rail-footer-more,[data-testid=os-rail-settings-button]) {
+  width: 44px;
+  padding: 0;
+  cursor: pointer;
+}
+.os-instance-footer > [data-testid=os-rail-settings-button] { grid-column: 3; }
+.os-instance-footer > .os-rail-footer-more { grid-column: 4; }
+.os-instance-footer :is(.os-rail-footer-more-label,.os-settings-label,.os-rail-footer-more-chevron) { display: none; }
+.os-instance-picker { position: relative; }
+.os-instance-picker:focus-visible { outline: 2px solid var(--color-primary); outline-offset: -2px; }
+.os-instance-picker > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: .75rem; }
+.os-instance-footer[data-testid] > .os-rail-hostname-row { grid-column:2; height:44px; min-height:44px; gap:0; width:auto; }
+.os-instance-footer[data-testid] > .os-rail-hostname-row > .os-rail-hostname-icon { width:44px; min-width:44px; min-height:44px; height:44px; }
+.os-agent-sidebar--avatar-only .os-instance-footer[data-testid] { display: flex; flex-direction: column; }
+.os-agent-sidebar--avatar-only .os-instance-picker { width: 44px; }
+.os-instance-footer > .os-instance-picker { grid-column: 1; }
+.os-instance-footer { container-type: inline-size; }
+@container (max-width: 235px) {
+  .os-instance-footer > :is(.os-rail-footer-more,[data-testid=os-rail-settings-button]) { width: 44px; }
+}
+
+.os-instance-picker svg { flex: none; }
+.os-instance-footer > .os-rail-footer-popout { grid-row: 3; }
+.os-instance-footer > .os-rail-footer-cluster { grid-row: 3; }
+
+.os-instance-footer { position: relative; overflow: visible; }
+.os-instance-footer .os-menu-label { display: none; }
+.os-instance-footer[data-testid] > .os-rail-footer-popout {
+  position: absolute; inset: auto 0 calc(100% + .4rem) auto;
+  z-index: 60; width: min(15rem, calc(100vw - 12px)); min-width: 0;
+  box-shadow: 0 8px 32px #0005; background: var(--color-base-200);
+  border: 1px solid var(--color-base-300); border-radius: .8rem; padding: .4rem;
+}
+.os-instance-footer .os-rail-footer-popout .os-rail-footer-compact-row {
+  display: flex; flex-direction: column; align-items: stretch; width: 100%;
+}
+.os-instance-footer .os-rail-footer-popout .os-menu-label {
+  display: inline; font-size: .875rem; white-space: nowrap; color: var(--color-base-content);
+}
+.os-instance-footer .os-rail-footer-popout :is(.os-rail-footer-btn,.os-rail-hostname-row) {
+  display: flex; width: 100%; max-width: none; min-height: 44px; justify-content: flex-start; gap: .6rem;
+}
+
+.os-instance-footer[data-testid] > .os-instance-picker {
+  justify-content: flex-start;
+  padding-inline-start: .35rem;
+}
+.os-instance-footer[data-testid] > .os-rail-footer-popout[popover] {
+  position: fixed; margin: 0; inset: auto; box-sizing: border-box;
+  color: var(--color-base-content); background-color: var(--color-base-200);
+  max-height: min(24rem, 75dvh); overflow-y: auto;
+}
+.os-instance-footer[data-testid] > .os-rail-footer-popout[popover]:not(:popover-open) { display: none; }
+.os-instance-footer .os-rail-footer-popout .os-rail-footer-btn { white-space: nowrap; }
+.os-agent-sidebar .os-instance-footer[data-testid='sidebar-footer-container'] > :is(.os-rail-footer-more,[data-testid=os-rail-settings-button]) { height: 44px; min-height: 44px; min-width: 44px; width: 44px; flex: 0 0 44px; }
+.os-agent-sidebar .os-instance-footer[data-testid='sidebar-footer-container'] > :is(.os-rail-footer-more,[data-testid=os-rail-settings-button]) > svg { width: 17px; height: 17px; }
+.os-instance-footer .os-rail-footer-popout .os-rail-footer-btn[aria-disabled=true] { opacity: .45; cursor: not-allowed; }
+
+/* The global menu is a list, not a row of independently centred labels.
+   Outrank the legacy touch-popout alignment only inside this menu; keep the
+   compact closed footer and the 44px+ touch targets unchanged. */
+.os-instance-footer[data-testid] .os-rail-footer-popout .os-rail-footer-btn {
+  justify-content: flex-start;
+  padding-inline: .5rem;
+}
+.os-instance-footer .os-rail-footer-popout .os-rail-footer-compact-row {
+  padding-inline: 0;
+}
+
+.os-instance-footer .os-rail-footer-popout .os-rail-hidden-agents .os-rail-hidden-count {
+  margin-inline-start: auto;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-base-content);
+  opacity: .65;
+}

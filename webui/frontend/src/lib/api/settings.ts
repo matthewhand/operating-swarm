@@ -2,18 +2,22 @@
 import {
   ApiError,
   apiDelete,
+  apiDeleteJson,
   apiGet,
   apiPatch,
   apiPost,
   apiPostForm,
   apiPut,
   buildHeaders,
+  fetchWithAuth,
+  readApiJson,
   throwApiError,
 } from './client'
 import type {
   ActivityList,
   Blueprint,
   BlueprintPersonas,
+  BuildProfile,
   ChatRetentionStats,
   CliAgentsInfo,
   CliCandidatesResult,
@@ -37,6 +41,7 @@ import type {
   LlmProfilesSettings,
   LocalStoreFacts,
   PatchLlmProfilesRequest,
+  ProviderVendorCatalog,
   RemoteRoutinesResult,
   RoleDescriptor,
   ServerSettingsResponse,
@@ -59,6 +64,13 @@ export function fetchBlueprints(): Promise<ListResponse<Blueprint>> {
 export function fetchLlmProfiles(): Promise<LlmProfilesSettings> {
   return apiGet<LlmProfilesSettings>('/v1/llm-profiles/')
 }
+/**
+ * #1827 — the vendor catalogue. `swarm.core.provider_vendors` is the single
+ * source; the SPA has no vendor list of its own to drift from it.
+ */
+export function fetchProviderCatalog(): Promise<ProviderVendorCatalog> {
+  return apiGet<ProviderVendorCatalog>('/v1/providers/catalog/')
+}
 export function patchLlmProfiles(
   body: PatchLlmProfilesRequest,
 ): Promise<LlmProfilesSettings> {
@@ -73,6 +85,16 @@ export function putLlmProfile(
   body: UpsertLlmProfileRequest,
 ): Promise<LlmProfilesSettings> {
   return apiPut<LlmProfilesSettings>('/v1/llm-profiles/', body)
+}
+/**
+ * DELETE /v1/llm-profiles/<id>/ — remove one profile record.
+ *
+ * 409s with `dependents` while anything still names the profile, so callers
+ * must surface that list rather than report a delete that did not happen.
+ * Consent is the caller's dialog; the 409 is correctness.
+ */
+export function deleteLlmProfile(profileId: string): Promise<void> {
+  return apiDelete(`/v1/llm-profiles/${encodeURIComponent(profileId)}/`)
 }
 /** POST /v1/llm-profiles/test — live key/model probe. Never persists. */
 export function testLlmProfile(
@@ -94,6 +116,20 @@ export async function deleteRole(roleName: string): Promise<void> {
 }
 export function fetchTeamRosters(): Promise<ListResponse<TeamRosterRecord>> {
   return apiGet<ListResponse<TeamRosterRecord>>('/v1/team-rosters/')
+}
+export function fetchTeamRoster(rosterId: string): Promise<TeamRosterRecord> {
+  return apiGet<TeamRosterRecord>(`/v1/team-rosters/${encodeURIComponent(rosterId)}/`)
+}
+export function addTeamRosterMember(rosterId: string, source: string): Promise<TeamRosterRecord> {
+  return apiPost<TeamRosterRecord>(
+    `/v1/team-rosters/${encodeURIComponent(rosterId)}/members/`,
+    { source },
+  )
+}
+export function removeTeamRosterMember(rosterId: string, memberId: string): Promise<TeamRosterRecord> {
+  return apiDeleteJson<TeamRosterRecord>(
+    `/v1/team-rosters/${encodeURIComponent(rosterId)}/members/${encodeURIComponent(memberId)}/`,
+  )
 }
 export function fetchTeamAgents(): Promise<ListResponse<TeamAgent>> {
   return apiGet<ListResponse<TeamAgent>>('/v1/team-agents/')
@@ -151,6 +187,12 @@ export const EMPTY_LOCAL_STORE: LocalStoreFacts = {
 }
 export function fetchLocalStore(): Promise<LocalStoreFacts> {
   return apiGet<LocalStoreFacts>('/v1/system/')
+}
+export async function fetchBuildProfile(): Promise<BuildProfile> {
+  const path = '/v1/system/build/'
+  // Reconnect verification needs a new response, even if a pre-restart read is still in flight.
+  const response = await fetchWithAuth(path, { cache: 'no-store', signal: AbortSignal.timeout(6000) })
+  return readApiJson<BuildProfile>(path, response)
 }
 export const EMPTY_IMAGE_GEN: ImageGenSettings = {
   object: 'image_gen',
@@ -215,6 +257,7 @@ export async function speakSpeechText(
   if (opts.agentId) body.agent_id = opts.agentId
   const response = await fetch('/v1/speech/speak/', {
     method: 'POST',
+    signal: opts.signal,
     headers: buildHeaders(true),
     body: JSON.stringify(body),
     credentials: 'include',
@@ -276,8 +319,20 @@ export function terminateCliRun(body: {
 }): Promise<CliRunTerminateResult> {
   return apiPost<CliRunTerminateResult>('/v1/cli-agents/runs/terminate/', body)
 }
-export function fetchCliModels(cli: string): Promise<CliModelsResponse> {
-  return apiGet<CliModelsResponse>(`/v1/cli-agents/${encodeURIComponent(cli)}/models/`)
+export async function fetchCliModels(cli: string): Promise<CliModelsResponse> {
+  const url = `/v1/cli-agents/${encodeURIComponent(cli)}/models/`
+  let result = await apiGet<CliModelsResponse>(url)
+  if (cli !== 'pi') return result
+  // The first nonblocking response is provisional. Do not cache that
+  // placeholder for the lifetime of the seat or the profile editor.
+  for (const delay of [350, 750, 1500, 2500, 5000, 1500]) {
+    if (!result.warning?.includes('background probe in flight')) return result
+    await new Promise(resolve => setTimeout(resolve, delay))
+    result = await apiGet<CliModelsResponse>(url)
+  }
+  return result.warning?.includes('background probe in flight')
+    ? { ...result, warning: 'Pi model discovery has not finished. Refresh to check again.' }
+    : result
 }
 export function fetchSkills(): Promise<SkillsList> {
   return apiGet<SkillsList>('/v1/skills/')

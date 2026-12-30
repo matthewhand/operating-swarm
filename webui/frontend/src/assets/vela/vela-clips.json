@@ -1,0 +1,74 @@
+{
+  "name": "Vela",
+  "version": 1,
+  "status": "candidate-assets-not-integrated",
+  "atlas": {
+    "file": "vela-atlas.png",
+    "width": 1536,
+    "height": 2288,
+    "columns": 8,
+    "rows": 11,
+    "cellWidth": 192,
+    "cellHeight": 208,
+    "sha256": "08ef11b39e71fc1f3267200d6a721bf9659364112fd0d4fbef9b22561e76c2aa"
+  },
+  "clips": {
+    "idle": {
+      "row": 0,
+      "poster": 0,
+      "duration": 1.2,
+      "repeat": false,
+      "label": "Idle",
+      "frames": 1
+    },
+    "working": {
+      "row": 7,
+      "poster": 2,
+      "duration": 1.2,
+      "repeat": true,
+      "label": "Working",
+      "frames": 6
+    },
+    "thinking": {
+      "row": 8,
+      "poster": 2,
+      "duration": 1.5,
+      "repeat": true,
+      "label": "Thinking",
+      "frames": 6
+    },
+    "waiting": {
+      "row": 6,
+      "poster": 0,
+      "duration": 1.8,
+      "repeat": true,
+      "label": "Waiting for you",
+      "frames": 6
+    },
+    "done": {
+      "row": 4,
+      "poster": 4,
+      "duration": 0.8,
+      "repeat": false,
+      "label": "Completed",
+      "frames": 5
+    },
+    "failed": {
+      "row": 5,
+      "poster": 3,
+      "duration": 1.2,
+      "repeat": false,
+      "label": "Failed",
+      "frames": 8
+    }
+  },
+  "motion": {
+    "idle": "static",
+    "off": "state-poster",
+    "calm": "state-poster",
+    "reduced": "state-poster",
+    "hidden": "pause",
+    "offscreen": "pause"
+  },
+  "productionGate": "No repository integration or deployment is implied."
+}

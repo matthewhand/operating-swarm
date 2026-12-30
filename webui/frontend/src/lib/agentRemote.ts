@@ -111,6 +111,7 @@ function asConnection(
     host_label: remote.host_label || '',
     base_url: remote.base_url || '',
     source: remote.source || 'config',
+    ...(remote.capabilities ? { capabilities: remote.capabilities } : {}),
   }
 }
 
@@ -138,6 +139,7 @@ export function remotesListForSelect(
         kind: entry.kind,
         title: entry.title,
         label: entry.title,
+        capabilities: entry.capabilities,
       }),
     )
   }

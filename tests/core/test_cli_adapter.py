@@ -8,8 +8,6 @@ rather than a mock.
 from __future__ import annotations
 
 import asyncio
-import os
-import signal
 import sys
 import time
 
@@ -90,8 +88,13 @@ async def test_arg_mode_text():
 
 
 async def test_stdin_mode():
+    cmd = (
+        [PY, "-c", "import sys; sys.stdout.write(sys.stdin.read())"]
+        if sys.platform == "win32"
+        else ["cat"]
+    )
     adapter = CliAdapter.from_config(
-        "cat", {"cmd": ["cat"], "prompt_mode": "stdin", "parse": "text"}
+        "cat", {"cmd": cmd, "prompt_mode": "stdin", "parse": "text"}
     )
     res = await adapter.run("piped prompt")
     assert res.ok is True
@@ -339,9 +342,39 @@ async def test_check_auth_authenticated():
 
 async def test_check_auth_unauthenticated():
     adapter = CliAdapter.from_config(
-        "a", {**_echo_cfg(), "auth_check": [PY, "-c", "import sys; sys.exit(1)"]}
+        "a",
+        {
+            **_echo_cfg(),
+            "auth_check": [PY, "-c", "import sys; print('Not logged in', file=sys.stderr); sys.exit(1)"],
+            "auth_denials": ["not logged in"],
+        },
     )
     assert await adapter.check_auth() == "unauthenticated"
+
+
+async def test_check_auth_probe_failure_is_not_unauthenticated():
+    # A non-zero exit that says nothing about credentials is an execution
+    # failure. Reporting it as "unauthenticated" sends the operator to
+    # re-authenticate a CLI whose argv is simply wrong.
+    adapter = CliAdapter.from_config(
+        "a",
+        {
+            **_echo_cfg(),
+            "auth_check": [PY, "-c", "import sys; print('unrecognized subcommand', file=sys.stderr); sys.exit(2)"],
+            "auth_denials": ["not logged in"],
+        },
+    )
+    assert await adapter.check_auth() == "probe_failed"
+
+
+async def test_check_auth_non_zero_without_declared_denial_is_probe_failure():
+    # No auth_denials declared at all: a bare non-zero exit carries no
+    # credential claim, so it must not be reported as a denial.
+    adapter = CliAdapter.from_config(
+        "a",
+        {**_echo_cfg(), "auth_check": [PY, "-c", "import sys; print('Not logged in', file=sys.stderr); sys.exit(1)"]},
+    )
+    assert await adapter.check_auth() == "probe_failed"
 
 
 async def test_check_auth_unknown_without_probe():
@@ -361,7 +394,12 @@ async def test_discover_auth_fills_status():
         {
             "cli_agents": {
                 "good": {**_echo_cfg(), "auth_check": [PY, "-c", "import sys; sys.exit(0)"]},
-                "bad": {**_echo_cfg(), "auth_check": [PY, "-c", "import sys; sys.exit(1)"]},
+                "bad": {
+                    **_echo_cfg(),
+                    "auth_check": [PY, "-c", "import sys; print('Not logged in', file=sys.stderr); sys.exit(1)"],
+                    "auth_denials": ["not logged in"],
+                },
+                "broken": {**_echo_cfg(), "auth_check": [PY, "-c", "import sys; sys.exit(2)"]},
                 "plain": _echo_cfg(),
             }
         }
@@ -369,6 +407,8 @@ async def test_discover_auth_fills_status():
     rows = {d.name: d for d in await reg.discover_auth()}
     assert rows["good"].authenticated == "authenticated"
     assert rows["bad"].authenticated == "unauthenticated"
+    # A rejected argv is an execution failure, not a credential state.
+    assert rows["broken"].authenticated == "probe_failed"
     assert rows["plain"].authenticated == "unknown"
 
 
@@ -477,6 +517,40 @@ async def test_stream_run_timeout():
     assert result.timed_out and not result.ok
 
 
+async def test_stream_run_reads_stdout_while_stdin_is_still_open():
+    """A child that fills stdout before it reads stdin must still finish.
+
+    The POSIX pipe buffer is smaller than this write. Draining stdout only
+    after ``stdin.drain()`` returns leaves both sides blocked, and the run
+    ends as a timeout instead of the marker that follows the prompt.
+    """
+    # Both sides must exceed the pipe and the asyncio high-water mark.
+    # A short prompt fits in the stdin pipe, so drain() returns before the
+    # child has to be read, and this regression stays green.
+    code = (
+        "import sys\n"
+        "sys.stdout.buffer.write(b'A' * (1024 * 1024))\n"
+        "sys.stdout.buffer.flush()\n"
+        "got = sys.stdin.buffer.read()\n"
+        "if len(got) < 1024 * 1024:\n"
+        "    sys.stderr.write('short stdin\\n')\n"
+        "    sys.exit(2)\n"
+        "sys.stdout.buffer.write(b'\\nDONE\\n')\n"
+        "sys.stdout.buffer.flush()\n"
+    )
+    adapter = CliAdapter.from_config(
+        "pipe",
+        {"cmd": [PY, "-c", code], "prompt_mode": "stdin", "timeout": 3.0},
+    )
+    prompt = "B" * (1024 * 1024)
+    deltas, result = await asyncio.wait_for(_collect_stream(adapter, prompt=prompt), timeout=12)
+    assert result is not None
+    assert result.ok
+    assert result.timed_out is False
+    assert result.text.endswith("DONE")
+    assert "DONE" in "".join(deltas)
+
+
 async def test_stream_run_json_parse_streams_raw_but_parses_final():
     adapter = CliAdapter.from_config(
         "j",
@@ -487,48 +561,37 @@ async def test_stream_run_json_parse_streams_raw_but_parses_final():
     assert "deep" in "".join(deltas)  # deltas are the raw JSON document
 
 
-async def test_stream_run_early_aclose_terminates_child(tmp_path):
-    """Breaking out of async for (aclose) must kill the CLI process group."""
-    pidfile = tmp_path / "child.pid"
-    # Write pid, emit one line, then hang — simulates a long-running agent CLI.
-    code = (
-        "import os, sys, time\n"
-        f"open({str(pidfile)!r}, 'w').write(str(os.getpid()))\n"
-        "sys.stdout.write('ping\\n'); sys.stdout.flush()\n"
-        "time.sleep(60)\n"
-    )
+async def test_stream_run_early_aclose_terminates_child(monkeypatch):
+    """Closing the stream must reap the actual running CLI child."""
+    process: asyncio.subprocess.Process | None = None
+    spawn = asyncio.create_subprocess_exec
+
+    async def record_spawn(*args, **kwargs):
+        nonlocal process
+        process = await spawn(*args, **kwargs)
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", record_spawn)
+    code = "import time; print('ping', flush=True); time.sleep(60)"
     adapter = CliAdapter.from_config(
         "slow", {"cmd": [PY, "-c", code, "{prompt}"], "timeout": 120.0}
     )
     gen = adapter.stream_run("x")
-    first = await gen.__anext__()
-    assert first.delta and "ping" in first.delta
-
-    pid = None
-    for _ in range(50):
-        if pidfile.exists():
-            raw = pidfile.read_text().strip()
-            if raw.isdigit():
-                pid = int(raw)
-                break
-        await asyncio.sleep(0.05)
-    assert pid is not None, "child never wrote its pid"
-    os.kill(pid, 0)  # still alive before cancel
-
-    await gen.aclose()
-
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return
-        await asyncio.sleep(0.05)
     try:
-        os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    pytest.fail(f"child pid={pid} still alive after stream_run.aclose()")
+        first = await asyncio.wait_for(gen.__anext__(), timeout=10)
+        assert first.delta and "ping" in first.delta
+        assert process is not None and process.returncode is None
+
+        await asyncio.wait_for(gen.aclose(), timeout=15)
+        await asyncio.wait_for(process.wait(), timeout=5)
+    finally:
+        await gen.aclose()
+        if process is not None and process.returncode is None:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                pass
+            await asyncio.wait_for(process.wait(), timeout=5)
 
 
 def test_null_timeout_coerces_to_default():
@@ -540,3 +603,35 @@ def test_null_timeout_coerces_to_default():
         {"cmd": [PY, "-c", "print(1)", "{prompt}"], "timeout": None},
     )
     assert adapter.config.timeout == float(DEFAULT_TIMEOUT)
+
+
+@pytest.mark.parametrize(
+    ("prompt_mode", "argv_prompt", "env_prompt", "expected"),
+    [
+        ("arg", True, False, None),
+        ("stdin", True, False, None),
+        ("stdin", False, True, None),
+        ("stdin", False, False, False),
+    ],
+)
+async def test_launch_exception_is_unsent_only_for_stdin_only_prompt(
+    monkeypatch, prompt_mode, argv_prompt, env_prompt, expected
+):
+    async def pipe_setup_failed(*_args, **_kwargs):
+        raise OSError("pipe setup failed")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", pipe_setup_failed)
+    cmd = [PY, "-c", "pass"]
+    if argv_prompt:
+        cmd.append("{prompt}")
+    adapter = CliAdapter.from_config(
+        "test",
+        {
+            "cmd": cmd,
+            "env": {"PROMPT": "{prompt}"} if env_prompt else {},
+            "prompt_mode": prompt_mode,
+        },
+    )
+    result = await adapter.run("input")
+    assert not result.ok
+    assert result.prompt_started is expected

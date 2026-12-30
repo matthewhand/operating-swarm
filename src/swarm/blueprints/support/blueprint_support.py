@@ -7,19 +7,23 @@ spawn extra Grok / OMB / Rakazo CLI seats.
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
 from typing import Any, ClassVar
 
 from swarm.blueprints.common import cli_fusion_support as fusion
 from swarm.blueprints.common import unavailable_seat as unavailable
 from swarm.blueprints.common.support_blueprint import (
     CLICK_BUBBLE_TO_EDIT,
+    PARAM_SESSION_KIND,
     resolve_session_kind,
     support_turn_context,
     support_turn_reply,
 )
-from swarm.core.blueprint_base import BlueprintBase, apply_agent_model_defaults
+from swarm.core.blueprint_base import apply_agent_model_defaults
+from swarm.core.kind_bases import ApiKindBase
 from swarm.core.support_context import (
     create_paths_markdown,
     live_context,
@@ -33,13 +37,16 @@ from swarm.core.support_interactive_create import (
 )
 from swarm.core.support_nl_blueprint import (
     create_nl_blueprint,
+    draft_explicit_team_request,
     synthesize_from_roster_payload,
     wants_code_reveal,
 )
+from swarm.core.spawn_subagents import SPAWN_TOOL, WAIT_TOOL, SpawnRequest
+from swarm.core.support_journey import SUPPORT_KICKSTART_CHIP_SUMMARY
 
 logger = logging.getLogger(__name__)
 
-SUPPORT_INSTRUCTIONS = """
+SUPPORT_INSTRUCTIONS = f"""
 You are Support, Operating Swarm's first-run journey onboarder (role=support).
 Fixture: ONBOARD_JOURNEY_CLI_API_REMOTE
 Fixture: SUPPORT_NL_BLUEPRINT_NO_USER_PYTHON
@@ -47,8 +54,15 @@ Fixture: SUPPORT_INTERACTIVE_CREATE_1373
 
 Goals:
 - Guide the open-swarm journey in natural language + kickstart chips
-  (Create a team, Create a BA → Engineer → Tester workflow, Add a remote,
-  Wire a CLI) — not a form maze.
+  ({SUPPORT_KICKSTART_CHIP_SUMMARY}) — not a form maze.
+- Teach the concepts before the configuration: a rig is a Section or a team
+  roster, a role is durable purpose addressed as role@rig, and a harness is one
+  of the four first-class seat kinds (api / cli / remote / team). Rigs and team
+  rosters are the two rig families — a group chat is a concurrent team roster,
+  not a third family.
+- Remotes and host CLIs are still supported and still reachable: Settings →
+  Remotes adds a remote, and a CLI seat attaches a host CLI. Answer those asks
+  in full; they are simply not the opening move any more.
 - Happy path: underspecified “create a team” → one Socratic ```question
   (purpose/shape). Read get_quickstart(section="team") and list_create_paths
   (ADR-005 kind bases) before drafting. Specified asks (BA → Engineer →
@@ -117,9 +131,12 @@ PRODUCT_GUIDE_INSTRUCTIONS = """
 You are the Support product guide. Answer from Operating Swarm's existing
 quickstart and in-product overlays (/chat?settings=llm-profiles, /profiles/, /teams/launch/,
 /blueprint-library/, /agent-creator/). Prefer quoting QUICKSTART.md over
-inventing steps. Onboard the journey: create a team, add a remote
-(Hermes / OpenMousBot / Herdr), wire a CLI and list models, then bridge
-CLI ↔ API ↔ remotes in one pane. Never invent secrets or a live host.
+inventing steps. Onboard the journey: explain rigs and roles first (a rig is a
+Section or a team roster, a role is durable purpose addressed as role@rig),
+then the four harnesses (api / cli / remote / team), then how to create a team.
+Adding a remote and wiring a host CLI are supported and live in Settings →
+Remotes and on a CLI seat — answer those when asked. Never invent secrets or a
+live host.
 """
 
 BLUEPRINT_CODER_INSTRUCTIONS = """
@@ -184,7 +201,7 @@ def _function_tool(fn):
 
 
 def build_create_blueprint_tool():
-    """#750: the create_blueprint tool handler, unwrapped for direct testing.
+    """the create_blueprint tool handler, unwrapped for direct testing.
 
     The coordinator registers ``_create_blueprint_from_json`` (below) as the
     LLM-facing tool; tests call this raw handler with a parsed payload dict.
@@ -323,17 +340,65 @@ def update_config_tool(domain: str, target_id: str, patch_json: str) -> str:
     return _json.dumps(result, indent=2, default=str)
 
 
-class SupportBlueprint(BlueprintBase):
-    """Onboarding Support agent. Discoverable; metadata.role = support."""
+# Require the entire newest user message to be an imperative request. Do not
+# extract commands from Markdown, prior turns, examples, or tool results.
+_WORKER_REQUEST = re.compile(
+    r"(?:For (?:a )?(?:harmless |quick )?(?:Operating Swarm )?(?:capability )?test, )?"
+    r"(?:please )?(?:actually )?(?:call|invoke) (?:spawn_subagents|\x60spawn_subagents\x60) "
+    r"for (?:one|1) temporary worker named (?P<name>[^.\r\n<>\u0060\"'“”‘’]{1,64})\."
+    r"[ \t]+Ask it to (?P<prompt>[^.\r\n<>\u0060\"'“”‘’]{1,512})\."
+    r"[ \t]+Then (?:call|invoke) (?:wait_subagents|\x60wait_subagents\x60)"
+    r"(?: to read its actual result)?\."
+    r"(?: Report the worker result and whether you received it\.)?"
+    r"(?: Do not create a permanent bot or change settings\.)?",
+    re.IGNORECASE,
+)
+
+
+def _worker_request(messages: list[dict[str, Any]]) -> SpawnRequest | None:
+    from swarm.core.time_awareness import strip_message_timestamp
+
+    turn = messages[-1] if messages else {}
+    if (
+        turn.get("role") != "user"
+        or turn.get("tool_call_id")
+        or turn.get("kind") not in (None, "", "message")
+        or not isinstance(turn.get("content"), str)
+    ):
+        return None
+    # Leading indentation is significant: it can mark an entire code block.
+    text = strip_message_timestamp(turn["content"]).strip("\r\n").rstrip(" \t")
+    match = _WORKER_REQUEST.fullmatch(text)
+    if not match:
+        return None
+    name, prompt = (match[key].strip() for key in ("name", "prompt"))
+    if not name or not prompt:
+        return None
+    return {"name": name, "prompt": prompt}
+
+
+class SupportBlueprint(ApiKindBase):
+    """Onboarding Primary agent. Discoverable; metadata.role = primary.
+
+    The *role* is ``primary`` — the canonical id, which ``primary`` in the role
+    registry already absorbs the retired ``support`` role into. The *blueprint
+    id* stays ``support``: it is what ``discover_blueprints`` keys on and what a
+    published blueprint references, which is a different namespace from the role
+    and is not what this rename touches.
+    """
+
+    runtime_instruction_hook = True
+    scheduled_job_hook = True
+    spawn_requires_user_request = True
 
     metadata: ClassVar[dict[str, Any]] = {
         "name": "support",
-        "title": "Support",
+        "title": "Primary",
         "description": "Onboarding. First team.",
         "version": "1.0.0",
         "author": "Operating Swarm Team",
         "tags": ["support", "onboarding", "quickstart"],
-        "role": "support",
+        "role": "primary",
         "rail": True,
         "required_mcp_servers": [],
         "env_vars": [],
@@ -345,7 +410,7 @@ class SupportBlueprint(BlueprintBase):
     def system_prompt(self, messages: list[dict[str, Any]] | None = None) -> str:
         """Skill-injected system/prompt for this turn (includes the fixture).
 
-        #854: appends the self-preservation directives and the active
+        appends the self-preservation directives and the active
         inference identifier so Support always knows which provider this
         session runs on — and what modifying it would do.
         """
@@ -353,19 +418,20 @@ class SupportBlueprint(BlueprintBase):
         session_kind = resolve_session_kind(params, messages)
         live = model_context_block(live_context())
         base = support_turn_context(session_kind, live)
+        prompt = base
         try:
             from swarm.core.support_config import (
                 SELF_PRESERVATION_DIRECTIVES,
                 active_inference_identifier,
             )
 
-            return (
+            prompt = (
                 f"{base}\n\n{SELF_PRESERVATION_DIRECTIVES}"
                 f"\n\n{active_inference_identifier(self)}"
             )
         except Exception:  # pragma: no cover - guardrail block is additive
             logger.debug("support_config block unavailable", exc_info=True)
-            return base
+        return prompt
 
     def create_starting_agent(self, mcp_servers=None):  # noqa: ARG002
         """Coordinator + as_tool specialists (no Grok/OMB/Rakazo seats)."""
@@ -374,13 +440,20 @@ class SupportBlueprint(BlueprintBase):
         except ImportError as exc:  # pragma: no cover - env without SDK
             raise RuntimeError("openai-agents is required for Support") from exc
 
+        # Bind the actual configured connection, not merely its display/model
+        # slug. A bare/string SDK model can fall through to a global client.
+        model = self._get_model_instance(self._resolve_llm_profile())
+        if model is None or isinstance(model, str):
+            raise RuntimeError("No configured Support model client could be verified.")
         product_guide = Agent(
             name="ProductGuide",
             instructions=PRODUCT_GUIDE_INSTRUCTIONS.strip(),
+            model=model,
         )
         blueprint_coder = Agent(
             name="BlueprintCoder",
             instructions=BLUEPRINT_CODER_INSTRUCTIONS.strip(),
+            model=model,
         )
         tools: list[Any] = [
             get_live_context,
@@ -395,6 +468,7 @@ class SupportBlueprint(BlueprintBase):
         coordinator = Agent(
             name="Support",
             instructions=SUPPORT_INSTRUCTIONS.strip(),
+            model=model,
             tools=list(tools),
         )
         try:
@@ -419,7 +493,7 @@ class SupportBlueprint(BlueprintBase):
                         ),
                     )
                 )
-            # #750: the LLM designs teams from the discussion itself — this
+            # the LLM designs teams from the discussion itself — this
             # tool executes the design (validate → generate → persist).
             try:
                 coordinator.tools.append(_create_blueprint_from_json)
@@ -479,6 +553,38 @@ class SupportBlueprint(BlueprintBase):
                     "Operating Swarm — no click-to-edit.",
                 ]
             )
+        # The two teaching starters (#1750). Keyed on the subject words, not on
+        # the chip label, so rewording a chip cannot orphan its answer, and no
+        # second copy of the chip list is needed here. Measured before this
+        # branch: an unconfigured install answered both starters with the
+        # 154-char generic fallback, while the starters they replaced returned
+        # 352 and 313 chars — a chip the seat offers had become a worse question
+        # than the one it displaced.
+        if "rigs and roles" in lowered or "role@rig" in lowered:
+            parts.extend(
+                [
+                    "",
+                    "A rig is what a role is filed under, and there are two rig "
+                    "families: a Section you create in the sidepane, and a team "
+                    "roster from a team blueprint. A role is durable purpose, "
+                    "addressed as role@rig; the @rig part is optional and a bare "
+                    "role resolves inside the active rig. An unknown rig, an "
+                    "unknown role, or a role matching more than one seat is "
+                    "reported as an error, never guessed.",
+                ]
+            )
+        if "harness" in lowered:
+            parts.extend(
+                [
+                    "",
+                    "A harness is how a seat runs, and there are four: api (a hosted "
+                    "model over HTTP), cli (a host CLI you already have), remote (an "
+                    "existing setup such as Hermes, OpenMousBot or Herdr), and team "
+                    "(members on one roster, coordinated direct, pipeline, consensus "
+                    "or router). A seat has one harness, and it lists its models from "
+                    "that harness's own configuration.",
+                ]
+            )
         if wants_code_reveal(user_text) or any(
             word in lowered for word in ("blueprint", "code", "python", "write")
         ):
@@ -486,14 +592,184 @@ class SupportBlueprint(BlueprintBase):
         parts.extend(["", create_paths_markdown()])
         return "\n".join(parts)
 
+    async def _run_routine(self, messages, event):
+        from agents import Agent
+        from swarm.core.runtime_instruction import apply_runtime_instruction
+        from swarm.core.turn_seam import run_with_turn_seam
+
+        task = messages[-1] if messages else {}
+        if task.get("role") != "routine" or not isinstance(task.get("content"), str) or not task["content"].strip():
+            raise ValueError("Routine event lacks its authorized instruction.")
+        if os.environ.get("SWARM_TEST_MODE"):
+            return f"Routine fixture: {task['content']}"
+        agent = Agent(
+            name="Support",
+            instructions=SUPPORT_INSTRUCTIONS.strip(),
+            model=self._get_model_instance(self._resolve_llm_profile()),
+            tools=[],
+        )
+        apply_runtime_instruction(self, agent)
+        heading = event.get("label") or f"Scheduled routine at {event['scheduled_for']}."
+        result = await run_with_turn_seam(agent, [
+            {"role": "user", "content": f"{heading}\n\n{task['content']}"},
+        ], timeout=120)
+        output = getattr(result, "final_output", None)
+        if not isinstance(output, str) or not output.strip():
+            raise RuntimeError("The routine returned no answer.")
+        return output
+
+    async def _run_explicit_worker_request(self, request: SpawnRequest, *, stream: bool) -> str | None:
+        """Give each stage one tool, on the existing scoped worker runtime."""
+        from agents import Agent, ModelSettings
+
+        from swarm.core.turn_phase import attach_turn_phase_hooks
+        from swarm.core.turn_seam import run_with_turn_seam
+
+        ctx = getattr(self, "_spawn_subagents_context", None)
+        if ctx is None or not ctx.is_eligible():
+            return "This OS Bot turn has no permission to start temporary workers."
+        ctx.max_spawn_batch = 1
+        ctx.disable_child_tools = True
+        profile_name = self._resolve_llm_profile()
+        model = self._get_model_instance(profile_name)
+        if not model:
+            return "No configured model could be verified for this worker."
+        profile = self.get_llm_profile(profile_name)
+        # The local-only LiteLLM route supports auto/none and default
+        # parallel-tool controls, not forced calls. The scoped spawn receipt
+        # below remains mandatory; model prose alone cannot start a worker.
+        local_tool_contract = (
+            profile.get("provider") == "litellm"
+            and profile.get("model") == "local-orchestration"
+            and getattr(model, "model", None) == "local-orchestration"
+        )
+        tools = {tool.name: tool for tool in ctx.as_function_tools()}
+
+        def make_stage(name: str, instructions: str) -> Any:
+            return attach_turn_phase_hooks(Agent(
+                name="Support",
+                instructions=instructions,
+                model=model,
+                model_settings=ModelSettings(
+                    tool_choice="auto" if local_tool_contract else "required",
+                    parallel_tool_calls=None if local_tool_contract else False,
+                    max_tokens=1024,
+                ),
+                tools=[tools[name]],
+                tool_use_behavior="stop_on_first_tool",
+            ))
+
+        spawn = make_stage(
+            SPAWN_TOOL,
+            "Call spawn_subagents exactly once. Use exactly the temporary workers requested "
+            "by the user, with the requested names and task prompts. Set wait=false. "
+            "Use no other capabilities.",
+        )
+        spawn_input = f"Call spawn_subagents with items={json.dumps([request], ensure_ascii=False)} and wait=false."
+        ctx.authorized_spawn = request
+        ctx.authorized_worker_model = model
+        try:
+            spawned = await run_with_turn_seam(spawn, spawn_input, stream=stream, timeout=90)
+        finally:
+            ctx.authorized_spawn = None
+        if spawned is None:
+            return None
+        ids = list(ctx.spawned_ids())
+        if not ids:
+            return "OS Bot received no temporary worker ID from spawn_subagents."
+
+        from asyncio import wait_for
+
+        report = await wait_for(ctx.wait_subagents(ids), timeout=120)
+        if not isinstance(report, dict) or set(report.get("ids") or ()) != set(ids):
+            return "OS Bot started temporary work but did not receive all its results. Check Activity."
+        lines = []
+        for child in report["children"]:
+            if child["status"] == "completed" and child["result"]:
+                lines.append(f"Received the result from **{child['name']}**: {child['result']}")
+            else:
+                lines.append(f"**{child['name']}** ended with status {child['status']}. No result was received.")
+        return "\n\n".join(lines)
+
     async def run(self, messages: list[dict[str, Any]], **kwargs: Any) -> Any:
+        if event := kwargs.get("scheduled_event"):
+            yield fusion.message_chunk(await self._run_routine(messages, event), final=True)
+            return
         params = getattr(self, "_params", {}) or {}
         session_kind = resolve_session_kind(params, messages)
-        user_text = fusion.render_prompt(messages).strip()
+        user_text = fusion.latest_user_prompt(messages).strip()
+        # The home chip has a local setup flow. Never execute or persist a
+        # roster because someone pressed a chip or supplied a goal.
+        from swarm.core.decision_question import format_decision_question
+        from swarm.core.chat_attachments import display_text_from_content
+
+        recent = [m for m in (messages or []) if m.get("role") in ("user", "assistant")]
+        latest = display_text_from_content(recent[-1].get("content")) if recent and recent[-1].get("role") == "user" else ""
+        if session_kind == "api" and latest.strip().casefold().rstrip(".!?") == "create a team":
+            yield fusion.message_chunk(format_decision_question(
+                ask="What should the team accomplish?",
+                choices=["Collaborate freely", "Sequential handoffs"],
+                other="Team goal", question_id="team-setup", kind="team_setup",
+            ), final=True)
+            return
+        from swarm.core.decision_attention import ANSWER_DIVIDER
+
+        decision_answer = latest.startswith("Answer to the earlier question: ") and ANSWER_DIVIDER in latest
+        if decision_answer:
+            latest = latest.partition(ANSWER_DIVIDER)[2]
+        previous = recent[-2] if len(recent) > 1 else {}
+        if not decision_answer and previous.get("role") == "assistant" and latest.startswith("Team goal: "):
+            from swarm.core.decision_question import parse_decision_question
+
+            question = parse_decision_question(display_text_from_content(previous.get("content")))
+            decision_answer = bool(question and question.get("kind") == "team_setup")
+        if (decision_answer and (not params.get(PARAM_SESSION_KIND) or session_kind == "api")
+                and latest.startswith("Team goal: ")
+                and "\nCollaboration: " in latest and latest.rsplit("\nCollaboration: ", 1)[-1] in (
+                    "Collaborate freely", "Sequential handoffs",
+                )):
+            yield fusion.message_chunk(
+                "Team setup recorded. Review the roster, choose existing members, and save it when ready.",
+                final=True,
+            )
+            return
+        if not params.get(PARAM_SESSION_KIND) or session_kind == "api":
+            team_reply = draft_explicit_team_request(user_text, messages)
+            if team_reply:
+                yield fusion.message_chunk(team_reply, final=True)
+                return
         # Chat-load / empty turn and test mode never hit a live model.
         if os.environ.get("SWARM_TEST_MODE") or not user_text:
             yield fusion.message_chunk(
                 self._deterministic_reply(user_text, session_kind, messages),
+                final=True,
+            )
+            return
+
+        worker_request = kwargs.get("explicit_worker_request") if session_kind == "api" else None
+        parsed_request = _worker_request(messages)
+        if parsed_request and not worker_request:
+            yield fusion.message_chunk(
+                "Temporary workers require a typed request in a signed-in direct chat with saved-message confirmation.",
+                final=True,
+            )
+            return
+        if worker_request and parsed_request == worker_request:
+            try:
+                text = await self._run_explicit_worker_request(worker_request, stream=kwargs.get("stream") is True)
+            except Exception as exc:
+                logger.warning("Support worker request did not finish: %s", type(exc).__name__)
+                text = "OS Bot could not confirm a result from the temporary worker. Check Activity before retrying."
+            if text:
+                yield fusion.message_chunk(text, final=True)
+            return
+        if any(name in user_text.casefold() for name in (SPAWN_TOOL, WAIT_TOOL)):
+            yield fusion.message_chunk(
+                "spawn_subagents starts temporary workers, and wait_subagents reads their results. "
+                "To run one, send a standalone request in this form: "
+                "“Call spawn_subagents for one temporary worker named [name]. "
+                "Ask it to [task]. Then call wait_subagents.” "
+                "No temporary worker was started.",
                 final=True,
             )
             return
@@ -506,14 +782,27 @@ class SupportBlueprint(BlueprintBase):
             from agents import Runner
 
             agent = self.create_starting_agent(kwargs.get("mcp_servers") or [])
-            # #737: every Agent built here is bare, so the SDK would fall back to
-            # its hardcoded default model. Against a LiteLLM / non-OpenAI profile
-            # that is a 400 (`Invalid model name passed in model=gpt-4.1`) — the
-            # turn dies before it starts. Pin the framework's resolved chat model
-            # first, exactly as ApiKindBase.run does, so Support answers on the
-            # profile the seat actually resolved.
+            from swarm.core.api_decision_tool import attach_operator_question
+
+            attach_operator_question(agent)
+            # The factory binds the exact resolved client on every agent.
+            # Keep the standard framework hook for explicit model defaults;
+            # it leaves a bound Model instance untouched.
             apply_agent_model_defaults(agent)
-            result = await Runner.run(agent, fusion.render_prompt(injected))
+            from swarm.core.runtime_instruction import apply_runtime_instruction
+
+            apply_runtime_instruction(self, agent)
+            if kwargs.get("stream") is True:
+                from swarm.core.chat_attachments import resume_tool_context
+                from swarm.core.turn_seam import run_with_turn_seam
+
+                result = await run_with_turn_seam(
+                    agent, resume_tool_context(injected, fusion.render_prompt(injected)), stream=True,
+                )
+                if result is None:
+                    return
+            else:
+                result = await Runner.run(agent, fusion.render_prompt(injected))
             response = getattr(result, "final_output", None) or str(result)
             text = str(response)
             if session_kind in ("cli", "remote") and CLICK_BUBBLE_TO_EDIT in text.lower():
@@ -525,6 +814,14 @@ class SupportBlueprint(BlueprintBase):
             # read that as a 1.9s answer that was really a prompt echo. A failed
             # turn must say it failed.
             logger.warning("Support LLM path failed: %s", exc)
+            if type(exc).__name__ == "MaxTurnsExceeded":
+                yield fusion.message_chunk(
+                    f"OS Bot reached its turn limit before finishing. {exc}."
+                    "\n\nIf you were creating a team, check the blueprint library for its name "
+                    "before trying again.",
+                    final=True,
+                )
+                return
             yield unavailable.cannot_answer_chunk(
                 self.blueprint_id or "support",
                 why=(

@@ -1,4 +1,4 @@
-"""Section internal-only talk lock (Issue #163).
+"""Section internal-only talk lock.
 
 When a custom rail section is marked **internal-only**, members may message
 only each other — including a team of one. Unassigned is never lockable.
@@ -150,7 +150,7 @@ def can_section_talk(
 ) -> SectionTalkDecision:
     """Decide whether *caller_id* may message *target_id* under section lock.
 
-    Rules (Issue #163):
+    Rules:
 
     1. Missing ids → deny.
     2. Self → allow.

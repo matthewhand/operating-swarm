@@ -199,6 +199,7 @@ def test_migrate_env_replaces_any_external_database():
     assert "POSTGRES_HOST" not in env
     assert "DJANGO_DB_NAME" not in env
     assert env["SWARM_SKIP_DOTENV"] == "1"
+    assert env["SWARM_SKIP_CONFIG_MIGRATE"] == "1"
     assert env["DJANGO_DEBUG"] == "true"
     assert env["PATH"] == "/usr/bin"
 
@@ -225,6 +226,7 @@ def test_barebones_env_drops_a_live_database_url():
     assert "DATABASE_URL" not in env
     assert "POSTGRES_HOST" not in env
     assert env["SWARM_SKIP_DOTENV"] == "1"
+    assert env["SWARM_SKIP_CONFIG_MIGRATE"] == "1"
     assert env["DJANGO_SECRET_KEY"] == "ci-only-not-a-secret"
 
 
@@ -240,7 +242,9 @@ def test_postgres_candidates_prefer_the_ci_major(monkeypatch):
     debian = [
         path
         for path in ci.postgres_bin_candidates()
-        if path.parts[:4] == ("/", "usr", "lib", "postgresql")
+        # as_posix: on win32 the root part is "\\", so a parts[] compare finds
+        # nothing even though the candidate list is identical.
+        if path.as_posix().startswith("/usr/lib/postgresql/")
     ]
     assert [path.parent.name for path in debian] == ["16", "17", "15"]
 
@@ -258,11 +262,14 @@ def test_quick_py313_runs_sanitization_only(monkeypatch):
     rc, detail = ci.run_py313(quick=True)
     assert rc == 0
     assert len(calls) == 1
-    assert any("test_tracked_files_sanitization.py" in part for part in calls[0])
+    # The full path, not the bare filename: the gate lives in the contracts layer
+    # since #2091, and a substring check would still pass if `ci_gates.py` were
+    # left naming the old root path -- which is a gate nobody can run.
+    assert any("tests/contracts/repository/test_tracked_files_sanitization.py" in part for part in calls[0])
     assert "full suite skipped (--quick)" in detail
 
 
-def test_deploy_profile_uses_the_dockerfile_extra(tmp_path, monkeypatch):
+def test_deploy_profile_uses_the_optional_deploy_extra(tmp_path, monkeypatch):
     calls: list[list[str]] = []
 
     def fake_run(argv, **_kwargs):

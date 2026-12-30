@@ -26,7 +26,7 @@ ORCHESTRATION_ROWS: list[dict] = [
         "litellm_params": {
             "api_base": "http://203.0.113.30:8088/v1",
             "custom_llm_provider": "custom_openai",
-            "model": "custom_openai//home/matthewh/dev/bonsai2/models/Ternary-Bonsai-2-27B-PQ2_0.gguf",
+            "model": "custom_openai//home/demo-user/dev/bonsai2/models/Ternary-Bonsai-2-27B-PQ2_0.gguf",
             "weight": 0,
         },
     },
@@ -94,7 +94,7 @@ ORCHESTRATION_ROWS: list[dict] = [
 AUXILIARY_ROWS: list[dict] = [
     {"model_name": "auxiliary", "litellm_params": {
         "api_base": "http://127.0.0.1:8087/v1", "custom_llm_provider": "custom_openai",
-        "model": "custom_openai//home/matthewh/dev/minicpm5/models/MiniCPM5-2B-Q4_K_M.gguf",
+        "model": "custom_openai//home/demo-user/dev/minicpm5/models/MiniCPM5-2B-Q4_K_M.gguf",
         "weight": 100}},
     {"model_name": "auxiliary", "litellm_params": {
         "api_base": None, "custom_llm_provider": "nvidia_nim",

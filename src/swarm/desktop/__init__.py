@@ -1,6 +1,6 @@
 """REQ-883 desktop packaging scaffold (loopback boot contract, no window).
 
-Phase 0 of [#280](https://github.com/matthewhand/open-swarm-private/issues/280):
+Phase 0 of(https://github.com/matthewhand/open-swarm-private/issues/280):
 the frozen installer, pywebview window, and signed ``.dmg`` / ``.msi`` are
 follow-up REQs (883B–F). This package pins the boot contracts the plan names
 so they cannot silently drift: IPv4 loopback, Operating Swarm profile paths,

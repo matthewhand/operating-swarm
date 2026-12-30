@@ -1,34 +1,65 @@
 /**
- * #1222 — operator-facing display vocabulary for the virtual-team concept.
+ * Operator-facing display vocabulary.
  *
- * The rebrand is **display-only**: code identifiers, API routes
+ * Two vocabularies live here, and keeping them apart is the point.
+ *
+ * **The relationship vocabulary** (`RIG_EDGE_KINDS` / `RIG_EDGE_LABEL`) is
+ * OpenRig wire vocabulary (https://github.com/mvschwarz/openrig). The roster
+ * already declares these relationships: a `handoff` tool → `delegates_to`, an
+ * `as_tool` tool → `collaborates_with`. `can_observe` is part of the OpenRig
+ * vocabulary but no current roster store declares an observer edge, so it is
+ * defined here for labels only — the topology view never invents an edge the
+ * data does not carry.
+ *
+ * **The registry vocabulary** (`PROFILE` / `PROFILES`) names the Django
+ * `/teams/` + `/v1/teams/` LLM-profile alias registry. It is *not* a grouping.
+ *
+ * Why there is no single word for "a grouping" any more
+ * ----------------------------------------------------
+ * This module used to export `RIG = 'Group'` as the shared display term, and
+ * `rigWord()` to pluralise it. That was one word doing two unrelated jobs: the
+ * alias sheet rendered it, and the grouping taxonomy
+ * (`lib/groupingTaxonomy.ts`) renders "… group" for both roster relations. So a
+ * "Group" on screen could be a thread several seats answer at once, a relay,
+ * or a named model profile with exactly one seat behind it — three objects an
+ * operator cannot tell apart and, worse, cannot tell *is not* a grouping.
+ *
+ * `docs/GLOSSARY.md` had already resolved the alias registry to **Profile**
+ * ("Prefer calling that surface Profiles in new copy. Do not call those aliases
+ * a Team."); the UI had not caught up. That is now fixed here.
+ *
+ * Each grouping behaviour has its own name, and it is not a word this module
+ * exports. `lib/groupingTaxonomy.ts` owns those, keyed by relation — a Section,
+ * a Concurrent group, a Sequential group — because the relation between members
+ * is what decides behaviour, so it is what a name has to distinguish. The
+ * backend declaration of the same taxonomy, with the relation each behaviour
+ * implements and the existing name it takes over, is
+ * `src/swarm/core/grouping.py`.
+ *
+ * The rename is **display-only**: code identifiers, API routes
  * (`/v1/team-rosters/`), Python/TS type names (`TeamRoster`, `TeamKindBase`)
  * and persisted data keys stay `team`. Only copy the operator reads says
- * "group chat" (#1362). Import these constants instead of hardcoding the term
- * so singular / plural stays consistent.
- *
- * Relationship to #1224 (`rigAddresses`): a **dynamic rig** is a sidepane
- * Section; a **static rig** is a team roster. Both read as "group chat" to the
- * operator, so the display term is shared.
+ * "Profile". Import these constants instead of hardcoding the term so
+ * singular / plural stays consistent.
  */
 
-// #1362: the operator-facing term is "group chat". Identifiers/routes stay
-// `team`; only the copy changes.
-export const RIG = 'Group chat'
-export const RIGS = 'Group chats'
-export const RIG_LOWER = 'group chat'
-export const RIGS_LOWER = 'group chats'
+// The operator-facing term for the LLM-profile alias registry is "Profile".
+// Identifiers/routes stay `team`; only the copy changes.
+export const PROFILE = 'Profile'
+export const PROFILES = 'Profiles'
+export const PROFILE_LOWER = 'profile'
+export const PROFILES_LOWER = 'profiles'
 
-export interface RigWordOptions {
-  /** Lowercase (`rig` / `rigs`) — for mid-sentence copy. */
+export interface ProfileWordOptions {
+  /** Lowercase (`profile` / `profiles`) — for mid-sentence copy. */
   lower?: boolean
 }
 
-/** Singular/plural display term for a member/member count. */
-export function rigWord(count: number, options: RigWordOptions = {}): string {
+/** Singular/plural display term for a registered alias. */
+export function profileWord(count: number, options: ProfileWordOptions = {}): string {
   const one = count === 1
-  if (options.lower) return one ? RIG_LOWER : RIGS_LOWER
-  return one ? RIG : RIGS
+  if (options.lower) return one ? PROFILE_LOWER : PROFILES_LOWER
+  return one ? PROFILE : PROFILES
 }
 
 /**

@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Cloud, Info } from 'lucide-react'
+import { Cloud } from 'lucide-react'
 import {
-  GITHUB_ISSUES_URL,
   fetchLatestGithubRelease,
   releasePageUrl,
   type GithubReleaseHit,
@@ -10,6 +9,13 @@ import { SPA_HELLO_EVENT, getExpectedSpaVersion } from '../lib/spaHello'
 import { getBakedSpaVersion } from '../lib/spaVersion'
 import { resolveUpdateChrome, type UpdateChromeKind } from '../lib/spaUpdate'
 
+// The `idle` answers below name the DESTINATION the old circled-i opened, not a
+// control: since #1911 that control is `RailFeedbackItem`, and it is the one that
+// holds the link. What cannot drift is the URL itself — `GITHUB_ISSUES_URL` is
+// declared once in `lib/githubRelease.ts` and both sides import it, so these
+// strings are a label for one URL rather than a second place it is written down.
+// They are kept because `resolveUpdateChrome` still reports `idle` (it is the
+// normal answer), and a lookup asked about that state should get a true one.
 const ISSUES_LABEL = 'Operating Swarm issues'
 const LOCAL_LABEL = 'Reload to update this tab'
 const UPSTREAM_LABEL = 'Newer Operating Swarm release available'
@@ -99,15 +105,25 @@ export default function UpdateChrome({
     }
     if (resolved.kind === 'upstream') {
       openUrl(github?.htmlUrl || releasePageUrl(github?.tag ?? ''))
-      return
     }
-    openUrl(GITHUB_ISSUES_URL)
   }, [github, openUrl, reload, resolved.kind])
+
+  // #1911: `idle` is not an update. It rendered here for years as a bare
+  // circled-i whose only job was to open the issue tracker, which is not an
+  // update affordance and had no business holding a slot sized and coloured for
+  // an alarm. It was a permanent control in the rail's chrome wearing an alarm's
+  // styling, at a 20x20 hit target that is under the 24px minimum and that the
+  // avatar-only rail suppressed outright. The destination did not go anywhere:
+  // `RailFeedbackItem` opens the same `GITHUB_ISSUES_URL`, in the same new tab
+  // with the same isolation, as a named footer row present at every rail width.
+  // What is left of this component is what it was always for: reporting that
+  // THIS deployment's UI or release is behind.
+  if (resolved.kind === 'idle') return null
 
   const label = updateChromeAriaLabel(resolved.kind)
   const tip = updateChromeTooltip(resolved.kind, resolved.alsoUpstream)
   const visibleLabel = updateChromeVisibleLabel(resolved.kind)
-  const Icon = resolved.kind === 'idle' ? Info : Cloud
+  const Icon = Cloud
 
   return (
     <button

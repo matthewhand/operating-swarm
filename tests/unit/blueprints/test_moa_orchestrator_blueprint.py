@@ -120,14 +120,14 @@ async def test_moa_orchestrator_tasks_list_of_dicts(tmp_path: Path, monkeypatch)
 @pytest.mark.asyncio
 async def test_moa_orchestrator_team_tasks_alias(tmp_path: Path, monkeypatch):
     """CLI-style team_tasks alias works when tasks is unset."""
-    bp, ws = _bp(tmp_path, monkeypatch, team_tasks="implementer:go@out.md")
+    bp, ws = _bp(tmp_path, monkeypatch, team_tasks="implementer:go@fixture-domain-1.test")
     # ensure tasks key is absent
     bp._params.pop("tasks", None)
     chunks = []
     async for c in bp.run([{"role": "user", "content": "Go?"}]):
         chunks.append(c)
     assert chunks[-1].get("final") is True
-    assert (ws / "out.md").is_file()
+    assert (ws / "fixture-domain-1.test").is_file()
 
 
 @pytest.mark.asyncio

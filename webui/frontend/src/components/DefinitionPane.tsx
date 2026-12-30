@@ -235,7 +235,7 @@ export default function DefinitionPane({
               className="mt-2"
               onClick={() => openSettingsSheet({ section: 'llm-profiles' })}
             >
-              Show LLM profiles
+              Model providers
             </Button>
           </Alert>
         )}

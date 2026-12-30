@@ -5,7 +5,7 @@
  * session loads that context for follow-ups (`?remote=trueforge&session=<id>`).
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, waitFor, act, fireEvent } from '@testing-library/react'
+import { render, screen, waitFor, act, fireEvent, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, useLocation, Route, Routes } from 'react-router-dom'
 import ChatPage from '../ChatPage'
@@ -50,7 +50,7 @@ function remotesCatalog() {
         title: 'TrueForge',
         source: 'config',
         base_url: 'http://127.0.0.1:8791',
-        capabilities: { list: true, send: true, sessions: true },
+        capabilities: { list: true, send: true, sessions: true, agents: true },
       },
     ],
   }
@@ -149,18 +149,21 @@ describe('#1358 ChatPage TrueForge navbar pickers', () => {
     // Agent picker: only the TrueForge agents, with a live search filter.
     fireEvent.click(await screen.findByTestId('os-navbar-agent-picker'))
     await screen.findByTestId('os-navbar-agent-option-agent-1')
-    expect(screen.getAllByRole('menuitem')).toHaveLength(2)
+    expect(within(screen.getByTestId('os-navbar-agent-picker-menu')).getAllByRole('option')).toHaveLength(2)
     fireEvent.change(screen.getByTestId('os-navbar-agent-picker-search'), {
       target: { value: 'code' },
     })
     expect(screen.getByTestId('os-navbar-agent-option-agent-2')).toBeInTheDocument()
     expect(screen.queryByTestId('os-navbar-agent-option-agent-1')).toBeNull()
-    fireEvent.keyDown(document, { key: 'Escape' })
+    const before = screen.getByTestId('location-search').textContent
+    fireEvent.click(screen.getByTestId('os-navbar-agent-option-agent-2'))
+    expect(screen.getByTestId('location-search').textContent).toBe(before)
 
     // Session picker: catalog sessions, selecting one loads its context.
     const sessionsBtn = await screen.findByTestId('os-remote-session-switcher')
     fireEvent.click(sessionsBtn)
     const row = await screen.findByText('second thread')
+    expect(screen.queryByText('refactor the parser')).not.toBeInTheDocument()
     row.closest('[data-session-id]')?.dispatchEvent(
       new MouseEvent('click', { bubbles: true }),
     )

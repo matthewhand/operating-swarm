@@ -139,7 +139,7 @@ describe('REQ-198: Chat right-click Reply — quote strip in composer, sent with
 
     // Reply strip is gone, placeholder restores to Message <navbar name>
     expect(screen.queryByTestId('composer-reply-strip')).not.toBeInTheDocument()
-    expect(input).toHaveAttribute('placeholder', 'Message Support')
+    expect(input).toHaveAttribute('placeholder', 'Message OS Bot')
   })
 
   it('#846: right-click Reply quotes ONLY the highlighted snippet even when the browser collapses the selection', async () => {
@@ -255,12 +255,12 @@ describe('REQ-198: Chat right-click Reply — quote strip in composer, sent with
 
     expect(ws.sentFrames.length).toBeGreaterThan(0)
     const lastSent = JSON.parse(ws.sentFrames[ws.sentFrames.length - 1])
-    expect(lastSent.message).toContain('> **Support**: Existing answer text')
+    expect(lastSent.message).toContain('> **OS Bot**: Existing answer text')
     expect(lastSent.message).toContain('Here is my followup')
 
     // Reply strip should be disarmed after send
     expect(screen.queryByTestId('composer-reply-strip')).not.toBeInTheDocument()
-    expect(input).toHaveAttribute('placeholder', 'Message Support')
+    expect(input).toHaveAttribute('placeholder', 'Message OS Bot')
   })
 
   it('#565: the full multi-line quote goes on the wire, even though the bubble clamps it', async () => {
@@ -294,7 +294,7 @@ describe('REQ-198: Chat right-click Reply — quote strip in composer, sent with
     const lastSent = JSON.parse(ws.sentFrames[ws.sentFrames.length - 1])
     // Every quoted line reaches the wire, prefixed — the bubble's 4-line clamp
     // must never reach the payload.
-    expect(lastSent.message).toContain('> **Support**: line one')
+    expect(lastSent.message).toContain('> **OS Bot**: line one')
     for (const line of lines.slice(1)) {
       expect(lastSent.message).toContain(`> ${line}`)
     }
@@ -372,7 +372,7 @@ describe('REQ-198: Chat right-click Reply — quote strip in composer, sent with
     fireEvent.keyDown(input, { key: 'Enter', shiftKey: false })
 
     const lastSent = JSON.parse(ws.sentFrames[ws.sentFrames.length - 1])
-    expect(lastSent.message).toContain('> **Support**: compact/compress Issues')
+    expect(lastSent.message).toContain('> **OS Bot**: compact/compress Issues')
     expect(lastSent.message).toContain('Quoting a slice only')
   })
 

@@ -1,5 +1,22 @@
 /** Inter-bot hop status lines (Grok Bot: Messaged N Bots / Message from Name). */
 
+export function groupChatHref(teamId: string): string {
+  return `/chat?team=${encodeURIComponent(teamId)}&members=all`
+}
+
+export function parseGroupHandoff(value: unknown): { teamId: string; text: string } | null {
+  if (typeof value !== 'string' || !value.trimStart().startsWith('{')) return null
+  try {
+    const event = JSON.parse(value)
+    if (event?.type !== 'group_handoff') return null
+    const teamId = typeof event.team_id === 'string' ? event.team_id.trim() : ''
+    const text = typeof event.text === 'string' ? event.text.trim() : ''
+    return teamId && text ? { teamId, text } : null
+  } catch {
+    return null
+  }
+}
+
 export interface InterBotHop {
   id: string
   agentId: string

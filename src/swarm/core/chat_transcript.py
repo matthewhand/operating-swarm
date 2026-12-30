@@ -27,6 +27,30 @@ _RECOVERED_SESSION_RE = re.compile(
     re.IGNORECASE,
 )
 
+# A turn that found its stored session's workspace deleted and skipped the
+# resume without attempting it. Registered here for the same reason as the line
+# above: without a pattern, a restored transcript would promote this notice to
+# an ordinary assistant turn and bury the one line that explains why the seat
+# stopped resuming.
+_WORKSPACE_GONE_SESSION_RE = re.compile(
+    r"^The previous \S+ session'?s? workspace is gone; "
+    r"started a new \S+ session(?: on \S+)?\.?$",
+    re.IGNORECASE,
+)
+
+# A turn that found this thread's native session already held by a live
+# process, and deliberately started a separate one instead of becoming a second
+# writer. Registered for the same reason as the two lines above: it is session
+# chrome that explains the turn, and without a pattern a restored transcript
+# would demote it to an ordinary status row. A fork announces a *new* session,
+# so it also belongs to ``is_new_cli_session_notice`` — the transcript must not
+# read it as a resume, which is the one thing it is not.
+_FORKED_SESSION_RE = re.compile(
+    r"^The live \S+ session on this thread is busy; "
+    r"started a separate \S+ session(?: on \S+)?\.?$",
+    re.IGNORECASE,
+)
+
 
 def is_cli_session_notice(text: str | None) -> bool:
     """True for the honest CLI session lines (new, resumed, or recovered)."""
@@ -35,6 +59,8 @@ def is_cli_session_notice(text: str | None) -> bool:
         _NEW_SESSION_RE.match(blob)
         or _RESUME_SESSION_RE.match(blob)
         or _RECOVERED_SESSION_RE.match(blob)
+        or _WORKSPACE_GONE_SESSION_RE.match(blob)
+        or _FORKED_SESSION_RE.match(blob)
     )
 
 
@@ -46,7 +72,12 @@ def is_new_cli_session_notice(text: str | None) -> bool:
     :func:`is_cli_session_notice` so the two never disagree on a live line.
     """
     blob = (text or "").strip()
-    return bool(_NEW_SESSION_RE.match(blob) or _RECOVERED_SESSION_RE.match(blob))
+    return bool(
+        _NEW_SESSION_RE.match(blob)
+        or _RECOVERED_SESSION_RE.match(blob)
+        or _WORKSPACE_GONE_SESSION_RE.match(blob)
+        or _FORKED_SESSION_RE.match(blob)
+    )
 
 
 def _status_text(row: dict[str, Any]) -> str:

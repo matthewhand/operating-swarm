@@ -14,6 +14,7 @@ export interface PrOpenedCardProps {
   currentAgentId?: string
   currentConversationId?: string
   openerName?: string
+  showAvatar?: boolean
   openerAvatarSrc?: string | null
   onJumpToOpener?: (opener: PrOpenedOpener) => void
 }
@@ -25,6 +26,7 @@ export interface PrOpenedCardProps {
  */
 export function PrOpenedCard({
   event,
+  showAvatar = false,
   currentAgentId,
   currentConversationId,
   openerName,
@@ -101,12 +103,14 @@ export function PrOpenedCard({
             aria-label={jumpLabel}
             onClick={() => onJumpToOpener?.(event.opener!)}
           >
-            <AgentAvatar
-              agentId={event.opener.agentId}
-              src={openerAvatarSrc}
-              alt=""
-              size="xs"
-            />
+            {showAvatar ? (
+              <AgentAvatar
+                agentId={event.opener.agentId}
+                src={openerAvatarSrc}
+                alt=""
+                size="xs"
+              />
+            ) : null}
             <span>{jumpLabel}</span>
           </Button>
         ) : null}

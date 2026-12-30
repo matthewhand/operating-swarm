@@ -32,14 +32,23 @@ def test_chat_page_navbar_priority_classes():
     # appends `os-chat-header--hidden` conditionally), so the pin matches the
     # header element carrying the REQ-865 gap classes rather than one exact
     # attribute string.
-    assert re.search(r'<header className=\{?["`\']os-chat-header gap-1\.5 sm:gap-3', tsx)
+    #
+    # The gap classes are read off the `<header>` TAG, not off an attribute
+    # string that happens to start with `className`. A tag also carries a `ref`
+    # now — the band's measured cluster extent is published from one — and a
+    # locator anchored to `className` being the FIRST attribute reports "the REQ-865
+    # navbar classes are gone" for a header that still carries them. The claim is
+    # about the classes on the tag, so that is what is matched.
+    header_tag = re.search(r"<header\b[^>]*>", tsx)
+    assert header_tag, "ChatHeader.tsx no longer opens a <header> element"
+    header_attrs = header_tag.group(0)
+    assert "os-chat-header" in header_attrs, header_attrs
+    assert "gap-1.5" in header_attrs and "sm:gap-3" in header_attrs, (
+        f"the header tag lost the REQ-865 gap classes: {header_attrs}"
+    )
     assert "os-chat-header overflow-hidden" not in tsx
     assert "os-chat-header__identity" in tsx
     assert "os-navbar-identity-label" in tsx
     assert "os-chat-header__controls" in tsx
-    # #752: the theme toggle is the first control hidden on narrow viewports;
-    # the identity edit buttons keep the hidden-sm:flex priority too.
-    assert 'className="hidden sm:inline-flex"' in tsx
-    assert "shrink-0 hidden sm:flex" in tsx
-    assert 'aria-label="Open agent list"' in tsx
-    assert "btn btn-ghost btn-sm btn-square shrink-0" in tsx
+    # The current control set is capability-dependent. The real viewport and
+    # control bounds are exercised by e2e/phone-header-composer-320.spec.ts.

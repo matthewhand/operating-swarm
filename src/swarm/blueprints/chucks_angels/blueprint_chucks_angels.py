@@ -13,9 +13,7 @@ class ChucksAngelsBlueprint(TeamKindBase): # Inherit from BlueprintBase
     """
     # --- Metadata for 'swarm-cli list' output ---
     metadata = {
-        "name": "chucks_angels",
-        "title": "Chuck's Angels",
-        "category": "team",
+        "name": "Chuck's Angels", # Or simply "chucks_angels" if you prefer programmatic names
         "abbreviation": "angels", # Or "chuck" or "cna" - choose a short, memorable one
         "version": "0.1.1", # Incremented version
         "description": "A blueprint for coordinating angelic tasks, Chuck Norris style.",
@@ -34,8 +32,7 @@ class ChucksAngelsBlueprint(TeamKindBase): # Inherit from BlueprintBase
         Accepts **kwargs (e.g. ``stream=``) for compatibility with the
         OpenAI-compatible API layer, which always passes ``stream``.
         """
-        title = self.metadata["title"]
-        self.console.print(f"[bold green]{title} ({self.blueprint_id}) activated![/bold green]")
+        self.console.print(f"[bold green]{self.metadata.get('name', 'Chucks Angels Blueprint')} ({self.blueprint_id}) activated![/bold green]")
         self.console.print(f"Received messages: {messages}")
 
         last_user_message = next((m['content'] for m in reversed(messages) if m['role'] == 'user'), "No user message found.")
@@ -43,7 +40,7 @@ class ChucksAngelsBlueprint(TeamKindBase): # Inherit from BlueprintBase
         yield {
             "type": "message",
             "role": "assistant",
-            "content": f"{title} reporting for duty! Your last message was: '{last_user_message}'"
+            "content": f"{self.metadata.get('name', 'Chucks Angels')} reporting for duty! Your last message was: '{last_user_message}'"
         }
 
         yield {

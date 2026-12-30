@@ -17,12 +17,11 @@ export const REMOTE_KIND_LABELS: Record<string, string> = {
   omb: OPENMOUSBOT_LABEL,
   rakazo: 'Rakazo',
   herdr: 'Herdr',
-  swarm: 'Operating Swarm',
-  'open-swarm': 'Operating Swarm',
-  'operating-swarm': 'Operating Swarm',
-  'os-peer': 'Operating Swarm',
+  swarm: 'Swarm',
+  'open-swarm': 'open-swarm',
   trueforge: 'TrueForge',
   openmuse: OPENMUSE_LABEL,
+  openrig: 'OpenRig',
 }
 
 /** Spelling variants that share one kind label. ``open-swarm`` stays its own label. */
@@ -37,9 +36,6 @@ const KIND_ALIASES: Record<string, string> = {
   openmaus: 'omb',
   openswarm: 'open-swarm',
   open_swarm: 'open-swarm',
-  operating_swarm: 'swarm',
-  ospeer: 'swarm',
-  os_peer: 'swarm',
   rakoza: 'rakazo',
   true_forge: 'trueforge',
   'open-muse': 'openmuse',
@@ -65,7 +61,7 @@ export function remoteKindRailLabel(id: string): string {
  */
 export function remoteRailDetail(
   remote: { kind?: string; title?: string; description?: string },
-  snippet?: string,
+  snippet?: string | null,
 ): string {
   const snip = (snippet || '').trim()
   if (snip) return snip
@@ -84,6 +80,12 @@ export function remoteKindLabel(id: string, fallback?: string): string {
   const resolved = KIND_ALIASES[key] || key
   if (isOpenMousBotKind(resolved)) return OPENMOUSBOT_LABEL
   return REMOTE_KIND_LABELS[resolved] || fallback || resolved
+}
+
+// Match the service's canonical aliases. The word 'openmous' is also
+// reserved as a non-bot target, but may label a separate configured instance.
+export function isDefaultOmbInstance(id: string): boolean {
+  return ['omb', 'openmaus', 'openmausbot', 'openmousbot'].includes(id.trim().toLowerCase())
 }
 
 export function isOpenMousBotKind(id: string): boolean {

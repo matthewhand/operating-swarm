@@ -1,4 +1,4 @@
-"""#214: per-summary include_in_context toggle (default True)."""
+"""per-summary include_in_context toggle (default True)."""
 
 from django.db import migrations, models
 

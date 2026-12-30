@@ -11,13 +11,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown } from 'lucide-react'
 import { truncatePillLabel } from '../lib/routingPillLabel'
+import { providerChipFace } from '../lib/providerChipFace'
+import { useViewportTier } from '../lib/responsivePrefs'
 import ModelSearchPalette, { type ModelSearchOption } from './ModelSearchPalette'
 import { openSettingsSheet } from './settings/kernel'
+import { retryRemoteHealth } from "../lib/remoteHealth"
 import ComposerPickerDialog from './ComposerPickerDialog'
 import type { ComposerProviderOption } from '../lib/composerPicker'
-import { filterCliModels } from '../lib/composerPicker'
+import { composerModelOptions, filterCliModels, providerRowForSeat } from '../lib/composerPicker'
 import { canonicalSeatTargetId, seatPickKindForTarget } from '../lib/seatRouting'
 import { getProviderIcon } from '../lib/providerIcons'
+import { useVendorCatalog } from '../lib/providerVendors'
+import { isOpaqueRemoteAgentId } from '../lib/remoteAgentLabels'
 import { emptyArray } from '../lib/stableEmpty'
 import {
   capabilityDelta,
@@ -44,6 +49,63 @@ export interface RoutingAgentOption {
   label: string
   /** #504: declared seat kind of the option — cross-kind picks navigate. */
   kind?: RoutingSeatKind | 'team'
+}
+
+/**
+ * The closed pill's accessible name, which must CONTAIN the text it paints.
+ *
+ * The pill is model-first (see `leafLabel`): the pixels read the most specific
+ * bound entity. The name used to be the bare group name — the seat kind — so a
+ * screen reader announced "API, button, collapsed" while the visible label
+ * said `claude-sonnet-4-5`. That is a WCAG 2.5.3 (Label in Name) failure and a
+ * 4.1.2 (Name, Role, Value) one: the two names disagree outright.
+ *
+ * Putting the leaf first and the group name second satisfies 2.5.3 and keeps
+ * the group name, which the button's own `aria-label` used to be the only
+ * carrier of. The group name also stays verbatim on the wrapping
+ * `os-routing-face` `role="group"`, so the seat kind is announced twice at
+ * most and never zero times.
+ *
+ * The truncation runs on the visible string, not the raw one: the painted
+ * label is what the operator reads, so that is what the name must carry.
+ */
+export function routingPillAccessibleName(visibleLabel: string, groupLabel: string): string {
+  const visible = truncatePillLabel(visibleLabel)
+  if (!groupLabel) return visible
+  if (!visible || visible === groupLabel) return groupLabel
+  return `${visible} - ${groupLabel}`
+}
+
+/**
+ * #1812 — the chip paints TWO segments (the provider label, plus the bound
+ * agent/model), so its accessible name has to contain BOTH or WCAG 2.5.3 breaks
+ * on whichever one it omits. No truncation here: unlike the painted label this
+ * is never rendered, and cutting it would drop the segment a screen reader
+ * needs. Falls back to the group name when nothing is bound.
+ */
+/**
+ * The chip's accessible name, which must CONTAIN every piece of text it paints
+ * (WCAG 2.5.3 Label in Name) and must also name the provider, whose word is
+ * carried by an icon rather than painted beside the model.
+ *
+ * The provider segment is passed whether or not it is painted, because a brand
+ * icon is not a name: without it the control announces only the model and the
+ * seat's provider becomes unnameable to a screen reader on exactly the face
+ * where it stopped being spelled out. When the provider word IS painted the two
+ * agree and nothing is duplicated; when it is not, the name gains the segment
+ * the pixels left out.
+ *
+ * No truncation here, unlike the painted label: this is never rendered, and
+ * cutting it would drop a segment a screen reader needs.
+ */
+export function routingChipAccessibleName(
+  providerName: string,
+  secondaryText: string,
+  groupLabel: string,
+): string {
+  const visible = [providerName, secondaryText].filter(Boolean).join(' · ')
+  if (!visible || visible === groupLabel) return groupLabel
+  return groupLabel ? `${visible} - ${groupLabel}` : visible
 }
 
 export interface RoutingFooterAction {
@@ -100,6 +162,12 @@ export interface NavbarRoutingPickerProps {
   defaultAgent?: string
   /** #504: every configured option across kinds — what "show all" reveals. */
   allAgents?: RoutingAgentOption[]
+  /**
+   * The full provider label the closed chip names when nothing is bound beside
+   * it. Defaults to the matching row of the composer provider list, so the
+   * chip always names the row its own picker would select.
+   */
+  providerLabel?: string
   /** #504: cross-kind navigation (agent ≠ navigation doctrine, #502). */
   /** #804: `detail.apiModel` carries a gateway-profile pick so the api_agent
    * landing can apply it as the profile (model dimension). */
@@ -120,6 +188,16 @@ export interface NavbarRoutingPickerProps {
     getProviderOptions: (
       provider: ComposerProviderOption,
     ) => readonly ModelSearchOption[]
+    /**
+     * Stage 1 only: a provider row resolves the provider itself
+     * (`onPick(provider, null)`) in one click, and the "Show full list"
+     * disclosure goes with it. The composer does NOT opt in — it opens on the
+     * current provider's models instead — so this is for a caller whose control
+     * genuinely is a provider select.
+     */
+    providerOnly?: boolean
+    /** Apply a model of another CLI together with its engine on the same seat. */
+    switchCliWithModel?: boolean
     /**
      * #711: resuming a CLI conversation is a third dimension — neither an
      * agent pick nor a model pick. Session-tagged rows route here.
@@ -154,6 +232,22 @@ export interface NavbarRoutingPickerProps {
   /** Fired on acknowledgment, immediately before the switch is applied. */
   onEngineSwitchWarning?: (warning: string) => void
   'aria-label'?: string
+  multiSelect?: boolean
+  selectedIds?: readonly string[]
+  onToggleSelect?: (model: ModelSearchOption) => void
+  /**
+   * Team roster count and Select all / Solo. Only the team seat sets this.
+   * Model and provider pickers leave it unset.
+   */
+  memberRoster?: {
+    selected: number
+    total: number
+    selectAllDisabled?: boolean
+    soloDisabled?: boolean
+    countLabel: string
+    onSelectAll: () => void
+    onSolo: (highlightedId: string | undefined) => void
+  }
 }
 
 export function NavbarRoutingPicker({
@@ -173,6 +267,7 @@ export function NavbarRoutingPicker({
   placeholder,
   defaultAgent,
   allAgents,
+  providerLabel: providerLabelProp,
   twoStage,
   onTwoStageOpen,
   onNavigateAgent,
@@ -181,8 +276,15 @@ export function NavbarRoutingPicker({
   onEngineSwitchWarning,
   loading = false,
   'aria-label': ariaLabel,
+  multiSelect = false,
+  selectedIds,
+  onToggleSelect,
+  memberRoster,
 }: NavbarRoutingPickerProps) {
   const rootRef = useRef<HTMLDivElement>(null)
+  // #1827 the vendor marks on this pill and in the dialog come from the
+  // backend catalogue. No list here, and none guessed from a model string.
+  const vendorCatalog = useVendorCatalog()
   const [paletteOpen, setPaletteOpen] = useState(false)
   const pendingSwitchRef = useRef<{ warning: string; commit: () => void } | null>(null)
   const [pendingWarning, setPendingWarning] = useState<string | null>(null)
@@ -264,17 +366,40 @@ export function NavbarRoutingPicker({
   const selectedFamily = selectedFamilies.find((row) => row.base === path.modelBase)
   const showEffort = Boolean(selectedFamily && familyHasEffort(selectedFamily))
   const agentLabel =
-    agents.find((row) => row.id === selectedAgent)?.label ||
+    (multiSelect && selectedAgent && selectedAgent.includes(',')
+      ? selectedAgent
+          .split(',')
+          .map((id) => agents.find((r) => r.id === id.trim())?.label || id.trim())
+          .join(', ')
+      : agents.find((row) => row.id === selectedAgent)?.label) ||
     selectedAgent ||
     placeholder ||
     (seatKind === 'remote' ? 'Remote' : seatKind === 'team' ? 'Team' : 'Agent')
-  const modelLabel = showModel
+  // Backstop: a machine handle is never painted, whatever a caller hands us.
+  // The mapper already spells an id-only remote row out (`run_4711` →
+  // `Agent 4711`), so this is the second line — it exists so a payload shape
+  // that bypasses the mapper cannot put `run_4711` on the composer's most-read
+  // surface.
+  //
+  // Applied to the RESOLVED label, not to one lookup: `modelLabel` has four
+  // fallbacks and an id-only `modelOptions` entry reaches the first while
+  // `path.modelBase` and `selectedModel` reach the last two. Blanking only the
+  // map lookup would let the same id straight back in through the next link.
+  // A blanked model label makes `modelLeaf` empty, so `leafLabel` falls
+  // through to the agent label, and to the seat placeholder when the agent has
+  // no human name either.
+  //
+  // Paint-only on purpose. `joined` (title / data-value) still carries the raw
+  // id, because the resume href and the persisted agent/remote binding key on
+  // it. This is not a rewrite of the routing path.
+  const rawModelLabel = showModel
     ? modelLabelById.get(selectedModel) ||
       modelLabelById.get(path.model) ||
       path.modelBase ||
       selectedModel ||
       (seatKind === 'remote' && !modelWarning ? 'Agents' : '—')
     : ''
+  const modelLabel = rawModelLabel
   const effortLabel = showEffort ? path.effort || '' : ''
   const groupLabel =
     ariaLabel ||
@@ -286,8 +411,70 @@ export function NavbarRoutingPicker({
           ? 'Team members'
           : 'Routing')
 
+  // The closed chip's text density follows the viewport tier — the provider's
+  // brand icon on every tier, plus the bound agent/model — through one source
+  // of truth (`lib/providerChipFace`), stamped on the pill as `data-chip-density`
+  // so CSS styles the face rather than guessing at a second one with its own
+  // media queries. `title` / `data-value` keep the full routing path verbatim
+  // (the hermesChip contract): only the PAINTED text is tiered and humanized.
+  const tier = useViewportTier()
+  // The provider row this seat is bound to. The same row both names the chip and
+  // opens the composer's model stage, so the name on screen and the list that
+  // opens can never disagree about who the provider is. `null` when the provider
+  // list has no row for this binding — the dialog then opens on provider
+  // selection rather than guessing.
+  const composerProviderRow = useMemo(
+    () =>
+      providerRowForSeat(
+        twoStage?.providers ?? emptyArray<ComposerProviderOption>(),
+        seatKind,
+        selectedAgent,
+      ),
+    [seatKind, selectedAgent, twoStage],
+  )
+  const providerLabel = useMemo(() => {
+    if (providerLabelProp) return providerLabelProp
+    return composerProviderRow?.label || agentLabel
+  }, [agentLabel, composerProviderRow, providerLabelProp])
+  // #1812: on an API seat the binding IS the LLM profile, which the doctrine
+  // calls that seat's model — it rides the chip as the secondary segment. Both
+  // candidates go through the same opaque-id backstop `leafLabel` uses, so a raw
+  // `run_*` cannot reach the chip from any link in the chain.
+  const paintable = useCallback(
+    (raw: string) => (isOpaqueRemoteAgentId(raw.trim()) ? '' : raw),
+    [],
+  )
+  // The provider label goes through the same backstop: a seat whose own id IS
+  // the transport id (`run_4711`, with no provider row to name it) must fall
+  // back through the humanised agent label to the seat placeholder rather than
+  // paint the id.
+  const chipProviderLabel =
+    paintable(providerLabel) || paintable(agentLabel) || paintable(placeholder || '')
+  const chipModelLabel = paintable(modelLabel) || (seatKind === 'api' ? paintable(agentLabel) : '')
+  const chipAgentLabel = paintable(agentLabel)
+  const remoteAgentCount = modelOptions?.length ?? 0
+  const chip = useMemo(
+    () =>
+      providerChipFace({
+        tier,
+        seatKind,
+        providerLabel: chipProviderLabel,
+        agentLabel: chipAgentLabel,
+        modelLabel: chipModelLabel,
+        remoteAgentCount,
+      }),
+    [
+      chipAgentLabel,
+      chipModelLabel,
+      chipProviderLabel,
+      remoteAgentCount,
+      seatKind,
+      tier,
+    ],
+  )
+
   useEffect(() => {
-    if (!paletteOpen) return
+    if (!paletteOpen || twoStage) return
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         const pill = rootRef.current?.querySelector<HTMLButtonElement>('[data-routing-pill]')
@@ -296,7 +483,7 @@ export function NavbarRoutingPicker({
     }
     document.addEventListener('keydown', onKey)
     return () => document.removeEventListener('keydown', onKey)
-  }, [paletteOpen])
+  }, [paletteOpen, twoStage])
 
   const optionLabel = useCallback(
     (id: string, fallbackKind: string) => {
@@ -591,6 +778,18 @@ export function NavbarRoutingPicker({
       if (option) {
         // Stage-2 option rows: model-tagged rows (CLI probed models) and
         // remote bots are model-dimension; api profiles are agent-dimension.
+        if (
+          twoStage?.switchCliWithModel &&
+          provider.kind === 'cli' &&
+          option.tag === 'model' &&
+          bare !== selectedAgent
+        ) {
+          const warning = lossWarning({ kind: 'cli', id: bare, label: provider.label })
+          considerSwitch(warning, () =>
+            emit('agent', routingPathFromSelection({ agent: bare, model: option.id }), warning),
+          )
+          return
+        }
         if (option.tag === 'model' || provider.kind === 'remote') {
           pickModel(option.id)
           return
@@ -605,7 +804,7 @@ export function NavbarRoutingPicker({
       if (provider.kind === 'api' && !provider.defaultOptionId) return
       pickAgent(chosen || selectedAgent, seatKind)
     },
-    [considerSwitch, lossWarning, onNavigateAgent, onProviderReconfigure, optionLabel, pickAgent, pickModel, seatKind, selectedAgent, twoStage],
+    [considerSwitch, emit, lossWarning, onNavigateAgent, onProviderReconfigure, optionLabel, pickAgent, pickModel, seatKind, selectedAgent, twoStage],
   )
 
   // #711: both open affordances (pill, face) funnel through one opener so the
@@ -635,18 +834,50 @@ export function NavbarRoutingPicker({
     },
     [twoStage, foreignModelSet],
   )
+  // The MODEL stage — the one the pill opens at — offers only what this provider
+  // would accept as a model. A CLI's resumable conversations, a blueprint and a
+  // team row are real operator actions that live elsewhere (the navbar session
+  // switcher, and provider selection below), and none of them is a model; the
+  // namespace guard above still applies on top of this.
+  const getModelOptionsFiltered = useCallback(
+    (provider: ComposerProviderOption): readonly ModelSearchOption[] =>
+      composerModelOptions(provider, getProviderOptionsFiltered(provider)),
+    [getProviderOptionsFiltered],
+  )
+  // The id the chip treats as the bound model, which is the row the model stage
+  // highlights. On an API seat the binding IS the LLM profile, so that is the
+  // id; everywhere else it is the selected model.
+  const currentModelId = seatKind === 'api' ? selectedAgent : selectedModel
 
   const twoStageDialog = twoStage ? (
     <ComposerPickerDialog
       open={paletteOpen}
       providers={twoStage.providers}
+      vendorCatalog={vendorCatalog}
+      // Open on the current provider's models: the chip already says which
+      // provider the model belongs to, so making the operator choose it again
+      // before changing the model was the redundant step this removes. Absent a
+      // row for this binding, the dialog opens on provider selection instead.
+      initialProvider={composerProviderRow}
       getProviderOptions={getProviderOptionsFiltered}
+      getModelOptions={getModelOptionsFiltered}
+      providerOnly={twoStage.providerOnly}
+      canRetryProviderHealth={(provider) => provider.health === "unknown" && provider.kind === "remote"}
+      onRetryProviderHealth={async (provider) => {
+        if (provider.kind !== "remote") return
+        await retryRemoteHealth(provider.id.slice("remote:".length))
+      }}
       onPick={(provider, option) => {
         onTwoStagePick(provider, option)
         setPaletteOpen(false)
       }}
-      onClose={() => setPaletteOpen(false)}
-      currentOptionId={selectedAgent}
+      onClose={(reason) => {
+        setPaletteOpen(false)
+        if (reason === 'escape') {
+          rootRef.current?.querySelector<HTMLButtonElement>('[data-routing-pill]')?.focus()
+        }
+      }}
+      currentOptionId={currentModelId || selectedAgent}
       manageLabel={footerAction ? `${footerAction.label} in Settings` : undefined}
       onManage={footerAction?.onSelect}
       warning={
@@ -666,41 +897,6 @@ export function NavbarRoutingPicker({
     />
   ) : null
 
-  const pill = (
-    label: string,
-  ) => (
-    <button
-      type="button"
-      className={`os-routing-pill join-item ${paletteOpen ? 'os-routing-pill--hot' : ''}`}
-      data-routing-pill="agent"
-      data-testid="routing-pill-agent"
-      data-company-route={companyRouteSource || undefined}
-      data-value={joined}
-      aria-label={groupLabel}
-      aria-haspopup="dialog"
-      aria-expanded={paletteOpen}
-      title={joined}
-      onClick={(event) => {
-        event.stopPropagation()
-        openTwoStage()
-      }}
-    >
-      {/* #795: provider glyph — hidden on desktop (the label names it),
-          shown on mobile where it replaces the text in an icon circle. */}
-      <span className="os-routing-pill__icon" aria-hidden="true">
-        {getProviderIcon({
-          seatKind,
-          providerId: selectedAgent,
-          modelId: selectedModel,
-        })}
-      </span>
-      <span className="os-routing-pill__label">{truncatePillLabel(label)}</span>
-      <ChevronDown className="os-routing-pill__chevron" aria-hidden="true" />
-    </button>
-  )
-
-  if (agents.length === 0 && !placeholder) return null
-
   // #629: one combined trigger. #757: the closed pill displays ONLY the
   // most specific entity — the model for direct providers, the sub-agent
   // for multi-agent remotes, the remote name for single-agent remotes.
@@ -712,9 +908,108 @@ export function NavbarRoutingPicker({
   // pill must show the most specific BOUND thing (model → agent → placeholder).
   const modelLeaf =
     modelPart && modelPart !== '—' && modelPart !== 'Agents' ? modelPart : ''
-  const leafLabel = modelLeaf || agentLabel || placeholder || '—'
+  // Backstop: a machine handle is never painted, whatever a caller hands us.
+  // The mapper already spells an id-only remote row out (`run_4711` →
+  // `Agent 4711`), so this is the second line — a payload shape that bypasses
+  // the mapper cannot put `run_4711` on the composer's most-read surface.
+  //
+  // It filters the whole CANDIDATE CHAIN rather than blanking one link,
+  // because the opaque id can arrive down three of them: a `modelOptions`
+  // entry, `selectedModel` / `path.modelBase` (raw routing state), and
+  // `selectedAgent` (an agent row whose label is blank). Blanking one leaves
+  // the others open, and the first one in the chain wins the pill outright.
+  //
+  // Filtering rather than replacing matters: with a model id that is opaque
+  // and an agent label of `Agent 4711`, the agent label is real information
+  // and must win over the bare seat placeholder.
+  //
+  // Paint-only on purpose. `joined` (title / data-value) still carries the raw
+  // id, because the resume href and the persisted agent/remote binding key on
+  // it. This is not a rewrite of the routing path.
+  const leafCandidates = [modelLeaf, agentLabel, placeholder, '—']
+  const leafLabel =
+    leafCandidates.find(
+      (candidate) => Boolean(candidate) && !isOpaqueRemoteAgentId((candidate ?? '').trim()),
+    ) || '—'
+  // The tiered face in `lib/providerChipFace` owns the painted text, and
+  // `leafLabel` survives as the accessible-name fallback for a seat the chip
+  // cannot name. `title` / `data-value` keep the full inverted path verbatim.
+  void leafLabel
   void showEffort
   void effortLabel
+  // The tooltip has to name the provider, not only the routing path. The path's
+  // own names often carry the brand (`grok-4.6 / grok`), and then it already
+  // does; where they do not, a brand icon with a tooltip that never says which
+  // brand it is is a control nobody can name. The path stays verbatim and first
+  // — the resume href and the persisted binding key on it — and the provider is
+  // appended, so nothing the tooltip used to say is lost.
+  const chipTitle =
+    chip.providerName && !joined.toLowerCase().includes(chip.providerName.toLowerCase())
+      ? `${joined} · ${chip.providerName}`
+      : joined
+  const pill = (
+    <button
+      type="button"
+      className={`os-routing-pill join-item ${paletteOpen ? 'os-routing-pill--hot' : ''}`}
+      data-routing-pill="agent"
+      data-testid="routing-pill-agent"
+      data-company-route={companyRouteSource || undefined}
+      data-value={joined}
+      aria-label={
+        chip.providerName || chip.secondaryText
+          ? routingChipAccessibleName(chip.providerName, chip.secondaryText, groupLabel)
+          : routingPillAccessibleName(leafLabel, groupLabel)
+      }
+      aria-haspopup="dialog"
+      aria-expanded={paletteOpen}
+      // The full routing path, verbatim: the resume href and the persisted
+      // binding key on it. Only the PAINTED text below is tiered and humanized.
+      title={chipTitle}
+      data-chip-density={chip.density}
+      data-chip-provider={chip.providerText ? 'shown' : 'hidden'}
+      data-chip-secondary={chip.secondaryKind ?? undefined}
+      data-active-provider={chip.providerName || groupLabel}
+      onClick={(event) => {
+        event.stopPropagation()
+        openTwoStage()
+      }}
+    >
+      {/* The provider glyph leads the chip on every tier. It is the whole face
+          when nothing is bound, and the provider's brand beside the model when
+          something is; either way the word it stands for is on the accessible
+          name and the tooltip below. */}
+      <span className="os-routing-pill__icon" data-testid="routing-pill-icon" aria-hidden="true">
+        {getProviderIcon({
+          seatKind,
+          providerId: selectedAgent,
+          modelId: selectedModel,
+          catalog: vendorCatalog,
+        })}
+      </span>
+      {/* The provider word, painted only when nothing is bound to collide with
+          it. Kept as `__label` so the #1231 truncation budget and the icon-only
+          face still own one node. */}
+      <span className="os-routing-pill__label" data-testid="routing-pill-provider">
+        {chip.providerText ? truncatePillLabel(chip.providerText) : ''}
+      </span>
+      {/* #1812: the bound agent (the two multi-agent seats) else the bound
+          model. Opaque `run_*` never reaches here — the chip is fed guarded
+          candidates, so the row mapper's `Agent 4f2a9c` spelling is what paints. */}
+      {chip.secondaryText ? (
+        <span
+          className="os-routing-pill__secondary"
+          data-testid="routing-pill-secondary"
+          data-secondary-kind={chip.secondaryKind ?? undefined}
+        >
+          {truncatePillLabel(chip.secondaryText)}
+        </span>
+      ) : null}
+      <ChevronDown className="os-routing-pill__chevron" aria-hidden="true" />
+    </button>
+  )
+
+  if (agents.length === 0 && !placeholder && (twoStage?.providers?.length ?? 0) === 0) return null
+
 
   return (
     <div
@@ -737,7 +1032,7 @@ export function NavbarRoutingPicker({
           openTwoStage()
         }}
       >
-        {pill(leafLabel)}
+        {pill}
       </div>
       {pendingWarning ? (
         <div
@@ -794,6 +1089,10 @@ export function NavbarRoutingPicker({
         }
         selectedId={selectedAgent}
         defaultId={defaultAgent}
+        multiSelect={multiSelect}
+        selectedIds={selectedIds}
+        onToggleSelect={onToggleSelect}
+        memberRoster={memberRoster}
         onClose={() => setPaletteOpen(false)}
         onSelect={onSelectRow}
         />

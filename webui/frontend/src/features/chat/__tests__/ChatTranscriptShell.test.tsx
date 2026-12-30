@@ -88,6 +88,21 @@ describe('#856 slice M — ChatTranscriptShell', () => {
     // handler was attached (no crash) — the drag wiring is pinned by useIrcGutter tests
   })
 
+  it('keeps the stream and composer when a subagent run id is present', () => {
+    render(
+      <ChatTranscriptShell
+        {...(base({
+          subagentParentId: 'codey',
+          subagentRunId: 'sub-ha-client',
+        }) as any)}
+      />,
+    )
+    expect(screen.getByTestId('msg-list')).toBeInTheDocument()
+    expect(screen.getByTestId('dock')).toBeInTheDocument()
+    expect(screen.queryByTestId('subagent-run-view')).toBeNull()
+    expect(screen.queryByTestId('subagent-history')).toBeNull()
+  })
+
   it('renders the sr-only connection status line', () => {
     render(<ChatTranscriptShell {...(base({ statusLabel: 'Offline' }) as any)} />)
     expect(screen.getByRole('status').textContent).toBe('Offline')

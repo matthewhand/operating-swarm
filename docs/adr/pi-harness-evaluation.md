@@ -41,6 +41,39 @@ Orchestration, the rail, roles (incl. Belay), multi-seat coordination,
 DB thread mirroring, and the WS surface stay ours. Pi replaces only the
 per-seat inference/tool loop — exactly the `ApiKindBase` seam.
 
+## Which Pi this is written against
+
+The version of record is **whatever `host_cli_path()` resolves**, not whatever is
+first on the ambient `PATH`. Those differ on a host with a Node CLI installed
+twice: `swarm.utils.cli_path.extra_cli_path_dirs` scans the newest nvm prefix
+*before* the static user bins, because the static copy is the stale one — see
+`tests/core/test_cli_path_discovery.py`. The RPC driver resolves through it
+(`default_pi_command`), as does every other CLI launch site in `swarm.core`.
+
+Read as of 2026-10-01: `which_cli("pi")` resolved **0.85.1** from the newest
+nvm prefix while bare `shutil.which("pi")` found **0.74.2** in a user bin. The
+protocol notes above were verified against `docs/rpc.md` in the 0.85.1 tree. The
+`cli_catalog.py` argv was derived from 0.74.2's help and every flag it uses is
+still present and unchanged in 0.85.1 — but two of its comments described 0.74.2
+as "the installed build", and one of those (`--approve`) became a trap on 0.85.1,
+where the flag exists and means project trust rather than tool approval.
+
+Two residual gaps, both deliberate rather than fixed here:
+
+- **The Belay gate has no transport.** `pi_rpc_driver` reads a
+  `belay_gate_request` record that Pi does not define — the string occurs
+  nowhere in the published `docs/rpc.md`, and Pi's one documented child-to-host
+  channel is `extension_ui_request` / `extension_ui_response`. Nothing in this
+  tree writes the record either. Pi *does* document a blocking, fail-closed tool
+  gate on its side (`pi.on("tool_call", …)`, with a handler error blocking the
+  tool), so the policy is sound and only the wire is missing. Phase 3's
+  remaining work is that wire, and until it exists nothing should read a passing
+  `belay_gate_request` test as evidence the barrier closes.
+- **"Newest" is ordered by node version directory, not by pi version.** Which
+  install wins is decided by which nvm prefix sorts last, so a newer pi under an
+  older node prefix would lose to an older pi under a newer one. That is a
+  host-layout question, not something this record decides.
+
 ## Risks
 
 1. **Permissions.** Pi ships no permission system ("runs with the

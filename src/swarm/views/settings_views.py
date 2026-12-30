@@ -11,6 +11,8 @@ from django.http import HttpResponse, JsonResponse
 from django.shortcuts import render
 from django.views.decorators.http import require_http_methods
 
+from swarm.auth import session_json_required
+
 from .settings_manager import settings_manager
 
 logger = logging.getLogger(__name__)
@@ -138,7 +140,7 @@ def redact_settings_groups(all_settings: dict) -> dict:
     return safe_settings
 
 
-@login_required
+@session_json_required
 @require_http_methods(["GET"])
 def settings_api(_request):
     """API endpoint to get all settings as JSON (authenticated)."""
@@ -159,7 +161,7 @@ def settings_api(_request):
         }, status=500)
 
 
-@login_required
+@session_json_required
 @require_http_methods(["GET"])
 def environment_variables(_request):
     """Get all environment variables related to Operating Swarm (authenticated)."""

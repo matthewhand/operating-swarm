@@ -43,9 +43,9 @@ function chassisFromColor(color: string): 0 | 1 | 2 | 3 {
   return (n % 4) as 0 | 1 | 2 | 3
 }
 
-// #1244: reduced motion is the shared preference, not a bare media query —
-// the Settings → Aesthetics opt-in must be able to re-enable the robot's
-// JS-driven blinks/wobbles alongside the CSS loops.
+// Reduced motion goes through the shared preference, not a bare media query.
+// The unset default is always, so these JS blinks keep running unless the
+// operator saves system. CSS loops use the same gate.
 function usePrefersReducedMotion(): boolean {
   return !useAvatarMotionEnabled()
 }

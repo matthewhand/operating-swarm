@@ -46,12 +46,8 @@ def test_chat_page_manage_cli_opens_in_app_sheet():
     assert "Manage Cli" not in src
 
 
-def test_composer_picker_manage_opens_providers_hub():
-    # #836: the two-stage picker's footer opens the unified Providers hub.
-    src = chat_surface()
-    assert "section: 'providers'" in src
-    assert "openSettingsSheet" in src
-
+# ModelSearchPalette.test.tsx clicks the footer and checks the emitted Settings
+# event for the LLM profiles pane, including closing the model picker.
 
 @pytest.mark.django_db
 def test_settings_dashboard_renders_200_with_spa_banner_and_page_shell():

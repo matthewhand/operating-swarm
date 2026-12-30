@@ -1,0 +1,100 @@
+{
+  "familyId": "prism",
+  "name": "Prism",
+  "version": 1,
+  "status": "candidate-assets-not-integrated",
+  "atlas": {
+    "file": "prism-atlas.png",
+    "width": 1536,
+    "height": 2288,
+    "columns": 8,
+    "rows": 11,
+    "cellWidth": 192,
+    "cellHeight": 208,
+    "sha256": "57a9b63d28093f18c31458995604dc8d228d53d9d09bb0ece084a65e09027b50"
+  },
+  "clips": {
+    "idle": {
+      "row": 0,
+      "frames": 1,
+      "poster": 0,
+      "duration": 1.2,
+      "repeat": false,
+      "label": "Idle"
+    },
+    "working": {
+      "row": 7,
+      "frames": 6,
+      "poster": 2,
+      "duration": 1.2,
+      "repeat": true,
+      "label": "Working"
+    },
+    "thinking": {
+      "row": 8,
+      "frames": 6,
+      "poster": 2,
+      "duration": 1.5,
+      "repeat": true,
+      "label": "Thinking"
+    },
+    "waiting": {
+      "row": 6,
+      "frames": 6,
+      "poster": 0,
+      "duration": 1.8,
+      "repeat": true,
+      "label": "Waiting for you"
+    },
+    "done": {
+      "row": 4,
+      "frames": 5,
+      "poster": 4,
+      "duration": 0.8,
+      "repeat": false,
+      "label": "Completed"
+    },
+    "failed": {
+      "row": 5,
+      "frames": 8,
+      "poster": 3,
+      "duration": 1.2,
+      "repeat": false,
+      "label": "Failed"
+    }
+  },
+  "motion": {
+    "idle": "static",
+    "off": "state-poster",
+    "calm": "state-poster",
+    "reduced": "state-poster",
+    "hidden": "pause",
+    "offscreen": "pause"
+  },
+  "provenance": {
+    "idle": "neutral first working frame; no separate idle regeneration",
+    "sourceGrids": "measured actual pixels, four columns/two rows",
+    "fullSilhouette": true,
+    "sharedUniformTransform": {
+      "sourceCell": [
+        384,
+        512
+      ],
+      "scaleCanvas": [
+        180,
+        240
+      ],
+      "translation": [
+        5,
+        -5
+      ],
+      "visibleUnion": [
+        31,
+        59,
+        357,
+        438
+      ]
+    }
+  },
+  "productionGate": "Asset candidate only. App integration, browser QA and deployment are separate."
+}

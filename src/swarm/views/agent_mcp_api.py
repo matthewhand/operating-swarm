@@ -1,4 +1,4 @@
-"""Per-agent MCP tools API (#142).
+"""Per-agent MCP tools API.
 
 GET/PATCH ``/v1/agents/<id>/mcp/`` — mode + allowed servers
 GET ``/v1/agents/<id>/mcp/tools/`` — list tools (all + progressive)

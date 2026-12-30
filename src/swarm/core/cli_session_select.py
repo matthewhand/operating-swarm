@@ -1,4 +1,4 @@
-"""REQ-104 / #795 — list and switch CLI-provider sessions (design A).
+"""REQ-104 — list and switch CLI-provider sessions (design A).
 
 Selecting a provider session **mints a new Django/chat-store conversation**
 bound to that CLI id. The previous swarm thread is not deleted (orphan +
@@ -18,9 +18,11 @@ import os
 import re
 import subprocess
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
+
+from filelock import FileLock
 
 from swarm.core import chat_store, cli_catalog
 from swarm.core.cli_session_stores import list_store_sessions
@@ -30,6 +32,8 @@ from swarm.core.cli_sessions import (
     sanitize_cli_session_id,
     session_notice_text,
 )
+from swarm.core.git_identity import GitIdentity, read_git_identity
+from swarm.core.model_text import strip_terminal_sequences
 
 logger = logging.getLogger(__name__)
 
@@ -80,7 +84,12 @@ def _read_index(user_key: str, *, base_dir: Path | None = None) -> dict[str, Any
     agents = data.get("by_agent")
     if not isinstance(agents, dict):
         agents = {}
-    return {"schema": INDEX_SCHEMA, "by_agent": agents}
+    selected = data.get("selected_conversations")
+    return {
+        "schema": INDEX_SCHEMA,
+        "by_agent": agents,
+        "selected_conversations": selected if isinstance(selected, dict) else {},
+    }
 
 
 def _write_index(user_key: str, data: dict[str, Any], *, base_dir: Path | None = None) -> None:
@@ -93,6 +102,17 @@ def _write_index(user_key: str, data: dict[str, Any], *, base_dir: Path | None =
     tmp.replace(path)
 
 
+def selected_cli_conversation_id(
+    user_key: str, agent_id: str, *, base_dir: Path | None = None
+) -> str:
+    """Return this project's explicit native-session selection, when recorded."""
+    selected = _read_index(user_key, base_dir=base_dir).get("selected_conversations")
+    if not isinstance(selected, dict):
+        return ""
+    cid = selected.get(chat_store.normalize_agent_id(agent_id))
+    return cid if isinstance(cid, str) else ""
+
+
 def remember_recent_session(
     user_key: str,
     agent_id: str,
@@ -102,30 +122,39 @@ def remember_recent_session(
     title: str = "",
     snippet: str = "",
     updated_at: str = "",
+    conversation_id: str = "",
     base_dir: Path | None = None,
 ) -> None:
-    """Record a swarm-touch for the recent list (ids + display metadata only)."""
+    """Record recency and an explicit project selection when supplied."""
     sid = sanitize_cli_session_id(session_id)
-    if not sid or not user_key:
+    path = _index_path(user_key, base_dir=base_dir)
+    if not sid or path is None:
         return
     agent = chat_store.normalize_agent_id(agent_id)
     cli = chat_store.normalize_agent_id(cli_name)
-    data = _read_index(user_key, base_dir=base_dir)
-    by_agent = data.setdefault("by_agent", {})
-    by_cli = by_agent.setdefault(agent, {})
-    rows = [r for r in (by_cli.get(cli) or []) if isinstance(r, dict) and r.get("id") != sid]
-    rows.insert(
-        0,
-        {
-            "id": sid,
-            "title": (title or sid)[:200],
-            "snippet": (snippet or "")[:240],
-            "updated_at": updated_at or _iso(),
-            "source": "swarm",
-        },
-    )
-    by_cli[cli] = rows[: RECENT_LIMIT * 2]
-    _write_index(user_key, data, base_dir=base_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(path.with_suffix(".lock")), timeout=5):
+        data = _read_index(user_key, base_dir=base_dir)
+        by_agent = data.setdefault("by_agent", {})
+        by_cli = by_agent.setdefault(agent, {})
+        rows = [r for r in (by_cli.get(cli) or []) if isinstance(r, dict) and r.get("id") != sid]
+        rows.insert(
+            0,
+            {
+                "id": sid,
+                "title": (title or sid)[:200],
+                "snippet": (snippet or "")[:240],
+                "updated_at": updated_at or _iso(),
+                "source": "swarm",
+            },
+        )
+        by_cli[cli] = rows[: RECENT_LIMIT * 2]
+        if conversation_id:
+            selected = data.get("selected_conversations")
+            if not isinstance(selected, dict):
+                selected = data["selected_conversations"] = {}
+            selected[agent] = conversation_id
+        _write_index(user_key, data, base_dir=base_dir)
 
 
 def swarm_recent_sessions(
@@ -370,7 +399,7 @@ def _list_cwd(cli_name: str, config: dict[str, Any] | None) -> str | None:
 
 
 def _normalize_folder_hint(cli_name: str, folder: str | None) -> str | None:
-    """Folder to validate/forward, dropping provider hints we cannot use (#71).
+    """Folder to validate/forward, dropping provider hints we cannot use.
 
     A real path passes through untouched (the caller still validates it). A
     provider escaped-project hint — qwen hands back ``-home-me-proj``, the
@@ -382,7 +411,7 @@ def _normalize_folder_hint(cli_name: str, folder: str | None) -> str | None:
     text = str(folder or "").strip()
     if not text:
         return None
-    if text.startswith(("/", "~", ".")):
+    if text.startswith(("/", "~", ".")) or os.path.isabs(text):
         return text
     from swarm.core.cli_session_stores import (
         provider_store_dir,
@@ -392,17 +421,45 @@ def _normalize_folder_hint(cli_name: str, folder: str | None) -> str | None:
     return resolve_escaped_project_dir(text, provider_store_dir(cli_name))
 
 
+def _resolve_session_cwd(
+    agent_id: str | None,
+    raw: str | None,
+    principal: str | None = None,
+) -> str | None:
+    """Call `resolve_session_cwd`, passing `principal` only when it is set.
+
+    The import stays inside this function so the object called is whatever is
+    currently installed on ``swarm.core.agent_folder``. A module-level binding
+    would keep the function captured at import, and a wrapper installed later
+    would never run. The #2364 tenant-guard keyword is omitted entirely when
+    there is no trusted principal, so a wrapper with the pre-#2364 signature
+    (``agent_id``/``raw`` only) keeps working. When a principal IS supplied the
+    keyword is always forwarded — the tenant guard is never silently dropped
+    to keep a wrapper happy.
+    """
+    from swarm.core.agent_folder import resolve_session_cwd
+
+    if principal:
+        return resolve_session_cwd(
+            agent_id=agent_id, raw=raw, principal=principal
+        )
+    return resolve_session_cwd(agent_id=agent_id, raw=raw)
+
+
 def _session_list_cwd(
     cli_name: str,
     config: dict[str, Any] | None,
     *,
     agent_id: str | None = None,
     folder: str | None = None,
+    principal: str | None = None,
 ) -> str | None:
-    """REQ-167: agent Folder wins; otherwise the existing catalog list cwd."""
-    from swarm.core.agent_folder import resolve_session_cwd
+    """REQ-167: agent Folder wins; otherwise the existing catalog list cwd.
 
-    folder_cwd = resolve_session_cwd(agent_id=agent_id, raw=folder)
+    ``principal`` is the trusted owner of the #2364 section defaults, threaded
+    down from the request that resolved it — never a client-supplied string.
+    """
+    folder_cwd = _resolve_session_cwd(agent_id, folder, principal)
     if folder_cwd:
         return folder_cwd
     return _list_cwd(cli_name, config)
@@ -417,6 +474,68 @@ def _parse_warning(stdout: str, rows: list[dict[str, Any]]) -> str | None:
     return "Session list had no parseable ids"
 
 
+def _parse_provider_stamp(raw: str) -> datetime | None:
+    """Best-effort UTC parse of one provider ``updated_at``.
+
+    Store walkers emit ``%Y-%m-%dT%H:%M:%SZ``; an argv lister can emit an
+    offset or a bare date, already normalised by ``_normalize_updated_at``.
+    Anything else stays unparsed rather than guessed at.
+    """
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def provider_store_freshness(
+    rows: list[dict[str, Any]], *, now: datetime | None = None
+) -> dict[str, Any]:
+    """What the provider's own store says about its newest thread.
+
+    Observation only: nothing here filters, reorders, re-reads the store, or
+    invents a row. An operator reading a session list has to tell three cases
+    apart, and the row list cannot: a provider that never had sessions, a
+    provider whose store stopped persisting, and a provider with recent work.
+    ``provider_listed_sessions`` counts the rows the provider path returned,
+    which is not ``len(sessions)`` — the payload merges swarm-touch recents and
+    caps at 50, so the count is what makes "the store itself is empty"
+    distinguishable from "the store has rows that are all old".
+
+    No staleness threshold is invented. The age is a measurement against
+    ``now`` (request time); deciding what counts as stale is the caller's and
+    the operator's, and baking a number here would make a measurement read as
+    a verdict.
+    """
+    stamps = [str(row.get("updated_at") or "").strip() for row in rows]
+    dated = [(raw, when) for raw in stamps if raw and (when := _parse_provider_stamp(raw))]
+    if dated:
+        newest_at, newest = max(dated, key=lambda pair: pair[1])
+        reference = now or datetime.now(tz=UTC)
+        age = int((reference - newest).total_seconds())
+    elif stamps:
+        # A provider stamped rows it cannot date. Report which stamp is newest
+        # and admit the age is unknown, rather than reporting a fake number.
+        newest_at, age = max(stamps), None
+    else:
+        newest_at, age = "", None
+    return {
+        "provider_listed_sessions": len(rows),
+        "provider_newest_at": newest_at or None,
+        "provider_newest_age_seconds": age,
+    }
+
+
+def _exact_pi(cli_name: str, config: dict[str, Any] | None) -> bool:
+    """Explicit text profiles retain their existing cross-folder discovery."""
+    agents = (config or {}).get("cli_agents")
+    profile = agents.get("pi") if isinstance(agents, dict) else None
+    return cli_name == "pi" and isinstance(profile, dict) and profile.get("parse") == "json:pi.final"
+
+
 def list_provider_sessions(
     cli_name: str,
     *,
@@ -425,11 +544,17 @@ def list_provider_sessions(
     timeout: float | None = None,
     folder: str | None = None,
     agent_id: str | None = None,
+    with_titles: bool = True,
+    principal: str | None = None,
 ) -> tuple[bool, list[dict[str, Any]], str | None]:
     """Run the CLI list command or enumerate the provider store.
 
     Returns ``(can_list, rows, warning)``. ``can_list`` is False when there is
     no argv and no store — callers must not invent provider rows.
+
+    ``with_titles=False`` asks the store lister for ordering metadata only.
+    It reaches the store walkers (qwen) and is ignored by the argv path and by
+    the listers that never open a file, so it is safe on any CLI.
     """
     argv = cli_catalog.list_sessions_argv(cli_name, config)
     if argv:
@@ -438,7 +563,7 @@ def list_provider_sessions(
             return True, [], f"{cli_name}: CLI not installed (no {argv[0]!r} on PATH)"
         resolved = [resolved_exe or argv[0], *argv[1:]]
         list_cwd = _session_list_cwd(
-            cli_name, config, agent_id=agent_id, folder=folder
+            cli_name, config, agent_id=agent_id, folder=folder, principal=principal
         )
         runner = run_list or (
             lambda command, limit: _default_run_list(
@@ -461,7 +586,36 @@ def list_provider_sessions(
     if not store:
         return False, [], "This CLI can't list sessions"
     store_dir = cli_catalog.list_sessions_store_dir(cli_name, config)
-    return True, list_store_sessions(store, store_dir), None
+    if store == cli_catalog.GEMINI_SESSIONS_STORE or (
+        store == cli_catalog.PI_SESSIONS_STORE and _exact_pi(cli_name, config)
+    ):
+        # The picker must resolve the same project as selection. A missing
+        # Folder must not make other workspaces appear selectable.
+        project_cwd = _session_list_cwd(
+            cli_name, config, agent_id=agent_id, folder=folder, principal=principal
+        )
+        # The CLI-configured workdir fallback bypasses resolve_session_cwd;
+        # canonicalise and validate it before hashing or returning it to WebUI.
+        if project_cwd:
+            from swarm.core.agent_folder import AgentFolderError, resolve_agent_folder
+
+            try:
+                project_cwd = resolve_agent_folder(project_cwd)
+            except AgentFolderError:
+                return True, [], f"{cli_name}: configured project Folder is unavailable"
+        if not project_cwd:
+            return True, [], (
+                f"{cli_name}: set this agent's Folder (or the CLI workdir) to list "
+                f"its sessions — {cli_name} stores them per project"
+            )
+        return (
+            True,
+            list_store_sessions(
+                store, store_dir, with_titles=with_titles, project_cwd=project_cwd
+            ),
+            None,
+        )
+    return True, list_store_sessions(store, store_dir, with_titles=with_titles), None
 
 
 def merge_session_rows(
@@ -503,23 +657,47 @@ def list_cli_sessions(
     run_list: RunList | None = None,
     base_dir: Path | None = None,
     folder: str | None = None,
+    with_titles: bool = True,
+    principal: str | None = None,
 ) -> dict[str, Any]:
-    """Picker payload: provider list (if any) + recent swarm-touch rows."""
-    from swarm.core.agent_folder import resolve_session_cwd
+    """
+    Picker payload: provider list (if any) + recent swarm-touch rows.
 
-    # #71: a provider escaped-project hint is not a path — resolve it against
+    ``with_titles`` defaults to on because this payload is the picker. A
+    caller that renders only activity (``updated_at``) passes ``False`` and
+    gets the same rows with the session id in place of the prompt.
+
+    The payload also carries ``provider_store_freshness`` — an additive
+    observation of the provider store's own newest thread and its age — so a
+    caller can tell a stale provider from an empty one without re-reading the
+    provider's files.
+
+    :raises AgentFolderError: if the effective folder path cannot be resolved or is invalid.
+    """
+    # a provider escaped-project hint is not a path — resolve it against
     # the provider store (or drop it) before validating.
     folder = _normalize_folder_hint(cli_name, folder)
     # Validate Folder before listing so a bad path never silently uses another cwd.
-    resolve_session_cwd(agent_id=agent_id, raw=folder)
+    _resolve_session_cwd(agent_id, folder, principal)
     can_list, provider, warning = list_provider_sessions(
         cli_name,
         config=config,
         run_list=run_list,
         folder=folder,
         agent_id=agent_id,
+        with_titles=with_titles,
+        principal=principal,
     )
     recents = swarm_recent_sessions(user_key, agent_id, cli_name, base_dir=base_dir)
+    if (
+        cli_catalog.list_sessions_store(cli_name, config) == cli_catalog.GEMINI_SESSIONS_STORE
+        or _exact_pi(cli_name, config)
+    ):
+        # A stored Swarm touch does not prove that the native session exists
+        # in this project's provider bucket. Never put cross-project recents back
+        # into an otherwise correctly scoped provider picker.
+        discovered_ids = {row["id"] for row in provider}
+        recents = [row for row in recents if row.get("id") in discovered_ids]
     sessions = merge_session_rows(provider, recents, limit=50)
     empty_reason = None
     if not sessions:
@@ -538,6 +716,7 @@ def list_cli_sessions(
         "empty_reason": empty_reason,
         "warning": warning if can_list else None,
         "activity_sot": "provider" if can_list else "swarm",
+        **provider_store_freshness(provider),
     }
 
 
@@ -582,7 +761,7 @@ def _transcript_payload(
     turns: list[dict[str, Any]],
     events: list[dict[str, Any]],
 ) -> dict[str, list[dict[str, Any]]]:
-    """Reconstructed display plus the split store (REQ-70 / #789)."""
+    """Reconstructed display plus the split store (REQ-70)."""
     from swarm.core.transcript_roles import reconstruct_display
 
     return {
@@ -606,11 +785,94 @@ def _same_bound_session(
         return False
     if imported:
         return False
-    # Issue #139: empty / notice-only chat must re-read provider transcript
+    # empty / notice-only chat must re-read provider transcript
     # (explicit session_id + imported=None must not yield import=none).
     if not prior_visible:
         return False
     return True
+
+
+def _git_identity_for(
+    provider_cwd: str | None,
+    agent: str,
+    folder: str | None,
+    principal: str | None = None,
+) -> GitIdentity:
+    """The VCS identity of the folder this session is about to work in.
+
+    `provider_cwd` is the session's own reported directory and outranks the
+    agent's configured Folder: a session that escaped into a worktree is working
+    THERE, and labelling it with the agent's Folder would name a checkout it is
+    not in.
+
+    Every failure mode is a blank identity rather than an exception. This runs on
+    the path that binds a session, and a repository that cannot be read is no
+    reason to fail a switch — the badge falls back to the folder.
+
+    `read_git_identity` sanitizes, so a remote carrying an operator token cannot
+    reach the response body from here.
+    """
+    cwd = provider_cwd
+    if not cwd:
+        try:
+            cwd = _resolve_session_cwd(agent, folder, principal)
+        except Exception:
+            logger.debug("Could not resolve a cwd for the git identity", exc_info=True)
+            cwd = None
+    if not cwd:
+        return GitIdentity()
+    try:
+        return read_git_identity(cwd) or GitIdentity()
+    except Exception:
+        logger.debug("git identity read failed for %s", cwd, exc_info=True)
+        return GitIdentity()
+
+
+def _owned_native_binding(
+    user, key: str, agent: str, sid: str, workspace: str | None, *, provider: str, repair_empty=False
+) -> dict | None:
+    """Use the same ownership, ambiguity and handoff rules as native jobs."""
+    from rest_framework.exceptions import NotFound, ValidationError
+
+    from swarm.core.cli_sessions import thread_session_id
+    from swarm.core.native_task import resolve_native_task
+
+    if not getattr(user, "is_authenticated", False) or not user.is_active or chat_store.user_key_for(user) != key:
+        raise ValueError("Select a native session from your own workspace.")
+    try:
+        if provider == "omp" and repair_empty:
+            # Raw OMP history is a separate binding from the ACP process pool.
+            # Never teach the native-task resolver to treat raw files as live ACP.
+            from swarm.core.native_task import checked_target, owned_conversations, owned_records
+            matches = [(cid, record) for cid, record in owned_records(
+                key, agent, owned_conversations(user, agent)
+            ) if record.get("cli_sessions", {}).get("omp") == sid]
+            if not matches:
+                return None
+            if len(matches) != 1:
+                raise ValidationError("Native session binding is ambiguous for this seat.")
+            cid, owned = matches[0]
+            target = checked_target(cid, owned, "omp", sid, for_history=True)
+        else:
+            target = resolve_native_task(user, agent, provider, sid, for_history=True)
+    except NotFound:
+        return None
+    except ValidationError as exc:
+        raise ValueError("Cannot uniquely resume that native session.") from exc
+    cid = target.conversation_id
+    record = chat_store.load(
+        key, agent, conversation_id=cid, session_id=thread_session_id(key, agent, cid),
+        allow_shared_webhook=False,
+    )
+    missing_pin = repair_empty and not target.workspace and record and not record.get("messages")
+    if (
+        not record or record.get("conversation_id") != cid
+        or record.get("cli_sessions", {}).get(provider) != sid
+        or (not missing_pin and target.workspace != workspace and (provider == "pi" or target.workspace))
+        or record.get("cli_session_workspaces", {}).get(provider) != target.workspace
+    ):
+        raise ValueError("Native session or workspace changed. Refresh the session list.")
+    return record
 
 
 def select_cli_session(
@@ -620,58 +882,130 @@ def select_cli_session(
     *,
     session_id: str | None = None,
     start_new: bool = False,
+    new_live_omp: bool = False,
     from_conversation_id: str = "",
     imported_messages: list[dict[str, Any]] | None = None,
+    verified_history: dict[str, Any] | None = None,
     user: Any = None,
     base_dir: Path | None = None,
     title: str = "",
     snippet: str = "",
     folder: str | None = None,
+    validated_workspace: str | None = None,
+    quick_workspace: bool = False,
+    quick_store_dir: str | None = None,
+    principal: str | None = None,
 ) -> dict[str, Any]:
     """Design A: bind a new swarm conversation to a CLI session (or start fresh).
 
     Old thread is left on disk. Differing prior content becomes a prior-history
     pill on the new conversation. Old compressions are not copied.
     """
-    from swarm.core.agent_folder import resolve_session_cwd
-
     agent = chat_store.normalize_agent_id(agent_id)
     cli = chat_store.normalize_agent_id(cli_name)
-    # #71: resolve (or drop) a provider escaped-project hint before validating,
+    # resolve (or drop) a provider escaped-project hint before validating,
     # so selecting a qwen session no longer 400s on a hint that is not a path.
     folder = _normalize_folder_hint(cli, folder)
     # Fail before minting a conversation when Folder is set but unusable.
-    resolve_session_cwd(agent_id=agent, raw=folder)
+    if not quick_workspace:
+        _resolve_session_cwd(agent, folder, principal)
     sid = None if start_new else sanitize_cli_session_id(session_id)
     if not start_new and session_id and sid is None:
         raise ValueError("session_id is not a storeable CLI session id")
 
+    is_project_seat = agent.endswith("-agy")
+    is_project_binding = bool(
+        sid and cli == "agy" and is_project_seat
+        and getattr(user, "is_authenticated", False)
+        and chat_store.user_key_for(user) == user_key
+    )
+    selected_cid = (
+        selected_cli_conversation_id(user_key, agent, base_dir=base_dir) if is_project_binding else ""
+    )
     prior = None
-    if from_conversation_id:
+    if from_conversation_id or selected_cid:
         prior = chat_store.load(
-            user_key, agent, conversation_id=from_conversation_id, base_dir=base_dir
+            user_key, agent, conversation_id=from_conversation_id or selected_cid, base_dir=base_dir
         )
-    if prior is None:
+    if quick_workspace and from_conversation_id and prior and prior.get("conversation_id") != from_conversation_id:
+        prior = None
+    if prior is None and not quick_workspace:
         prior = chat_store.load(user_key, agent, base_dir=base_dir)
     prior_messages = list((prior or {}).get("messages") or [])
     prior_events = list((prior or {}).get("ui_events") or [])
     prior_visible = _visible_turns(prior_messages)
-    stored = get_cli_session(user_key, agent, cli, base_dir=base_dir)
+    stored = get_cli_session(
+        user_key, agent, cli, conversation_id=(prior or {}).get("conversation_id") or from_conversation_id,
+        base_dir=base_dir,
+    )
     prior_cid = (prior or {}).get("conversation_id") or from_conversation_id or ""
 
-    if _same_bound_session(
+    repair = None
+    native_folder = validated_workspace or (verified_history or {}).get("cwd")
+    if sid and ((cli == "pi" and validated_workspace) or verified_history):
+        # Never substitute the default for an explicitly selected provider session.
+        # Only the exact owner/seat binding can identify a conversation to reopen.
+        match = _owned_native_binding(
+            user, user_key, agent, sid, native_folder, provider=cli, repair_empty=bool(verified_history)
+        )
+        if verified_history:
+            imported_messages = verified_history["turns"]
+            prior_visible = []
+            if match and not match.get("messages") and imported_messages:
+                from swarm.models import ChatConversation, ChatMessage
+
+                cid = match["conversation_id"]
+                chat = ChatConversation.objects.get(conversation_id=cid, student=user, agent_id=agent)
+                if not (chat.context_meta or {}).get("native_history_cleared") and not ChatMessage.objects.filter(
+                    conversation_id=cid
+                ).exists():
+                    repair = match
+        if match and not repair:
+            return {
+                "object": "cli_session_select",
+                "agent_id": agent,
+                "cli": cli,
+                "conversation_id": match["conversation_id"],
+                "cli_session_id": sid,
+                "folder": native_folder,
+                **_transcript_payload(match.get("messages") or [], match.get("ui_events") or []),
+                "status": session_notice_text(cli, resumed=True),
+                "collapsed_prior": False,
+                "import": "none",
+                "same_session": match["conversation_id"] == prior_cid,
+            }
+        stored = None
+
+    # A project New Chat needs an exact conversation with the chosen CLI,
+    # even when there are no prior turns or native session to leave.
+    # A live ACP conversation can already own a process even with no
+    # visible turns or raw resume ID. Starting fresh must leave it intact.
+    if not quick_workspace and not ((is_project_seat or new_live_omp) and start_new) and _same_bound_session(
         start_new=start_new,
         session_id=sid,
         stored=stored,
         prior_visible=prior_visible,
         imported=imported_messages,
     ):
+        # A reselect of the same native session still needs to persist a newly
+        # verified workspace, not return early with the old unset mapping.
+        if sid and validated_workspace and prior_cid:
+            put_cli_session(
+                user_key, agent, cli, sid, conversation_id=prior_cid,
+                workdir=validated_workspace, base_dir=base_dir,
+            )
+        if sid and is_project_binding and prior_cid:
+            remember_recent_session(
+                user_key, agent, cli, sid, title=title, snippet=snippet,
+                conversation_id=prior_cid, base_dir=base_dir,
+            )
         return {
             "object": "cli_session_select",
             "agent_id": agent,
             "cli": cli,
             "conversation_id": prior_cid,
             "cli_session_id": stored,
+            "folder": validated_workspace,
             **_transcript_payload(prior_messages, prior_events),
             "status": (
                 session_notice_text(cli, resumed=True)
@@ -683,29 +1017,81 @@ def select_cli_session(
             "same_session": True,
         }
 
-    from swarm.core.transcript_roles import append_event, append_turn, is_chrome_message
+    from swarm.core.transcript_roles import append_event, append_turn, is_chrome_message, message_timestamp
 
-    provider_cwd: str | None = None
+    provider_cwd: str | None = (verified_history or {}).get("cwd")
     provider_branch: str | None = None
+    read_failed = False
+    pinned_workspaces = {}
+    if quick_workspace:
+        from swarm.core.quick_workspace import host_workspace_key
+    if quick_workspace and sid:
+        from swarm.core.cli_session_stores import provider_store_dir
+        from swarm.core.quick_workspace import provider_workspace, validate_workspace
+
+        quick_store_dir = quick_store_dir or provider_store_dir(cli)
+        original_workspace = provider_workspace(cli, sid, quick_store_dir)
+        validated_workspace = validate_workspace(original_workspace)
+        if validated_workspace != original_workspace:
+            raise ValueError("The session’s original working folder changed.")
+        # Re-picking the already pinned session must not mint a duplicate.
+        if prior_cid and prior and prior.get("conversation_id") == prior_cid:
+            pins = chat_store.normalize_cli_session_workspaces(prior.get("cli_session_workspaces"))
+            bound = chat_store.normalize_cli_sessions(prior.get("cli_sessions"))
+            if (bound.get(cli) == sid and pins.get(cli) == validated_workspace
+                    and pins.get("quick_workspace") == validated_workspace
+                    and pins.get(host_workspace_key()) == validated_workspace):
+                return {
+                    "object": "cli_session_select", "agent_id": agent, "cli": cli,
+                    "conversation_id": prior_cid, "cli_session_id": sid,
+                    "folder": validated_workspace,
+                    **_transcript_payload(prior_messages, prior_events),
+                    "status": session_notice_text(cli, resumed=True),
+                    "collapsed_prior": False, "import": "none", "same_session": True,
+                }
+    native_transcript = False
     if not start_new and sid and imported_messages is None:
         try:
             from swarm.core.cli_session_stores import read_provider_transcript
-            provider = read_provider_transcript(cli, sid)
+            provider = read_provider_transcript(cli, sid, quick_store_dir) if quick_workspace else read_provider_transcript(cli, sid)
         except Exception:
+            read_failed = True
             logger.exception("Provider transcript import failed for %s/%s", cli, sid)
             provider = None
+        if quick_workspace and provider is None:
+            raise ValueError("The selected session's history could not be verified. No conversation was created.")
         if provider:
+            if quick_workspace and provider.get("cwd") != validated_workspace:
+                raise ValueError("The selected session’s working folder could not be verified.")
             imported = provider.get("turns") or []
             if imported:
+                native_transcript = True
                 imported_messages = [
-                    {"role": row.get("role"), "content": row.get("content")}
+                    {
+                        "role": row.get("role"),
+                        "content": row.get("content"),
+                        "ts": message_timestamp(row),
+                        "rail_time_unknown": row.get("rail_time_unknown"),
+                        **({"kind": row["kind"]} if "kind" in row else {}),
+                        **({"question": row["question"]} if "question" in row else {}),
+                    }
                     for row in imported
                     if isinstance(row, dict)
                 ]
             provider_cwd = provider.get("cwd")
             provider_branch = provider.get("git_branch")
+    # #1900: the provider transcript reports `git_branch` for qwen only and
+    # `None` for opencode / grok / agy outright, so the transcript is not a source
+    # a badge can rely on. Read the checkout itself, from the session's own cwd
+    # when it reported one and the agent's resolved Folder otherwise.
+    identity = _git_identity_for(validated_workspace if quick_workspace else provider_cwd, agent, folder, principal)
 
-    new_cid = mint_cli_conversation_id(agent)
+    new_cid = repair["conversation_id"] if repair else mint_cli_conversation_id(agent)
+    session_stem = new_cid
+    if repair:
+        from swarm.core.cli_sessions import thread_session_id
+
+        session_stem = thread_session_id(user_key, agent, new_cid, base_dir=base_dir)
     turns: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = []
     collapsed = False
@@ -729,47 +1115,144 @@ def select_cli_session(
             if not isinstance(row, dict):
                 continue
             role = str(row.get("role") or "assistant")
-            content = str(row.get("content") or "")
+            # Every coding CLI is a terminal program, and its transcript is
+            # whatever its TUI printed: colour SGR, cursor moves, and OSC window
+            # titles included. None of that is content, and all of it renders as
+            # literal garbage in a chat bubble. Strip it on the way in, here —
+            # the one boundary where provider bytes become Swarm turns — rather
+            # than in each provider reader.
+            #
+            # Some sequences arrive with the introducer already stripped upstream
+            # and survive in the store as their body (`[13;28;13;1;0;1_`). Those
+            # cannot be recovered: the byte is gone before Swarm ever reads the
+            # row, so transcripts already imported stay damaged. What is
+            # recoverable is that the orphaned body stops being displayed as text.
+            content = strip_terminal_sequences(str(row.get("content") or ""))
             if not content.strip():
+                continue
+            if row.get("kind") == "agent_question" or role == "agent_question":
+                append_event(
+                    turns,
+                    events,
+                    "status",
+                    content,
+                    kind="agent_question",
+                    **({"question": row["question"]} if row.get("question") is not None else {}),
+                )
                 continue
             if is_chrome_message(row) or role in ("status", "info"):
                 append_event(turns, events, "status", content)
                 continue
             if role not in ("user", "assistant"):
                 continue
-            append_turn(turns, events, role, content)
+            # A session's modification time does not date an individual turn.
+            # Keep the display timestamp fallback separate from rail activity.
+            timestamp = message_timestamp(row)
+            event_time = None
+            if row.get("rail_time_unknown") is not True and "T" in timestamp:
+                try:
+                    parsed = datetime.fromisoformat(timestamp)
+                    if parsed.utcoffset() is not None:
+                        event_time = timestamp
+                except ValueError:
+                    pass
+            append_turn(
+                turns, events, role, content,
+                ts=event_time, rail_time_unknown=True if event_time is None else None,
+                cli_provenance=(
+                    {"provider": cli, "native_session_id": sid, "origin": "import"}
+                    if role == "assistant" and sid and native_transcript
+                    else None
+                ),
+            )
             imported_turns = True
         if imported_turns:
             import_kind = "full"
 
-    notice = switch_notice_text(cli, sid, start_new=start_new)
-    append_event(turns, events, "status", notice)
+    display_name = {"qwen": "Qwen", "gemini": "Gemini", "omp": "OMP"}.get(cli)
+    readonly_history = bool(verified_history and display_name)
+    if readonly_history:
+        notice = f"{display_name} native history restored. Continuation is not verified; start a new session to send."
+    elif verified_history and verified_history.get("failed"):
+        provider_name = "Pi" if cli == "pi" else "OpenCode"
+        notice = f"The last {provider_name} request ended without a completed reply."
+    elif read_failed:
+        notice = f"Could not read the {cli} transcript. History is unavailable."
+    elif sid and not start_new and import_kind == "none":
+        notice = f"No conversation history was loaded for this {cli} session."
+    else:
+        notice = switch_notice_text(cli, sid, start_new=start_new)
+    append_event(turns, events, "status", notice, kind="native_history_readonly" if readonly_history else None)
 
-    chat_store.save(
+    if quick_workspace and validated_workspace:
+        pinned_workspaces = {"quick_workspace": validated_workspace, host_workspace_key(): validated_workspace}
+        if sid:
+            pinned_workspaces["quick_native_selection"] = validated_workspace
+    if validated_workspace and (sid or quick_workspace):
+        pinned_workspaces[cli] = validated_workspace
+    if verified_history and native_folder:
+        pinned_workspaces[cli] = native_folder
+    if repair:
+        pinned_workspaces = {**repair.get("cli_session_workspaces", {}), **pinned_workspaces}
+    saved = chat_store.save(
         user_key,
         agent,
         turns,
         conversation_id=new_cid,
-        session_id=new_cid,
-        cli_sessions={cli: sid} if sid else {},
+        session_id=session_stem,
+        cli_sessions=repair["cli_sessions"] if repair else ({cli: sid} if sid else {}),
+        cli_session_workspaces=pinned_workspaces,
         ui_events=events,
+        active_cli=cli if is_project_seat or quick_workspace or verified_history else None,
         base_dir=base_dir,
     )
-    # REQ-52 resume reads the default agent file + settings — bind the id
-    # there too. The new conversation file already stores cli_sessions.
-    put_cli_session(
-        user_key,
-        agent,
-        cli,
-        sid,
-        base_dir=base_dir,
-    )
-    try:
-        from swarm.core.agent_settings import set_cli_session_id
+    if verified_history:
+        from swarm.core.agent_sessions import DEFAULT_TITLE, NEW_TITLE
+        from swarm.models import ChatConversation
 
-        set_cli_session_id(agent, sid)
-    except Exception:
-        logger.exception("Could not persist settings cli_session_id for %s", agent)
+        if saved is None:
+            raise OSError("Could not save the native conversation.")
+        owned = ChatConversation.objects.filter(
+            student=user, agent_id=agent, conversation_id=new_cid, trashed_at=None, purged_at=None,
+        )
+        if not owned.exists():
+            raise OSError("Could not verify the native conversation owner.")
+        if title and title != sid:
+            owned.filter(title__in=["", sid, DEFAULT_TITLE, NEW_TITLE]).update(title=title[:80])
+        if repair:
+            # Retire only the superseded import failure, retaining other UI events.
+            old = owned.values_list("ui_events", flat=True).first() or []
+            stale = f"No conversation history was loaded for this {cli} session."
+            current = [event for event in old if not (
+                isinstance(event, dict) and event.get("role") == "status" and event.get("content") == stale
+            )]
+            if len(current) < len(old):
+                owned.filter(ui_events=old).update(ui_events=current)
+    if saved is None and quick_workspace:
+        raise OSError("Could not persist the working folder.")
+    if saved is None and new_live_omp:
+        raise OSError("Could not persist the OMP conversation.")
+    if saved is None and is_project_seat:
+        raise OSError("Could not persist the project conversation.")
+    # ACP never owns the raw CLI defaults, even when starting fresh.
+    if not new_live_omp and not quick_workspace and not verified_history:
+        # REQ-52 resume reads the default agent file + settings — bind the id
+        # there too. The new conversation file already stores cli_sessions.
+        put_cli_session(
+            user_key,
+            agent,
+            cli,
+            sid,
+            conversation_id=new_cid if validated_workspace else "",
+            workdir=validated_workspace,
+            base_dir=base_dir,
+        )
+        try:
+            from swarm.core.agent_settings import set_cli_session_id
+
+            set_cli_session_id(agent, sid)
+        except Exception:
+            logger.exception("Could not persist settings cli_session_id for %s", agent)
 
     if sid:
         remember_recent_session(
@@ -779,6 +1262,7 @@ def select_cli_session(
             sid,
             title=title or sid,
             snippet=snippet,
+            conversation_id=new_cid if is_project_binding else "",
             base_dir=base_dir,
         )
 
@@ -788,12 +1272,19 @@ def select_cli_session(
         "cli": cli,
         "conversation_id": new_cid,
         "cli_session_id": sid,
-        "folder": provider_cwd,
-        "git_branch": provider_branch,
+        "folder": validated_workspace or provider_cwd,
+        # The live checkout's branch outranks the transcript's: the transcript is
+        # written when the session was created, so it is stale the moment anyone
+        # runs `git checkout`. Detached HEAD reports `branch=''` and a sha, which
+        # is why this falls back rather than preferring the transcript.
+        "git_branch": identity.branch or provider_branch,
+        "git_remote": identity.remote,
+        "git_repo": identity.repo,
+        "git_detached_sha": identity.detached_sha,
         **_transcript_payload(turns, events),
         "status": notice,
         "collapsed_prior": collapsed,
         "import": import_kind,
-        "same_session": False,
+        "same_session": bool(repair and prior_cid == new_cid),
         "from_conversation_id": prior_cid,
     }

@@ -9,11 +9,11 @@ mirror the clients:
 
       ws(s)://<host>/ws/ai-demo/<conversation_id>/
 
-- Whole-SPA multiplex socket (ADR-017 PR-3, REQ-925 / #1118):
+- Whole-SPA multiplex socket (ADR-017 PR-3, REQ-925):
 
       ws(s)://<host>/ws/spa/
 
-- Herdr seat-status feed (#1729), push-only:
+- Herdr seat-status feed, push-only:
 
       ws(s)://<host>/ws/herdr-status/
 
@@ -25,12 +25,16 @@ mirror the clients:
 
 from django.urls import path
 
+from swarm.browser_computer_ws import BrowserComputerConsumer
 from swarm.consumers import DjangoChatConsumer
 from swarm.herdr_status_ws import HerdrStatusConsumer
+from swarm.role_pipeline_ws import RolePipelineConsumer
 from swarm.spa_multiplex import SpaMultiplexConsumer
 
 websocket_urlpatterns = [
+    path("ws/browser-computer/", BrowserComputerConsumer.as_asgi()),
     path("ws/ai-demo/<str:conversation_id>/", DjangoChatConsumer.as_asgi()),
     path("ws/spa/", SpaMultiplexConsumer.as_asgi()),
     path("ws/herdr-status/", HerdrStatusConsumer.as_asgi()),
+    path("ws/conversation-role-pipeline/", RolePipelineConsumer.as_asgi()),
 ]

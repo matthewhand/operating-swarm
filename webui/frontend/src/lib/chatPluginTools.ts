@@ -142,16 +142,20 @@ export const FIXTURE_PLUGIN_TOOLS: PluginTool[] = [
   },
 ]
 
+export const pluginToolIdentity = (tool: PluginTool): string =>
+  JSON.stringify([tool.serverId, tool.id])
+
 export function filterPluginTools(tools: readonly PluginTool[], query: string): PluginTool[] {
-  const q = query.trim().toLowerCase()
-  if (!q) return [...tools]
-  return tools.filter((tool) => {
-    return (
-      tool.name.toLowerCase().includes(q) ||
-      tool.description.toLowerCase().includes(q) ||
-      tool.serverName.toLowerCase().includes(q) ||
-      tool.id.toLowerCase().includes(q)
-    )
+  const normalize = (value: string) => value.toLowerCase().replace(/[_-]+/g, ' ').replace(/\s+/g, ' ').trim()
+  const unique = Array.from(new Map(tools.map(tool => [pluginToolIdentity(tool), tool])).values())
+  const q = normalize(query)
+  if (!q) return unique
+  const exact = unique.filter(tool => [tool.name, tool.id].some(value => normalize(value) === q))
+  if (exact.length > 0) return exact
+  const words = q.split(' ')
+  return unique.filter(tool => {
+    const index = normalize([tool.name, tool.id, tool.description, tool.serverName].join(' '))
+    return words.every(word => index.includes(word))
   })
 }
 
@@ -182,7 +186,7 @@ export function snapshotPluginToolOrder(
   tools: readonly PluginTool[],
   enabledIds: ReadonlySet<string> | readonly string[],
 ): string[] {
-  return sortPluginTools(tools, enabledIds).map((tool) => tool.id)
+  return sortPluginTools(tools, enabledIds).map(pluginToolIdentity)
 }
 
 /**
@@ -196,17 +200,17 @@ export function visiblePluginToolsFrozen(
 ): PluginTool[] {
   const filtered = filterPluginTools(tools, query)
   if (orderIds.length === 0) return filtered
-  const byId = new Map(filtered.map((tool) => [tool.id, tool]))
+  const byId = new Map(filtered.map((tool) => [pluginToolIdentity(tool), tool]))
   const ordered: PluginTool[] = []
   const seen = new Set<string>()
   for (const id of orderIds) {
     const tool = byId.get(id)
-    if (!tool) continue
+    if (!tool || seen.has(id)) continue
     ordered.push(tool)
     seen.add(id)
   }
   for (const tool of filtered) {
-    if (seen.has(tool.id)) continue
+    if (seen.has(pluginToolIdentity(tool))) continue
     ordered.push(tool)
   }
   return ordered
@@ -355,8 +359,9 @@ function mergeTools(groups: PluginTool[][]): PluginTool[] {
   const byId = new Map<string, PluginTool>()
   for (const group of groups) {
     for (const tool of group) {
-      if (!tool.id || byId.has(tool.id)) continue
-      byId.set(tool.id, tool)
+      const key = pluginToolIdentity(tool)
+      if (!tool.id || byId.has(key)) continue
+      byId.set(key, tool)
     }
   }
   return [...byId.values()]

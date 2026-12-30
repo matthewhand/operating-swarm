@@ -1,4 +1,4 @@
-# One head: activity rows (#1314) and chat trash (#1440) both follow the
+# One head: activity rows and chat trash both follow the
 # timestamp migration, and two empty 0022 merges were left as extra leaves.
 
 from django.db import migrations

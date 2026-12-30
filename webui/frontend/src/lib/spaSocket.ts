@@ -16,6 +16,7 @@
  * re-adopted transparently.
  */
 import { parseChatWsMessage, type ChatWsEvent } from './chatWs'
+import { clearManagedQuestions, observeManagedQuestion } from './managedQuestions'
 import { MAX_AUTO_RECONNECT_ATTEMPTS, WS_AUTH_REQUIRED_CODE, reconnectBackoffMs } from './chatReconnect'
 
 export type SpaFrame = { kind: 'spa.frame'; conversationId: string; data: unknown }
@@ -24,9 +25,31 @@ export type SpaEnvelope =
   | { kind: 'spa.subscribed'; conversationId: string }
   | { kind: 'spa.error'; conversationId: string; error: string; code?: number }
 
+/**
+ * SPA mux wraps every consumer `send()` as `{kind:'spa.frame', data}`.
+ * HTMx frames arrive as `{text: html}`. Structured tool events arrive as
+ * the object itself and often carry their own `text` (the harness sentence).
+ * Stealing `data.text` in that case drops `type` and the chat never renders.
+ */
+export function unwrapSpaFrameData(data: unknown): string {
+  if (typeof data === 'string') return data
+  if (!data || typeof data !== 'object') return JSON.stringify(data ?? '')
+  const rec = data as Record<string, unknown>
+  if (typeof rec.type === 'string' && rec.type.trim()) {
+    return JSON.stringify(data)
+  }
+  if (typeof rec.text === 'string') return rec.text
+  return JSON.stringify(data)
+}
+
 export type SpaListener = (event: ChatWsEvent, conversationId: string) => void
 export type SpaStatusListener = (status: SpaStatus) => void
-/** Sees every tagged frame crossing the socket — conversation-blind. */
+/**
+ * Sees EVERY tagged frame crossing the socket, and is told which conversation
+ * each one was addressed to. Scope-blind, not identity-blind: the second
+ * argument is the envelope's own `conversationId`, so a consumer that needs to
+ * know where a frame belongs already has it.
+ */
 export type SpaTapListener = (event: ChatWsEvent, conversationId: string) => void
 
 export type SpaStatus = 'connecting' | 'open' | 'closed' | 'failed'
@@ -74,7 +97,8 @@ const registry: Registry = {
 
 // Test seam: the module registry is replaced wholesale between tests.
 export function resetSpaSocketForTests(): void {
-  if (registry.reconnectTimer) clearTimeout(registry.reconnectTimer)
+  clearManagedQuestions()
+  clearReconnectTimer()
   if (registry.socket) {
     registry.intentionalClose = true
     try {
@@ -95,6 +119,7 @@ export function resetSpaSocketForTests(): void {
   registry.reconnectTimer = null
   registry.intentionalClose = false
   registry.lastCloseCode = null
+  registry.sawOpen = false
 }
 
 export function spaStatus(): SpaStatus {
@@ -107,9 +132,11 @@ export function onSpaStatus(listener: SpaStatusListener): SpaSubscription {
 }
 
 /**
- * Conversation-blind tap: every parsed `spa.frame` on the socket, regardless
- * of which conversation it belongs to. This is how the global turn store
- * sees background chats' bookends (#1118) without subscribing junk sessions.
+ * Every parsed `spa.frame` on the socket, regardless of which conversation it
+ * belongs to, delivered with that conversation's id. This is how the global turn
+ * store sees background chats' bookends (#1118) without subscribing junk
+ * sessions — and it is where each book's conversation comes from, so nothing
+ * downstream has to infer it.
  */
 export function onSpaFrame(listener: SpaTapListener): SpaSubscription {
   registry.taps.add(listener)
@@ -141,6 +168,35 @@ export function spaLastCloseCode(): number | null {
   return registry.lastCloseCode
 }
 
+/** Clear sticky close/backoff state before a deliberate manual reconnect. */
+export function resetSpaReconnectState(): void {
+  registry.lastCloseCode = null
+  registry.backoffAttempt = 0
+  clearReconnectTimer()
+}
+
+/** Single manual reconnect owner: reset backoff and re-open the mux socket. */
+export function reconnectSpaSocket(): void {
+  resetSpaReconnectState()
+  if (registry.socket) {
+    const stale = registry.socket
+    registry.socket = null
+    registry.intentionalClose = true
+    try {
+      stale.close()
+    } catch {
+      /* already closed */
+    }
+    registry.intentionalClose = false
+    // The old physical socket no longer owns pending API questions.
+    clearManagedQuestions()
+    setStatus('closed')
+  }
+  if (registry.subscriptions.size > 0) {
+    ensureSocket()
+  }
+}
+
 export function activeSpaConversations(): string[] {
   return [...registry.subscriptions.keys()]
 }
@@ -161,6 +217,22 @@ function nextBackoffMs(): number {
   return reconnectBackoffMs(attempt)
 }
 
+/**
+ * One decision, one clear. Called before a close decides whether to arm, so a
+ * DECLINE — an intentional teardown, the 4401 session gate, an exhausted attempt
+ * budget — cannot inherit the arm the previous close left behind. That arm's
+ * payload is `ensureSocket()`, so left pending it opens a socket against the very
+ * session the server just refused. Assigning a fresh handle without this left the
+ * earlier timer unreachable, which is how the same drop delivered twice ended up
+ * stacking two of them.
+ */
+function clearReconnectTimer(): void {
+  if (registry.reconnectTimer !== null) {
+    clearTimeout(registry.reconnectTimer)
+    registry.reconnectTimer = null
+  }
+}
+
 function ensureSocket(): WebSocket {
   if (
     registry.socket &&
@@ -176,20 +248,26 @@ function ensureSocket(): WebSocket {
     ws = new WebSocket(buildSpaWsUrl())
   } catch {
     // Constructor can throw (mocked sockets, sandboxed environments). Mirror
-    // the legacy hook's contract: fail fast, then retry on the backoff clock
-    // (first retry ≈1s — #334 pins the timer being cleared on unmount).
+    // the legacy hook's contract: fail fast, then retry on the backoff clock,
+    // capped at MAX_AUTO_RECONNECT_ATTEMPTS so we never loop infinitely.
     setStatus('failed')
-    const delay = nextBackoffMs()
-    registry.reconnectTimer = setTimeout(() => {
-      registry.reconnectTimer = null
-      if (registry.subscriptions.size > 0) ensureSocket()
-    }, delay)
+    clearReconnectTimer()
+    if (registry.backoffAttempt < MAX_AUTO_RECONNECT_ATTEMPTS) {
+      const delay = nextBackoffMs()
+      registry.reconnectTimer = setTimeout(() => {
+        registry.reconnectTimer = null
+        if (registry.subscriptions.size > 0) ensureSocket()
+      }, delay)
+    }
     return null as unknown as WebSocket
   }
   registry.socket = ws
 
   ws.onopen = () => {
+    if (registry.socket !== ws) return
+    clearReconnectTimer()
     registry.backoffAttempt = 0
+    registry.lastCloseCode = null
     registry.sawOpen = true
     setStatus('open')
     // Re-adopt every sticky session this tab still holds.
@@ -201,6 +279,7 @@ function ensureSocket(): WebSocket {
   }
 
   ws.onmessage = (event: MessageEvent) => {
+    if (registry.socket !== ws) return
     if (typeof event.data !== 'string') return
     let envelope: SpaEnvelope | null = null
     try {
@@ -218,6 +297,7 @@ function ensureSocket(): WebSocket {
       if (registry.subscriptions.size === 1) {
         const [conversationId] = registry.subscriptions.keys()
         const chatEvent = parseChatWsMessage(event.data)
+        observeManagedQuestion(chatEvent, conversationId)
         for (const tap of registry.taps) tap(chatEvent, conversationId)
         for (const listener of registry.listeners.get(conversationId) ?? []) {
           listener(chatEvent, conversationId)
@@ -226,13 +306,8 @@ function ensureSocket(): WebSocket {
       return
     }
     if (envelope.kind === 'spa.frame') {
-      const rawPayload =
-        typeof envelope.data === 'string'
-          ? envelope.data
-          : typeof (envelope.data as Record<string, unknown>)?.text === 'string'
-            ? ((envelope.data as Record<string, unknown>).text as string)
-            : JSON.stringify(envelope.data)
-      const chatEvent = parseChatWsMessage(rawPayload)
+      const chatEvent = parseChatWsMessage(unwrapSpaFrameData(envelope.data))
+      observeManagedQuestion(chatEvent, envelope.conversationId)
       for (const tap of registry.taps) tap(chatEvent, envelope.conversationId)
       for (const listener of registry.listeners.get(envelope.conversationId) ?? []) {
         listener(chatEvent, envelope.conversationId)
@@ -246,9 +321,12 @@ function ensureSocket(): WebSocket {
   }
 
   ws.onclose = (event: CloseEvent) => {
+    if (registry.socket !== ws) return
     registry.socket = null
+    clearManagedQuestions()
     registry.lastCloseCode = typeof event?.code === 'number' ? event.code : null
     setStatus(registry.intentionalClose || registry.sawOpen ? 'closed' : 'failed')
+    clearReconnectTimer()
     if (registry.intentionalClose) return
     // Auth gate: the server closed with 4401 (session required). No auto
     // hammering — the Sign-in CTA drives reconnection, as in the legacy hook.
@@ -262,6 +340,7 @@ function ensureSocket(): WebSocket {
   }
 
   ws.onerror = () => {
+    if (registry.socket !== ws) return
     /* onclose follows; backoff is handled there */
   }
 
@@ -292,7 +371,11 @@ export function subscribeSpa(
     registry.listeners.set(conversationId, listeners)
   }
   listeners.add(listener)
-  if (first) sendEnvelope({ kind: 'subscribe', conversationId, blueprint })
+  if (first) {
+    sendEnvelope({ kind: 'subscribe', conversationId, blueprint })
+  } else {
+    ensureSocket()
+  }
 
   return {
     release: () => {
@@ -302,6 +385,7 @@ export function subscribeSpa(
       if (count <= 0) {
         registry.subscriptions.delete(conversationId)
         registry.listeners.delete(conversationId)
+        registry.blueprints.delete(conversationId)
         // Sticky by design: the server session outlives the subscription so
         // background turns keep streaming (#1118). No unsubscribe is sent —
         // the tab keeps adopting the session on reconnect.

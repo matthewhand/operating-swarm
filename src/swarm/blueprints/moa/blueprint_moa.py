@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import logging
 import os
-import shutil
 from typing import Any, ClassVar
 
 from swarm.blueprints.common import unavailable_seat as unavailable
@@ -72,12 +71,15 @@ class MoABlueprint(BlueprintBase):
         return ["analyst", "critic"]
 
     def _resolved_kind(self, *, testing: bool | None = None) -> str:
-        """Operator UI defaults to grok when installed; CI stays fake."""
+        """Resolve only a deliberate backend; installing a CLI is not consent."""
         params = self._params
         moa_cfg = (self._config or {}).get("moa") or {}
-        explicit = params.get("backend") or moa_cfg.get("backend")
-        if explicit:
-            return str(explicit).lower()
+        requested = params.get("backend")
+        if requested:
+            return str(requested).lower()
+        configured = moa_cfg.get("backend")
+        if configured and str(configured).lower() != "grok":
+            return str(configured).lower()
         if testing is None:
             testing = bool(
                 os.environ.get("PYTEST_CURRENT_TEST")
@@ -85,9 +87,7 @@ class MoABlueprint(BlueprintBase):
             )
         if testing:
             return "fake"
-        if shutil.which("grok"):
-            return "grok"
-        return "fake"
+        return "unconfigured"
 
     def _backend(self):
         """Resolve participant backend: fake (params/tests) | grok | acpx.
@@ -107,6 +107,8 @@ class MoABlueprint(BlueprintBase):
             self._stubbed_panel = False
             return FakeParticipantBackend(dict(params["fake_responses"]))
         kind = self._resolved_kind()
+        if kind == "unconfigured":
+            raise ValueError("No MoA backend configured; choose one explicitly.")
         if kind == "fake":
             seats = self._participants()
             # Every opinion below is a placeholder string this seat generated.
@@ -165,6 +167,23 @@ class MoABlueprint(BlueprintBase):
             }
             return
 
+        if self._resolved_kind() == "grok" and not self._params.get("fake_responses"):
+            from swarm.core.grok_route_policy import MESSAGE
+            yield unavailable.cannot_answer_chunk(
+                self.blueprint_id or "moa",
+                why=MESSAGE,
+                remedy="Choose a different configured MoA backend.",
+                backends=participants,
+            )
+            return
+        if self._resolved_kind() == "unconfigured" and not self._params.get("fake_responses"):
+            yield unavailable.cannot_answer_chunk(
+                self.blueprint_id or "moa",
+                why="no live MoA backend has been explicitly configured",
+                remedy="Choose a backend in MoA settings or provide params.backend.",
+                backends=participants,
+            )
+            return
         backend = self._backend()
         hermetic = bool(
             os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("SWARM_TEST_MODE")

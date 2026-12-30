@@ -67,6 +67,7 @@ import {
   setMemberRole,
   slotsFromMembers,
   slotsFromTools,
+  supportsSequentialRun,
   stampCosRole,
   TOOL_DRAG_MIME,
   unassignSlotsForMember,
@@ -82,8 +83,15 @@ import {
   toggleToolMatrixCell,
 } from '../lib/teamRoster'
 import { buildRigTopology } from '../lib/rigTopology'
+import { RELATION_DISPLAY, relationForRoster } from '../lib/groupingTaxonomy'
 import RigTopologyView from './RigTopologyView'
 import GroupAvatar from './GroupAvatar'
+import TeamSequentialToggle from './TeamSequentialToggle'
+// The relation surfaces in the composer and in the topology diagram share one
+// stylesheet: the relation is one concept, and two files would let the two
+// renderings drift into looking like two different things — which is the
+// confusion this change exists to remove.
+import './groupingRelationSurfaces.css'
 import { TEAM_CREATED_EVENT } from './teamComposerKernel'
 
 export { OPEN_TEAM_COMPOSER_EVENT, TEAM_CREATED_EVENT } from './teamComposerKernel'
@@ -117,6 +125,17 @@ function contextMenuHost(target: EventTarget | null): HTMLElement | null {
 export interface TeamComposerProps {
   isOpen: boolean
   onClose: () => void
+  initialMemberIds?: readonly string[]
+  initialSetup?: { goal: string; sequential: boolean }
+}
+
+/**
+ * The saved-roster chooser names the relation before selection. Read it from
+ * the stored flag, so the label cannot claim a schedule the send will not use.
+ */
+function rosterOptionLabel(row: TeamRosterRecord): string {
+  const name = String(row.name ?? '').trim() || row.id
+  return `${name} · ${RELATION_DISPLAY[relationForRoster(row)].name}`
 }
 
 const AVAILABLE_AGENT_KINDS = ['api', 'cli', 'remote'] as const
@@ -136,13 +155,16 @@ function defaultAvailableAgentKind(
   return firstNonEmpty ?? 'api'
 }
 
-export default function TeamComposer({ isOpen, onClose }: TeamComposerProps) {
+export default function TeamComposer({ isOpen, onClose, initialMemberIds, initialSetup }: TeamComposerProps) {
   const queryClient = useQueryClient()
   const [name, setName] = useState('')
   const [members, setMembers] = useState<TeamRosterMember[]>([])
   const [chiefOfStaffId, setChiefOfStaffId] = useState<string | null>(null)
   const [leadFollowsFirst, setLeadFollowsFirst] = useState(true)
   const [cosInstructions, setCosInstructions] = useState(DEFAULT_COS_STARTER)
+  // Sequential run mode is per roster, defaulting off: a roster that
+  // predates the switch keeps its concurrent fan-out.
+  const [sequential, setSequential] = useState(false)
   const [savedId, setSavedId] = useState<string | null>(null)
   const [dragOver, setDragOver] = useState(false)
   const [roleDragOver, setRoleDragOver] = useState(false)
@@ -151,14 +173,18 @@ export default function TeamComposer({ isOpen, onClose }: TeamComposerProps) {
   const [toolSlots, setToolSlots] = useState<ToolSlot[]>([])
   const [menu, setMenu] = useState<ContextMenuState | null>(null)
   const [status, setStatus] = useState<string | null>(null)
+  const [unavailableParticipant, setUnavailableParticipant] = useState(false)
+  const initialMembersApplied = useRef(false)
   const [agentKindTab, setAgentKindTab] = useState<AvailableAgentKind>('api')
   const [agentKindTabTouched, setAgentKindTabTouched] = useState(false)
+  const [agentSearch, setAgentSearch] = useState('')
   // #780: roster-first — the team's identity/membership is not a tab. The
   // roster block sits permanently above the facet tabs; tier selects which
   // configuration facet renders below it.
   const [tier, setTier] = useState<'roles' | 'tools' | 'topology' | 'catalog'>('roles')
   const [instructionsOpen, setInstructionsOpen] = useState(false)
   const menuRef = useRef<HTMLDivElement | null>(null)
+  const agentSearchRef = useRef<HTMLInputElement | null>(null)
   const cosChoices = useMemo(() => eligibleCosMembers(members), [members])
   const rolesUnlocked = members.length > 0
   const toolsUnlocked = members.length > 0
@@ -199,6 +225,17 @@ export default function TeamComposer({ isOpen, onClose }: TeamComposerProps) {
     }
   }, [availableAgents])
 
+  const matchingAgentsByKind = useMemo(() => {
+    const query = agentSearch.trim().toLowerCase()
+    const matches = (agent: TeamAgent) => !query ||
+      [agentDisplayName(agent), agent.id].some((text) => text.toLowerCase().includes(query))
+    return {
+      api: agentsByKind.api.filter(matches),
+      cli: agentsByKind.cli.filter(matches),
+      remote: agentsByKind.remote.filter(matches),
+    }
+  }, [agentsByKind, agentSearch])
+
   const activeAgentKind = agentKindTabTouched
     ? agentKindTab
     : defaultAvailableAgentKind(agentsByKind)
@@ -229,13 +266,17 @@ export default function TeamComposer({ isOpen, onClose }: TeamComposerProps) {
     setChiefOfStaffId(draft.chiefOfStaffId)
     setLeadFollowsFirst(true)
     setCosInstructions(draft.chiefOfStaffInstructions)
+    setSequential(initialSetup?.sequential === true)
     setRoleSlots([])
     setToolSlots([])
     setSavedId(null)
     setStatus(null)
+    setUnavailableParticipant(false)
     setAgentKindTab('api')
     setAgentKindTabTouched(false)
-  }, [])
+    setAgentSearch('')
+    setMenu(null)
+  }, [initialSetup])
 
   useEffect(() => {
     if (isOpen) resetDraft()
@@ -282,6 +323,29 @@ export default function TeamComposer({ isOpen, onClose }: TeamComposerProps) {
     setStatus(null)
     closeMenu()
   }, [closeMenu, leadFollowsFirst])
+
+  useEffect(() => {
+    if (!isOpen) {
+      initialMembersApplied.current = false
+      return
+    }
+    if (initialMembersApplied.current || !initialMemberIds?.length || !agentsQuery.isFetched) return
+    initialMembersApplied.current = true
+    const registered = (agentsQuery.data?.data ?? []).filter((agent) => !agent.placeholder)
+    for (const seatId of initialMemberIds) {
+      // The rail names concrete CLI seats as "<cli>_agent", while the
+      // roster's installed-agent catalog carries that CLI's literal id.
+      const matches = registered.filter((agent) =>
+        agent.id === seatId || agent.source === seatId ||
+        (agent.kind === 'cli' && `${agent.id}_agent` === seatId),
+      )
+      if (matches.length === 1 && matches[0]) {
+        addFromAgent(matches[0])
+      } else {
+        setUnavailableParticipant(true)
+      }
+    }
+  }, [isOpen, initialMemberIds, agentsQuery.isFetched, agentsQuery.data, addFromAgent])
 
   const addFromRole = useCallback(
     (role: ComposableTeamRole) => {
@@ -370,8 +434,16 @@ export default function TeamComposer({ isOpen, onClose }: TeamComposerProps) {
       tools,
       wires: deriveWiresFromTools(tools),
       chief_of_staff_id: chiefOfStaffId,
+      sequential,
     })
-  }, [savedId, name, members, toolSlots, chiefOfStaffId])
+  }, [savedId, name, members, toolSlots, chiefOfStaffId, sequential])
+
+  // #1905: the relation the roster will actually be executed with, derived from
+  // the stored `sequential` flag by the one shared rule. Not a local toggle and
+  // not a type switch — `execute_roster` reads the same flag, so this cannot
+  // disagree with what a send will do.
+  const relation = relationForRoster({ sequential })
+  const relationDisplay = RELATION_DISPLAY[relation]
 
   const clearForeignDrag = (event: React.DragEvent<HTMLElement>) => {
     try {
@@ -613,7 +685,7 @@ export default function TeamComposer({ isOpen, onClose }: TeamComposerProps) {
     mutationFn: async () => {
       const trimmed = name.trim()
       if (!trimmed) {
-        throw new Error('Group chat name is required.')
+        throw new Error('Group name is required.')
       }
       const stamped = stampCosRole(members, chiefOfStaffId)
       const tools = serializeToolSlots(toolSlots)
@@ -624,6 +696,7 @@ export default function TeamComposer({ isOpen, onClose }: TeamComposerProps) {
         wires: deriveWiresFromTools(tools),
         chief_of_staff_id: chiefOfStaffId,
         chief_of_staff_instructions: chiefOfStaffId ? cosInstructions : '',
+        sequential,
       }
       if (savedId) {
         return updateTeamRoster(savedId, payload)
@@ -648,8 +721,16 @@ export default function TeamComposer({ isOpen, onClose }: TeamComposerProps) {
       )
       setRoleSlots(slotsFromMembers(stampCosRole(nextMembers, nextCos)))
       setToolSlots(slotsFromTools(parseTeamTools(roster.tools)))
+      // `relationForRoster` reads the stored flag with `normalize_sequential`'s rules,
+      // not JavaScript truthiness. `serialize_roster` publishes a real bool, but a
+      // row that arrived with the string "false" would be read here as ON, shown
+      // as a relay, and then written back as `sequential: true` on the next save
+      // — a load turning a fan-out into a relay without anyone choosing to.
+      setSequential(relationForRoster(roster) === 'sequential')
       queryClient.invalidateQueries({ queryKey: ['team-rosters'] })
-      setStatus(`Saved roster “${roster.name}”.`)
+      setStatus(
+        `Saved roster “${roster.name}”. Relation: ${RELATION_DISPLAY[relationForRoster(roster)].name}.`,
+      )
       if (!savedId) {
         // #793: creations (not saves of an existing roster) announce
         // themselves so the rail bumps the new team to the top.
@@ -682,6 +763,12 @@ export default function TeamComposer({ isOpen, onClose }: TeamComposerProps) {
     )
     setRoleSlots(slotsFromMembers(stampCosRole(nextMembers, nextCos)))
     setToolSlots(slotsFromTools(parseTeamTools(roster.tools)))
+    // `relationForRoster` reads the stored flag with `normalize_sequential`'s rules,
+    // not JavaScript truthiness. `serialize_roster` publishes a real bool, but a
+    // row that arrived with the string "false" would be read here as ON, shown
+    // as a relay, and then written back as `sequential: true` on the next save
+    // — a load turning a fan-out into a relay without anyone choosing to.
+    setSequential(relationForRoster(roster) === 'sequential')
     setStatus(null)
   }
 
@@ -693,7 +780,7 @@ export default function TeamComposer({ isOpen, onClose }: TeamComposerProps) {
     <Modal
       isOpen={isOpen}
       onClose={onClose}
-      title="Group chats"
+      title="Groups"
       size="2xl"
       className="max-h-[90vh]"
     >
@@ -704,42 +791,43 @@ export default function TeamComposer({ isOpen, onClose }: TeamComposerProps) {
         <div className="min-h-0 flex-1 overflow-y-auto pr-1">
       <div className="space-y-4">
         <p className="text-sm text-base-content/60">
-          Build a group chat: add API, CLI, and remote agents to collaborate on
+          Build a group: add API, CLI, and remote agents to collaborate on
           complex tasks.
         </p>
 
         <div className="flex flex-wrap items-end gap-2 pb-3 border-b border-base-300/60">
           <label className="flex flex-1 min-w-[14rem] flex-col gap-1 text-sm">
-            <span className="font-medium text-xs text-base-content/70">Select group chat</span>
+            <span className="font-medium text-xs text-base-content/70">Select group</span>
             <select
               className="select select-sm w-full"
               value={savedId ?? ''}
-              aria-label="Select group chat"
+              aria-label="Select group"
               onChange={(event) => {
                 const next = savedRosters.find((row) => row.id === event.target.value)
                 if (next) loadRoster(next)
                 else resetDraft()
               }}
             >
-              <option value="" disabled={Boolean(savedId)}>Choose a group chat…</option>
+              <option value="" disabled={Boolean(savedId)}>Choose a group…</option>
               {savedRosters.map((row) => (
                 <option key={row.id} value={row.id}>
-                  {row.name}
+                  {rosterOptionLabel(row)}
                 </option>
               ))}
             </select>
           </label>
 
+          {initialSetup?.goal && <p className="text-sm break-words min-w-0" data-testid="team-setup-goal">{initialSetup.goal}</p>}
           {/* The #892 Select-team redesign dropped the name input, but the
               save path still requires one — a new team could not be named
               at all. Restored alongside the team picker (#780 cluster). */}
           <label className="flex flex-1 min-w-[12rem] flex-col gap-1 text-sm">
-            <span className="font-medium text-xs text-base-content/70">Group chat name</span>
+            <span className="font-medium text-xs text-base-content/70">Group name</span>
             <input
               type="text"
               className="input input-sm w-full"
               value={name}
-              aria-label="Group chat name"
+              aria-label="Group name"
               placeholder="e.g. Research Squad"
               onChange={(event) => setName(event.target.value)}
             />
@@ -753,39 +841,16 @@ export default function TeamComposer({ isOpen, onClose }: TeamComposerProps) {
             onClick={resetDraft}
           >
             <Plus className="h-4 w-4 mr-1" aria-hidden="true" />
-            Create group chat
+            Create group
           </Button>
         </div>
-
-        {savedRosters.length > 0 && (
-          <label className="flex flex-col gap-1 text-sm">
-            <span className="font-medium">Saved group chats</span>
-            <select
-              className="select select-sm"
-              value={savedId ?? ''}
-              onChange={(event) => {
-                const next = savedRosters.find((row) => row.id === event.target.value)
-                if (next) loadRoster(next)
-                else resetDraft()
-              }}
-              aria-label="Saved group chats"
-            >
-              <option value="">New group chat</option>
-              {savedRosters.map((row) => (
-                <option key={row.id} value={row.id}>
-                  {row.name}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
 
         <fieldset
           className="rounded-lg border border-base-300 bg-base-200/40 px-3 py-2"
           data-testid="team-cos-fieldset"
         >
           <legend className="px-1 text-xs font-semibold uppercase tracking-[0.08em] text-base-content/45">
-            Group chat lead
+            Group lead
           </legend>
           <label className="flex flex-col gap-1 text-sm">
             <select
@@ -822,15 +887,15 @@ export default function TeamComposer({ isOpen, onClose }: TeamComposerProps) {
             <p className="mt-2 text-xs text-base-content/50">{COS_EMPTY_ROSTER_HINT}</p>
           ) : (
             <p className="mt-2 text-xs text-base-content/50" data-testid="team-lead-hint">
-              The group chat lead is the primary agent you converse with directly.
-              Other group chat members assist the lead either as internal tools or
+              The group lead is the primary agent you converse with directly.
+              Other group members assist the lead either as internal tools or
               via direct handoff. Remotes stay off this list until runtime can inject a CoS brief.
             </p>
           )}          {instructionsOpen ? (
             <Textarea
               id="team-cos-instructions"
               data-testid="team-cos-instructions"
-              label="How to use this group chat"
+              label="How to use this group"
               size="sm"
               rows={3}
               disabled={!chiefOfStaffId}
@@ -850,6 +915,31 @@ export default function TeamComposer({ isOpen, onClose }: TeamComposerProps) {
           )}
         </fieldset>
 
+        <TeamSequentialToggle
+          members={members}
+          on={sequential}
+          onChange={(next) => {
+            setSequential(next)
+            setStatus(null)
+          }}
+        />
+
+        {/* Relation describes the saved mode even when some members do not
+            support this control. Hiding the switch never changes that mode. */}
+        <div className="os-composer-relation" data-testid="composer-relation" data-relation={relation}>
+          <span className="os-composer-relation__name">{relationDisplay.name}</span>
+          <span className="os-composer-relation__short">{relationDisplay.short}</span>
+          <span className="os-composer-relation__summary">{relationDisplay.summary}</span>
+          {!supportsSequentialRun(members) ? (
+            <span className="os-composer-relation__note" data-testid="composer-relation-no-switch">
+              {members.length === 0
+                ? 'The one-at-a-time switch appears once the roster is made of API or CLI members.'
+                : 'One-at-a-time controls require supported API or CLI members. This roster is saved to run ' +
+                  (relation === 'sequential' ? 'one at a time in roster order.' : 'all at once.')}
+            </span>
+          ) : null}
+        </div>
+
         {saveMutation.isError && (
           <Alert type="error">
             {saveMutation.error instanceof Error
@@ -860,6 +950,9 @@ export default function TeamComposer({ isOpen, onClose }: TeamComposerProps) {
         {status && (
           <Alert type="success">{status}</Alert>
         )}
+        {unavailableParticipant && !savedId ? (
+          <Alert type="warning">A requested participant is unavailable in the group catalog.</Alert>
+        ) : null}
 
         {/* #892 redesign dropped the save control entirely — saveMutation had
             no trigger, so no roster could ever be persisted. Restored (#780). */}
@@ -892,12 +985,12 @@ export default function TeamComposer({ isOpen, onClose }: TeamComposerProps) {
           }>
             <div className="mb-3 flex items-center gap-2 text-sm font-medium text-base-content/70">
               <Users className="h-4 w-4" aria-hidden="true" />
-              <span>Group chat members</span>
+              <span>Group members</span>
               {members.length > 0 ? (
                 <GroupAvatar
                   members={members}
                   size="sm"
-                  label={`${members.length} member${members.length === 1 ? '' : 's'} in this group chat`}
+                  label={`${members.length} member${members.length === 1 ? '' : 's'} in this group`}
                 />
               ) : null}
               <span
@@ -951,6 +1044,14 @@ export default function TeamComposer({ isOpen, onClose }: TeamComposerProps) {
                         }}
                       >
                         <GripVertical className="h-4 w-4 shrink-0 text-base-content/40" aria-hidden="true" />
+                        {/* The ordinal is NOT a scheduling claim here, so it stays for
+                            every relation. It is the index the CoS picker refers
+                            to — "First agent (roster #1)" — and `leadFollowsFirst`
+                            resolves the lead from position 0 whichever relation
+                            the roster has, so removing the number would leave
+                            that label pointing at nothing. Where order really is
+                            the run order, the diagram says `step n` instead, and
+                            only when `sequential` is set. */}
                         <span
                           className="badge badge-ghost badge-sm font-mono"
                           data-testid="roster-index"
@@ -1004,12 +1105,37 @@ export default function TeamComposer({ isOpen, onClose }: TeamComposerProps) {
               <p className="text-sm text-base-content/45">Loading agents…</p>
             ) : (
               <>
+                <div className="mb-2 flex min-w-0 items-center gap-2">
+                  <label className="min-w-0 flex-1">
+                    <span className="sr-only">Search available agents</span>
+                    <input
+                      ref={agentSearchRef}
+                      type="search"
+                      className="input input-sm w-full min-w-0"
+                      placeholder="Name or ID"
+                      value={agentSearch}
+                      onChange={(event) => {
+                        setAgentSearch(event.target.value)
+                        closeMenu()
+                      }}
+                    />
+                  </label>
+                  {agentSearch && (
+                    <button type="button" className="btn btn-ghost btn-sm shrink-0" aria-label="Clear agent search" onClick={() => {
+                      setAgentSearch('')
+                      closeMenu()
+                      agentSearchRef.current?.focus()
+                    }}>
+                      Clear
+                    </button>
+                  )}
+                </div>
                 <Tabs
                   tabs={AVAILABLE_AGENT_KINDS.map((kind) => ({
                     key: kind,
                     label: (
                       <span data-testid={`available-agents-kind-${kind}`}>
-                        {`${AVAILABLE_AGENT_KIND_LABEL[kind]} (${agentsByKind[kind].length})`}
+                        {`${AVAILABLE_AGENT_KIND_LABEL[kind]} (${agentSearch.trim() ? `${matchingAgentsByKind[kind].length}/` : ''}${agentsByKind[kind].length})`}
                       </span>
                     ),
                   }))}
@@ -1017,6 +1143,7 @@ export default function TeamComposer({ isOpen, onClose }: TeamComposerProps) {
                   onChange={(key) => {
                     setAgentKindTabTouched(true)
                     setAgentKindTab(key as AvailableAgentKind)
+                    closeMenu()
                   }}
                   size="sm"
                   className="mb-2"
@@ -1031,10 +1158,12 @@ export default function TeamComposer({ isOpen, onClose }: TeamComposerProps) {
                       aria-label="Available agents list"
                       role="list"
                     >
-                      {agentsByKind[activeAgentKind].length === 0 ? (
-                        <li className="px-2 py-1 text-xs text-base-content/40">None</li>
+                      {matchingAgentsByKind[activeAgentKind].length === 0 ? (
+                        <li className="px-2 py-1 text-xs text-base-content/40" aria-live="polite">
+                          {agentSearch.trim() ? `No ${AVAILABLE_AGENT_KIND_LABEL[activeAgentKind]} agents match your search.` : 'None'}
+                        </li>
                       ) : (
-                        agentsByKind[activeAgentKind].map((agent) => {
+                        matchingAgentsByKind[activeAgentKind].map((agent) => {
                           const already = rosterHasMember(members, agent)
                           return (
                             <li
@@ -1581,7 +1710,7 @@ export default function TeamComposer({ isOpen, onClose }: TeamComposerProps) {
         )}
 
         {tier === 'catalog' && (
-          <div className="border-t border-base-300 pt-3" aria-label="Get more group chats">
+          <div className="border-t border-base-300 pt-3" aria-label="Get more groups">
             <InstallCatalog surface="teams" />
           </div>
         )}

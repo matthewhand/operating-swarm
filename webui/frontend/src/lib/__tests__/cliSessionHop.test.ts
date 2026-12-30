@@ -31,27 +31,37 @@ describe('cliSessionHop', () => {
 
   it('posts hop with prefs and no secret-shaped payload', async () => {
     saveHopPrefs({ mode: 'summary', tokenBudget: 4000 })
-    const fetchMock = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({
-        object: 'cli_session_hop',
-        agent_id: 'cli_agent',
-        conversation_id: 'thread-1',
-        from_cli: 'grok',
-        to_cli: 'agy',
-        kind: 'cli',
-        cli_session_id: null,
-        mode: 'summary',
-        tokens: 12,
-        token_budget: 4000,
-        omitted: ['secrets', 'tool_noise'],
-        empty: false,
-        status:
-          'Started a new agy session (grok → agy). Carried summary context (12 tokens).',
-        export_warning: null,
-        import: 'swarm',
-        injection: { text: 'seed', mode: 'summary', tokens: 12, empty: false },
-      }),
+    const hopPayload = {
+      object: 'cli_session_hop',
+      agent_id: 'cli_agent',
+      conversation_id: 'thread-1',
+      from_cli: 'grok',
+      to_cli: 'agy',
+      kind: 'cli',
+      cli_session_id: null,
+      mode: 'summary',
+      tokens: 12,
+      token_budget: 4000,
+      omitted: ['secrets', 'tool_noise'],
+      empty: false,
+      status:
+        'Started a new agy session (grok → agy). Carried summary context (12 tokens).',
+      export_warning: null,
+      import: 'swarm',
+      injection: { text: 'seed', mode: 'summary', tokens: 12, empty: false },
+    }
+    // A-132 — the hop reads this person's preference from the shared `UserPreference`
+    // row first, so the mocked transport has to answer *two* endpoints. Returning the
+    // hop payload for the preferences GET as well is what made this fail first: the
+    // assertion was reading `calls[0]`, which is now the preferences read, and calling
+    // a missing `from_cli` a broken hop. The hop POST is found by URL from here on, so
+    // the assertion keeps saying what it was written to say.
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+      const url = String(typeof input === 'string' ? input : ((input as Request).url ?? input))
+      const body = url.includes('/v1/preferences/')
+        ? { object: 'user_preferences', principal: 'p', guest: false, empty: true, values: {} }
+        : hopPayload
+      return { ok: true, status: 200, json: async () => body } as unknown as Response
     })
     vi.stubGlobal('fetch', fetchMock)
     const result = await hopCliSession({
@@ -62,7 +72,11 @@ describe('cliSessionHop', () => {
     })
     expect(result.cli_session_id).toBeNull()
     expect(result.status).toContain('Carried summary context')
-    const init = fetchMock.mock.calls[0]?.[1] as RequestInit
+    const hopCall = fetchMock.mock.calls.find(([input]) =>
+      String(input).includes('/v1/cli-sessions/hop/'),
+    )
+    expect(hopCall, 'the hop POST is not in the mocked calls at all').toBeTruthy()
+    const init = hopCall?.[1] as RequestInit
     const body = JSON.parse(String(init.body || '{}'))
     expect(body.from_cli).toBe('grok')
     expect(body.to_cli).toBe('agy')

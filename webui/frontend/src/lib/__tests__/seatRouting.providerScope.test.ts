@@ -8,6 +8,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import {
+  agentsForProviderScope,
   filterAgentsByProviderScope,
   providerScopeForAgent,
   providerScopeFromInference,
@@ -76,6 +77,61 @@ describe('#1352 provider scope derivation', () => {
       'a',
       'b',
     ])
+  })
+})
+
+/**
+ * The filter's three outcomes are the only honest account of what a
+ * provider-scoped list did. Before they were reportable, "this provider has no
+ * seats" and "this provider was never resolved" both rendered as an empty pane,
+ * and "no scope resolved" rendered as a full pane indistinguishable from a
+ * scoped one.
+ */
+describe('provider-scope filter outcomes', () => {
+  const STAMPED = [
+    { id: 'a', provider: 'cli:opencode' },
+    { id: 'b', provider: 'cli:codex' },
+    { id: 'c', provider: 'api:api' },
+  ]
+  const BARE: Array<{ id: string; provider?: string }> = [{ id: 'a' }, { id: 'b' }]
+
+  it('reports a resolved scope as scoped, with only that provider’s rows', () => {
+    const out = agentsForProviderScope(STAMPED, 'cli:opencode')
+    expect(out.scoped).toBe(true)
+    expect(out.scopeKey).toBe('cli:opencode')
+    expect(out.rows.map((r) => r.id)).toEqual(['a'])
+  })
+
+  it('reports an EMPTY result under a real scope as scoped, not as unfiltered', () => {
+    // The distinction that matters: this provider genuinely has no seats.
+    const out = agentsForProviderScope(STAMPED, 'team:nobody')
+    expect(out.scoped).toBe(true)
+    expect(out.scopeKey).toBe('team:nobody')
+    expect(out.rows).toEqual([])
+  })
+
+  it('reports an unresolved scope as unscoped while still saying the rows were stampable', () => {
+    // Fail-open, but declared: this is the "full list that looks scoped" case,
+    // and a surface can only admit it if the outcome carries both facts.
+    const out = agentsForProviderScope(STAMPED, null)
+    expect(out.scoped).toBe(false)
+    expect(out.rowsDeclareProvider).toBe(true)
+    expect(out.rows.map((r) => r.id)).toEqual(['a', 'b', 'c'])
+  })
+
+  it('reports an unstamped roster as unscoped and unstamped — nothing to filter on', () => {
+    // A remote seat's own roster: pre-scoped by construction, so it must not
+    // be nagged about a scope it was never asked to carry.
+    const out = agentsForProviderScope(BARE, 'remote:hermes')
+    expect(out.scoped).toBe(false)
+    expect(out.rowsDeclareProvider).toBe(false)
+    expect(out.rows.map((r) => r.id)).toEqual(['a', 'b'])
+  })
+
+  it('accepts a ProviderScope object as well as a key', () => {
+    expect(agentsForProviderScope(STAMPED, { kind: 'cli', id: 'codex' }).rows.map((r) => r.id)).toEqual(
+      ['b'],
+    )
   })
 })
 

@@ -1,4 +1,4 @@
-"""OpenAI-compatible image generation (REQ-83 / #436).
+"""OpenAI-compatible image generation (REQ-83).
 
 Settings persist an opt-in ``image_gen`` block on ``swarm_config.json``:
 base URL, model id, and an api-key **env name** only. Empty/off never

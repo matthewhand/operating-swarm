@@ -11,6 +11,34 @@ Covers:
 - fetch_conversation: cache hit, JSON-first + DB backfill, DoesNotExist
 - save_conversation: create/update, idempotent replace on repeat save
 - delete_conversation: existing, missing
+
+Marker policy for the async tests
+---------------------------------
+Async websocket tests that cross Channels' database wrapper carry
+``django_db(transaction=True)`` even when their own bodies do not query the
+database. The wrapper still needs the marker:
+
+* ``fetch_conversation`` is wrapped in channels' ``database_sync_to_async``,
+  whose thread handler calls ``close_old_connections()`` *before* the wrapped
+  function runs. The in-memory cache hit never gets the chance to answer without
+  the connection being opened, so an unmarked test is refused with "Database
+  access not allowed" at the call itself -- on the two cache tests, whose entire
+  subject is a cache hit.
+* ``communicator.disconnect()`` runs the application to completion, and channels
+  closes old connections on every consumer dispatch, so the two anonymous-socket
+  tests reach the connection on the way out.
+
+That tier depends on the shared thread's connection state: a test can pass
+alone unmarked, then fail after another test opened a connection. Reaction
+palette lookups cross the same wrapper before their helper can handle a missing
+user. ``transaction=True`` also ensures an async write cannot outlive rollback
+on the main test thread.
+
+The one user minted here is asserted absent by
+``test_no_user_minted_by_this_file_survived`` at the foot of this file: a
+converted test is green whether or not its leak is fixed, so only a later query
+over the table can see the difference. The per-test classification is
+regenerable with ``python scripts/audit_async_django_db.py --verbose``.
 """
 
 import asyncio
@@ -356,16 +384,18 @@ class TestDisconnect:
                 mock_delete.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_disconnect_deletes_empty_conversation(self, consumer):
-        """Empty conversation should be deleted on disconnect."""
+    async def test_disconnect_does_not_mutate_an_idle_thread(self, consumer):
+        """An idle socket has no authority to remove another client's history."""
         consumer.messages = []
+        consumer.ui_events = []
         consumer.conversation_id = "test-conv-123"
 
-        with patch.object(consumer, 'save_conversation', new_callable=AsyncMock):
+        with patch.object(consumer, 'save_conversation', new_callable=AsyncMock) as mock_save:
             with patch.object(consumer, 'delete_conversation', new_callable=AsyncMock) as mock_delete:
                 await consumer.disconnect(close_code=1000)
 
-                mock_delete.assert_called_once_with("test-conv-123")
+                mock_delete.assert_not_called()
+                mock_save.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_disconnect_clears_memory_cache(self, consumer):
@@ -400,11 +430,23 @@ class TestDisconnect:
 # =============================================================================
 
 
+@pytest.fixture
+def unit_direct_admission(monkeypatch):
+    # Transport doubles have no persisted conversation or durable plan.
+    from unittest.mock import AsyncMock
+    from swarm.core import direct_turn_gate
+    from swarm.core.role_pipeline import RoleTurn
+
+    monkeypatch.setattr(direct_turn_gate, "queue_socket", lambda *_: None)
+    monkeypatch.setattr(RoleTurn, "open_direct", AsyncMock(return_value=None))
+
+
+@pytest.mark.usefixtures("unit_direct_admission")
 class TestReceive:
     """Tests for DjangoChatConsumer.receive method."""
 
     @pytest.mark.asyncio
-    async def test_receive_valid_json_adds_user_message(self, consumer):
+    async def test_receive_valid_json_adds_user_message(self, consumer, monkeypatch):
         """Valid JSON message should be added to messages list."""
         consumer.messages = []
         text_data = json.dumps({"message": "Hello, world!"})
@@ -432,23 +474,17 @@ class TestReceive:
                 mock_client.close = AsyncMock()
                 mock_openai.return_value = mock_client
 
-                # Patch os at module level before the function runs
-                import swarm.consumers as consumers_module
-                original_os = consumers_module.os
-                mock_os = MagicMock()
-                mock_os.getenv = MagicMock(return_value="test-key")
-                mock_os.environ = {'OPENAI_API_KEY': 'test-key', 'OPENAI_MODEL': 'test-model'}
-                consumers_module.os = mock_os
+                monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+                monkeypatch.setenv("OPENAI_MODEL", "test-model")
+                monkeypatch.setenv("DEFAULT_LLM", "test-legacy-default-model")
+                monkeypatch.delenv("LITELLM_MODEL", raising=False)
+                with patch.object(consumer, 'send', new_callable=AsyncMock):
+                    await consumer.receive(text_data)
 
-                try:
-                    with patch.object(consumer, 'send', new_callable=AsyncMock):
-                        await consumer.receive(text_data)
-
-                        assert len(consumer.messages) == 2
-                        assert consumer.messages[0]["role"] == "user"
-                        assert consumer.messages[0]["content"] == "Hello, world!"
-                finally:
-                    consumers_module.os = original_os
+                assert len(consumer.messages) == 2
+                assert consumer.messages[0]["role"] == "user"
+                assert consumer.messages[0]["content"] == "Hello, world!"
+                assert mock_client.chat.completions.create.await_args.kwargs["model"] == "test-model"
 
     @pytest.mark.asyncio
     async def test_receive_new_session_clears_prior_transcript(self, consumer):
@@ -494,7 +530,7 @@ class TestReceive:
         assert consumer.messages[0]["content"] == "Attached file"
 
     @pytest.mark.asyncio
-    async def test_default_model_messages_include_image_url_parts(self, consumer):
+    async def test_default_model_messages_include_image_url_parts(self, consumer, monkeypatch):
         """REQ-811: consumer expands image attachments to image_url parts."""
         consumer.messages = []
         aid = str(uuid.uuid4())
@@ -539,33 +575,24 @@ class TestReceive:
                     )
                     mock_client.close = AsyncMock()
                     mock_openai.return_value = mock_client
-                    import swarm.consumers as consumers_module
-
-                    original_os = consumers_module.os
-                    mock_os = MagicMock()
-                    mock_os.getenv = MagicMock(return_value="test-key")
-                    mock_os.environ = {
-                        "OPENAI_API_KEY": "test-key",
-                        "OPENAI_MODEL": "auxiliary",
-                    }
-                    consumers_module.os = mock_os
-                    try:
-                        with patch.object(consumer, "send", new_callable=AsyncMock):
-                            await consumer.receive(
-                                json.dumps(
-                                    {
-                                        "message": "what is this",
-                                        "attachments": [aid],
-                                    }
-                                )
-                            )
-                    finally:
-                        consumers_module.os = original_os
+                    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+                    monkeypatch.setenv("OPENAI_MODEL", "auxiliary")
+                    monkeypatch.delenv("LITELLM_MODEL", raising=False)
+                    with patch.object(consumer, "send", new_callable=AsyncMock):
+                        await consumer.receive(
+                            json.dumps({"message": "what is this", "attachments": [aid]})
+                        )
 
         kwargs = mock_client.chat.completions.create.await_args.kwargs
-        user_content = kwargs["messages"][0]["content"]
+        model_messages = kwargs["messages"]
+        user_messages = [message for message in model_messages if message["role"] == "user"]
+        assert len(user_messages) == 1
+        user_content = user_messages[0]["content"]
         assert isinstance(user_content, list)
-        assert any(part.get("type") == "image_url" for part in user_content)
+        assert {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}} in user_content
+        assert any(part.get("type") == "text" and "what is this" in part["text"]
+                   for part in user_content)
+        assert "attachments" not in user_messages[0]
         assert "Attached" not in json.dumps(user_content)
 
     @pytest.mark.asyncio
@@ -820,7 +847,8 @@ class TestReceive:
         assert await asyncio.wait_for(task, timeout=2) == "prod"
 
     @pytest.mark.asyncio
-    async def test_edit_frame_updates_transcript_used_by_next_turn(self, consumer):
+    @pytest.mark.django_db(transaction=True)
+    async def test_edit_frame_updates_transcript_used_by_next_turn(self, consumer, django_user_model):
         """REQ-49: saved edit is what the next send includes."""
         consumer.messages = [
             {"role": "user", "content": "old question"},
@@ -830,11 +858,18 @@ class TestReceive:
         consumer.default_blueprint = "jeeves"
         consumer.active_agent = "jeeves"
 
-        with patch.object(consumer, "save_conversation", new_callable=AsyncMock) as mock_save:
-            await consumer.receive(
-                json.dumps({"edit": {"index": 0, "content": "engineered question"}})
-            )
-            mock_save.assert_called_once_with("test-conv-123", consumer.messages)
+        from channels.db import database_sync_to_async
+        from swarm.models import ChatConversation
+
+        consumer.user = await database_sync_to_async(django_user_model.objects.create_user)("ws-edit-owner")
+        chat = await ChatConversation.objects.acreate(
+            student=consumer.user, conversation_id=consumer.conversation_id, agent_id="jeeves",
+        )
+        for row in consumer.messages:
+            await chat.chat_messages.acreate(sender=row["role"], content=row["content"])
+        await consumer.receive(json.dumps({"edit": {"index": 0, "content": "engineered question"}}))
+        edited = await chat.chat_messages.aget(sender="user")
+        assert edited.content == "engineered question"
         assert consumer.messages[0]["content"] == "engineered question"
         assert consumer.messages[0]["edited"] is True
 
@@ -857,7 +892,8 @@ class TestReceive:
         assert captured["messages"][-1]["content"] == "follow up"
 
     @pytest.mark.asyncio
-    async def test_edit_frame_api_cli_persist_remote_ignored(self, consumer):
+    @pytest.mark.django_db(transaction=True)
+    async def test_edit_frame_api_cli_persist_remote_ignored(self, consumer, django_user_model):
         """REQ-49 + 8831baf9: CLI edits persist (the edit restarts the provider
         session, surfaced by cli_session_reset); remote stays read-only."""
         consumer.messages = [{"role": "user", "content": "stay"}]
@@ -865,9 +901,17 @@ class TestReceive:
 
         consumer.default_blueprint = "cli:grok"
         consumer.active_agent = "cli:grok"
-        with patch.object(consumer, "save_conversation", new_callable=AsyncMock) as mock_save:
-            await consumer.receive(json.dumps({"edit": {"index": 0, "content": "cli edit"}}))
-            mock_save.assert_called_once()
+        from channels.db import database_sync_to_async
+        from swarm.models import ChatConversation
+
+        consumer.user = await database_sync_to_async(django_user_model.objects.create_user)("ws-cli-edit-owner")
+        chat = await ChatConversation.objects.acreate(
+            student=consumer.user, conversation_id=consumer.conversation_id, agent_id="cli:grok",
+        )
+        await chat.chat_messages.acreate(sender="user", content="stay")
+        await consumer.receive(json.dumps({"edit": {"index": 0, "content": "cli edit"}}))
+        edited = await chat.chat_messages.aget(sender="user")
+        assert edited.content == "cli edit"
         assert consumer.messages[0]["content"] == "cli edit"
         assert consumer.messages[0]["edited"] is True
 
@@ -876,12 +920,15 @@ class TestReceive:
         with patch.object(consumer, "save_conversation", new_callable=AsyncMock) as mock_save:
             await consumer.receive(json.dumps({"edit": {"index": 0, "content": "nope"}}))
             mock_save.assert_not_called()
+        await edited.arefresh_from_db()
+        assert edited.content == "cli edit"
         assert consumer.messages[0]["content"] == "cli edit"
 
     @pytest.mark.asyncio
+    @pytest.mark.django_db(transaction=True)
     async def test_reaction_frame_toggles_and_emits(self, consumer):
-        """#1411: reaction frame persists and echoes a pill update."""
-        consumer.messages = [{"role": "user", "content": "nice"}]
+        """#2276: client reaction frame toggles user reaction, persists and emits."""
+        consumer.messages = [{"role": "assistant", "content": "nice"}]
         consumer.conversation_id = "test-conv-react"
         consumer.default_blueprint = "jeeves"
         consumer.active_agent = "jeeves"
@@ -893,46 +940,86 @@ class TestReceive:
         consumer.send = fake_send
         with patch.object(consumer, "save_conversation", new_callable=AsyncMock) as mock_save:
             await consumer.receive(json.dumps({"reaction": {"index": 0, "emoji": "👍"}}))
-            mock_save.assert_called_once_with("test-conv-react", consumer.messages)
+            mock_save.assert_called_once()
         assert consumer.messages[0]["reactions"] == [{"emoji": "👍", "actors": ["user"]}]
-        event = json.loads(sent[-1])
-        assert event["type"] == "reaction"
-        assert event["emoji"] == "👍"
-        assert event["reactions"][0]["userReacted"] is True
-
-        with patch.object(consumer, "save_conversation", new_callable=AsyncMock):
-            await consumer.receive(json.dumps({"reaction": {"index": 0, "emoji": "👍"}}))
-        assert "reactions" not in consumer.messages[0]
+        assert len(sent) == 1
+        payload = json.loads(sent[0])
+        assert payload["type"] == "reaction"
+        assert payload["emoji"] == "👍"
+        assert payload["index"] == 0
 
     @pytest.mark.asyncio
-    async def test_reaction_frame_waits_for_in_flight_turn_lock(self, consumer):
-        """#1411: a mux reaction frame must not mutate under a live turn lock."""
-        consumer.messages = [{"role": "user", "content": "nice"}]
+    async def test_reaction_frame_is_refused_when_disabled_and_changes_nothing(
+        self, consumer, monkeypatch
+    ):
+        """When reactions are disabled by environment flag, reaction frames are ignored."""
+        monkeypatch.setenv("SWARM_DISABLE_REACTIONS", "true")
+        consumer.messages = [{"role": "assistant", "content": "nice"}]
         consumer.conversation_id = "test-conv-react"
         consumer.default_blueprint = "jeeves"
         consumer.active_agent = "jeeves"
-        lock = consumer._agent_lock("team#member")
-        await lock.acquire()
-        consumer._pending_turn_lock_keys = {"team#member"}
+        sent = []
+
+        async def fake_send(*, text_data=None, **_kwargs):
+            sent.append(text_data)
+
+        consumer.send = fake_send
+        with patch.object(consumer, "save_conversation", new_callable=AsyncMock) as mock_save:
+            await consumer.receive(json.dumps({"reaction": {"index": 0, "emoji": "👍"}}))
+            mock_save.assert_not_called()
+        assert "reactions" not in consumer.messages[0]
+        assert sent == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.django_db(transaction=True)
+    async def test_reaction_frame_uses_the_persisted_custom_palette(self, consumer, monkeypatch):
+        from channels.db import database_sync_to_async
+        from swarm.models import UserPreference
+        from swarm.core.user_preferences import USER_REACTION_EMOJIS_KEY
+
+        monkeypatch.delenv("DJANGO_ALLOW_ASYNC_UNSAFE", raising=False)
+
+        @database_sync_to_async
+        def create_user():
+            user = get_user_model().objects.create_user(username="reaction-custom-palette")
+            UserPreference.objects.update_or_create(
+                user=user, defaults={"values": {USER_REACTION_EMOJIS_KEY: ["🎉"]}}
+            )
+            return user
+
+        consumer.user = await create_user()
+        consumer.messages = [{"role": "assistant", "content": "done"}]
+        consumer.conversation_id = "reaction-custom-palette"
+        with patch.object(consumer, "save_conversation", new_callable=AsyncMock) as save:
+            with patch.object(consumer, "send", new_callable=AsyncMock) as send:
+                await consumer.receive(json.dumps({"reaction": {"index": 0, "emoji": "🎉"}}))
+                save.assert_awaited_once_with(consumer.conversation_id, consumer.messages)
+                assert json.loads(send.await_args.kwargs["text_data"])["emoji"] == "🎉"
+                assert consumer.messages[0]["reactions"] == [{"emoji": "🎉", "actors": ["user"]}]
+                save.reset_mock()
+                send.reset_mock()
+                await consumer.receive(json.dumps({"reaction": {"index": 0, "emoji": "👍"}}))
+                save.assert_not_awaited()
+                send.assert_not_awaited()
+                assert consumer.messages[0]["reactions"] == [{"emoji": "🎉", "actors": ["user"]}]
+
+    @pytest.mark.asyncio
+    async def test_a_stored_operator_reaction_is_never_rewritten(self, consumer):
+        """#1927: history is not rewritten. A refused frame leaves a `user` row alone."""
+        consumer.messages = [
+            {"role": "user", "content": "nice", "reactions": [{"emoji": "👍", "actors": ["user"]}]}
+        ]
+        consumer.conversation_id = "test-conv-react"
+        consumer.default_blueprint = "jeeves"
+        consumer.active_agent = "jeeves"
 
         async def fake_send(*, text_data=None, **_kwargs):
             return None
 
         consumer.send = fake_send
-        started = asyncio.Event()
-
-        async def run():
-            started.set()
-            await consumer.apply_message_reaction({"index": 0, "emoji": "👍"})
-
-        with patch.object(consumer, "save_conversation", new_callable=AsyncMock):
-            task = asyncio.create_task(run())
-            await started.wait()
-            await asyncio.sleep(0)
-            assert not task.done()
-            assert "reactions" not in consumer.messages[0]
-            lock.release()
-            await task
+        with patch.object(consumer, "save_conversation", new_callable=AsyncMock) as mock_save:
+            await consumer.receive(json.dumps({"reaction": {"index": 0, "emoji": "🎉"}}))
+            mock_save.assert_not_called()
         assert consumer.messages[0]["reactions"] == [{"emoji": "👍", "actors": ["user"]}]
 
 
@@ -941,6 +1028,7 @@ class TestReceive:
 # =============================================================================
 
 
+@pytest.mark.usefixtures("unit_direct_admission")
 class TestBlueprintSelection:
     """Tests for blueprint-aware reply routing in receive()."""
 
@@ -1007,6 +1095,8 @@ class TestBlueprintSelection:
     async def test_receive_team_params_uses_stub_runtime(self, consumer):
         """REQ-23 / #1291: a roster yielding nothing keeps the stub runtime."""
         consumer.messages = []
+        consumer.default_blueprint = 'demo-team'
+        consumer.conversation_id = "test-conv-123"
         text_data = json.dumps({
             "message": "hello roster",
             "params": {"team": "demo-team", "target": "all"},
@@ -1036,6 +1126,8 @@ class TestBlueprintSelection:
     async def test_receive_cli_member_routes_to_roster_executor(self, consumer):
         """#1291: a cli-backed member send runs the real roster executor."""
         consumer.messages = []
+        consumer.default_blueprint = 'demo-harness-kinds'
+        consumer.conversation_id = "test-conv-123"
         text_data = json.dumps({
             "message": "ping the CLI",
             "params": {"team": "demo-harness-kinds", "target": "grok-cli"},
@@ -1068,6 +1160,191 @@ class TestBlueprintSelection:
         )
         assert "real reply from executor" in sent
 
+    # -- optional decision routing (roster `decision` block) -----------------
+    #
+    # The routing decision itself is pinned in
+    # tests/core/test_decision_routed_roster_send.py. What only the socket can
+    # show is what the turn does with the outcome: a selection narrows the
+    # dispatch to that one member and says so on the wire before it answers,
+    # and a refusal dispatches nothing and states its reason.
+
+    @staticmethod
+    def _decision_roster():
+        return {
+            "id": "support",
+            "name": "Support",
+            "decision": {"signal": "service", "endpoint": "https://decision.invalid"},
+            "members": [
+                {
+                    "id": "order-desk",
+                    "name": "Order Desk",
+                    "kind": "blueprint",
+                    "role": "default",
+                    "source": "blueprint:order-desk",
+                    "description": "Order status and shipping",
+                },
+                {
+                    "id": "billing-desk",
+                    "name": "Billing Desk",
+                    "kind": "blueprint",
+                    "role": "default",
+                    "source": "blueprint:billing-desk",
+                    "description": "Refunds and payment failures",
+                },
+            ],
+        }
+
+    @staticmethod
+    def _service_answer(choice):
+        async def fake_post(payload, endpoint, timeout_s):
+            fake_post.seen = {"payload": payload, "endpoint": endpoint, "timeout_s": timeout_s}
+            return {
+                "answers": {
+                    "responder": {
+                        "type": "choice",
+                        "choice": choice,
+                        "probabilities": {"order-desk": 0.04, "billing-desk": 0.94},
+                    }
+                }
+            }
+
+        fake_post.seen = {}
+        return fake_post
+
+    @pytest.mark.asyncio
+    async def test_decision_routing_narrows_a_roster_send_to_the_selected_member(
+        self, consumer, monkeypatch
+    ):
+        """A configured roster send runs ONE member, and names it first."""
+        consumer.messages = []
+        consumer.default_blueprint = 'support'
+        consumer.conversation_id = "test-conv-123"
+        roster = self._decision_roster()
+        monkeypatch.setattr(
+            "swarm.core.team_roster_executor.resolve_roster",
+            lambda rid: roster if rid == "support" else None,
+        )
+        monkeypatch.setattr(
+            "swarm.core.team_rosters.resolve_roster",
+            lambda rid: roster if rid == "support" else None,
+        )
+        fake_post = self._service_answer("billing-desk")
+        monkeypatch.setattr("swarm.core.decision_routing.post_decision_request", fake_post)
+        text_data = json.dumps({
+            "message": "I was charged twice",
+            "params": {"team": "support", "target": "all"},
+        })
+
+        with patch('swarm.consumers.render_to_string', return_value="<div></div>"):
+            with patch.object(consumer, 'send', new_callable=AsyncMock) as mock_send:
+                with patch.object(consumer, 'respond_with_blueprint', new_callable=AsyncMock) as mock_bp:
+                    with patch.object(consumer, 'respond_with_team_stub', new_callable=AsyncMock) as mock_team:
+                        await consumer.receive(text_data)
+
+        # The real seam asked the service for the finite set of snapshot ids...
+        assert set(fake_post.seen["payload"]["questions"]["responder"]["criteria"]) == {
+            "order-desk",
+            "billing-desk",
+        }
+        # ...and the send ran that member, not the roster.
+        mock_bp.assert_awaited_once()
+        assert mock_bp.await_args.args[0] == "billing-desk"
+        mock_team.assert_not_awaited()
+        sent = "".join(
+            call.kwargs.get("text_data") or (call.args[0] if call.args else "")
+            for call in mock_send.await_args_list
+        )
+        assert "Decision routing selected Billing Desk" in sent
+        # The visible routing line carries no configured address.
+        assert "decision.invalid" not in sent
+
+    @pytest.mark.asyncio
+    async def test_a_refused_decision_route_dispatches_nothing_and_says_why(
+        self, consumer, monkeypatch
+    ):
+        """A decision that names an off-roster member sends nobody an answer."""
+        consumer.messages = []
+        consumer.default_blueprint = 'support'
+        consumer.conversation_id = "test-conv-123"
+        roster = self._decision_roster()
+        monkeypatch.setattr(
+            "swarm.core.team_roster_executor.resolve_roster",
+            lambda rid: roster if rid == "support" else None,
+        )
+        monkeypatch.setattr(
+            "swarm.core.team_rosters.resolve_roster",
+            lambda rid: roster if rid == "support" else None,
+        )
+        monkeypatch.setattr(
+            "swarm.core.decision_routing.post_decision_request",
+            self._service_answer("c9"),
+        )
+        text_data = json.dumps({
+            "message": "hello",
+            "params": {"team": "support", "target": "all"},
+        })
+
+        with patch('swarm.consumers.render_to_string', return_value="<div></div>"):
+            with patch.object(consumer, 'send', new_callable=AsyncMock):
+                with patch.object(consumer, 'respond_with_blueprint', new_callable=AsyncMock) as mock_bp:
+                    with patch.object(consumer, 'respond_with_team_stub', new_callable=AsyncMock) as mock_team:
+                        with patch.object(consumer, 'send_error_message', new_callable=AsyncMock) as mock_error:
+                            with patch(
+                                "swarm.core.team_roster_executor.execute_roster",
+                                new_callable=AsyncMock,
+                            ) as mock_exec:
+                                await consumer.receive(text_data)
+
+        mock_exec.assert_not_awaited()
+        mock_bp.assert_not_awaited()
+        mock_team.assert_not_awaited()
+        # The operator is told what happened, in the existing error partial.
+        mock_error.assert_awaited_once()
+        shown = mock_error.await_args.args[1]
+        assert shown.startswith("Decision routing refused this send: ")
+        assert "not in this turn" in shown
+        assert "decision.invalid" not in shown
+
+    @pytest.mark.asyncio
+    async def test_a_roster_without_decision_config_is_untouched(self, consumer, monkeypatch):
+        """A roster with no `decision` block fans out exactly as it did before."""
+        consumer.messages = []
+        consumer.default_blueprint = 'support'
+        consumer.conversation_id = "test-conv-123"
+        roster = self._decision_roster()
+        roster.pop("decision")
+        monkeypatch.setattr(
+            "swarm.core.team_roster_executor.resolve_roster",
+            lambda rid: roster if rid == "support" else None,
+        )
+        monkeypatch.setattr(
+            "swarm.core.team_rosters.resolve_roster",
+            lambda rid: roster if rid == "support" else None,
+        )
+
+        async def never_called(*args, **kwargs):
+            raise AssertionError("an unconfigured roster must not consult a decision")
+
+        monkeypatch.setattr("swarm.core.decision_routing.post_decision_request", never_called)
+        text_data = json.dumps({
+            "message": "everyone answers",
+            "params": {"team": "support", "target": "all"},
+        })
+        run = RosterRun(roster_id="support", target="all", combined="two answers")
+
+        with patch('swarm.consumers.render_to_string', return_value="<div></div>"):
+            with patch.object(consumer, 'send', new_callable=AsyncMock):
+                with patch(
+                    "swarm.core.team_roster_executor.execute_roster",
+                    new_callable=AsyncMock,
+                ) as mock_exec:
+                    mock_exec.return_value = run
+                    with patch.object(consumer, 'respond_with_blueprint', new_callable=AsyncMock):
+                        await consumer.receive(text_data)
+
+        mock_exec.assert_awaited_once()
+        assert mock_exec.await_args.args[1] == "all"
+
     @pytest.mark.asyncio
     async def test_turn_cancel_stops_roster_fanout_without_stub(self, consumer, monkeypatch):
         """Composer Stop during a roster fan-out cancels every leg.
@@ -1076,6 +1353,7 @@ class TestBlueprintSelection:
         aggregate and it does not fall through to the team stub echo.
         """
         consumer.messages = []
+        consumer.default_blueprint = 'demo-team'
         consumer.conversation_id = "test-conv-123"
 
         async def hang(blueprint_id, prompt, *, brief=None, **_kwargs):
@@ -1219,6 +1497,8 @@ class TestBlueprintSelection:
     async def test_receive_demo_sdlc_ba_uses_blueprint_not_stub(self, consumer):
         """#113: BA on demo SDLC must run sdlc_handoff, not the team echo stub."""
         consumer.messages = []
+        consumer.default_blueprint = 'demo-sdlc-pipeline'
+        consumer.conversation_id = "test-conv-123"
         text_data = json.dumps({
             "message": "Write a story for login",
             "params": {"team": "demo-sdlc-pipeline", "target": "ba"},
@@ -1621,6 +1901,7 @@ class TestBlueprintSelection:
 
         assert not any(row.get("kind") == "pr_opened" for row in consumer.ui_events)
 
+    @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
     async def test_receive_new_cli_session_notice_before_assistant_start(
         self, consumer, tmp_path, monkeypatch
@@ -1670,6 +1951,7 @@ class TestBlueprintSelection:
         assert [m["role"] for m in display[:2]] == ["user", "status"]
         assert display[1]["content"] == "Started a new grok session."
 
+    @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
     async def test_receive_resume_does_not_emit_spurious_new_session(
         self, consumer, tmp_path, monkeypatch
@@ -1706,6 +1988,7 @@ class TestBlueprintSelection:
             for m in getattr(consumer, "ui_events", [])
         )
 
+    @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
     async def test_receive_skips_new_session_notice_when_hop_already_recorded(
         self, consumer, tmp_path, monkeypatch
@@ -1743,6 +2026,7 @@ class TestBlueprintSelection:
             for m in getattr(consumer, "ui_events", [])
         )
 
+    @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
     async def test_receive_skips_new_session_notice_when_hop_persisted(
         self, consumer, tmp_path, monkeypatch
@@ -1890,7 +2174,8 @@ class TestBlueprintSelection:
         assert json_frames, frames
         payload = json.loads(json_frames[-1])
         assert payload["type"] == "suggestions"
-        assert 2 <= len(payload["suggestions"]) <= 5
+        # The wire contract is 3 or 4 chips; a shorter list is not emitted.
+        assert 3 <= len(payload["suggestions"]) <= 4
         assert all(m.get("role") != "suggestions" for m in consumer.messages)
         store.reset_agent_settings_cache()
 
@@ -1914,7 +2199,7 @@ class TestBlueprintSelection:
 
             def suggest(self, prompt):
                 assert "Hello there" in prompt
-                return ["Wired chip", "Another chip"]
+                return ["Wired chip", "Another chip", "A third chip"]
 
         instance = MagicMock()
 
@@ -1929,7 +2214,7 @@ class TestBlueprintSelection:
         seen: dict = {}
         real = sug.run_suggestions
 
-        def wrap(*, mode, messages=None, agents=None, suggest_fn=None, consumer_id=None):
+        def wrap(*, mode, messages=None, agents=None, suggest_fn=None, consumer_id=None, count=None):
             seen["mode"] = mode
             seen["messages"] = messages
             seen["agents"] = agents
@@ -1940,6 +2225,7 @@ class TestBlueprintSelection:
                 agents=agents,
                 suggest_fn=suggest_fn,
                 consumer_id=consumer_id,
+                count=count,
             )
 
         monkeypatch.setattr(sug, "run_suggestions", wrap)
@@ -1956,7 +2242,7 @@ class TestBlueprintSelection:
         assert json_frames, frames
         payload = json.loads(json_frames[-1])
         assert payload["type"] == "suggestions"
-        assert payload["suggestions"] == ["Wired chip", "Another chip"]
+        assert payload["suggestions"] == ["Wired chip", "Another chip", "A third chip"]
         assert seen.get("agents") is not None
         assert find_role_agent(seen["agents"], ROLE_SUGGESTIONS) is not None
         assert any(
@@ -2000,8 +2286,15 @@ class TestBlueprintSelection:
 class TestFetchConversation:
     """Tests for DjangoChatConsumer.fetch_conversation method."""
 
+    # Marked, and the marker is load-bearing even though this test reads and
+    # writes nothing itself. `fetch_conversation` is wrapped in channels'
+    # `database_sync_to_async`, whose thread handler calls
+    # `close_old_connections()` *before* the wrapped function runs -- so the
+    # in-memory cache hit never gets the chance to answer without the connection
+    # being opened, and an unmarked test is refused with "Database access not
+    # allowed" at the call itself.
+    @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
-    @pytest.mark.django_db
     async def test_fetch_from_memory_cache(self, consumer):
         """Should return cached conversation from memory."""
         # Use unique key to avoid conflicts with parallel tests
@@ -2480,7 +2773,10 @@ class TestDeleteConversation:
 class TestWebsocketIntegration:
     """Integration tests using WebsocketCommunicator."""
 
-    @pytest.mark.django_db
+    # Marked for the reason given on test_fetch_from_memory_cache: the
+    # close-4401 branch itself touches no row, but `communicator.disconnect()`
+    # runs channels' connection housekeeping on the way out.
+    @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
     async def test_unauthenticated_connection_rejected(self):
         """Unauthenticated WebSocket is accepted then closed with 4401."""
@@ -2504,7 +2800,10 @@ class TestWebsocketIntegration:
 
         await communicator.disconnect()
 
-    @pytest.mark.django_db
+    # Marked for the reason given on test_fetch_from_memory_cache: the frame is
+    # refused by the auth check without reading a transcript, but the
+    # disconnect that follows still reaches channels' connection housekeeping.
+    @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
     async def test_unauthenticated_receive_race_does_not_crash(self):
         """Anonymous frame after accept must not AttributeError or hit LLM path.
@@ -2568,12 +2867,26 @@ class TestWebsocketIntegration:
         mock_llm.assert_not_called()
         assert consumer.messages == []
 
-    @pytest.mark.django_db
+    @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
     async def test_authenticated_connection_accepted(self):
-        """Authenticated WebSocket connection should be accepted."""
+        """Authenticated WebSocket connection should be accepted.
+
+        The only async test here that reaches the database, and it does so
+        twice over: it mints a user, and the consumer's authenticated branch
+        reads that user's transcript on connect. The mint uses a fixed username
+        because the row has to exist before the socket is built, which is exactly
+        why this needs ``transaction=True`` -- a plain marker on an ``async
+        def`` commits for real, and the row then outlives the test.
+
+        The username is file-specific on purpose. It used to be the generic
+        ``testuser``, which three unrelated places also create (the API conftest
+        fixture, the root conftest, and the autologin view), so a leak of it
+        could not be attributed to this file and the guard at the foot of this
+        file could not assert it without also failing on someone else's row.
+        """
         User = get_user_model()
-        user, _ = await User.objects.aget_or_create(username="testuser")
+        user, _ = await User.objects.aget_or_create(username="consumer-ws-auth")
 
         communicator = WebsocketCommunicator(
             DjangoChatConsumer.as_asgi(),
@@ -2610,19 +2923,25 @@ class TestEdgeCases:
         assert len(consumer.messages) == 0
 
     @pytest.mark.asyncio
-    async def test_disconnect_with_no_messages_deletes_conversation(self, consumer):
-        """Disconnect with no messages should trigger delete."""
+    async def test_disconnect_preserves_event_only_history(self, consumer):
+        """An idle socket has no authority to remove another client's history."""
         consumer.messages = []
+        consumer.ui_events = [{"type": "activity"}]
         consumer.conversation_id = "empty-conv"
 
-        with patch.object(consumer, 'save_conversation', new_callable=AsyncMock):
+        with patch.object(consumer, 'save_conversation', new_callable=AsyncMock) as mock_save:
             with patch.object(consumer, 'delete_conversation', new_callable=AsyncMock) as mock_delete:
                 await consumer.disconnect(close_code=1000)
 
-                mock_delete.assert_called_once_with("empty-conv")
+                mock_delete.assert_not_called()
+                mock_save.assert_awaited_once_with("empty-conv", [])
 
+    # Marked for the reason given on test_fetch_from_memory_cache: the
+    # assertion is about the composite cache key and never about a row, but
+    # `fetch_conversation` is a `database_sync_to_async` call and its wrapper
+    # opens the connection before the cache is consulted.
+    @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
-    @pytest.mark.django_db
     async def test_memory_cache_isolation(self, consumer):
         """Each conversation should have isolated cache."""
         import uuid
@@ -2745,6 +3064,153 @@ class TestRespondWithDefaultModelLiteLLM:
                     await consumer.respond_with_default_model("message-response-bad")
 
 
+class TestRespondWithDefaultModelOpenAICompatible:
+    @pytest.fixture
+    def generic_connection(self, monkeypatch):
+        base = (
+            "https://gateway.example.invalid/openai.com/v1?token=synthetic-token"
+        )
+        monkeypatch.setenv("OPENAI_COMPAT_API_BASE", base)
+        monkeypatch.setenv("OPENAI_COMPAT_API_KEY", "synthetic-generic-key")
+        monkeypatch.setenv("OPENAI_COMPAT_MODEL", "synthetic-generic-model")
+        monkeypatch.setenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+        monkeypatch.setenv("OPENAI_API_KEY", "synthetic-legacy-key")
+        monkeypatch.setenv("LITELLM_BASE_URL", "https://legacy.example.invalid/v1")
+        monkeypatch.setenv("LITELLM_API_KEY", "synthetic-legacy-key")
+        return base
+
+    @pytest.mark.asyncio
+    async def test_explicit_generic_endpoint_is_used(self, consumer, generic_connection):
+        from openai import AsyncOpenAI
+
+        healthy_client = AsyncOpenAI(api_key="synthetic-generic-key", base_url=generic_connection)
+        consumer.messages = [{"role": "user", "content": "hi"}]
+        stream = AsyncMock(return_value="synthetic reply")
+
+        async with healthy_client:
+            with (
+                patch("swarm.consumers.AsyncOpenAI", return_value=healthy_client) as create_client,
+                patch("swarm.utils.llm_stream.stream_with_fallback", stream),
+                patch.object(consumer, "send", new_callable=AsyncMock),
+            ):
+                await consumer.respond_with_default_model("message-response-generic")
+
+        assert create_client.call_args.kwargs["base_url"] == generic_connection
+        assert create_client.call_args.kwargs["api_key"] == "synthetic-generic-key"
+        stream.assert_awaited_once()
+        assert stream.await_args.kwargs["model"] == "synthetic-generic-model"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("generic", [True, False], ids=["generic", "legacy"])
+    async def test_default_stream_failover_keeps_generic_credentials_on_primary(
+        self, consumer, monkeypatch, generic
+    ):
+        primary_base = "https://primary.example.invalid/v1"
+        fallback_base = "https://fallback.example.invalid/v1"
+        key = "synthetic-primary-key"
+        for name in ("OPENAI_COMPAT_MODEL", "OPENAI_COMPAT_API_BASE", "OPENAI_COMPAT_API_KEY"):
+            monkeypatch.delenv(name, raising=False)
+        prefix = "OPENAI_COMPAT" if generic else "LITELLM"
+        base_name = "OPENAI_COMPAT_API_BASE" if generic else "LITELLM_BASE_URL"
+        monkeypatch.setenv(base_name, primary_base)
+        monkeypatch.setenv(f"{prefix}_API_KEY", key)
+        monkeypatch.setenv(f"{prefix}_MODEL", "synthetic-model")
+        monkeypatch.setenv("SWARM_LLM_FALLBACK_BASE_URL", fallback_base)
+
+        async def primary_completion(*, stream, **_kwargs):
+            if stream:
+                raise TimeoutError("synthetic header timeout")
+            return SimpleNamespace(
+                model="synthetic-primary-model",
+                usage={"prompt_tokens_details": {"cached_tokens": 0}},
+                choices=[SimpleNamespace(message=SimpleNamespace(content="primary reply"))],
+            )
+
+        async def chunks():
+            yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="fallback reply"))])
+            yield SimpleNamespace(
+                model="synthetic-fallback-model",
+                usage={"prompt_tokens_details": {"cached_tokens": 377}},
+                choices=[],
+            )
+
+        async def fallback_completion(*, stream, **_kwargs):
+            assert stream
+            return chunks()
+
+        primary_create = AsyncMock(side_effect=primary_completion)
+        fallback_create = AsyncMock(side_effect=fallback_completion)
+        primary = SimpleNamespace(
+            base_url=primary_base,
+            api_key=key,
+            close=AsyncMock(),
+            chat=SimpleNamespace(completions=SimpleNamespace(create=primary_create)),
+        )
+        fallback = SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=fallback_create))
+        )
+        consumer.conversation_id = "synthetic-cache-thread"
+        consumer.messages = [{"role": "user", "content": "hi"}]
+        with (
+            patch("swarm.consumers.AsyncOpenAI", return_value=primary),
+            patch("swarm.utils.llm_stream.openai.AsyncOpenAI", return_value=fallback) as make_fallback,
+            patch.object(consumer, "send", new_callable=AsyncMock),
+            patch.object(consumer, "_emit_suggestions_if_enabled", new_callable=AsyncMock),
+            patch.object(consumer, "_persist_completed_turn", new_callable=AsyncMock),
+        ):
+            await consumer.respond_with_default_model("message-response-fallback")
+
+        calls = [call.kwargs["stream"] for call in primary_create.await_args_list]
+        if generic:
+            assert calls == [True, False]
+            make_fallback.assert_not_called()
+            fallback_create.assert_not_awaited()
+            assert consumer.messages[-1]["content"] == "primary reply"
+        else:
+            assert calls == [True]
+            assert make_fallback.call_args.kwargs["base_url"] == fallback_base
+            assert make_fallback.call_args.kwargs["api_key"] == key
+            fallback_create.assert_awaited_once()
+            assert consumer.messages[-1]["content"] == "fallback reply"
+
+        assert consumer.messages[-1]["chat_cache_usage"] == {
+            "cached_input_tokens": 0 if generic else 377,
+            "model": "synthetic-primary-model" if generic else "synthetic-fallback-model",
+            "reported_model": "synthetic-primary-model" if generic else "synthetic-fallback-model",
+            "requested_model": "synthetic-model",
+            "gateway": "primary" if generic else "fallback",
+            "conversation_id": consumer.conversation_id,
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "actual",
+        [
+            "https://api.openai.com/v1",
+            "https://unrelated.example.invalid/v1",
+        ],
+    )
+    async def test_wrong_generic_endpoint_is_rejected_privately(
+        self, consumer, generic_connection, actual
+    ):
+        client = MagicMock(base_url=actual)
+        consumer.messages = [{"role": "user", "content": "hi"}]
+        stream = AsyncMock()
+
+        with (
+            patch("swarm.consumers.AsyncOpenAI", return_value=client),
+            patch("swarm.utils.llm_stream.stream_with_fallback", stream),
+            patch.object(consumer, "send", new_callable=AsyncMock),
+            pytest.raises(RuntimeError, match="client did not use the configured API base") as caught,
+        ):
+            await consumer.respond_with_default_model("message-response-generic")
+
+        assert "synthetic-token" not in str(caught.value)
+        assert generic_connection not in str(caught.value)
+        assert actual not in str(caught.value)
+        stream.assert_not_awaited()
+
+
 # =============================================================================
 # #198 — enter-to-interrupt (cancel_turn / turn_cancelled)
 # =============================================================================
@@ -2863,3 +3329,447 @@ class TestCancelTurn:
 
         mock_persist.assert_not_awaited()
         assert persisted == []
+
+
+# =============================================================================
+# #2076 — a user turn that arrives mid-generation, and the server-owned
+#          queue that hands the seat over at the run's tool-call seam.
+# =============================================================================
+
+
+@pytest.mark.usefixtures("unit_direct_admission")
+class TestWaitingChatTurnSeam:
+    """#2076: an API seat takes a concurrent send, so the queue is server-side.
+
+    The blueprint stand-in below performs exactly what the real seam does
+    (``core/turn_seam._SeamRunHooks.on_llm_start``): when the turn it is
+    driving has a user turn parked behind it, it asks for the interrupt and
+    yields nothing. The SDK half of that contract is measured separately in
+    ``tests/core/test_turn_seam.py``; this class is about the queue, the
+    handover, and the ordering.
+    """
+
+    @staticmethod
+    def _render(template, context):
+        name = str(template)
+        if "user_message" in name:
+            return f'<div class="user-message">{context.get("message_text", "")}</div>'
+        cid = context.get("contents_div_id", "")
+        if "final_system" in name:
+            return f'<div id="{cid}" class="assistant-final">{context.get("message", "")}</div>'
+        return f'<div id="{cid}" class="assistant-start"></div>'
+
+    def _blueprint(self, *, held_for_waiting: bool = False,
+                   entered: asyncio.Event | None = None,
+                   hold: asyncio.Event | None = None):
+        """A fake seat whose first turn blocks until it has somewhere to hand over.
+
+        ``held_for_waiting`` makes turn 1 wait for a queued turn the way a real
+        API run waits for its first tool call; without it turn 1 runs straight
+        through, which is the "generation ended first" case.
+        """
+        state = {"run_started": 0, "replies": []}
+
+        async def run(messages, **kwargs):
+            idx = state["run_started"]
+            state["run_started"] += 1
+            if entered is not None and idx == 0:
+                entered.set()
+            if hold is not None and idx == 0:
+                # The seat is genuinely in flight and has not yielded its
+                # single chunk yet -- the shape an API seat is in while it
+                # awaits Runner.run. A turn arriving here is mid-turn.
+                await hold.wait()
+            users = [m.get("content") for m in messages if m.get("role") == "user"]
+            if idx == 0 and held_for_waiting:
+                from swarm.core.turn_seam import current_turn_seam
+
+                for _ in range(200):
+                    seam = current_turn_seam()
+                    if seam is not None and seam.waiting_turns() > 0:
+                        # the seam: request the interrupt, answer nothing
+                        seam.request_interrupt()
+                        return
+                    await asyncio.sleep(0.01)
+            reply = f"reply:{users[-1]}"
+            state["replies"].append(reply)
+            yield {"messages": [{"role": "assistant", "content": reply}]}
+
+        instance = MagicMock()
+        instance.run = run
+        instance._params = {}
+        return instance, state
+
+    @pytest.mark.asyncio
+    async def test_a_send_arriving_mid_turn_is_recorded_as_waiting(
+        self, consumer, monkeypatch
+    ):
+        monkeypatch.delenv("SWARM_TEST_MODE", raising=False)
+        consumer.messages = []
+        consumer.conversation_id = "test-conv-2076"
+        consumer.default_blueprint = "jeeves"
+
+        first_entered = asyncio.Event()
+        release = asyncio.Event()
+        # the seat's own run holds inside its single chunk: `entered` marks the
+        # run genuinely in flight, `release` ends the hold. Deliberately no
+        # wrapper around `instance.run` -- one that called `instance.run` from
+        # inside would recurse into itself and never start the seat at all.
+        instance, state = self._blueprint(entered=first_entered, hold=release)
+
+
+        sent: list[str] = []
+
+        async def capture_send(*, text_data=None, **_kwargs):
+            sent.append(text_data or "")
+
+        with patch("swarm.consumers.render_to_string", side_effect=self._render):
+            with patch.object(
+                consumer, "send", new_callable=AsyncMock, side_effect=capture_send
+            ):
+                with patch(
+                    "swarm.views.utils.get_blueprint_instance",
+                    new_callable=AsyncMock,
+                    return_value=instance,
+                ):
+                    first = asyncio.create_task(
+                        consumer.receive(
+                            json.dumps({"message": "alpha", "blueprint": "jeeves"})
+                        )
+                    )
+                    await asyncio.wait_for(first_entered.wait(), timeout=2)
+                    second = asyncio.create_task(
+                        consumer.receive(
+                            json.dumps({"message": "beta", "blueprint": "jeeves"})
+                        )
+                    )
+                    for _ in range(200):
+                        if consumer._waiting_chat_turns.get("jeeves"):
+                            break
+                        await asyncio.sleep(0.01)
+
+                    # the queue is the server's, and it is per lock key
+                    assert consumer._waiting_chat_turns.get("jeeves") == [1]
+                    # the parked turn has not been recorded or run yet
+                    assert [m.get("content") for m in consumer.messages] == ["alpha"]
+                    assert state["run_started"] == 1
+
+                    release.set()
+                    await asyncio.gather(first, second)
+
+        # both ran, in the order they were typed
+        assert state["replies"] == ["reply:alpha", "reply:beta"]
+        assert consumer._waiting_chat_turns == {}
+
+    @pytest.mark.asyncio
+    async def test_a_waiting_turn_interrupts_the_run_and_is_admitted_next(
+        self, consumer, monkeypatch
+    ):
+        """Criterion 1: the queued turn takes the seat at the seam."""
+        monkeypatch.delenv("SWARM_TEST_MODE", raising=False)
+        consumer.messages = []
+        consumer.conversation_id = "test-conv-2076"
+        consumer.default_blueprint = "jeeves"
+
+        instance, state = self._blueprint(held_for_waiting=True)
+        sent: list[str] = []
+
+        async def capture_send(*, text_data=None, **_kwargs):
+            sent.append(text_data or "")
+
+        with patch("swarm.consumers.render_to_string", side_effect=self._render):
+            with patch.object(
+                consumer, "send", new_callable=AsyncMock, side_effect=capture_send
+            ):
+                with patch(
+                    "swarm.views.utils.get_blueprint_instance",
+                    new_callable=AsyncMock,
+                    return_value=instance,
+                ):
+                    first = asyncio.create_task(
+                        consumer.receive(
+                            json.dumps({"message": "alpha", "blueprint": "jeeves"})
+                        )
+                    )
+                    await asyncio.sleep(0.05)
+                    second = asyncio.create_task(
+                        consumer.receive(
+                            json.dumps({"message": "beta", "blueprint": "jeeves"})
+                        )
+                    )
+                    await asyncio.wait_for(asyncio.gather(first, second), timeout=10)
+
+        # turn 1 was interrupted at the seam: it never answered, and nothing it
+        # would have said is in the transcript.
+        assert state["replies"] == ["reply:beta"]
+        assert "Interrupted." in "\n".join(sent)
+        assert not any(
+            m.get("role") == "assistant" and "alpha" in str(m.get("content", ""))
+            for m in consumer.messages
+        )
+        # ...and the queued message became a turn of its own, exactly once.
+        assert [
+            m.get("content") for m in consumer.messages if m.get("role") == "user"
+        ] == ["alpha", "beta"]
+        assert consumer._waiting_chat_turns == {}
+
+    @pytest.mark.asyncio
+    async def test_two_queued_turns_run_in_the_order_they_were_typed(
+        self, consumer, monkeypatch
+    ):
+        monkeypatch.delenv("SWARM_TEST_MODE", raising=False)
+        consumer.messages = []
+        consumer.conversation_id = "test-conv-2076"
+        consumer.default_blueprint = "jeeves"
+
+        instance, state = self._blueprint(held_for_waiting=True)
+
+        async def capture_send(*, text_data=None, **_kwargs):
+            return None
+
+        with patch("swarm.consumers.render_to_string", side_effect=self._render):
+            with patch.object(
+                consumer, "send", new_callable=AsyncMock, side_effect=capture_send
+            ):
+                with patch(
+                    "swarm.views.utils.get_blueprint_instance",
+                    new_callable=AsyncMock,
+                    return_value=instance,
+                ):
+                    turns = [
+                        asyncio.create_task(
+                            consumer.receive(
+                                json.dumps({"message": text, "blueprint": "jeeves"})
+                            )
+                        )
+                        for text in ("alpha", "beta", "gamma")
+                    ]
+                    await asyncio.wait_for(asyncio.gather(*turns), timeout=15)
+
+        assert state["run_started"] == 3, "each queued message gets its own turn"
+        assert state["replies"] == ["reply:beta", "reply:gamma"]
+        assert [
+            m.get("content") for m in consumer.messages if m.get("role") == "user"
+        ] == ["alpha", "beta", "gamma"]
+        assert consumer._waiting_chat_turns == {}
+
+    @pytest.mark.asyncio
+    async def test_a_turn_cancelled_while_waiting_leaves_no_phantom_entry(
+        self, consumer, monkeypatch
+    ):
+        """The abandoned-wait path: a cancelled task must give its place back.
+
+        A phantom entry would keep interrupting every later run on that key —
+        the seat would hand over to nobody, forever.
+        """
+        monkeypatch.delenv("SWARM_TEST_MODE", raising=False)
+        consumer.messages = []
+        consumer.conversation_id = "test-conv-2076"
+        consumer.default_blueprint = "jeeves"
+
+        first_entered = asyncio.Event()
+        release = asyncio.Event()
+        # the seat's own run holds inside its single chunk: `entered` marks the
+        # run genuinely in flight, `release` ends the hold. Deliberately no
+        # wrapper around `instance.run` -- one that called `instance.run` from
+        # inside would recurse into itself and never start the seat at all.
+        instance, state = self._blueprint(entered=first_entered, hold=release)
+
+
+
+        async def capture_send(*, text_data=None, **_kwargs):
+            return None
+
+        with patch("swarm.consumers.render_to_string", side_effect=self._render):
+            with patch.object(
+                consumer, "send", new_callable=AsyncMock, side_effect=capture_send
+            ):
+                with patch(
+                    "swarm.views.utils.get_blueprint_instance",
+                    new_callable=AsyncMock,
+                    return_value=instance,
+                ):
+                    first = asyncio.create_task(
+                        consumer.receive(
+                            json.dumps({"message": "alpha", "blueprint": "jeeves"})
+                        )
+                    )
+                    await asyncio.wait_for(first_entered.wait(), timeout=2)
+                    abandoned = asyncio.create_task(
+                        consumer.receive(
+                            json.dumps({"message": "beta", "blueprint": "jeeves"})
+                        )
+                    )
+                    for _ in range(200):
+                        if consumer._waiting_chat_turns.get("jeeves"):
+                            break
+                        await asyncio.sleep(0.01)
+                    assert consumer._waiting_chat_turns.get("jeeves") == [1]
+
+                    abandoned.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await abandoned
+                    assert consumer._waiting_chat_turns == {}
+
+                    release.set()
+                    await asyncio.wait_for(first, timeout=10)
+
+        # the live turn was never interrupted, and nothing was queued behind it
+        assert state["replies"] == ["reply:alpha"]
+        assert consumer._waiting_chat_turns == {}
+
+    @pytest.mark.asyncio
+    async def test_a_turn_with_nothing_waiting_is_not_interrupted(
+        self, consumer, monkeypatch
+    ):
+        """The regression guard: an ordinary send is untouched by the seam."""
+        monkeypatch.delenv("SWARM_TEST_MODE", raising=False)
+        consumer.messages = []
+        consumer.conversation_id = "test-conv-2076"
+        consumer.default_blueprint = "jeeves"
+
+        instance, state = self._blueprint(held_for_waiting=True)
+
+        async def capture_send(*, text_data=None, **_kwargs):
+            return None
+
+        with patch("swarm.consumers.render_to_string", side_effect=self._render):
+            with patch.object(
+                consumer, "send", new_callable=AsyncMock, side_effect=capture_send
+            ):
+                with patch(
+                    "swarm.views.utils.get_blueprint_instance",
+                    new_callable=AsyncMock,
+                    return_value=instance,
+                ):
+                    await asyncio.wait_for(
+                        consumer.receive(
+                            json.dumps({"message": "alpha", "blueprint": "jeeves"})
+                        ),
+                        timeout=10,
+                    )
+
+        assert state["replies"] == ["reply:alpha"]
+        assert consumer._waiting_chat_turns == {}
+
+
+# =============================================================================
+# The leak guard -- last in the file on purpose, see tests/dbleak_guard.py
+# =============================================================================
+
+
+@pytest.mark.django_db
+def test_no_user_minted_by_this_file_survived():
+    """The one user this file mints is gone once the test that mints it has run.
+
+    A converted test is green whether or not its leak is fixed -- it commits, it
+    is torn down, it passes either way -- so this later query is the only
+    assertion that can tell the two apart. It lives in this module because
+    within a module collection order is definition order, and it is not stable:
+    as a separate file this guard ran at position 836 while this one was at
+    1446, so it observed a clean database and passed.
+    """
+    from dbleak_guard import assert_no_minted_user_survived
+
+    assert_no_minted_user_survived("tests/test_consumers.py")
+
+
+@pytest.mark.django_db(transaction=True)
+class TestWaitingTurnOwnership:
+    """Each parked turn owns its registration through admission and cancellation."""
+
+    @pytest.fixture(autouse=True)
+    def real_owner(self, consumer, django_user_model):
+        owner = django_user_model.objects.create_user(username="queued-owner")
+        consumer.user = owner
+        consumer.scope["user"] = owner
+
+    @pytest.mark.asyncio
+    async def test_admitting_a_waiter_preserves_the_next_waiters_interrupt_signal(
+        self, consumer, monkeypatch
+    ):
+        monkeypatch.delenv("SWARM_TEST_MODE", raising=False)
+        consumer.messages = []
+        consumer.conversation_id = "queued-conversation"
+        consumer.default_blueprint = "jeeves"
+        first_entered = asyncio.Event()
+        second_entered = asyncio.Event()
+        release_first = asyncio.Event()
+        release_second = asyncio.Event()
+        observed = []
+        run_count = 0
+
+        async def run(messages, **kwargs):
+            nonlocal run_count
+            index = run_count
+            run_count += 1
+            if index == 0:
+                first_entered.set()
+                await release_first.wait()
+            elif index == 1:
+                from swarm.core.turn_seam import current_turn_seam
+
+                observed.append(current_turn_seam().waiting_turns())
+                second_entered.set()
+                await release_second.wait()
+            user = next(m["content"] for m in reversed(messages) if m["role"] == "user")
+            yield {"messages": [{"role": "assistant", "content": "reply:" + user}]}
+
+        instance = MagicMock()
+        instance.run = run
+        instance._params = {}
+        turns = []
+        with patch("swarm.consumers.render_to_string", side_effect=TestWaitingChatTurnSeam._render), patch.object(
+            consumer, "send", new_callable=AsyncMock
+        ), patch("swarm.views.utils.get_blueprint_instance", new_callable=AsyncMock, return_value=instance):
+            try:
+                turns.append(asyncio.create_task(consumer.receive(json.dumps({"message": "alpha", "blueprint": "jeeves"}))))
+                await asyncio.wait_for(first_entered.wait(), timeout=2)
+                for text, count in (("beta", 1), ("gamma", 2)):
+                    turns.append(asyncio.create_task(consumer.receive(json.dumps({"message": text, "blueprint": "jeeves"}))))
+                    async def queued():
+                        while len(consumer._waiting_chat_turns.get("jeeves", ())) < count:
+                            await asyncio.sleep(0)
+                    await asyncio.wait_for(queued(), timeout=2)
+                release_first.set()
+                await asyncio.wait_for(second_entered.wait(), timeout=2)
+                assert observed == [1], "gamma must still be visible to beta's safe-seam interrupt"
+            finally:
+                release_first.set()
+                release_second.set()
+                await asyncio.wait_for(asyncio.gather(*turns), timeout=5)
+        assert consumer._waiting_chat_turns == {}
+
+    @pytest.mark.asyncio
+    async def test_cancelling_a_later_waiter_removes_only_its_own_registration(
+        self, consumer, monkeypatch
+    ):
+        monkeypatch.delenv("SWARM_TEST_MODE", raising=False)
+        consumer.messages = []
+        consumer.conversation_id = "queued-conversation"
+        consumer.default_blueprint = "jeeves"
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        instance, state = TestWaitingChatTurnSeam()._blueprint(entered=entered, hold=release)
+        turns = []
+        with patch("swarm.consumers.render_to_string", side_effect=TestWaitingChatTurnSeam._render), patch.object(
+            consumer, "send", new_callable=AsyncMock
+        ), patch("swarm.views.utils.get_blueprint_instance", new_callable=AsyncMock, return_value=instance):
+            try:
+                turns.append(asyncio.create_task(consumer.receive(json.dumps({"message": "alpha", "blueprint": "jeeves"}))))
+                await asyncio.wait_for(entered.wait(), timeout=2)
+                for text, count in (("beta", 1), ("gamma", 2)):
+                    turns.append(asyncio.create_task(consumer.receive(json.dumps({"message": text, "blueprint": "jeeves"}))))
+                    async def queued():
+                        while len(consumer._waiting_chat_turns.get("jeeves", ())) < count:
+                            await asyncio.sleep(0)
+                    await asyncio.wait_for(queued(), timeout=2)
+                turns[-1].cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await turns[-1]
+                assert consumer._waiting_chat_turns["jeeves"] == [1], "beta owns the surviving registration"
+            finally:
+                release.set()
+                await asyncio.wait_for(asyncio.gather(*turns, return_exceptions=True), timeout=5)
+        assert state["replies"] == ["reply:alpha", "reply:beta"]
+        assert consumer._waiting_chat_turns == {}

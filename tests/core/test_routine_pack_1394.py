@@ -658,7 +658,7 @@ def test_export_strips_ids_at_ellipsis_without_eating_dotted_neighbors():
         "codey",
         {
             "name": "Inbox",
-            "instruction": "Ping ops@acme.example... and keep ops@acme.example.com.",
+            "instruction": "Ping ops@acme.example... and keep ops@fixture-domain-2.test.",
             "trigger": {"kind": "mailbox_message", "sender": "ops@acme.example"},
         },
     )
@@ -667,7 +667,7 @@ def test_export_strips_ids_at_ellipsis_without_eating_dotted_neighbors():
     repo = by_name["Ship notes"]["instruction"]
     mail = by_name["Inbox"]["instruction"]
     assert repo == "See {{owner_repo}}. Then {{owner_repo}}... later. Leave acme/widgets.docs."
-    assert mail == "Ping {{sender}}... and keep ops@acme.example.com."
+    assert mail == "Ping {{sender}}... and keep ops@fixture-domain-2.test."
 
 
 def test_export_strips_ids_after_an_ellipsis_without_eating_dotted_prefixes():
@@ -687,7 +687,7 @@ def test_export_strips_ids_after_an_ellipsis_without_eating_dotted_prefixes():
         {
             "name": "Inbox",
             "instruction": (
-                "Ping ...ops@acme.example later. Also ops@acme.example...ops@acme.example. "
+                "Ping ...ops@acme.example later. Also ops@fixture-domain-1.test@acme.example. "
                 "Leave team.ops@acme.example."
             ),
             "trigger": {"kind": "mailbox_message", "sender": "ops@acme.example"},

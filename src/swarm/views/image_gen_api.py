@@ -1,4 +1,4 @@
-"""REST for Settings image-gen + per-agent still avatars (REQ-83 / #436).
+"""REST for Settings image-gen + per-agent still avatars (REQ-83).
 
 GET/PATCH ``/v1/image-gen/`` — base URL, model id, api-key env name only.
 POST ``/v1/agents/<id>/avatar/generate/`` — still avatar from the configured

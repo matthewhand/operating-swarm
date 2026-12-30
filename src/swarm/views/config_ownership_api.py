@@ -1,4 +1,4 @@
-"""REST surface for #776 config ownership (Full coverage / hybrid).
+"""REST surface for config ownership (Full coverage / hybrid).
 
 GET    /v1/config-ownership/              inventory + decision + force-env
 GET    /v1/config/sections/<section>/     redacted WebUI-owned section
@@ -11,6 +11,7 @@ Plaintext secrets are refused. Responses never include secret values.
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema, inline_serializer
@@ -20,6 +21,9 @@ from rest_framework.views import APIView
 
 from swarm.auth import api_permission_classes
 from swarm.core import config_ownership as ownership
+from swarm.core import llm_connection_policy
+from swarm.core import llm_profile_credentials
+from swarm.core import remotes as remotes_core
 
 logger = logging.getLogger(__name__)
 
@@ -109,19 +113,48 @@ class ConfigSectionView(APIView):
             return Response({"error": "entries must be an object."}, status=status.HTTP_400_BAD_REQUEST)
         if upsert is not None and not isinstance(upsert, dict):
             return Response({"error": "upsert must be an object."}, status=status.HTTP_400_BAD_REQUEST)
+        # #1828 — this is the write path the Settings LLM-profile form uses, and
+        # it replaces each profile dict wholesale. Without this, editing a
+        # profile's base URL erased its stored credential even though the client
+        # never mentioned one: the upserted dict simply had no `api_key`. The
+        # rule is the same one `POST /v1/llm-profiles/` applies — an absent or
+        # blank credential keeps what is stored.
+        # #1817 — the three connection fields (`enabled`, `model_ids`,
+        # `prefix_id`) need the same non-destructive merge, for the same reason.
+        # A save through this path must not switch a connection off, empty its
+        # allowlist or strip its prefix by omission.
+        # `is_llm_upsert`, not `stored_llm is not None`: an empty config has no
+        # `llm` section at all, and that is exactly the case where the merge has
+        # the most work to do. The original condition was `stored_cfg.get("llm")`
+        # being *passed in* as `None`, which both merge helpers read as `{}`.
+        stored_llm: Any = None
+        merge_llm = section == "llm" and isinstance(upsert, dict) and bool(upsert)
+        if merge_llm:
+            # The *raw* stored section, not the redacted view: this is a merge,
+            # not a response, and it must read the reference as it was written.
+            # `None` resolves the same default path `persist_webui_section` uses.
+            stored_cfg, _ = remotes_core.load_raw_config()
+            stored_llm = stored_cfg.get("llm")
         try:
+            if merge_llm:
+                upsert = llm_connection_policy.merge_section_fields(
+                    stored_llm,
+                    llm_profile_credentials.merge_section_upsert(stored_llm, upsert),
+                )
             data, path = ownership.persist_webui_section(
                 section,
                 entries=entries,
                 upsert=upsert,
                 delete=delete,
             )
+        except llm_connection_policy.ConnectionPolicyError as exc:
+            return _error_response(ownership.ConfigOwnershipError(str(exc), code=exc.code))
         except ownership.ConfigOwnershipError as exc:
             return _error_response(exc)
-        except OSError as exc:
+        except OSError:
             logger.exception("Failed to persist config section %s", section)
             return Response(
-                {"error": f"failed to persist: {exc}"},
+                {"error": "Failed to persist configuration section."},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
         return Response(

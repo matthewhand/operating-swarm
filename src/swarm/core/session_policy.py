@@ -6,7 +6,7 @@ When ``new_chat_per_task`` is on:
 * each user task / CoS handoff / ``as_tool`` invocation gets an empty session
 * several such sessions may run concurrently for the same agent definition
 * API agents: swarm creates the session (do not continue ``previous_response_id``)
-* CLI / remote: do **not** resume a stored session id (#369 still applies when off)
+* CLI / remote: do **not** resume a stored session id (still applies when off)
 """
 
 from __future__ import annotations
@@ -22,8 +22,12 @@ from swarm.core.agent_settings import (
 from swarm.core.chat_store import conversation_id_for, normalize_agent_id, user_key_for
 from swarm.core.cli_sessions import sanitize_cli_session_id
 
-# In-process registry of concurrent task sessions (also mirrored on disk).
-_ACTIVE: dict[tuple[str, str], list[str]] = {}
+# In-process registry of the task sessions a live turn is running on. The value
+# is a per-conversation count, not a set: ADR-017 PR-1 lets two member turns of
+# one seat interleave (``lock_key`` is ``"<agent>#<member>"``) and both carry
+# the socket's ``conversation_id``, so the first ``release_active_session`` must
+# only drop the count rather than un-register a thread that is still running.
+_ACTIVE: dict[tuple[str, str], dict[str, int]] = {}
 
 
 @dataclass(frozen=True)
@@ -40,7 +44,7 @@ class TaskSession:
 
 
 def should_resume_external_session(agent_id: str | None) -> bool:
-    """CLI/remote resume (#369). False when new-chat-per-task is on."""
+    """CLI/remote resume. False when new-chat-per-task is on."""
     if not (agent_id or "").strip():
         return True
     return not is_new_chat_per_task(agent_id)
@@ -113,35 +117,61 @@ def mint_task_conversation_id(
 
 
 def register_active_session(user_key: str, agent_id: str, conversation_id: str) -> None:
-    """Remember a running task session so the rail can show a count."""
+    """Count one live turn on a conversation, so the rail can show a count.
+
+    Only a turn may call this. Allocating a task session is **not** a turn —
+    see ``allocate_task_session`` — and registering at the mint made an on-mode
+    thread claim ``status="running"`` forever, because nothing released it.
+    """
     key = (str(user_key), normalize_agent_id(agent_id))
     cid = (conversation_id or "").strip()
     if not cid:
         return
-    bucket = _ACTIVE.setdefault(key, [])
-    if cid not in bucket:
-        bucket.append(cid)
+    bucket = _ACTIVE.setdefault(key, {})
+    bucket[cid] = bucket.get(cid, 0) + 1
+
+
+def release_active_session(
+    user_key: str, agent_id: str, conversation_id: str
+) -> bool:
+    """Give one live turn's registration back. ``True`` when it was the last.
+
+    Idempotent and safe when there is nothing to release: a caller whose turn
+    was never registered, or whose conversation was already given back, gets
+    ``False`` and leaves every other registration untouched. The emptied key is
+    dropped so the registry cannot grow without bound for the life of the
+    process, which is the other half of the limit ``A-052`` recorded.
+    """
+    key = (str(user_key), normalize_agent_id(agent_id))
+    cid = (conversation_id or "").strip()
+    if not cid:
+        return False
+    bucket = _ACTIVE.get(key)
+    if not bucket or cid not in bucket:
+        return False
+    live = bucket[cid] - 1
+    if live > 0:
+        bucket[cid] = live
+        return False
+    bucket.pop(cid, None)
+    if not bucket:
+        _ACTIVE.pop(key, None)
+    return True
 
 
 def list_active_task_sessions(user_key: str, agent_id: str) -> list[str]:
-    """In-process concurrent session ids for one agent (plus disk, if any)."""
-    key = (str(user_key), normalize_agent_id(agent_id))
-    memory = list(_ACTIVE.get(key) or [])
-    try:
-        from swarm.core import chat_store
+    """Conversation ids this process holds a live turn on, for one seat.
 
-        disk = [
-            row.get("conversation_id") or ""
-            for row in chat_store.list_sessions(user_key, agent_id)
-            if row.get("conversation_id")
-        ]
-    except Exception:
-        disk = []
-    seen: list[str] = []
-    for cid in memory + disk:
-        if cid and cid not in seen:
-            seen.append(cid)
-    return seen
+    Only a live registration counts. A stored chat record is a conversation,
+    not a running turn: unioning ``chat_store.list_sessions`` in here made every
+    conversation in the seat report ``status="running"`` while
+    ``GET /v1/cli-agents/runs/`` answered ``running: false``, and the picker
+    sorts running rows first. A spawned CLI child's liveness is
+    ``core.cli_run_registry.list_cli_runs`` (re-checked per read); the session
+    list view unions that with these registrations.
+    """
+    key = (str(user_key), normalize_agent_id(agent_id))
+    return [cid for cid, live in (_ACTIVE.get(key) or {}).items() if live > 0 and cid]
 
 
 def clear_active_sessions() -> None:
@@ -149,8 +179,17 @@ def clear_active_sessions() -> None:
     _ACTIVE.clear()
 
 
-def _persist_empty_task_record(user, user_key: str, agent_id: str, conversation_id: str) -> None:
-    """Write an empty chat-JSON record (and a Django row when the user is real)."""
+def _persist_empty_task_record(
+    user, user_key: str, agent_id: str, conversation_id: str
+) -> str:
+    """Write an empty chat-JSON record (and a Django row when the user is real).
+
+    Returns the id that actually became a conversation, which is *not* always
+    the one passed in: :func:`agent_sessions.persist_allocated_session`
+    substitutes a fresh id for a retired one, and the caller has to report the
+    substitute or the operator is sent to a thread that refuses every write.
+    Falls back to the requested id whenever there is no real user to persist.
+    """
     from swarm.core import chat_store
 
     try:
@@ -164,16 +203,17 @@ def _persist_empty_task_record(user, user_key: str, agent_id: str, conversation_
     except Exception:
         pass
     if getattr(user, "is_authenticated", False) is not True:
-        return
+        return conversation_id
     pk = getattr(user, "pk", None)
     if not isinstance(pk, int):
-        return
+        return conversation_id
     try:
         from swarm.core.agent_sessions import persist_allocated_session
 
-        persist_allocated_session(user, agent_id, conversation_id, empty=True)
+        row = persist_allocated_session(user, agent_id, conversation_id, empty=True)
     except Exception:
-        pass
+        return conversation_id
+    return str(getattr(row, "conversation_id", "") or conversation_id)
 
 
 def allocate_task_session(
@@ -186,8 +226,32 @@ def allocate_task_session(
     """Pick the conversation id for one user task / CoS handoff / as_tool call.
 
     Off: deterministic ``conversation_id_for(user, agent)`` (reuse).
-    On: mint a unique empty session, persist an empty record, and register it
-    as concurrent.
+    On: mint a unique empty session and persist an empty record.
+
+    Neither branch may hand back a **retired** id. ``task_id`` makes the
+    on-mode id deterministic (``task-<pk>-<agent>-<task_id>``), so a named
+    task re-derives the same id on every run — and once the operator empties
+    the trash, or archives that thread, that id is retired: every write to it
+    is refused and the read path hides it, so the task runs to completion with
+    its turns dropped and nothing on screen.
+
+    The substitution happens one step later, in
+    :func:`agent_sessions.persist_allocated_session`, and this function takes
+    the id it is given back from it. It cannot be done here: retirement lives
+    in the database, and this is called from event-loop contexts where the
+    synchronous ORM raises — the JSON write below already carries that
+    constraint.
+
+    **Allocating is not running, so this does not register.** It used to, and
+    that was the limit ``A-052`` recorded: the websocket mints on connect
+    (``chat/conversations_mixin.fetch_conversation``), ``POST
+    /v1/agents/<id>/task-session/`` mints for the operator's New-session
+    button, and every ``as_tool`` / cross-team handoff mints for a *target*
+    seat whose turn is dispatched later — none of which is a turn, and none of
+    which had anywhere to release. The websocket chat turn now calls
+    :func:`register_active_session` on the conversation it runs on and
+    :func:`release_active_session` in the same ``finally`` that closes the
+    turn's bookends.
     """
     agent = normalize_agent_id(agent_id)
     on = is_new_chat_per_task(agent) if new_chat_per_task is None else bool(new_chat_per_task)
@@ -206,8 +270,7 @@ def allocate_task_session(
         uk = user_key_for(user)
     except Exception:
         uk = "u0"
-    register_active_session(uk, agent, cid)
-    _persist_empty_task_record(user, uk, agent, cid)
+    cid = _persist_empty_task_record(user, uk, agent, cid) or cid
     return TaskSession(
         agent_id=agent,
         conversation_id=cid,
@@ -218,7 +281,9 @@ def allocate_task_session(
     )
 
 
-def resolve_on_mode_conversation(user, agent_id: str, requested_cid: str = "") -> TaskSession | None:
+def resolve_on_mode_conversation(
+    user, agent_id: str, requested_cid: str = "", *, persist: bool = True,
+) -> TaskSession | None:
     """Mint a new on-mode session when ``requested_cid`` is missing or the reused default.
 
     Call this **before** loading a Django row or the default chat JSON. Returns
@@ -232,6 +297,10 @@ def resolve_on_mode_conversation(user, agent_id: str, requested_cid: str = "") -
     default_cid = conversation_id_for(user, agent)
     if requested and requested != default_cid:
         return None
+    if not persist:
+        # Hydration needs an isolated address, never a durable empty task.
+        return TaskSession(agent_id=agent, conversation_id=mint_task_conversation_id(user, agent),
+                           new_chat_per_task=True, empty=True, resume_external=False)
     return allocate_task_session(user, agent)
 
 

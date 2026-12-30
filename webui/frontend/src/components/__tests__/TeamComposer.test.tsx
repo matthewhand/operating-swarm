@@ -92,7 +92,7 @@ function expandInstructions() {
 }
 
 async function addAvailableAgent(kind: 'API' | 'CLI' | 'Remote') {
-  const available = await screen.findByRole('list', { name: /available agents list/i })
+  const available = await screen.findByRole('list', { name: /available agents list/i }, { timeout: 5000 })
   selectAgentKindTab(kind)
   fireEvent.click(within(available).getAllByRole('button', { name: 'Add' })[0])
 }
@@ -181,7 +181,7 @@ describe('TeamComposer first-launch overlay', () => {
     expect(screen.getByRole('tab', { name: /^API\b/i })).toHaveAttribute('aria-selected', 'true')
     expect(screen.getByRole('tab', { name: /^CLI\b/i })).toBeInTheDocument()
     expect(screen.getByRole('tab', { name: /^Remote\b/i })).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: /group chats/i })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: /groups/i })).toBeInTheDocument()
   })
 
   it('tabs available agents by kind without per-row KIND_LABEL badges', async () => {
@@ -319,7 +319,7 @@ describe('TeamComposer first-launch overlay', () => {
     fireEvent.drop(dropZone, {
       dataTransfer: mockDataTransfer({ [DRAG_MIME]: encodeDragAgent(AGENTS[1]) }),
     })
-    fireEvent.change(screen.getByLabelText(/group chat name/i), {
+    fireEvent.change(screen.getByLabelText(/group name/i), {
       target: { value: 'Research Squad' },
     })
 
@@ -396,7 +396,7 @@ describe('TeamComposer first-launch overlay', () => {
     await addAvailableAgent('Remote')
     expandInstructions()
 
-    fireEvent.change(screen.getByLabelText(/group chat name/i), {
+    fireEvent.change(screen.getByLabelText(/group name/i), {
       target: { value: 'Research Squad' },
     })
     fireEvent.change(screen.getByTestId('team-cos-select'), { target: { value: 'jeeves' } })
@@ -496,7 +496,7 @@ describe('TeamComposer first-launch overlay', () => {
     expect(within(reordered[1]).getByTestId('roster-index')).toHaveTextContent('2')
     expect(screen.getByTestId('team-cos-select')).toHaveDisplayValue('First agent (roster #1)')
 
-    fireEvent.change(screen.getByLabelText(/group chat name/i), {
+    fireEvent.change(screen.getByLabelText(/group name/i), {
       target: { value: 'Research Squad' },
     })
     fetchMock.mockImplementation(async (input, init) => {
@@ -733,7 +733,7 @@ describe('TeamComposer first-launch overlay', () => {
     fireEvent.click(screen.getByRole('button', { name: /add github mcp tool/i }))
     expect(screen.getByTestId('team-tool-mcp-agents')).toBeInTheDocument()
 
-    fireEvent.change(screen.getByLabelText(/group chat name/i), { target: { value: 'Research Squad' } })
+    fireEvent.change(screen.getByLabelText(/group name/i), { target: { value: 'Research Squad' } })
     fetchMock.mockImplementation(async (input, init) => {
       const url = String(input)
       if (init?.method === 'POST') {
@@ -826,11 +826,11 @@ describe('#841 — no backend jargon in user-facing copy', () => {
     expect(container.textContent).not.toMatch(/Django/i)
     expect(container.textContent).not.toMatch(/teams\.json/)
     expect(container.textContent).not.toMatch(/team_rosters\.json/)
-    expect(container.textContent).toMatch(/Build a group chat: add API, CLI, and remote agents/i)
+    expect(container.textContent).toMatch(/Build a group: add API, CLI, and remote agents/i)
   })
 })
 
-describe('#839 — group chat lead naming, lead badge, per-member delegation toggle', () => {
+describe('#839 — group lead naming, lead badge, per-member delegation toggle', () => {
   beforeEach(() => {
     localStorage.clear()
     agentsFixture = AGENTS
@@ -847,11 +847,11 @@ describe('#839 — group chat lead naming, lead badge, per-member delegation tog
     await addAvailableAgent('CLI') // grok → roster #2
   }
 
-  it('labels the coordinator fieldset "Group chat lead" with explanatory copy', async () => {
+  it('labels the coordinator fieldset "Group lead" with explanatory copy', async () => {
     await composerWithTwoApiMembers()
     const fieldset = screen.getByTestId('team-cos-fieldset')
-    expect(within(fieldset).getByText('Group chat lead')).toBeInTheDocument()
-    expect(screen.getByTestId('team-lead-hint').textContent).toMatch(/group chat lead is the primary agent/i)
+    expect(within(fieldset).getByText('Group lead')).toBeInTheDocument()
+    expect(screen.getByTestId('team-lead-hint').textContent).toMatch(/group lead is the primary agent/i)
   })
 
   it('shows the 👑 Lead badge on the first roster member only', async () => {

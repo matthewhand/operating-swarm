@@ -83,8 +83,6 @@ def test_catalog_stdin_cli_never_gets_a_flag_shaped_prompt_in_argv():
             "-p",
             "--mode",
             "text",
-            "--model",
-            "litellm-fly/orchestration",
         ], prompt
 
 

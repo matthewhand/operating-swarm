@@ -46,6 +46,13 @@ def test_user_facing_kind_is_always_remote():
         "trueforge",
         "octop",
         "openmuse",
+        # Paperclip joins as a 13th *implementation*, not a fifth kind: the
+        # assertion still pins an exact set, so a new harness has to be added
+        # here deliberately rather than drifting in unannounced.
+        "paperclip",
+        # Orca joins as a read-only local metadata *implementation*, not a fifth kind.
+        "orca",
+        "openrig",
     }
 
 
@@ -74,7 +81,8 @@ def test_capabilities_computer_only_on_omb_and_rakazo():
     assert capabilities_for("hermes").operate is False
     assert capabilities_for("anythingllm").operate is False
     assert capabilities_for("herdr").operate is False
-    assert capabilities_for("herdr").interrogate is True
+    assert capabilities_for("herdr").interrogate is False
+    assert capabilities_for("herdr").send is False
     assert capabilities_for("herdr").transport == "cli"
     assert capabilities_for("hermes").transport == "http"
     assert capabilities_for("anythingllm").transport == "http"
@@ -96,9 +104,19 @@ def test_implementation_catalog_kind_is_remote_impl_is_id():
         assert row["label"]
         assert "OMB" not in row["label"]
         caps = row["capabilities"]
-        assert caps["list"] is True
-        assert caps["send"] is True
-        assert caps["health"] is True
+        assert caps["health"] is (row["id"] != "openrig")
+        if row["id"] == "openrig":
+            assert not any(caps[x] for x in ("list", "send", "agents", "sessions", "tasks"))
+            assert caps["transport"] == "http"
+        elif row["id"] == "orca":
+            assert caps["list"] is False
+            assert caps["send"] is False
+            assert caps["agents"] is False
+            assert caps["sessions"] is False
+            assert caps["transport"] == "cli"
+        else:
+            assert caps["list"] is True
+            assert caps["send"] == (row["id"] != "herdr")
         # #1672: `operate` is gone from the wire. The catalog used to publish
         # True for omb/rakazo while `computer_operate_stub()` answered
         # `computer_operate_unwired` for them — the key announced a control no
@@ -118,7 +136,7 @@ def test_the_public_dict_publishes_no_server_side_only_capability():
     for kind in ("hermes", "omb", "rakazo", "herdr", "openmuse"):
         caps = remotes_core.default_spec(kind).public_dict()["capabilities"]
         assert caps["list"] is True
-        assert caps["send"] is True
+        assert caps["send"] == (kind != "herdr")
         assert caps["health"] is True
         assert "operate" not in caps, kind
         assert "interrogate" in caps and "sessions" in caps

@@ -24,29 +24,19 @@ def test_index_css_scrollable_picker_utility():
     assert "18rem" in css  # ~288px / 8-10 rows
 
 
-def test_settings_sheet_lists_are_capped():
-    tsx = (
-    SETTINGS_SHEET_TSX.read_text(encoding="utf-8")
-    + BLUEPRINTS_LIST_PANE.read_text(encoding="utf-8")
-    + LLM_PROFILES_PANE.read_text(encoding="utf-8")
-    + (
-        REPO_ROOT
-        / "webui"
-        / "frontend"
-        / "src"
-        / "components"
-        / "settings"
-        / "panes"
-        / "RemotesCatalogPane.tsx"
-    ).read_text(encoding="utf-8")
-)
-    # Blueprints list
-    assert 'aria-label="Blueprints"' in tsx
-    assert 'os-scrollable-picker-list' in tsx
-    # Configured remotes list
-    assert 'aria-label="Configured remotes"' in tsx
-    # Configured LLM profiles list
-    assert 'aria-label="Configured LLM profiles"' in tsx
+def test_settings_lists_use_their_intended_scroll_container():
+    import re
+
+    blueprints = BLUEPRINTS_LIST_PANE.read_text(encoding="utf-8")
+    root = BLUEPRINTS_LIST_PANE.parent
+    remotes = (root / "RemotesCatalogPane.tsx").read_text(encoding="utf-8")
+    profiles = LLM_PROFILES_PANE.read_text(encoding="utf-8")
+    pane_css = (root.parent / "settingsTabs.css").read_text(encoding="utf-8")
+    assert re.search(r'<ul[^>]+aria-label="Blueprint catalog"[^>]+max-h-72[^>]+overflow-y-auto', blueprints)
+    assert re.search(r'<ul[^>]+aria-label="Configured remotes"[^>]+os-scrollable-picker-list|'
+                     r'<ul[^>]+os-scrollable-picker-list[^>]+aria-label="Configured remotes"', remotes)
+    assert 'aria-label="Provider connections and model catalogues"' in profiles
+    assert re.search(r"\.os-settings-pane\s*\{[^}]*overflow-y:\s*auto", pane_css)
 
 
 def test_team_composer_roster_and_agents_are_capped():

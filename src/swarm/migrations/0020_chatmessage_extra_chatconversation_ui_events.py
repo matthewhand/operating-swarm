@@ -1,4 +1,4 @@
-"""#1440: persist restore metadata on Django chat rows."""
+"""persist restore metadata on Django chat rows."""
 
 from django.db import migrations, models
 

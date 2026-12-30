@@ -113,3 +113,8 @@ export function sampleClip(clip: Robot3dClip, t: number): MiniPose {
   const frac = (position - index * frameTime) / frameTime
   return mixPose(frames[i0], frames[i1], frac)
 }
+/** Baked head.pos is in the source rig's absolute bind space; translate
+ * its displacement to the destination socket without applying the bind twice. */
+export function headAtSocket(socket: MiniPose['head']['pos'], pose: MiniPose['head']['pos'], neutral: MiniPose['head']['pos']) {
+  return {x:socket.x+pose.x-neutral.x,y:socket.y+pose.y-neutral.y,z:socket.z+pose.z-neutral.z}
+}

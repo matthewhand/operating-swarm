@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react'
-import { Check, Copy, FoldVertical, Pencil, Reply, RotateCcw, ScrollText, Smile } from 'lucide-react'
+import { Check, Copy, FoldVertical, Pencil, Reply, RotateCcw, ScrollText } from 'lucide-react'
 import type { Agent, ChatMessage } from '../../types/agent'
-import { AgentAvatar } from '../AgentSidebar/AgentAvatar'
 import { Textarea, useToast } from '../DaisyUI'
 import { roleMeta } from '../../lib/agent-roles'
 import {
@@ -29,7 +28,6 @@ interface AgentMessageBubbleProps {
   onCompactToHere?: () => void
   onRegenerateSummary?: (steer: string) => void
   onResolveApproval?: (status: 'approved' | 'rejected') => void
-  onAddReaction?: (messageKey: string, emoji?: string) => void
   onReply?: () => void
   /** REQ-213: view-only hide. Raw transcript stays on disk. */
   onRemoveCard?: () => void
@@ -47,7 +45,6 @@ export function AgentMessageBubble({
   onCompactToHere,
   onRegenerateSummary,
   onResolveApproval,
-  onAddReaction,
   onReply,
   onRemoveCard,
   onSaveEdit,
@@ -159,7 +156,7 @@ export function AgentMessageBubble({
     const pending = (message.approval?.status || 'pending') === 'pending'
     return (
       <div className="flex justify-start">
-        <div className="max-w-[85%] w-full rounded-none border border-warning/50 bg-warning/10 px-3.5 py-2.5 text-sm">
+        <div className="max-w-[var(--os-bubble-max-notice)] w-full rounded-none border border-warning/50 bg-warning/10 px-3.5 py-2.5 text-sm">
           <div className="text-[11px] font-bold uppercase tracking-wider text-warning mb-1">
             Stupidity checker · needs approval
           </div>
@@ -201,8 +198,7 @@ export function AgentMessageBubble({
         data-message-role={message.role}
         aria-label={`${speaker} message`}
       >
-        {!isUser && agent && <AgentAvatar agent={agent} size={32} />}
-        <div className="relative max-w-[80%]">
+        <div className="relative max-w-[var(--os-bubble-max)]">
           <div className="rounded-sm border-l-4 border-primary bg-base-200 px-3.5 py-2 text-sm whitespace-pre-wrap">
             <div className="text-[11px] font-bold uppercase tracking-wider text-primary/80 mb-0.5">
               {meta.label}
@@ -234,7 +230,7 @@ export function AgentMessageBubble({
         data-testid="conversation-summary-card"
         onContextMenu={summaryMenu.onContextMenu}
       >
-        <div className="relative max-w-[85%] w-full rounded-none border border-base-content/25 bg-base-300/50 px-3.5 py-2.5 text-sm shadow-xs">
+        <div className="relative max-w-[var(--os-bubble-max-notice)] w-full rounded-none border border-base-content/25 bg-base-300/50 px-3.5 py-2.5 text-sm shadow-xs">
           <div className="flex items-center justify-between gap-2 mb-1.5">
             <div className="flex items-center gap-1.5 min-w-0">
               <button
@@ -380,8 +376,7 @@ export function AgentMessageBubble({
       data-message-role={message.role}
       aria-label={`${speaker} message`}
     >
-      {!isUser && agent && <AgentAvatar agent={agent} size={32} />}
-      <div className="relative max-w-[80%]">
+      <div className="relative max-w-[var(--os-bubble-max)]">
         <div
           className={`rounded-2xl px-3.5 py-2 text-sm ${
             isUser ? 'bg-primary text-primary-content whitespace-pre-wrap' : 'bg-base-200'
@@ -411,31 +406,26 @@ export function AgentMessageBubble({
         {message.reactions && message.reactions.length > 0 && (
           <div
             data-testid="message-reactions-row"
-            className="os-message-reactions flex flex-wrap items-center gap-1 mt-1 opacity-100 pointer-events-auto md:opacity-0 md:pointer-events-none group-hover:md:opacity-100 group-hover:md:pointer-events-auto group-focus-within:md:opacity-100 group-focus-within:md:pointer-events-auto transition-opacity"
+            className="os-message-reactions flex flex-wrap items-center gap-1 mt-1 opacity-100 pointer-events-auto md:pointer-events-none"
+            role="group"
             aria-label="Message reactions"
           >
             {message.reactions.map((r, idx) => (
-              <button
+              <span
                 key={`${r.emoji}-${idx}`}
-                type="button"
                 data-testid={`reaction-${r.emoji}`}
                 data-user-reacted={r.userReacted ? 'true' : undefined}
-                className={`os-reaction-pill badge badge-sm cursor-pointer select-none gap-1 py-2 px-2 text-xs transition-opacity motion-reduce:transition-none ${
+                className={`os-reaction-pill badge badge-sm select-none gap-1 py-2 px-2 text-xs transition-opacity motion-reduce:transition-none ${
                   r.userReacted
                     ? 'badge-primary opacity-100'
-                    : 'badge-ghost border-base-300 opacity-45 hover:opacity-100 focus-visible:opacity-100'
+                    : 'badge-ghost border-base-300 opacity-45'
                 }`}
-                onClick={() =>
-                  onAddReaction?.(
-                    message.key || message.id || `${message.sender || message.role}-${message.timestamp || ''}`,
-                    r.emoji,
-                  )
-                }
+                role="img"
                 aria-label={`Reaction ${r.emoji} count ${r.count}`}
               >
                 <span>{r.emoji}</span>
                 {r.count > 1 && <span className="text-[10px] font-semibold">{r.count}</span>}
-              </button>
+              </span>
             ))}
           </div>
         )}
@@ -443,21 +433,6 @@ export function AgentMessageBubble({
           data-testid="message-actions"
           className="os-message-actions absolute -top-3 right-1 flex items-center gap-0.5 rounded-full border border-base-300 bg-base-100 px-0.5 py-0.5 shadow-sm opacity-100 pointer-events-auto md:opacity-0 md:pointer-events-none group-hover:md:opacity-100 group-hover:md:pointer-events-auto group-focus-within:md:opacity-100 group-focus-within:md:pointer-events-auto transition-opacity"
         >
-          {onAddReaction && (
-            <button
-              type="button"
-              className="btn btn-ghost btn-xs btn-circle"
-              aria-label="Add reaction"
-              title="Add reaction"
-              onClick={() =>
-                onAddReaction(
-                  message.key || message.id || `${message.sender || message.role}-${message.timestamp || ''}`,
-                )
-              }
-            >
-              <Smile className="w-3.5 h-3.5" />
-            </button>
-          )}
           {onReply && (
             <button
               type="button"

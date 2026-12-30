@@ -8,9 +8,19 @@
  *   handoff  -> delegates_to
  *   as_tool  -> collaborates_with
  * No edge is invented for a relationship the roster does not declare.
+ *
+ * **The relation is derived here, not passed in.** `sequential` goes in as
+ * stored data and comes back out as a relation, through the same
+ * `relationForRoster` the rest of the frontend uses and which mirrors
+ * `relation_for_roster` in `src/swarm/core/grouping.py`. That is deliberate:
+ * a `relation` *field* would be a type switch, so a caller could label a
+ * fan-out as a relay and the drawing would then assert an order the executor
+ * never reads (`execute_roster` consults `roster["sequential"]` and nothing
+ * else — it contains no occurrence of `handoff`, `as_tool` or `tools`).
  */
 
 import type { RigEdgeKind } from './rigLabels'
+import { relationForRoster, unconfiguredRelationReason, type GroupingRelation } from './groupingTaxonomy'
 
 export interface RigTopologyMember {
   id: string
@@ -32,6 +42,12 @@ export interface RigTopologyInput {
   tools?: RigTopologyTool[]
   wires?: { handoff?: boolean; as_tool?: boolean }
   chief_of_staff_id?: string | null
+  /**
+   * The stored scheduling flag, verbatim. Coerced by `relationForRoster` with
+   * the same rules as `normalize_sequential`, so `"false"` means off here too
+   * rather than being read as a JavaScript truthy string.
+   */
+  sequential?: unknown
 }
 
 export interface RigNode {
@@ -58,6 +74,19 @@ export interface RigTopology {
   leadId: string | null
   nodes: RigNode[]
   edges: RigEdge[]
+  /**
+   * The relation between these members, derived from `sequential`.
+   *
+   * `RigEdge.channel` says which Tools slot an edge came from; this says what
+   * that edge is *for*. The two are different questions and the executor
+   * answers only one of them, so a view that draws an edge as a run direction
+   * for a concurrent roster is asserting something the executor never reads.
+   */
+  relation: GroupingRelation
+  /** The member order, 1-based, by node id. Only meaningful when `sequential`. */
+  order: Map<string, number>
+  /** Why this relation cannot be drawn as configured, or `undefined`. */
+  unconfiguredReason?: string
 }
 
 function asMemberId(value: unknown): string {
@@ -115,5 +144,21 @@ export function buildRigTopology(input: RigTopologyInput): RigTopology {
     }
   }
 
-  return { id, name, leadId, nodes, edges }
+  const relation = relationForRoster(input)
+  // Declaration order, kept for the sequential drawing and for nothing else.
+  // `execute_roster` reads member order only when `sequential` is set; a
+  // concurrent roster's array position is never consulted, so this map is
+  // reported but must not be drawn as a sequence.
+  const order = new Map(members.map((member, index) => [asMemberId(member.id), index + 1]))
+
+  return {
+    id,
+    name,
+    leadId,
+    nodes,
+    edges,
+    relation,
+    order,
+    unconfiguredReason: unconfiguredRelationReason(relation, nodes.length, edges.length),
+  }
 }

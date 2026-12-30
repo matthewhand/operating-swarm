@@ -32,7 +32,6 @@ REDACTED_ENV_KEYS = frozenset({
     "GROQ_API_KEY",
     "COHERE_API_KEY",
     "DEEPSEEK_API_KEY",
-    "DAYTONA_API_KEY",
     "TRUEFORGE_API_KEY",
     "AWS_SECRET_ACCESS_KEY",
     "GITHUB_TOKEN",
@@ -40,12 +39,42 @@ REDACTED_ENV_KEYS = frozenset({
 })
 
 
+_MAX_PROBE_CAPTURE_BYTES = 64 * 1024
+
+_EXTRA_REDACTED_ENV_KEYS = frozenset({
+    "DJANGO_SECRET_KEY",
+    "DATABASE_URL",
+    "SWARM_API_KEY",
+    "SWARM_AUTH_TOKEN",
+    "REDIS_URL",
+})
+
+
+def _is_redacted_env_key(key: str) -> bool:
+    from swarm.utils.redact import is_sensitive_key
+
+    upper = key.upper()
+    if upper in REDACTED_ENV_KEYS or upper in _EXTRA_REDACTED_ENV_KEYS:
+        return True
+    if upper.startswith(("DJANGO_", "SWARM_OAUTH_", "SWARM_SESSION_", "SWARM_SECRET_")):
+        return True
+    if upper.endswith(("_COOKIE", "_PASSWORD", "_PASSWD", "_TOKEN", "_SECRET", "_KEY", "_DSN")):
+        return True
+    return is_sensitive_key(key)
+
+
+def _redact_probe_text(text: str) -> str:
+    from swarm.utils.redact import redact_sensitive_data, redact_uri_credentials
+
+    cleaned = redact_uri_credentials(text)
+    redacted = redact_sensitive_data(cleaned)
+    return redacted if isinstance(redacted, str) else cleaned
+
+
 def cli_probe_environment() -> dict[str, str]:
     """Return a sanitized copy of os.environ with secrets stripped and PATH augmented."""
-    env = dict(os.environ)
+    env = {k: v for k, v in os.environ.items() if not _is_redacted_env_key(k)}
     env["PATH"] = host_cli_path()
-    for key in REDACTED_ENV_KEYS:
-        env.pop(key, None)
     return env
 
 
@@ -57,10 +86,18 @@ def split_cli_string(cmd_str: str) -> list[str]:
     if not cmd_str:
         return []
     try:
-        return shlex.split(cmd_str, posix=(sys.platform != "win32"))
+        tokens = shlex.split(cmd_str, posix=(sys.platform != "win32"))
     except ValueError:
         # Fallback to simple split on unclosed quote
         return cmd_str.split()
+    if sys.platform == "win32":
+        # posix=False preserves Windows backslashes in paths but retains
+        # surrounding quotes on quoted tokens; strip one matched pair for argv.
+        return [
+            tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'") else tok
+            for tok in tokens
+        ]
+    return tokens
 
 
 def find_cli_candidates(name: str) -> list[str]:
@@ -101,14 +138,42 @@ def find_cli_candidates(name: str) -> list[str]:
     return candidates
 
 
-def test_cli_binary(cli: str, timeout: float = 10.0) -> dict[str, Any]:
+def _read_bounded_stream(stream: Any, limit: int) -> bytes:
+    if stream is None:
+        return b""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = stream.read(min(8192, max(1, limit - total))) if total < limit else stream.read(8192)
+        if not chunk:
+            break
+        if total < limit:
+            take = chunk[: limit - total]
+            chunks.append(take)
+            total += len(take)
+    return b"".join(chunks)
+
+
+def test_cli_binary(
+    cli: str,
+    timeout: float = 10.0,
+    *,
+    allow_args: bool = True,
+) -> dict[str, Any]:
     """Pre-save probe: executes `<cli> --version` in a sanitized environment.
 
-    Bounds buffer to 64KB and enforces a strict SIGKILL timeout.
+    Bounds captured stdout/stderr to 64 KiB, closes stdin, kills the process
+    tree on timeout, and redacts sensitive tokens from returned messages.
+    When ``allow_args=False`` (used by HTTP routes), refuses extra arguments.
     """
+    import threading
+    from swarm.core import proc as proc_mod
+
     argv = split_cli_string(cli)
     if not argv:
         return {"ok": False, "message": "cli command must not be empty"}
+    if not allow_args and len(argv) != 1:
+        return {"ok": False, "message": "Extra CLI arguments are not permitted in probe requests"}
 
     target = argv[0]
     # Resolve executable path if not absolute
@@ -119,40 +184,76 @@ def test_cli_binary(cli: str, timeout: float = 10.0) -> dict[str, Any]:
         argv[0] = resolved
 
     probe_argv = [*argv, "--version"]
+    popen_kwargs = proc_mod.spawn_kwargs()
 
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             probe_argv,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             env=cli_probe_environment(),
-            check=False,
+            **popen_kwargs,
         )
-    except subprocess.TimeoutExpired:
-        return {"ok": False, "message": f"CLI test timed out after {int(timeout)}s"}
     except FileNotFoundError:
         return {"ok": False, "message": f"Executable '{target}' was not found"}
     except PermissionError:
         return {"ok": False, "message": f"Permission denied executing '{target}'"}
     except OSError as exc:
-        return {"ok": False, "message": f"Failed to spawn '{target}': {exc}"}
+        return {"ok": False, "message": _redact_probe_text(f"Failed to spawn '{target}': {exc}")}
 
-    stdout = (proc.stdout or "").strip()
-    stderr = (proc.stderr or "").strip()
+    out_box: list[bytes] = [b""]
+    err_box: list[bytes] = [b""]
+
+    def _drain(stream: Any, box: list[bytes]) -> None:
+        try:
+            box[0] = _read_bounded_stream(stream, _MAX_PROBE_CAPTURE_BYTES)
+        except OSError:
+            pass
+        finally:
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_box), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_box), daemon=True)
+    t_out.start()
+    t_err.start()
+    try:
+        returncode = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            proc_mod.kill_tree(proc.pid)
+        except proc_mod.PROCESS_GROUP_ERRORS:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+        return {"ok": False, "message": f"CLI test timed out after {int(timeout)}s"}
+    t_out.join(timeout=2.0)
+    t_err.join(timeout=2.0)
+
+    stdout = out_box[0].decode("utf-8", errors="replace").strip()
+    stderr = err_box[0].decode("utf-8", errors="replace").strip()
 
     # Success if exit code is 0
-    if proc.returncode == 0:
+    if returncode == 0:
         version_line = stdout.splitlines()[0] if stdout else (stderr.splitlines()[0] if stderr else "OK")
-        return {"ok": True, "version": version_line[:120]}
+        return {"ok": True, "version": _redact_probe_text(version_line)[:120]}
 
     # Some tools return version info on stderr or exit 1 with --version
     if stdout or stderr:
         first_line = stdout.splitlines()[0] if stdout else stderr.splitlines()[0]
         if any(w in first_line.lower() for w in ("version", "v0.", "v1.", "v2.", "v3.", "build", "release")):
-            return {"ok": True, "version": first_line[:120]}
+            return {"ok": True, "version": _redact_probe_text(first_line)[:120]}
 
-    err_sample = stderr[:200] or stdout[:200] or f"Exit code {proc.returncode}"
+    err_sample = _redact_probe_text(stderr[:200] or stdout[:200] or f"Exit code {returncode}")
     return {"ok": False, "message": f"CLI exited with error: {err_sample}"}
 
 
@@ -431,7 +532,7 @@ class QwenCliAgent(BaseCliAgent):
         model: str | None = None,
         binary_override: str | None = None,
     ) -> list[str]:
-        # #1179: qwen 0.24.5 headless needs explicit `--approval-mode yolo`
+        # qwen 0.24.5 headless needs explicit `--approval-mode yolo`
         # (without it, non-json -p cancels with no TTY; 0.19.6 json headless
         # hung outright). Caller must close stdin (DEVNULL) — an open pipe
         # makes the CLI wait forever.
@@ -450,7 +551,7 @@ class QwenCliAgent(BaseCliAgent):
         return argv
 
     def parse_output(self, stdout: str) -> str:
-        # #1179: 0.24.5 json output is an event-stream ARRAY; the reply lives
+        # 0.24.5 json output is an event-stream ARRAY; the reply lives
         # on the last {"type": "result"} row. The legacy single-object shapes
         # ({"response"|"result"}) are still honored for older installs.
         try:
@@ -483,7 +584,7 @@ class HermesCliAgent(BaseCliAgent):
         model: str | None = None,
         binary_override: str | None = None,
     ) -> list[str]:
-        # #1178: the installed hermes (v0.21.0) has no `run` subcommand —
+        # the installed hermes (v0.21.0) has no `run` subcommand —
         # non-interactive turns are `chat -q <prompt> --oneshot --cli`. The
         # caller must also close/inherit stdin (never leave an open pipe):
         # hermes's TUI waits on it otherwise.
@@ -501,7 +602,7 @@ class HermesCliAgent(BaseCliAgent):
 
 
 class OpenCodeReviewCliAgent(BaseCliAgent):
-    """Alibaba Open Code Review. Review tool, not a chat prompt (#1363)."""
+    """Alibaba Open Code Review. Review tool, not a chat prompt."""
 
     name = "ocr"
     display_name = "Open Code Review"

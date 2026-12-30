@@ -1,14 +1,26 @@
 /**
- * #732 — no layout shift inside the composer pill while typing.
+ * The composer row does not change shape while typing.
  *
- * The conditional kbd hints (Esc-to-clear ↔ ↵-send-now) used to mount and
- * unmount with the draft, so every first/last keystroke re-flowed the pill
- * and shoved the routing picker + mic sideways. The hint *content* may still
- * change, but the slot node must exist permanently and be sized even when
- * hidden — the slot reserves a fixed min-width.
+ * This file used to exist to pin that the hint SLOT stayed mounted and sized
+ * across the empty/typed boundary, so the conditional kbd hints (Esc-to-clear
+ * ↔ ↵-send-now) could not re-flow the pill on the first or last keystroke.
+ * Both hints are gone now — the slot, its permanent 2.1rem reservation and the
+ * dead `composer-send-hint` glyph with it — so "the slot never unmounts" is
+ * vacuous and the reason for the file has to be restated rather than deleted.
+ *
+ * The requirement it was protecting is unchanged and is now stronger: the row's
+ * DOM shape is IDENTICAL at 0, 1, 200 and cleared characters, because there is
+ * no longer a node whose mount/unmount is keyed on the draft at all. Every
+ * other conditional in the row (the send button's idle/armed variant) is pinned
+ * to the same box by a parsed-CSS read in `ChatComposerNoEscHint.test.tsx`.
+ *
+ * Geometry note: jsdom has no layout engine, so `getBoundingClientRect()`
+ * returns zeros everywhere and comparing `.left` is a comparison of 0 to 0. A
+ * child-count and child-order comparison is the measurable form of the same
+ * claim, and it is what this asserts.
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import ChatPage from '../../pages/ChatPage'
@@ -39,11 +51,22 @@ function renderChat(initialEntry = '/chat?blueprint=api_agent') {
   )
 }
 
-function hintSlot(): HTMLElement | null {
-  return screen.queryByTestId('composer-hint-slot')
+function composerRow(): HTMLElement {
+  return document.querySelector('.os-composer-row') as HTMLElement
 }
 
-describe('#732 composer hint slot never unmounts', () => {
+function rowShape(): string[] {
+  return [...composerRow().children].map((child) => {
+    const el = child as HTMLElement
+    // The send button's idle/armed variant is a deliberate swap on the first
+    // keystroke; the box is pinned identical by a parsed-CSS read elsewhere, so
+    // it contributes one token here.
+    if (el.classList.contains('os-composer__send')) return 'button.os-composer__send'
+    return `${el.tagName.toLowerCase()}.${[...el.classList].sort().join('.')}`
+  })
+}
+
+describe('the composer row keeps one DOM shape across the draft boundary', () => {
   beforeEach(() => {
     vi.stubGlobal(
       'fetch',
@@ -61,34 +84,39 @@ describe('#732 composer hint slot never unmounts', () => {
     localStorage.clear()
   })
 
-  it('#1093 (4): the slot renders only while a draft exists (send-now hint retired)', async () => {
+  it('mounts nothing at the first keystroke and unmounts nothing at the last', async () => {
     renderChat()
     const textarea = await screen.findByLabelText('Chat message')
+    const empty = rowShape()
+    expect(empty.length).toBeGreaterThan(0)
 
-    // Empty draft → no slot at all; the queued pill carries the ↵ hint now.
-    expect(hintSlot()).toBeNull()
+    fireEvent.change(textarea, { target: { value: 'h' } })
+    expect(rowShape()).toEqual(empty)
 
     fireEvent.change(textarea, { target: { value: 'hello' } })
-    await waitFor(() => {
-      expect(hintSlot()).not.toBeNull()
-    })
+    expect(rowShape()).toEqual(empty)
 
     fireEvent.change(textarea, { target: { value: '' } })
-    expect(hintSlot()).toBeNull()
+    expect(rowShape()).toEqual(empty)
   })
 
-  it('shows the clear hint while a draft exists and the placeholder when empty', async () => {
+  it('holds that shape at 200 characters too, not just one keystroke', async () => {
     renderChat()
     const textarea = await screen.findByLabelText('Chat message')
+    const empty = rowShape()
 
-    expect(screen.queryByTestId('composer-clear-hint')).not.toBeInTheDocument()
+    fireEvent.change(textarea, { target: { value: 'x'.repeat(200) } })
+    expect(rowShape()).toEqual(empty)
+  })
 
+  it('no conditional hint node is left in the row to be keyed on the draft', async () => {
+    // The old failure mode was a node that MOUNTED on the draft boundary. With
+    // no `kbd` and no hint slot left, there is nothing left that could.
+    renderChat()
+    const textarea = await screen.findByLabelText('Chat message')
     fireEvent.change(textarea, { target: { value: 'hello' } })
-    await waitFor(() => {
-      expect(screen.getByTestId('composer-clear-hint')).toBeInTheDocument()
-    })
-
-    fireEvent.change(textarea, { target: { value: '' } })
-    expect(screen.queryByTestId('composer-clear-hint')).not.toBeInTheDocument()
+    expect(composerRow().querySelectorAll('kbd')).toHaveLength(0)
+    expect(screen.queryByTestId('composer-hint-slot')).toBeNull()
+    expect(screen.queryByTestId('composer-clear-hint')).toBeNull()
   })
 })

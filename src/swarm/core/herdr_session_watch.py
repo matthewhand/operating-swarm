@@ -1,10 +1,10 @@
-"""Live watch of Herdr panes — external turns + incremental streaming (#794).
+"""Live watch of Herdr panes — external turns + incremental streaming.
 
 When a socket is focused on ``?remote=herdr&session=<target>``, the monitor
 polls ``herdr agent get`` for the pane's lifecycle state and
 ``state_change_seq``. While the pane is ``working``, recent pane output is
 read and dispatched as incremental deltas; on ``done``/``idle`` the final
-text is sanitized (#790/#850), persisted to chat_store, and closed as an
+text is sanitized, persisted to chat_store, and closed as an
 assistant turn.
 
 Turns initiated directly in Herdr (tmux/CLI) are detected the same way: a
@@ -14,7 +14,7 @@ flight mirrors the activity — best-effort prompt hint becomes a user turn.
 SSH-hop seats just get the poll loop (no socket subscription is available
 from here); the poll interval is the same, so no dual code path. Quiet
 tracks drop after ``QUIET_IDLE_SECONDS`` (60s) — mirrors omb_session_watch
-(#125) semantics.
+semantics.
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ _PENDING_TTL_SECONDS = 10 * 60
 MAX_SNAPSHOT_CHARS = 20_000
 
 # How long after a Swarm-initiated send a working transition is attributed to
-# that send (not mirrored as external) (#794). Generous: the harness op may
+# that send (not mirrored as external). Generous: the harness op may
 # wait behind a queue before the pane flips to working.
 SWARM_SEND_WINDOW = 120.0
 
@@ -60,7 +60,7 @@ class HerdrWatchTrack:
     # Set when a seq increment started a turn we did not initiate from Swarm.
     external_turn: bool = False
     prompt_hint: str = ""
-    # Monotonic stamp of the last Swarm-initiated send (#794): a working
+    # Monotonic stamp of the last Swarm-initiated send: a working
     # transition within SWARM_SEND_WINDOW of this stamp is ours — no mirror.
     swarm_send_at: float = 0.0
 
@@ -73,7 +73,7 @@ class _Consumer:
 
 
 def pane_delta(previous: str, current: str) -> str:
-    """New pane text beyond ``previous`` (#794 streaming delta).
+    """New pane text beyond ``previous`` (streaming delta).
 
     Terminal output appends, so a prefix match yields the tail. When the
     pane re-rendered (cursor moves redraw lines), the honest fallback is the
@@ -110,7 +110,7 @@ def _clip(text: str) -> str:
 
 
 def note_swarm_send(*, user_key: str, conversation_id: str, target: str) -> None:
-    """Record a Swarm-initiated send so its turn is not mirrored (#794).
+    """Record a Swarm-initiated send so its turn is not mirrored.
 
     Called from the send path right before the harness op is queued. A
     working transition within :data:`SWARM_SEND_WINDOW` of the stamp is
@@ -255,12 +255,13 @@ class HerdrSessionMonitor:
             if was_idle or seq_moved and not track.streaming:
                 # A turn began. If we did not start it from Swarm, mirror it.
                 if was_idle and not track.streaming:
-                    # Attribute the turn: a working transition right after a
-                    # Swarm send is ours (#794); anything else is external.
+                    # Attribute the turn: a working transition strictly inside
+                    # SWARM_SEND_WINDOW of a Swarm send is ours; anything at or
+                    # past expiry (including window == 0.0 on coarse clocks) is external.
                     ours = (
                         track.swarm_send_at > 0
                         and (time.monotonic() - track.swarm_send_at)
-                        <= SWARM_SEND_WINDOW
+                        < SWARM_SEND_WINDOW
                     )
                     if not ours:
                         track.external_turn = True
@@ -290,7 +291,7 @@ class HerdrSessionMonitor:
         elif state in DONE_STATES:
             if not track.streaming:
                 # Idle snapshot: remember the pane so an externally started
-                # turn can mirror the user's typed prompt (#794).
+                # turn can mirror the user's typed prompt.
                 track.last_text = _clip(read_herdr_recent_raw(track.target))
                 if state:
                     track.last_status = state

@@ -1,3 +1,5 @@
+import { WorkingChip } from './workspace/Delegations'
+import { ChatCacheTrend } from './ChatCacheTrend'
 /**
  * #856 slice H — the chat bottom dock, moved verbatim from ChatPage.tsx.
  *
@@ -7,54 +9,105 @@
  * ChatPage owns all state and passes it down as one props object.
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { Sparkles } from 'lucide-react'
 import { enhancePrompt } from '../../lib/api'
+import { reconnectSpaSocket } from '../../lib/spaSocket'
+import { reconnectHerdrStatusFeed } from '../../lib/herdrStatusSocket'
+import { MemoryPickerDialog } from '../../components/MemoryPickerDialog'
 import { PerAgentComposerInput } from './PerAgentComposerInput'
-import { ApiComposerUsage } from '../../components/ApiComposerUsage'
+import { DurableChatJobs } from './DurableChatJobs'
+import { ComposerMemoryBadge } from '../../components/ComposerMemoryBadge'
+import { ComposerMemoryModal } from '../../components/ComposerMemoryModal'
+import {
+  COMPOSER_SEND_BUTTON_TIERS_EVENT,
+  currentSendButtonResolved,
+} from '../../lib/composerAffordances'
 // #1347: scoped overflow fix — the dock is opaque and full-bleed to the
 // transcript edges so scrolled rows never bleed past the composer.
 import './chatTranscriptOverflow.css'
+
+const PluginCatalog = lazy(() => import('../../components/PluginsPopup'))
 
 export interface ChatBottomDockProps {
   [key: string]: any
 }
 
 export const ChatBottomDock = function ChatBottomDock(props: ChatBottomDockProps) {
-    const { ArrowUp, ChatMessageInput, ComposerAttachChips, ComposerPluginsBadge, ComposerPluginsPanel, ComposerSlashPopup, ContextUsageBadge, Layers, Mic, Paperclip, Plug, Plus, QueuedSendPane, Reply, SuggestionChips, activeChatAgentId, addToast, authRejected, awaitingAssistant, bottomDockRef, chipsDisabled, chooseSuggestion, composerDragOver, composerMenu, composerPlaceholder, composerRef, composerWrapRef, contextUsage, conversationId, demoChips, describeSpeechPath, enqueueComposerFiles, fileInputRef, filesFromList, filteredSlashItems, generationIsInFlight, handleCompact, handleComposerDragEnter, handleComposerDragLeave, handleComposerDragOver, handleComposerDrop, handleComposerKeyDown, handleComposerPaste, handleInputChange, handleMic, handleMicPointerDown, handleMicPointerUp, handleMicPointerCancel, voiceNoteRecording, voiceNoteOffer, sendVoiceNote, cancelVoiceNote, chooseVoiceNoteTranscription, handleSelectSlashItem, handleSend, hasSendableDraft, input, isApiAgent, isSlashOpen, messages, onSendNow, onSendQueuedImmediately, pendingAttachments, pluginsPanelOpen, plusOpen, plusRef, queued, queuedPaneMaxHeightPx, recentSlashIds, removeAttachment, renderRoutingPicker, replyTarget, selectedBlueprint, sendNowHint, setInput, setPluginsPanelOpen, setPlusOpen, setQueuedHoldIds, setReplyTarget, setSlashSelectedIndex, setTokenDiagOpen, showContextUsage, showDemoChips, showSuggestionChips, slashQuery, slashSelectedIndex, status, sttListening, sttPathUsed, suggestionChips, transcriptHeightPx } = props as any
+    const { ArrowUp, ChatMessageInput, ComposerAttachChips, ComposerPluginsBadge, ComposerSlashPopup, ContextUsageBadge, Mic, Plus, QueuedSendPane, Reply, SuggestionChips, activeChatAgentId, addToast, signInRequired, signInHref, bottomDockRef, chipsDisabled, chooseSuggestion, composerDragOver, composerMenu, composerPlaceholder, composerRef, composerShowProvider, composerTargetAgentId, composerWrapRef, contextUsage, conversationId, demoChips, describeSpeechPath, enqueueComposerFiles, fileInputRef, filesFromList, filteredSlashItems, handleComposerDragEnter, handleComposerDragLeave, handleComposerDragOver, handleComposerDrop, handleComposerCompositionStart, handleComposerCompositionEnd, handleComposerKeyDown, handleComposerPaste, handleInputChange, handleMic, handleMicPointerDown, handleMicPointerUp, handleMicPointerCancel, voiceNoteRecording, voiceNoteOffer, sendVoiceNote, cancelVoiceNote, chooseVoiceNoteTranscription, handleSelectSlashItem, handleSend, hasSendableDraft, input, isApiAgent, isSlashOpen, onSendNow, onSendQueuedImmediately, queueSessionKey, queueRouteReady = true, recipientHolds, sendingQueuedRowId, queueWaitingLabel, openVoiceHistory, pendingAttachments, plusRef, queued, queuedPaneMaxHeightPx, recentSlashIds, removeAttachment, retryAttachment, renderRoutingPicker, replyTarget, selectedBlueprint, sendNowHint, setInput, setPlusOpen, setQueuedHoldIds, setReplyTarget, setSlashSelectedIndex, setTokenDiagOpen, showContextUsage, showDemoChips, showSuggestionChips, slashQuery, slashSelectedIndex, status, sttListening, sttPathUsed, suggestionChips, transcriptHeightPx } = props as any
     const SparklesIcon = props.Sparkles || Sparkles
+    /* Per-tier send-button visibility, resolved HERE rather than through
+       ChatPage's props object: one localStorage read plus one listener, the
+       same shape `ChatMessageInput` uses for its own pref.
+
+       Two things this pref does NOT do, both of which used to be open risks:
+
+       Enter-to-send. `<textarea>` never submits a form on Enter, so the keyboard
+       path lives entirely in `handleComposerKeyDown` and removing the painted
+       submit cannot break it.
+
+       The form's ability to submit at all. A hidden tier paints a clipped
+       `sr-only` submit in the button's place, so the action keeps a name in the
+       accessibility tree. Both are pinned in ChatBottomDock.sendVisibility. */
+    const [showSend, setShowSend] = useState(() => currentSendButtonResolved())
+    const memoryScope = isApiAgent ? JSON.stringify([activeChatAgentId, conversationId]) : null
+    const [memoryTarget, setMemoryTarget] = useState('')
+    const memoryModalOpen = memoryScope !== null && memoryTarget === memoryScope
+    const setMemoryModalOpen = (open: boolean) => setMemoryTarget(open && memoryScope !== null ? memoryScope : '')
+    useEffect(() => {
+      const sync = () => setShowSend(currentSendButtonResolved())
+      window.addEventListener(COMPOSER_SEND_BUTTON_TIERS_EVENT, sync)
+      window.addEventListener('storage', sync)
+      return () => {
+        window.removeEventListener(COMPOSER_SEND_BUTTON_TIERS_EVENT, sync)
+        window.removeEventListener('storage', sync)
+      }
+    }, [])
+
     const [enhancingLocal, setEnhancingLocal] = useState(false)
     const enhancing = props.enhancing ?? enhancingLocal
-    const rewriteRequest = useRef<AbortController | null>(null)
-    const latestDraft = useRef({ input, activeChatAgentId, conversationId })
-    latestDraft.current = { input, activeChatAgentId, conversationId }
+    const [localTarget, setLocalTarget] = useState('')
+    const memoryOpen = memoryScope !== null && localTarget === memoryScope
+    const setMemoryOpen = (open: boolean) => setLocalTarget(open && memoryScope !== null ? memoryScope : '')
     useEffect(() => {
-      setEnhancingLocal(false)
-      return () => {
-        rewriteRequest.current?.abort()
-        rewriteRequest.current = null
-      }
-    }, [input, activeChatAgentId, conversationId])
+      setMemoryTarget('')
+      setLocalTarget('')
+    }, [memoryScope])
+    const pluginsAllowed = isApiAgent && composerMenu?.plugins?.enabled !== false
+    // Pin both faces to this conversation. Other tabs publish a different
+    // currentAgent through storage, which must not retarget a toggle.
+    const [catalogSeat, setCatalogSeat] = useState<string | null>(null)
+    const pluginTrigger = useRef<HTMLDivElement>(null)
+    const pluginShortcut = catalogSeat === activeChatAgentId
+    const closeShortcut = () => {
+      setCatalogSeat(null)
+      pluginTrigger.current?.querySelector('button')?.focus({ preventScroll: true })
+    }
+    useEffect(() => {
+      if (catalogSeat !== null && (!pluginsAllowed || catalogSeat !== activeChatAgentId)) setCatalogSeat(null)
+    }, [activeChatAgentId, catalogSeat, pluginsAllowed])
+    const memorySeat = String(selectedBlueprint || activeChatAgentId || '')
+    const showLocalMemory = isApiAgent && memorySeat === 'api_agent'
 
+    const draftScope = JSON.stringify([activeChatAgentId, conversationId, input])
+    const currentDraft = useRef(draftScope)
+    useEffect(() => {
+      currentDraft.current = draftScope
+      return () => { currentDraft.current = '' }
+    }, [draftScope])
     const defaultHandleEnhance = useCallback(async () => {
       const draft = (input || '').trim()
-      if (!draft || enhancing || rewriteRequest.current) return
-      const controller = new AbortController()
-      rewriteRequest.current = controller
-      const isCurrent = () => rewriteRequest.current === controller && !controller.signal.aborted &&
-        latestDraft.current.input === input && latestDraft.current.activeChatAgentId === activeChatAgentId &&
-        latestDraft.current.conversationId === conversationId
+      if (!draft || enhancing) return
       setEnhancingLocal(true)
       setPlusOpen(false)
       try {
-        const res = await enhancePrompt(draft, controller.signal)
-        if (!isCurrent()) return
+        const res = await enhancePrompt(draft)
         const enhanced = (res.enhanced || '').trim()
-        if (enhanced) {
+        if (enhanced && currentDraft.current === draftScope) {
           setInput(enhanced)
           requestAnimationFrame(() => {
-            if (composerRef?.current && latestDraft.current.activeChatAgentId === activeChatAgentId &&
-              latestDraft.current.conversationId === conversationId && latestDraft.current.input === enhanced) {
+            if (composerRef?.current) {
               composerRef.current.focus()
               const len = enhanced.length
               composerRef.current.setSelectionRange(len, len)
@@ -62,19 +115,15 @@ export const ChatBottomDock = function ChatBottomDock(props: ChatBottomDockProps
           })
         }
       } catch {
-        if (!isCurrent()) return
         addToast({
           type: 'error',
           title: 'Enhance prompt',
           message: 'The model could not enhance this draft. Try again shortly.',
         })
       } finally {
-        if (rewriteRequest.current === controller) {
-          rewriteRequest.current = null
-          setEnhancingLocal(false)
-        }
+        setEnhancingLocal(false)
       }
-    }, [activeChatAgentId, addToast, composerRef, conversationId, enhancing, input, setInput, setPlusOpen])
+    }, [addToast, composerRef, draftScope, enhancing, input, setInput, setPlusOpen])
 
     const handleEnhance = props.handleEnhance || defaultHandleEnhance
 
@@ -82,52 +131,80 @@ export const ChatBottomDock = function ChatBottomDock(props: ChatBottomDockProps
     <>
         <div
           ref={bottomDockRef}
-          className="os-chat-bottom-dock os-chat-composer-shroud sticky bottom-0 z-20 -mb-3 bg-base-100 border-t border-base-content/5"
+          className={props.focusedReplyComposer
+            ? 'os-chat-bottom-dock bg-base-100 border-t border-base-content/5 pb-2'
+            : 'os-chat-bottom-dock os-chat-composer-shroud sticky bottom-0 z-20 -mb-3 bg-base-100 border-t border-base-content/5'}
           data-testid="chat-bottom-dock"
         >
 
-          {showDemoChips ? (
+          {!props.focusedReplyComposer && showDemoChips ? (
             <SuggestionChips
               chips={demoChips}
               disabled={chipsDisabled}
               onChoose={chooseSuggestion}
             />
-          ) : showSuggestionChips ? (
+          ) : !props.focusedReplyComposer && showSuggestionChips ? (
             <SuggestionChips
               chips={suggestionChips}
               disabled={chipsDisabled}
-              onChoose={chooseSuggestion}
+              onChoose={props.chooseGeneratedSuggestion ?? chooseSuggestion}
             />
           ) : null}
-          <ComposerPluginsBadge />
-          {status !== 'open' ? (
+          {signInRequired || status !== 'open' ? (
             <div
               className="os-conn-status"
-              data-testid="chat-conn-status"
+              data-testid={signInRequired ? 'chat-auth-required' : 'chat-conn-status'}
               aria-live="polite"
             >
               <span className="os-conn-status__dot" aria-hidden="true" />
               <span className="os-conn-status__label">
-                {authRejected
-                  ? 'Sign in to chat — your draft is kept locally.'
-                  : 'Chat is offline — you can keep typing; sends will queue until it reconnects.'}
+                {signInRequired ? (
+                  <>
+                    <a href={signInHref} className="link font-semibold">Sign in</a>
+                    {' to chat. Your draft is kept locally. '}
+                    <button
+                      type="button"
+                      className="link font-semibold"
+                      data-testid="chat-retry-connection"
+                      onClick={() => {
+                        reconnectSpaSocket()
+                        reconnectHerdrStatusFeed()
+                      }}
+                    >
+                      Retry connection
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    {props.focusedReplyComposer ? 'Chat is offline. Your reply stays in this draft. ' :
+                      props.composerDraft ? 'Chat is offline. Your draft stays in the composer. ' :
+                        'Chat is offline — you can keep typing; sends will queue until it reconnects. '}
+                    <button
+                      type="button"
+                      className="link font-semibold"
+                      data-testid="chat-retry-connection"
+                      onClick={() => {
+                        reconnectSpaSocket()
+                        reconnectHerdrStatusFeed()
+                      }}
+                    >
+                      Retry connection
+                    </button>
+                  </>
+                )}
               </span>
             </div>
           ) : null}
-          {!isApiAgent && showContextUsage && contextUsage ? (
-            <div
-              className="flex justify-end px-3 pt-1.5"
-              data-testid="context-usage-badge-slot"
-            >
-              <ContextUsageBadge
-                usage={contextUsage}
-                onOpenDetail={() => setTokenDiagOpen(true)}
-              />
-            </div>
+          {!props.focusedReplyComposer && isApiAgent && conversationId && contextUsage?.conversation_id === conversationId ? (
+            <ChatCacheTrend key={conversationId} history={contextUsage.cache_history} />
           ) : null}
-          <form onSubmit={handleSend} className="os-composer-wrap">
-            <div className={`relative${isApiAgent ? ' os-api-composer' : ''}`} ref={composerWrapRef} data-testid={isApiAgent ? 'api-composer' : undefined}>
-              {isApiAgent ? <ApiComposerUsage key={`${activeChatAgentId}:${conversationId}`} usage={contextUsage} onOpenDetail={() => setTokenDiagOpen(true)} /> : null}
+          {!props.focusedReplyComposer && <WorkingChip />}
+          {!props.focusedReplyComposer && props.composerDraft?.failure ? <p role="alert">{props.composerDraft.failure}</p> : null}
+          {!props.focusedReplyComposer && props.deliveryInFlight ? <p role="status">Waiting for the server to confirm your message.</p> : null}
+          {!props.focusedReplyComposer && props.deliveryUnknown ? <p role="status">Delivery could not be confirmed. Check the conversation before sending again.</p> : null}
+          {!props.focusedReplyComposer && props.composerDraft?.hasConflicts ? <p role="status">Another edit is saved in this conversation.</p> : null}
+          {props.focusedReplyComposer ?? <form onSubmit={handleSend} className="os-composer-wrap">
+            <div className="relative" ref={composerWrapRef}>
               <ComposerSlashPopup
                 open={isSlashOpen}
                 query={slashQuery}
@@ -137,9 +214,41 @@ export const ChatBottomDock = function ChatBottomDock(props: ChatBottomDockProps
                 onSelectItem={handleSelectSlashItem}
                 recentIds={recentSlashIds}
               />
-              <div className="os-composer-row">
+              {composerMenu?.rewrite?.enabled && (
+              <button
+                              type="button"
+
+                              data-testid="composer-enhance-button"
+                              aria-label="Rewrite prompt with AI"
+                              aria-disabled={enhancing || !input?.trim()}
+                              className={`btn btn-ghost btn-xs ${
+                                enhancing || !input?.trim() ? 'opacity-60 cursor-not-allowed' : ''
+                              }`}
+                              title={
+                                !input?.trim()
+                                  ? 'Enter a draft prompt to rewrite with AI'
+                                  : 'Rewrite this draft with AI (✨)'
+                              }
+                              onClick={() => {
+                                if (!input?.trim()) {
+                                  addToast({
+                                    type: 'info',
+                                    title: 'Rewrite prompt',
+                                    message: 'Enter a draft prompt in the composer to rewrite with AI.',
+                                  })
+                                  setPlusOpen(false)
+                                  return
+                                }
+                                void handleEnhance()
+                              }}
+                            >
+                              <SparklesIcon className={`h-4 w-4 ${enhancing ? 'animate-pulse' : ''}`} aria-hidden="true" />
+                              Rewrite prompt with AI
+                            </button>
+              )}
+              <div className={`os-composer-row ${isApiAgent ? 'os-composer-row--api' : ''}`}>
               <div
-                className={`os-composer ${
+                className={`os-composer ${isApiAgent ? 'os-composer--api' : ''} ${
                   replyTarget || pendingAttachments.length > 0 || queued.rows.length > 0
                     ? 'flex-col items-stretch !rounded-2xl !p-2'
                     : ''
@@ -155,16 +264,16 @@ export const ChatBottomDock = function ChatBottomDock(props: ChatBottomDockProps
                     top, extending directly out of the message input box above
                     the reply and attachment preview strips. */}
                 <QueuedSendPane
-                  rows={queued.rows}
+                  key={queueSessionKey}
+                  rows={queueRouteReady ? queued.rows : []}
                   maxHeightPx={queuedPaneMaxHeightPx(transcriptHeightPx)}
                   onChangeText={queued.update}
                   onDelete={queued.remove}
-                  onClearAll={queued.clearAll}
-                  onSendImmediately={onSendQueuedImmediately}
+                  onRequestSend={onSendQueuedImmediately}
+                  waitingLabel={queueWaitingLabel}
+                  recipientHolds={recipientHolds}
+                  sendingRowId={sendingQueuedRowId}
                   onHoldIdsChange={setQueuedHoldIds}
-                  interruptible={
-                    status === 'open' && queued.rows.length > 0 && generationIsInFlight(messages, awaitingAssistant)
-                  }
                 />
                 {replyTarget && (
                   <div
@@ -173,6 +282,7 @@ export const ChatBottomDock = function ChatBottomDock(props: ChatBottomDockProps
                   >
                     <div className="flex items-center gap-1.5 min-w-0 flex-1">
                       <Reply className="h-3.5 w-3.5 shrink-0 opacity-70" aria-hidden="true" />
+                      {props.replyThreads?.blocked ? <span role="status">{props.replyThreads.notice}</span> :
                       <span className="truncate" title={replyTarget.text}>
                         {replyTarget.speaker ? (
                           <strong className="font-semibold text-base-content/90 mr-1">
@@ -182,7 +292,7 @@ export const ChatBottomDock = function ChatBottomDock(props: ChatBottomDockProps
                         <span className="opacity-75">
                           {replyTarget.text.replace(/\s+/g, ' ').slice(0, 100)}
                         </span>
-                      </span>
+                      </span>}
                     </div>
                     <button
                       type="button"
@@ -198,6 +308,8 @@ export const ChatBottomDock = function ChatBottomDock(props: ChatBottomDockProps
                 <ComposerAttachChips
                   attachments={pendingAttachments}
                   onRemove={removeAttachment}
+                  onRetry={retryAttachment}
+                  missing={props.requiresReattach ? props.clearMissingAttachmentReferences : undefined}
                 />
                 {voiceNoteOffer ? (
                   <div
@@ -245,8 +357,37 @@ export const ChatBottomDock = function ChatBottomDock(props: ChatBottomDockProps
                     </button>
                   </div>
                 ) : null}
-                <div className={`flex items-center gap-1.5 min-h-0 min-w-0 ${replyTarget || pendingAttachments.length > 0 || queued.rows.length > 0 ? 'w-full' : 'flex-1'}`}>
-                  <div className="relative" ref={plusRef}>
+                <div
+                  className={`flex items-center gap-1.5 min-h-0 ${isApiAgent ? 'os-composer-input-row--api' : ''} ${replyTarget || pendingAttachments.length > 0 || queued.rows.length > 0 ? 'w-full' : 'flex-1'}`}
+                  data-testid="composer-input-row"
+                  /* This row is a flex item, and a flex item's `min-width`
+                     defaults to `auto` — its content-based minimum. The
+                     textarea's intrinsic (`cols`) width is far wider than the
+                     composer's content box on a phone, so the row refused to
+                     shrink and its children painted past the composer's edge:
+                     the mic spilled over the send button, which made a tap
+                     aimed at Send land on the mic instead, and at 150% text
+                     the mic left the viewport entirely and the document
+                     scrolled sideways.
+
+                     `min-width: 0` is the whole fix, and it is declared inline
+                     rather than as a utility class for two reasons: nothing can
+                     override an inline declaration, and it is the one claim
+                     jsdom can verify — jsdom has no layout engine, so the
+                     overflow itself is invisible there and only this cause is
+                     checkable. The measured geometry lives in
+                     `scripts/measure-composer-dead-zone-1946.mjs`.
+
+                     There is deliberately NO `overflow` containment here or on
+                     `.os-composer`: the `+` menu and the provider popup both
+                     escape the composer upward, and any clip in this ancestry
+                     cuts them off — `overflow-x: clip` on `.os-composer`
+                     measurably truncated the `+` menu at 150% text and the
+                     provider popup on a 320px viewport, which would trade a
+                     dead Send for a dead menu. */
+                  style={{ minWidth: 0 }}
+                >
+                  <div className="relative os-composer__plus" ref={plusRef}>
                     <input
                       ref={fileInputRef}
                       type="file"
@@ -264,143 +405,39 @@ export const ChatBottomDock = function ChatBottomDock(props: ChatBottomDockProps
                       type="button"
                       className="os-composer__icon"
                       aria-label="Add"
-                      aria-haspopup="menu"
-                      aria-expanded={plusOpen}
+                      aria-disabled={!composerMenu?.addFiles?.enabled}
+                      title={composerMenu?.addFiles?.enabled ? 'Add files' : composerMenu?.addFiles?.reason}
                       data-testid="composer-plus-button"
-                      onClick={() => setPlusOpen((value: boolean) => !value)}
+                      onClick={() => {
+                        setPlusOpen(false)
+                        if (!composerMenu?.addFiles?.enabled) {
+                          addToast?.({ type: 'info', title: 'Add files',
+                            message: composerMenu?.addFiles?.reason || 'File attachments are unavailable' })
+                          return
+                        }
+                        fileInputRef.current?.click()
+                      }}
                     >
                       <Plus className="h-4 w-4" aria-hidden="true" />
                     </button>
-                    {plusOpen && !pluginsPanelOpen && (
-                      <ul
-                        role="menu"
-                        aria-label="Chat actions"
-                        className="os-plus-menu"
-                      >
-                        <li role="none">
-                          <button
-                            type="button"
-                            role="menuitem"
-                            aria-disabled={!composerMenu?.addFiles?.enabled}
-                            className={`os-plus-menu__item ${
-                              !composerMenu?.addFiles?.enabled ? 'opacity-60 cursor-not-allowed' : ''
-                            }`}
-                            title={
-                              composerMenu?.addFiles?.enabled
-                                ? 'Add files to this chat'
-                                : composerMenu?.addFiles?.reason
-                            }
-                            onClick={() => {
-                              if (!composerMenu?.addFiles?.enabled) {
-                                addToast({
-                                  type: 'info',
-                                  title: 'Add files',
-                                  message: `${composerMenu?.addFiles?.reason || 'File attachments are unavailable'}. Switch to an API agent to attach.`,
-                                })
-                                setPlusOpen(false)
-                                return
-                              }
-                              setPlusOpen(false)
-                              fileInputRef.current?.click()
-                            }}
-                          >
-                            <Paperclip className="h-4 w-4" aria-hidden="true" />
-                            Add files
-                          </button>
-                        </li>
-                        {(composerMenu?.compact?.enabled ?? false) && (
-                          <li role="none">
-                            <button
-                              type="button"
-                              role="menuitem"
-                              // #1230: Compact is API-only and is ENABLED-OR-ABSENT
-                              // — a CLI/remote/unresolved seat gets no item at all,
-                              // never a disabled "not available" control. Same
-                              // contract the rewrite item below uses.
-                              data-testid="composer-compact-button"
-                              className="os-plus-menu__item"
-                              title="Summarise this conversation and reclaim context"
-                              onClick={() => {
-                                void handleCompact()
-                              }}
-                            >
-                              <Layers className="h-4 w-4" aria-hidden="true" />
-                              Compact
-                            </button>
-                          </li>
-                        )}
-                        <li role="none">
-                          <button
-                            type="button"
-                            role="menuitem"
-                            // #516: Plugins ride the swarm-owned gate (#511) —
-                            // visible-but-disabled with the reason on CLI/remote
-                            // seats, opening the per-agent panel on swarm seats.
-                            data-testid="composer-plugins-button"
-                            aria-disabled={!composerMenu?.plugins?.enabled}
-                            aria-haspopup="menu"
-                            className={`os-plus-menu__item ${
-                              !composerMenu?.plugins?.enabled ? 'opacity-60 cursor-not-allowed' : ''
-                            }`}
-                            title={
-                              composerMenu?.plugins?.enabled
-                                ? 'Toggle this agent’s plugins'
-                                : composerMenu?.plugins?.reason
-                            }
-                            onClick={() => {
-                              if (!composerMenu?.plugins?.enabled) {
-                                addToast({
-                                  type: 'info',
-                                  title: 'Plugins',
-                                  message: composerMenu?.plugins?.reason || 'Plugins are unavailable',
-                                })
-                                setPlusOpen(false)
-                                return
-                              }
-                              setPluginsPanelOpen(true)
-                            }}
-                          >
-                            <Plug className="h-4 w-4" aria-hidden="true" />
-                            Plugins
-                          </button>
-                        </li>
-                        {(composerMenu?.rewrite?.enabled ?? false) && (
-                          <li role="none">
-                            <button
-                              type="button"
-                              role="menuitem"
-                              data-testid="composer-enhance-button"
-                              aria-label="Rewrite prompt with AI"
-                              aria-disabled={enhancing || !input?.trim()}
-                              className={`os-plus-menu__item ${
-                                enhancing || !input?.trim() ? 'opacity-60 cursor-not-allowed' : ''
-                              }`}
-                              title={
-                                !input?.trim()
-                                  ? 'Enter a draft prompt to rewrite with AI'
-                                  : 'Rewrite this draft with AI (✨)'
-                              }
-                              onClick={() => {
-                                if (!input?.trim()) {
-                                  addToast({
-                                    type: 'info',
-                                    title: 'Rewrite prompt',
-                                    message: 'Enter a draft prompt in the composer to rewrite with AI.',
-                                  })
-                                  setPlusOpen(false)
-                                  return
-                                }
-                                void handleEnhance()
-                              }}
-                            >
-                              <SparklesIcon className={`h-4 w-4 ${enhancing ? 'animate-pulse' : ''}`} aria-hidden="true" />
-                              Rewrite prompt with AI
-                            </button>
-                          </li>
-                        )}
-                      </ul>
-                    )}
-                    {plusOpen && pluginsPanelOpen && <ComposerPluginsPanel onClose={() => setPlusOpen(false)} />}
+                    {showLocalMemory ? (
+                      <MemoryPickerDialog
+                        open={memoryOpen}
+                        seatId="api_agent"
+                        projectKey={
+                          typeof props.localMemoryProject === 'string'
+                            ? props.localMemoryProject
+                            : ''
+                        }
+                        credential="session"
+                        onClose={() => setMemoryOpen(false)}
+                        onInsert={(text) => {
+                          const current = typeof input === 'string' ? input.trim() : ''
+                          setInput(current ? `${current}\n${text}` : text)
+                          setMemoryOpen(false)
+                        }}
+                      />
+                    ) : null}
                   </div>
                   {/* #858/#860/#1069: API seats get the enhanced composer — inline
                       ghost-text autocomplete. (The prompt rewrite action previously
@@ -415,8 +452,16 @@ export const ChatBottomDock = function ChatBottomDock(props: ChatBottomDockProps
                       mounted" invariant survive a rail pick, and a draft can
                       never be lost to the async seat hydration that follows
                       one. Every handler is forwarded. */}
+                  <div className="os-composer__draft">
                   <PerAgentComposerInput
                     agentId={activeChatAgentId}
+                    addressedAgentId={
+                      composerTargetAgentId !== undefined
+                        ? composerTargetAgentId
+                        : (props as any).addressedAgentId !== undefined
+                        ? (props as any).addressedAgentId
+                        : (props as any).headerFaceAgentId || activeChatAgentId
+                    }
                     value={input}
                     onValueChange={setInput}
                     isApiAgent={isApiAgent}
@@ -425,49 +470,73 @@ export const ChatBottomDock = function ChatBottomDock(props: ChatBottomDockProps
                     composerPlaceholder={composerPlaceholder}
                     selectedBlueprint={selectedBlueprint}
                     conversationId={conversationId}
+                    suppressAutocomplete={props.suppressSuggestionAutocomplete}
                     textareaProps={{
+                      disabled: props.composerDraft ? !props.composerDraft.editable : undefined,
                       onChange: handleInputChange,
                       onInput: props.onInput,
-                      onKeyDown: (event) => {
-                        handleComposerKeyDown(event)
-                        if (!event.defaultPrevented && props.onKeyDown) {
-                          props.onKeyDown(event)
-                        }
-                      },
+                      onKeyDown: handleComposerKeyDown,
                       onKeyUp: props.onKeyUp,
                       onKeyPress: props.onKeyPress,
                       onFocus: props.onFocus,
                       onBlur: props.onBlur,
-                      onPaste: (event) => {
-                        handleComposerPaste(event)
-                        if (!event.defaultPrevented && props.onPaste) {
-                          props.onPaste(event)
-                        }
+                      onPaste: handleComposerPaste,
+                      // Track IME state FIRST, then forward. The hook's wrapper
+                      // only sets a ref (it has no caller to notify), so the
+                      // caller's own composition handlers are still chained here
+                      // — a caller that supplied them keeps getting them.
+                      onCompositionStart: (event: React.CompositionEvent<HTMLTextAreaElement>) => {
+                        handleComposerCompositionStart()
+                        props.onCompositionStart?.(event)
                       },
-                      onCompositionStart: props.onCompositionStart,
-                      onCompositionEnd: props.onCompositionEnd,
+                      onCompositionEnd: (event: React.CompositionEvent<HTMLTextAreaElement>) => {
+                        handleComposerCompositionEnd()
+                        props.onCompositionEnd?.(event)
+                      },
                       'aria-label': 'Chat message',
                       'aria-haspopup': 'listbox',
                       'aria-expanded': isSlashOpen,
                       'aria-controls': isSlashOpen ? 'composer-slash-menu' : undefined,
                     }}
                   />
-                  {/* #732/#1093(4): the ↵-hint badge is retired — the queued
-                      pill already carries the enter-interrupt hint, so the
-                      in-input badge duplicated it and spent composer width.
-                      The Esc-to-clear hint stays for typed drafts. */}
-                  {input ? (
-                    <span className="os-composer__hint-slot" data-testid="composer-hint-slot">
-                      <kbd
-                        className="os-composer__hint kbd kbd-xs"
-                        data-testid="composer-clear-hint"
-                        title="Esc to clear"
-                      >
-                        Esc
-                      </kbd>
-                    </span>
+                  </div>
+                  {/* No shortcut chip. The ↵-hint badge is retired (the queued
+                      pill already carries the enter-interrupt hint) and so is
+                      the Esc-to-clear chip: a bare `<kbd>Esc</kbd>` behind a
+                      permanent 2.1rem slot spent composer width on every
+                      keystroke, revealed only on hover, and read out as stray
+                      text by screen readers. The Esc BINDING is untouched and
+                      still owns four targets — cancel a voice note, close the
+                      `+` menu, dismiss the reply target, clear the draft. */}
+                  {isApiAgent ? (
+                    <>
+                      {pluginsAllowed && <div className="os-composer__plugins" ref={pluginTrigger}>
+                        <ComposerPluginsBadge key={activeChatAgentId} localSeat={activeChatAgentId} alwaysShow expanded={Boolean(pluginShortcut)} onToggle={() => {
+                          if (pluginShortcut) return closeShortcut()
+                          setMemoryModalOpen(false)
+                          setMemoryOpen(false)
+                          setPlusOpen(false)
+                          setCatalogSeat(activeChatAgentId)
+                        }} />
+                      </div>}
+                      {pluginsAllowed && catalogSeat && catalogSeat === activeChatAgentId && createPortal(
+                        <Suspense fallback={null}>
+                          <PluginCatalog key={catalogSeat} localSeat={catalogSeat} open composerStart onClose={closeShortcut} />
+                        </Suspense>, document.body,
+                      )}
+                      <div className="os-composer__memory">
+                        <ComposerMemoryBadge onClick={() => { setCatalogSeat(null); setMemoryOpen(false); setPlusOpen(false); setMemoryModalOpen(true) }} />
+                      </div>
+                    </>
                   ) : null}
-                  {renderRoutingPicker()}
+                  <div className="os-composer__routing">
+                    {composerShowProvider === false && isApiAgent ? null : renderRoutingPicker()}
+                  </div>
+                  {isApiAgent && props.backgroundJobProps ? (
+                    <div className="os-composer__jobs">
+                      <DurableChatJobs {...props.backgroundJobProps} />
+                    </div>
+                  ) : null}
                   <button
                     type="button"
                     className={`os-composer__icon os-composer__mic ${sttListening || voiceNoteRecording ? 'os-composer__icon--recording' : ''}`}
@@ -498,54 +567,132 @@ export const ChatBottomDock = function ChatBottomDock(props: ChatBottomDockProps
                       <Mic className="h-4 w-4" aria-hidden="true" />
                     )}
                   </button>
+                  {hasSendableDraft && showSend ? (
+                    <button
+                      type="submit"
+                      className="os-composer__send"
+                      aria-label="Send"
+                      data-testid="composer-send"
+                    >
+                      <ArrowUp className="h-4 w-4" strokeWidth={2.5} aria-hidden="true" />
+                    </button>
+                  ) : sendNowHint && queueRouteReady ? (
+                    /* The queued-send drain is FUNCTIONAL, not cosmetic: it fires
+                       `onSendNow` for a promoted queued row. Gating it on the
+                       tier pref would remove a capability the setting was never
+                       about, so it is deliberately outside `showSend`. */
+                    <button
+                      type="button"
+                      className="os-composer__send min-w-[44px] min-h-[44px]"
+                      disabled={Boolean(sendingQueuedRowId)}
+                      aria-label={sendingQueuedRowId ? queueWaitingLabel : "Send now"}
+                      data-testid="composer-send-now"
+                      onClick={onSendNow}
+                    >
+                      <ArrowUp className="h-4 w-4" strokeWidth={2.5} aria-hidden="true" />
+                    </button>
+                  ) : showSend ? (
+                    <button
+                      type="button"
+                      className="os-composer__send os-composer__send--idle"
+                      aria-label="Send"
+                      aria-disabled="true"
+                      disabled
+                      tabIndex={-1}
+                    >
+                      <ArrowUp className="h-4 w-4" strokeWidth={2.5} aria-hidden="true" />
+                    </button>
+                  ) : null}
                   {sttPathUsed ? (
                     <span className="sr-only" data-testid="stt-path">
                       Voice input used {describeSpeechPath(sttPathUsed, 'stt')}
                     </span>
                   ) : null}
+                  {isApiAgent && showContextUsage && (contextUsage || composerMenu?.compact?.enabled) ? (
+                    <div className="os-composer__usage" data-testid="context-usage-badge-slot">
+                      {contextUsage ? <ContextUsageBadge
+                        usage={contextUsage}
+                        onOpenDetail={() => setTokenDiagOpen(true)}
+                      /> : <button type="button" aria-label="Context window usage"
+                        className="badge badge-ghost badge-sm" title="Context snapshot unavailable"
+                        onClick={() => setTokenDiagOpen(true)}>Context</button>}
+                    </div>
+                  ) : null}
                 </div>
                 </div>{/* /os-composer */}
-                {/* #632: the primary action lives OUTSIDE the input box, to its
-                    right. #1096 supersedes the stop morph: the composer keeps
-                    exactly ONE action — the submit (↑). Disabled when idle
-                    (#1070 doctrine), enabled for a sendable draft, or the
-                    send-now affordance for a drainable queued send (#603).
-                    Stop moved to the generating agent's transcript row. */}
-                {hasSendableDraft ? (
+                {/* #2235: clicking the voice spectrograph opens transcription history */}
+                {(sttListening || voiceNoteRecording) ? (
+                  <button
+                    type="button"
+                    className="os-voice-spectrograph btn btn-ghost btn-sm h-9 px-2 gap-1 rounded-full border border-primary/40 bg-primary/10 text-primary hover:bg-primary/20 shrink-0 self-center"
+                    aria-label="Voice transcription history"
+                    data-testid="voice-spectrograph"
+                    title="Open voice transcription history"
+                    onClick={(e) => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      openVoiceHistory?.()
+                    }}
+                  >
+                    <span className="os-spectrograph-bars flex items-end gap-0.5 h-3.5" aria-hidden="true">
+                      <span className="w-0.5 h-2 bg-current rounded-full animate-pulse" />
+                      <span className="w-0.5 h-3.5 bg-current rounded-full animate-pulse [animation-delay:150ms]" />
+                      <span className="w-0.5 h-2.5 bg-current rounded-full animate-pulse [animation-delay:300ms]" />
+                      <span className="w-0.5 h-1.5 bg-current rounded-full animate-pulse [animation-delay:75ms]" />
+                    </span>
+                    <span className="text-xs font-semibold">History</span>
+                  </button>
+                ) : null}
+                {/* The tier pref hides the AFFORDANCE, never the capability: a
+                    form whose only submit control is gone has no named action
+                    left in the accessibility tree, which is what a screen-reader
+                    user (and anything submitting the form programmatically)
+                    has to aim at. So a hidden tier gets a clipped submit —
+                    `sr-only`, exactly as the stt-path live region above, so it
+                    is announced and activatable but never painted.
+
+                    Painted whenever the tier hides the button, mirroring the
+                    visible branch's idle/enabled split rather than mounting on
+                    the first keystroke: a control that appears and disappears
+                    while somebody types is worse to navigate than one that is
+                    always present and reports its own state. `tabIndex={-1}`
+                    keeps it out of the tab order, because an invisible focus
+                    stop is a trap for a sighted keyboard user, and Enter is
+                    already the keyboard send path. Enter still never submits
+                    from the `<textarea>` itself, so this adds a second way to
+                    send and not a second send. */}
+                {!showSend ? (
                   <button
                     type="submit"
-                    className="os-composer__send"
+                    className="sr-only"
                     aria-label="Send"
-                  >
-                    <ArrowUp className="h-4 w-4" strokeWidth={2.5} aria-hidden="true" />
-                  </button>
-                ) : sendNowHint ? (
-                  <button
-                    type="button"
-                    className="os-composer__send"
-                    aria-label="Send now"
-                    data-testid="composer-send-now"
-                    onClick={onSendNow}
-                  >
-                    <ArrowUp className="h-4 w-4" strokeWidth={2.5} aria-hidden="true" />
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="os-composer__send os-composer__send--idle"
-                    aria-label="Send"
-                    aria-disabled="true"
-                    disabled
+                    disabled={!hasSendableDraft}
                     tabIndex={-1}
+                    data-testid="composer-send-sr-only"
                   >
-                    <ArrowUp className="h-4 w-4" strokeWidth={2.5} aria-hidden="true" />
+                    Send
                   </button>
-                )}
+                ) : null}
               </div>{/* /os-composer-row */}
             </div>
-          </form>
+          </form>}
         </div>
 
+      {memoryModalOpen && createPortal(
+        <ComposerMemoryModal key={memoryScope}
+          onLocal={showLocalMemory ? () => { setMemoryModalOpen(false); setMemoryOpen(true) } : undefined}
+          isOpen={memoryModalOpen}
+          onClose={() => setMemoryModalOpen(false)}
+          onInsertMemory={(text: string) => {
+            const current = typeof input === 'string' ? input : ''
+            const separator = current.trim() ? '\n' : ''
+            if (typeof setInput === 'function') {
+              setInput(current + separator + text)
+            }
+          }}
+          agentId={activeChatAgentId}
+        />, document.body,
+      )}
     </>
   )
 }

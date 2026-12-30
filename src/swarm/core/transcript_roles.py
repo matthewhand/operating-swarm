@@ -1,4 +1,4 @@
-"""Transcript roles that are UI chrome vs model context (REQ-70 / #789).
+"""Transcript roles that are UI chrome vs model context (REQ-70).
 
 Status/info/hop chrome is UI metadata stored outside the model-turn list.
 The UI reconstructs those lines; the model sees real turns only.
@@ -16,7 +16,7 @@ from typing import Any, Iterable
 # use it. Frontend maps leftover ``system`` rows to status *display* only.
 # ``prior_history`` is the REQ-104 archive pill — same family as status/info.
 UI_ONLY_ROLES = frozenset({"status", "info"})
-UI_ONLY_KINDS = frozenset({"prior_history"})
+UI_ONLY_KINDS = frozenset({"prior_history", "provider_switch", "transport_error"})
 MODEL_ROLES = frozenset({"system", "user", "assistant", "tool", "developer"})
 
 
@@ -34,11 +34,30 @@ def is_ui_only_item(item: Any) -> bool:
         return False
     if is_ui_only_role(_role_of(item)):
         return True
+    # Historical rows with the explicit dispatch-failed flag never answered.
+    # Do not infer the same from message wording.
+    if _role_of(item) == "assistant" and item.get("dispatch_failed") is True:
+        return True
     for key in ("kind", "source_kind"):
         val = item.get(key)
         if isinstance(val, str) and val.strip().lower() in UI_ONLY_KINDS:
             return True
     return False
+
+
+def cli_provenance(value: Any) -> dict[str, str]:
+    """Project only provider facts attached by native import or execution."""
+    if not isinstance(value, dict):
+        return {}
+    result = {}
+    for key in ("provider", "model", "native_session_id"):
+        field = value.get(key)
+        if isinstance(field, str) and field.strip() and len(field) <= 255:
+            result[key] = field.strip()
+    origin = value.get("origin")
+    if origin in ("execution", "import"):
+        result["origin"] = origin
+    return result if "provider" in result else {}
 
 
 def message_timestamp(item: dict[str, Any] | None) -> str:
@@ -50,7 +69,11 @@ def message_timestamp(item: dict[str, Any] | None) -> str:
 
 
 def utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    try:
+        from swarm.core.time_awareness import get_now
+        return get_now(timezone.utc).isoformat()
+    except Exception:
+        return datetime.now(timezone.utc).isoformat()
 
 
 def stamp_ui_event(item: dict[str, Any]) -> dict[str, Any]:
@@ -82,6 +105,34 @@ def _reaction_only_model_content(raw: dict[str, Any]) -> str:
     return ""
 
 
+def tool_metadata_from_turn(row: Any) -> dict[str, Any]:
+    """The shared persisted projection of function-call pairing metadata."""
+    if not isinstance(row, dict):
+        return {}
+    result = {}
+    call_id = row.get("tool_call_id")
+    if row.get("role") == "tool" and isinstance(call_id, str) and call_id:
+        result["tool_call_id"] = call_id
+    raw_calls = row.get("tool_calls")
+    if row.get("role") == "assistant" and isinstance(raw_calls, list):
+        calls = []
+        for call in raw_calls:
+            if not isinstance(call, dict) or call.get("type") != "function":
+                continue
+            function = call.get("function")
+            if not isinstance(function, dict):
+                continue
+            id, name, arguments = call.get("id"), function.get("name"), function.get("arguments")
+            if not all(isinstance(value, str) for value in (id, name, arguments)) or not id or not name:
+                continue
+            calls.append({"id": id, "type": "function", "function": {
+                "name": name, "arguments": arguments,
+            }})
+        if calls:
+            result["tool_calls"] = calls
+    return result
+
+
 def messages_for_model(messages: Iterable[Any] | None) -> list[dict[str, Any]]:
     """Transcript → LLM payload: drop status/info and prior_history archive.
 
@@ -90,6 +141,9 @@ def messages_for_model(messages: Iterable[Any] | None) -> list[dict[str, Any]]:
     invent content or wrap speakers. A reaction-only turn contributes its
     palette emoji, which is the reply the operator already saw.
     """
+    from swarm.core.reply_threads import projected_content
+
+    sources = {}
     out: list[dict[str, Any]] = []
     for raw in messages or []:
         if not isinstance(raw, dict):
@@ -110,7 +164,13 @@ def messages_for_model(messages: Iterable[Any] | None) -> list[dict[str, Any]]:
         content = raw.get("content")
         if content is None:
             content = raw.get("text") or ""
+        from swarm.core.decision_attention import model_decision_text
+
+        content = model_decision_text(raw, projected_content(raw, sources, content))
         row: dict[str, Any] = {"role": role, "content": content}
+        ts = message_timestamp(raw)
+        if ts:
+            row["ts"] = ts
         name = raw.get("name") or raw.get("speaker") or raw.get("agent")
         if isinstance(name, str) and name.strip():
             row["name"] = name.strip()
@@ -118,8 +178,28 @@ def messages_for_model(messages: Iterable[Any] | None) -> list[dict[str, Any]]:
             row["tool_call_id"] = raw["tool_call_id"]
         if raw.get("tool_calls"):
             row["tool_calls"] = raw["tool_calls"]
+        from swarm.core.message_reactions import (
+            reactions_enabled,
+            user_reaction_for_message,
+        )
+
+        if reactions_enabled() and role == "assistant":
+            user_react = user_reaction_for_message(raw)
+            if user_react:
+                msg_ref = raw.get("id") or raw.get("key") or raw.get("seq") or f"turn_{len(out)}"
+                row["user_reaction"] = user_react
+                row["reacted_message_id"] = str(msg_ref)
+                out.append(row)
+                out.append(
+                    {
+                        "role": "system",
+                        "content": f"[User reaction: {user_react} on message {msg_ref}]",
+                    }
+                )
+                continue
         out.append(row)
     return out
+
 
 
 def context_blob(messages: Iterable[dict[str, Any]] | None) -> str:
@@ -133,10 +213,23 @@ def context_blob(messages: Iterable[dict[str, Any]] | None) -> str:
 
 
 CHROME_KINDS = frozenset(
-    {"status", "info", "hop", "pr_opened", "teammate_task", "prior_history", "rate_limit"}
+    {
+        "status",
+        "info",
+        "hop",
+        "pr_opened",
+        "teammate_task",
+        "prior_history",
+        "rate_limit",
+        "transport_error",
+        # A prompt the agent is blocked on — a permission decision or a
+        # question it could only answer by asking. It is UI, not something
+        # the model said, so it lives here and never becomes a model turn.
+        "agent_question",
+    }
 )
 
-# #1694: the shape of the ``carried_summary`` payload on a ``context_carried``
+# the shape of the ``carried_summary`` payload on a ``context_carried``
 # event, and the one normalizer both of its whitelists share. A session hop
 # records what it carried on the boundary marker so the chat's own history can
 # answer "what was my next message built on?" — on the next turn, after a
@@ -146,7 +239,7 @@ CHROME_KINDS = frozenset(
 #
 # Shared on purpose. ``chat_store._normalize_messages`` (the derived cache)
 # and ``thread_load.public_message`` (the HTTP/WS projection) are BOTH
-# fixed-key rebuilds, and #1722 was precisely a key missing from one of them:
+# fixed-key rebuilds, and was precisely a key missing from one of them:
 # the write looked fine and the value was gone by the time anything read it.
 # One normalizer, called from both, makes "a key that is not in both" a
 # TypeError at the call site rather than a silent drop.
@@ -348,6 +441,7 @@ def append_turn(
     for key, value in extra.items():
         if value is not None:
             row[key] = value
+    row.setdefault("ts", utc_now_iso())
     turns.append(row)
     return row
 

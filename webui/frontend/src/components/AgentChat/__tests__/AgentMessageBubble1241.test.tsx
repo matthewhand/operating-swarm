@@ -1,6 +1,12 @@
 /**
  * #1241 — idle reaction pills dim in always-visible contexts; pills the user
  * has reacted with stay full brightness.
+ *
+ * Re-pointed for #1927: a stored `user` row still renders and still keeps its
+ * brighter paint, so the dimming rule is unchanged. What went is the write
+ * path, so the idle pill no longer brightens on hover or keyboard focus — a
+ * pill that cannot be clicked has no hover target, and keeping
+ * `hover:opacity-100` on it would promise an interaction that does not exist.
  */
 import { describe, expect, it } from 'vitest'
 import { render, screen } from '@testing-library/react'
@@ -23,7 +29,7 @@ describe('#1241 reaction pill dimming', () => {
   it('keeps user-reacted pills bright and dims idle pills', () => {
     render(
       <ToastProvider>
-        <AgentMessageBubble message={message} onAddReaction={() => {}} />
+        <AgentMessageBubble message={message} />
       </ToastProvider>,
     )
     const mine = screen.getByTestId('reaction-👍')
@@ -33,8 +39,8 @@ describe('#1241 reaction pill dimming', () => {
     const idle = screen.getByTestId('reaction-👀')
     expect(idle).not.toHaveAttribute('data-user-reacted')
     expect(idle.className).toContain('opacity-45')
-    expect(idle.className).toContain('hover:opacity-100')
-    expect(idle.className).toContain('focus-visible:opacity-100')
     expect(idle.className).toContain('motion-reduce:transition-none')
+    expect(idle.className).not.toContain('hover:opacity-100')
+    expect(idle.className).not.toContain('cursor-pointer')
   })
 })

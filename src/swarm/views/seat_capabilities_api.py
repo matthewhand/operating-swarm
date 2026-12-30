@@ -1,4 +1,4 @@
-"""#1324 — declared seat capabilities for engine-switch warnings.
+"""declared seat capabilities for engine-switch warnings.
 
 GET /v1/capabilities/seats/ returns kind-base seat_capabilities plus the
 CLI hop rows (list / resume / export) the picker compares. No argv.

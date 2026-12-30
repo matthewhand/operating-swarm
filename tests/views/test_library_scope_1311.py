@@ -283,8 +283,19 @@ def test_team_import_http_rejects_a_bare_id(isolated, users):
 
 
 @pytest.mark.django_db
-def test_create_preset_lands_in_rail_response(isolated, users):
-    del isolated
+def test_create_preset_lands_in_rail_response(isolated, users, monkeypatch):
+    import json
+    from swarm.core import agent_settings
+    config = isolated / "swarm_config.json"
+    config.write_text(json.dumps({"llm": {
+        "orchestration": {"provider": "litellm", "model": "operator-orchestration",
+                          "base_url": "https://gateway.example.invalid/v1", "api_key": "${TEST_ONLY_KEY}"},
+        "private-review": {"provider": "openai_compat", "model": "private/exact",
+                           "base_url": "https://review.example.invalid/v1", "api_key": "${TEST_ONLY_KEY}"},
+    }, "settings": {"default_llm_profile": "orchestration"}}))
+    monkeypatch.setenv("SWARM_CONFIG_PATH", str(config))
+    monkeypatch.setenv("SWARM_AGENT_SETTINGS_PATH", str(isolated / "agent_settings.json"))
+    agent_settings.reset_agent_settings_cache()
     ada, _bob = users
     from swarm.models.company import Company
 
@@ -313,8 +324,9 @@ def test_create_preset_lands_in_rail_response(isolated, users):
     assert seat["model"]
     assert seat["plugins"] == ["support-tools"]
     assert seat["role"] == "support"
-    assert seat["provider"] == "openai"
-    assert seat["model"] == "gpt-4o-mini"
+    assert seat["provider"] == "litellm"
+    assert seat["model"] == "orchestration"
+    assert seat["upstream_model"] == "operator-orchestration"
     assert seat["plugin_pack"]["ok"] is True
     assert [row["pluginId"] for row in seat["plugin_pack"]["plugins"]] == ["support-tools"]
     custom = get_user_blueprint_library().get("custom") or []
@@ -324,7 +336,47 @@ def test_create_preset_lands_in_rail_response(isolated, users):
     rail = next(row for row in listed.json()["data"] if row["id"] == "preset-support")
     assert rail["rail"] is True
     assert rail["role"] == "support"
-    assert rail["provider"] == "openai"
-    assert rail["model"] == "gpt-4o-mini"
+    assert rail["provider"] == "litellm"
+    assert rail["model"] == "orchestration"
+    assert rail["upstream_model"] == "operator-orchestration"
     assert rail["plugins"] == ["support-tools"]
     assert rail["required_mcp_servers"] == ["support-tools"]
+
+
+@pytest.mark.django_db
+def test_create_preset_http_accepts_exact_provider_and_model(isolated, users, monkeypatch):
+    import json
+    from swarm.core import agent_settings
+    from swarm.models.company import Company
+
+    config = isolated / "swarm_config.json"
+    config.write_text(json.dumps({"llm": {
+        "orchestration": {"provider": "litellm", "model": "default-upstream"},
+        "private-review": {"provider": "openai_compat", "model": "private/exact"},
+    }, "settings": {"default_llm_profile": "orchestration"}}))
+    monkeypatch.setenv("SWARM_CONFIG_PATH", str(config))
+    monkeypatch.setenv("SWARM_AGENT_SETTINGS_PATH", str(isolated / "agent_settings.json"))
+    agent_settings.reset_agent_settings_cache()
+    Company.objects.create(name="Acme", slug="acme")
+    client = APIClient()
+    client.force_authenticate(user=users[0])
+    created = client.post("/v1/library/", {
+        "action": "create_preset", "preset_id": "preset-reviewer",
+        "provider": "openai_compat", "model": "private/exact",
+    }, format="json")
+    assert created.status_code == status.HTTP_201_CREATED, created.content
+    seat = created.json()
+    assert seat["provider"] == "openai_compat" and seat["model"] == "private-review"
+    assert seat["upstream_model"] == "private/exact"
+    settings = agent_settings.get_settings("preset-reviewer")
+    assert settings["default_model"] == "private-review"
+    assert settings["default_model_provider"] == "openai_compat"
+    from asgiref.sync import async_to_sync
+    from django.apps import apps
+    from swarm.views.utils import get_blueprint_instance
+    monkeypatch.setattr(apps.get_app_config("swarm"), "config", json.loads(config.read_text()), raising=False)
+    instance = async_to_sync(get_blueprint_instance)("preset-reviewer")
+    assert instance is not None
+    assert instance.llm_profile_name == "private-review"
+    assert instance.get_llm_profile("private-review")["model"] == "private/exact"
+    agent_settings.reset_agent_settings_cache()

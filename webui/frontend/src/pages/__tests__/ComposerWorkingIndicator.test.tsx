@@ -115,7 +115,7 @@ describe('REQ-41 / #736: composer working indicator', () => {
     expect(dock.querySelector('form')?.nextElementSibling).toBeNull()
   })
 
-  it('places a small avatar-only indicator inline in the chat pane while streaming', async () => {
+  it('places a text working indicator inline in the DM pane while streaming', async () => {
     renderChat()
     await openSocket()
     await screen.findByRole('button', { name: /Rename Codey/i })
@@ -141,12 +141,9 @@ describe('REQ-41 / #736: composer working indicator', () => {
     const tip = indicator.querySelector('.tooltip')
     expect(tip).toHaveAttribute('data-tip', workingLabel('Codey'))
 
-    const avatar = indicator.querySelector('[data-agent-avatar]')
-    expect(avatar).toBeTruthy()
-    expect(avatar).toHaveAttribute('data-avatar-size', 'xs')
-    const sized = indicator.querySelector('.os-blob-avatar--xs, .os-agent-avatar--xs')
-    expect(sized).toBeTruthy()
-    expect(sized).not.toHaveStyle({ width: '100%', height: '100%' })
+    expect(indicator).toHaveTextContent('Working…')
+    expect(indicator.querySelector('[data-agent-avatar]')).toBeNull()
+    expect(log.querySelector('[data-agent-avatar]')).toBeNull()
   })
 
   it('exposes the working label only as a hover tooltip', async () => {

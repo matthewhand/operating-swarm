@@ -10,6 +10,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import PluginsPopup from '../PluginsPopup'
 import AgentSidebar from '../AgentSidebar'
+import WorkspaceControlsPane from '../settings/panes/WorkspaceControlsPane'
 import { OPEN_PLUGINS_EVENT } from '../../lib/chromeOverlay'
 import { OPEN_CALENDAR_EVENT } from '../AgentSidebar'
 import { publishCurrentAgent, CURRENT_AGENT_STORAGE_KEY } from '../../lib/currentAgent'
@@ -238,66 +239,89 @@ describe('REQ-912 (#511): Plugins/Calendar gated to swarm-owned seats', () => {
 
   async function openRail() {
     renderRail()
+    render(<WorkspaceControlsPane onLeaveSettings={vi.fn()} onSelectSection={vi.fn()} />)
     await screen.findByRole('navigation', { name: 'Agent list' })
   }
 
   it('API seat: both entries enabled and both routes open their popup', async () => {
     publishCurrentAgent({ id: 'api_agent', kind: 'api' })
     await openRail()
-    const plugins = screen.getByTestId('os-plugins-button')
-    const calendar = screen.getByTestId('os-calendar-button')
-    expect(plugins).not.toHaveAttribute('data-disabled')
+    const plugins = screen.getByRole('button', { name: /^Plugins$/ })
+    const calendar = screen.getByRole('button', { name: /^Routines$/ })
+    expect(plugins).not.toHaveAttribute('aria-disabled')
     fireEvent.click(plugins)
     expect(await screen.findByTestId('os-plugins-popup')).toBeInTheDocument()
     fireEvent.click(calendar)
     expect(await screen.findByTestId('agent-calendar-overlay')).toBeInTheDocument()
   })
 
-  it('CLI seat: buttons refuse, and the window-event routes are gated too', async () => {
+  it('CLI seat: global catalogue and calendar are available without a CLI grant', async () => {
     publishCurrentAgent({ id: 'cli_agent', kind: 'cli' })
     await openRail()
-    const plugins = screen.getByTestId('os-plugins-button')
-    expect(plugins).toHaveAttribute('data-disabled', 'true')
-    expect(plugins).toHaveAttribute('aria-disabled', 'true')
-    expect(plugins.getAttribute('title')).toContain('Currently only supported for OS API agents')
-
+    const plugins = screen.getByRole('button', { name: /^Plugins$/ })
+    expect(plugins).not.toHaveAttribute('aria-disabled')
     fireEvent.click(plugins)
-    expect(screen.queryByTestId('os-plugins-popup')).not.toBeInTheDocument()
-
-    // The route a button-only fix would miss:
-    window.dispatchEvent(new CustomEvent(OPEN_PLUGINS_EVENT))
-    await waitFor(() => {
-      expect(screen.queryByTestId('os-plugins-popup')).not.toBeInTheDocument()
-    })
-    window.dispatchEvent(new Event(OPEN_CALENDAR_EVENT))
-    await waitFor(() => {
-      expect(screen.queryByTestId('agent-calendar-overlay')).not.toBeInTheDocument()
-    })
+    const popup=await screen.findByTestId('os-plugins-popup')
+    expect(within(popup).getByText(/Native CLI and remote providers manage their own tools/)).toBeVisible()
+    expect(within(popup).queryByRole('switch')).toBeNull()
+    expect(within(popup).queryByRole('tab',{name:'This agent'})).toBeNull()
+    fireEvent.click(within(popup).getByRole('button',{name:'Close plugins'}))
+    fireEvent.click(screen.getByRole('button',{name:'Routines'}))
+    expect(await screen.findByTestId('agent-calendar-overlay')).toBeVisible()
+    expect(screen.getByText(/Native provider scheduling is not available here/)).toBeVisible()
   })
 
-  it('remote seat: gated the same way; blueprint seat: enabled (swarm-owned)', async () => {
+  it('remote seat: global controls remain enabled; per-composer event still gated', async () => {
     publishCurrentAgent({ id: 'remote:w1', kind: 'remote' })
     await openRail()
-    expect(screen.getByTestId('os-plugins-button')).toHaveAttribute('data-disabled', 'true')
-
-    publishCurrentAgent({ id: 'codey', kind: 'blueprint' })
-    await waitFor(() => {
-      expect(screen.getByTestId('os-plugins-button')).not.toHaveAttribute('data-disabled')
-    })
+    expect(screen.getByRole('button',{name:'Plugins'})).not.toHaveAttribute('aria-disabled')
+    expect(screen.getByRole('button',{name:'Routines'})).not.toHaveAttribute('aria-disabled')
+    window.dispatchEvent(new CustomEvent(OPEN_PLUGINS_EVENT))
+    await waitFor(()=>expect(screen.queryByTestId('os-plugins-popup')).toBeNull())
+    fireEvent.click(screen.getByRole('button',{name:'Plugins'}))
+    const popup=await screen.findByTestId('os-plugins-popup')
+    expect(popup).toBeVisible()
+    fireEvent.click(within(popup).getByRole('button',{name:'Close plugins'}))
+    window.dispatchEvent(new CustomEvent(OPEN_CALENDAR_EVENT,{detail:{scope:'global'}}))
+    expect(await screen.findByTestId('agent-calendar-overlay')).toBeVisible()
   })
 
   it('unknown selection (no publish): enabled so a load state cannot lock the operator out', async () => {
     await openRail()
-    expect(screen.getByTestId('os-plugins-button')).not.toHaveAttribute('data-disabled')
+    expect(screen.getByRole('button', { name: /^Plugins$/ })).not.toHaveAttribute('aria-disabled')
     expect(localStorage.getItem(CURRENT_AGENT_STORAGE_KEY)).toBeNull()
   })
 
   it('Teams is never gated, on a CLI seat', async () => {
     publishCurrentAgent({ id: 'cli_agent', kind: 'cli' })
     await openRail()
-    const teams = screen.getByTestId('os-teams-button')
-    expect(teams).not.toHaveAttribute('data-disabled')
+    const teams = screen.getByRole('button', { name: /^Groups$/ })
+    expect(teams).not.toHaveAttribute('aria-disabled')
     fireEvent.click(teams)
     expect(teams).toBeInTheDocument()
   })
+})
+
+it('the always-available hamburger opens global views from a CLI without exposing tool grants',async()=>{
+  localStorage.clear()
+  publishCurrentAgent({id:'cli_agent',kind:'cli'})
+  vi.stubGlobal('fetch',mockFetch())
+  renderRail()
+  await screen.findByRole('navigation',{name:'Agent list'})
+  const more=screen.getByTestId('os-rail-footer-more')
+  fireEvent.click(more)
+  const menu=screen.getByRole('group',{name:'Rail actions'})
+  const plugins=within(menu).getByRole('button',{name:'Plugins'})
+  expect(plugins).not.toHaveAttribute('aria-disabled')
+  fireEvent.click(plugins)
+  expect(more).toHaveAttribute('aria-expanded','false')
+  const popup=await screen.findByTestId('os-plugins-popup')
+  expect(within(popup).queryByRole('switch')).toBeNull()
+  expect(within(popup).getByRole('tab',{name:'Add tools'})).toHaveAttribute('aria-selected','true')
+  fireEvent.click(within(popup).getByRole('button',{name:'Close plugins'}))
+  fireEvent.click(more)
+  fireEvent.click(within(screen.getByRole('group',{name:'Rail actions'})).getByRole('button',{name:'Routines'}))
+  expect(await screen.findByTestId('agent-calendar-overlay')).toBeVisible()
+  expect(more).toHaveAttribute('aria-expanded','false')
+  vi.unstubAllGlobals()
 })

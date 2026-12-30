@@ -13,6 +13,7 @@
  * Sections that carry rows are wrapped in the same subtle dashed capsule as
  * the pinned grid and expose their name via `title`/`aria-label`.
  */
+import { __resetRailPreviewScopeForTests } from '../../lib/railPreviewScope'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -23,6 +24,7 @@ import { RailSections } from '../sidebar/RailSections'
 import { ToastProvider } from '../DaisyUI'
 import { HIDDEN_AGENTS_STORAGE_KEY } from '../../lib/hiddenAgents'
 import { PINNED_AGENTS_STORAGE_KEY } from '../../lib/pinnedAgents'
+import { ULTRACOMPACT_RAIL_WIDTH } from '../../lib/railResize'
 
 /* ───────────────────────── #1247 (module-level) ───────────────────────── */
 
@@ -149,7 +151,7 @@ describe('#1247 directional scroll chevrons (module-level)', () => {
   })
 })
 
-describe('#1250 section capsules in ultra-compact mode (module-level)', () => {
+describe('section capsules in ultra-compact mode (module-level)', () => {
   it('wraps a populated section and labels it with its name', () => {
     render(
       <RailSections
@@ -223,25 +225,98 @@ describe('#1250 section capsules in ultra-compact mode (module-level)', () => {
   })
 })
 
-/* ─────────────────── #1250 CSS capsule contract ─────────────────── */
+/* ─────────────────── the avatar-only section capsule CSS ─────────────────── */
 
-describe('#1250 avatar-only section capsule CSS', () => {
-  it('styles the grouped section as a subtle dashed capsule', () => {
-    const css = require('node:fs').readFileSync(
-      require('node:path').resolve(__dirname, '../../index.css'),
-      'utf8',
-    ) as string
+describe('the avatar-only section capsule CSS', () => {
+  const css = require('node:fs').readFileSync(
+    require('node:path').resolve(__dirname, '../../index.css'),
+    'utf8',
+  ) as string
+
+  function capsuleRule(): string {
     const match = css.match(
       /\.os-agent-sidebar--avatar-only \.os-rail-section--grouped\s*\{([^}]+)\}/,
     )
-    expect(match).toBeTruthy()
-    const rule = match![1]
+    expect(match, 'the ultra-compact section capsule rule exists').toBeTruthy()
+    return match![1]
+  }
+
+  it('styles the grouped section as a subtle solid capsule', () => {
+    const rule = capsuleRule()
     expect(rule).toMatch(/border-radius:\s*0\.75rem/)
-    expect(rule).toMatch(/border:\s*1px dashed/)
+    // SOLID, not dashed. A dashed ring reads as "provisional" or "drop target",
+    // and the drag-in-flight drop affordance already owns that reading in this
+    // rail — two dashed things next to each other stop meaning either.
+    expect(rule).toMatch(/border:\s*1px solid/)
     expect(rule).toMatch(/color-mix\(in srgb, var\(--color-base-content\) 10%/)
     expect(rule).toMatch(/background:\s*color-mix\(in srgb, var\(--color-base-content\) 2%/)
     expect(rule).toMatch(/margin:\s*0\.35rem 0\.25rem/)
     expect(rule).toMatch(/padding:\s*0\.25rem 0\.15rem/)
+  })
+
+  it('gives EVERY section a top and a bottom divider of its own', () => {
+    const rule = capsuleRule()
+    // Two explicit sides, not one shorthand. The ticket's point is that a section
+    // owns both edges, and a `border` shorthand would leave it at the mercy of a
+    // later edit that collapsed them back into one line.
+    expect(rule, 'a top divider on the section').toMatch(
+      /border-top:\s*1px solid color-mix\(in srgb, var\(--color-base-content\) \d+%, transparent\)/,
+    )
+    expect(rule, 'a bottom divider on the section').toMatch(
+      /border-bottom:\s*1px solid color-mix\(in srgb, var\(--color-base-content\) \d+%, transparent\)/,
+    )
+    // Stronger than the capsule's own sides, because a divider that vanishes
+    // against the rail background is not a divider. Still the theme token, so it
+    // re-derives per scheme rather than being one grey that disappears in one.
+    const divider = Number(/border-top:\s*1px solid color-mix\([^,]+,\s*var\(--color-base-content\)\s*(\d+)%/.exec(rule)?.[1])
+    const side = Number(/border:\s*1px solid color-mix\([^,]+,\s*var\(--color-base-content\)\s*(\d+)%/.exec(rule)?.[1])
+    expect(Number.isFinite(divider)).toBe(true)
+    expect(Number.isFinite(side)).toBe(true)
+    expect(divider).toBeGreaterThan(side)
+  })
+
+  it('never collapses the divider on a first or last child', () => {
+    // THE falsifier for "each section owns a line". If either of these appeared,
+    // adjacent sections would share one edge and the middle section of a run would
+    // have a divider only on its top — which is the exact arrangement the rule
+    // exists to replace. Checked against the whole sheet, so a second rule
+    // elsewhere cannot reintroduce it.
+    expect(
+      css,
+      'a first/last-child divider exception makes the line a function of position',
+    ).not.toMatch(/os-rail-section--grouped[^{]*:not\(:first-child\)/)
+    expect(css).not.toMatch(/os-rail-section--grouped[^{]*:last-child[^{]*\{[^}]*border-top:\s*none/)
+    expect(css).not.toMatch(/os-rail-section--grouped[^{]*:first-child[^{]*\{[^}]*border-bottom:\s*none/)
+    // Nor a negative margin that would swallow the doubled pair into one line.
+    const rule = capsuleRule()
+    expect(rule, 'the gap between two sections must stay positive').not.toMatch(
+      /margin(-block|-top|-bottom):\s*-/,
+    )
+  })
+
+  it('keeps a populated section boxed and an empty one not, at every position', () => {
+    // "Every section" includes the one that sits BETWEEN two others, which is
+    // where a positional rule would have bitten.
+    render(
+      <RailSections
+        {...(baseProps({
+          sectionBlocks: [
+            { id: 'a', name: 'A', rows: [{ id: 'r1', kind: 'agent', agent: { id: 'a1', name: 'Ada' } }], collapsed: false, custom: false, internalOnly: false },
+            { id: 'b', name: 'B', rows: [{ id: 'r2', kind: 'agent', agent: { id: 'a2', name: 'Bo' } }], collapsed: false, custom: false, internalOnly: false },
+            { id: 'c', name: 'C', rows: [{ id: 'r3', kind: 'agent', agent: { id: 'a3', name: 'Cy' } }], collapsed: false, custom: false, internalOnly: false },
+          ],
+          visibleCount: 3,
+          renderAgentRow: () => <li data-testid="agent-row">row</li>,
+        }) as React.ComponentProps<typeof RailSections>)}
+      />,
+    )
+    const sections = screen.getAllByTestId('rail-section')
+    expect(sections).toHaveLength(3)
+    // All three carry the same class, including the middle one — so the divider
+    // rule reaches every section rather than the ones at the ends of the list.
+    for (const section of sections) {
+      expect(section.className).toContain('os-rail-section--grouped')
+    }
   })
 })
 
@@ -275,7 +350,8 @@ function mockFetch() {
               object: 'blueprint',
               name: 'Codey',
               description: 'Code assistant',
-              last_message_at: yesterday,
+              rail_cache_scope: 'a'.repeat(64), last_message_at: yesterday,
+              last_message: 'Recorded reply',
               rail: true,
             },
           ],
@@ -291,11 +367,15 @@ function mockFetch() {
 
 describe('#1247 chevrons drive from the real rail scroll box', () => {
   beforeEach(() => {
+    __resetRailPreviewScopeForTests('a'.repeat(64))
     localStorage.clear()
     localStorage.setItem(PINNED_AGENTS_STORAGE_KEY, '[]')
     localStorage.setItem(HIDDEN_AGENTS_STORAGE_KEY, '[]')
-    // 88px = the ultra-compact (avatar-only) detent (#1289, #1350).
-    localStorage.setItem('swarm_rail_width', '88')
+    // The ultra-compact (avatar-only) detent, which is where the avatar-only
+    // column's native scrollbar is concealed and the chevrons take over
+    // (#1289, #1350). Derived from the constant: the tier is 70px now, and a
+    // hand-written 88 would quietly stop being avatar-only.
+    localStorage.setItem('swarm_rail_width', String(ULTRACOMPACT_RAIL_WIDTH))
     vi.stubGlobal('fetch', mockFetch())
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1920 })
   })

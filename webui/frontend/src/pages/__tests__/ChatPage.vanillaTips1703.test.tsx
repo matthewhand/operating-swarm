@@ -213,6 +213,21 @@ describe('#1700 (3) — no provider configured', () => {
     expect(cta.textContent).toContain('Set up an API provider')
   })
 
+  it.each([GREENFIELD_NO_CLI, GREENFIELD_WITH_CLI])(
+    'keeps local setup tips out of a remote chat',
+    async (host) => {
+      stubFetch(host)
+      await open('/chat?remote=openwebui&session=native-session')
+      await waitFor(() =>
+        expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/v1/support/context/'), expect.anything()),
+      )
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+      expect(firstRunTips()).toHaveLength(0)
+    },
+  )
+
   it('renders nothing once a provider is configured', async () => {
     // Never tell an operator to do something they already did.
     stubFetch(WIRED)

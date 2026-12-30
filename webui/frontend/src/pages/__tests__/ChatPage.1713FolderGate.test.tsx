@@ -1,7 +1,7 @@
 /**
  * #1713 — the "Select folder" offer, and the destination it opens.
  *
- * `SelectFolderDeadEnd1713.test.tsx` proves the editor destination has a folder
+ * `src/components/SelectFolderDeadEnd1713.test.tsx` proves the editor destination has a folder
  * control for a CLI seat and only a CLI seat. This file proves the *page* offers
  * the control on exactly that basis, by rendering the real `ChatPage` and asking
  * the DOM. Together the two pin the pair: the offer and the destination are
@@ -19,7 +19,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import ChatPage from '../ChatPage'
@@ -136,9 +136,35 @@ function stubFetch(blueprints: unknown[]) {
           }),
         } as Response
       }
+      if (url.includes('/v1/remotes')) {
+        // Both remotes readers take this payload: the settings list reads
+        // `configured`, the chat catalog reads `data`. Both are filled so the
+        // remote resolves through either path.
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ object: 'remotes_list', data: [REMOTE_ROW], configured: [REMOTE_ROW] }),
+        } as Response
+      }
       return { ok: true, status: 200, json: async () => ({ data: [] }) } as Response
     }),
   )
+}
+
+/**
+ * A configured remote bridge with one selectable agent, so `/chat?remote=…`
+ * resolves a live seat rather than the empty-remote placeholder.
+ */
+const REMOTE_ROW = {
+  id: 'anythingllm',
+  kind: 'anythingllm',
+  title: 'AnythingLLM',
+  label: 'AnythingLLM',
+  source: 'config',
+  configured: true,
+  usable: true,
+  capabilities: { sessions: true, list: true, send: true },
+  agents: [{ id: 'anythingllm:gpt-4o', name: 'GPT-4o' }],
 }
 
 // Seat identity is the blueprint ID convention the page itself reads
@@ -181,11 +207,11 @@ afterEach(() => {
 })
 
 describe('#1713 the offer matches the destination', () => {
-  it('a CLI seat — whose editor has a folder control — is offered one', async () => {
+  it('a CLI seat has no folder control in the identity pill', async () => {
     stubFetch(CLI_SEAT)
     await open('/chat?blueprint=cli_codey')
     await waitFor(() => {
-      expect(folderControl()).not.toBeNull()
+      expect(folderControl()).toBeNull()
     })
   })
 
@@ -213,25 +239,42 @@ describe('#1713 the offer matches the destination', () => {
     })
     expect(folderControl()).toBeNull()
   })
+
+  it('a remote seat is NOT offered one — a bridge owns a different filesystem', async () => {
+    // The local-filesystem half of the doctrine, driven through the real page.
+    // A remote seat resolves no blueprint id at all, which is also why it used
+    // to get no chrome whatsoever: the pill's edit control was gated on one.
+    stubFetch([])
+    await open('/chat?remote=anythingllm&session=anythingllm%3Agpt-4o')
+    await waitFor(() => {
+      expect(document.querySelector('[data-testid="selected-agent-header"]')).not.toBeNull()
+    })
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+    })
+    expect(folderControl()).toBeNull()
+    // …and the pencil IS there, because the seat has an agent to edit. The
+    // two controls are separate questions: withholding the folder must never
+    // cost the operator the route to the editor that owns their settings.
+    const pill = screen.getByTestId('selected-agent-header')
+    expect(within(pill).getByRole('button', { name: 'Edit agent' })).toBeInTheDocument()
+  })
 })
 
 describe('#1713 the sidepane gate is still wider, and must stay', () => {
-  it('an API seat can still set a working folder in the pill sidepane', async () => {
-    // The guard against "fixing" #1713 by narrowing the SHARED flag. The pill
-    // opens `AgentConfigSidepane`, which has its OWN free-text "Working
-    // folder" input for any local-bound seat — including an API agent, whose
-    // folder the navbar subtitle reads back. Had the fix narrowed
-    // `workspaceFolderEditable` in place instead of splitting the two
-    // consumers, this input would have disappeared for API seats and no test
-    // would have said so.
+  it('an API seat can still set a working folder in identity settings', async () => {
+    // The settings opened from Activity allow any local-bound seat to set its
+    // working folder, including an API agent whose navbar shows that folder.
     stubFetch(API_SEAT)
     await open('/chat?blueprint=api_codey')
     const pill = await screen.findByTestId('selected-agent-header')
     await act(async () => {
       pill.click()
     })
-    // The sidepane's free-text input is a working control for this seat…
-    const field = await screen.findByTestId('agent-config-folder')
+    await act(async () => {
+      screen.getByText('Advanced', { selector: 'summary' }).click()
+    })
+    const field = await screen.findByTestId('agent-identity-workspace')
     expect(field).toBeEnabled()
     // …while the pill's own "Select folder" button, whose destination is the
     // editor, is correctly absent. Both facts at once is the split: one seat,

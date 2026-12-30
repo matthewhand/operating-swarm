@@ -4,6 +4,8 @@ import { Alert } from './DaisyUI'
 import {
   OPENAI_AGENTS_TIP_BODY,
   OPENAI_AGENTS_TIP_TITLE,
+  OPENAI_AGENTS_TEAM_TIP_BODY,
+  OPENAI_AGENTS_TEAM_TIP_TITLE,
   TEAM_BLUEPRINT_TIP_BODY,
   TEAM_BLUEPRINT_TIP_TITLE,
   type BlueprintTipKind,
@@ -23,10 +25,23 @@ export interface BlueprintTipProps {
 export function BlueprintTip({ kind, onDismiss }: BlueprintTipProps) {
   const [neverShowAgain, setNeverShowAgain] = useState(false)
   const isTeam = kind === 'team'
-  const title = isTeam ? TEAM_BLUEPRINT_TIP_TITLE : OPENAI_AGENTS_TIP_TITLE
-  const body = isTeam ? TEAM_BLUEPRINT_TIP_BODY : OPENAI_AGENTS_TIP_BODY
-  const Icon = isTeam ? Users : Bot
-  const testId = isTeam ? 'team-blueprint-tip' : 'openai-agents-tip'
+  const isOpenAiAgentsTeam = kind === 'openai-agents-team'
+  const title = isOpenAiAgentsTeam
+    ? OPENAI_AGENTS_TEAM_TIP_TITLE
+    : isTeam
+    ? TEAM_BLUEPRINT_TIP_TITLE
+    : OPENAI_AGENTS_TIP_TITLE
+  const body = isOpenAiAgentsTeam
+    ? OPENAI_AGENTS_TEAM_TIP_BODY
+    : isTeam
+    ? TEAM_BLUEPRINT_TIP_BODY
+    : OPENAI_AGENTS_TIP_BODY
+  const Icon = isTeam || isOpenAiAgentsTeam ? Users : Bot
+  const testId = isOpenAiAgentsTeam
+    ? 'openai-agents-team-tip'
+    : isTeam
+    ? 'team-blueprint-tip'
+    : 'openai-agents-tip'
 
   return (
     <div className="os-blueprint-tip" data-testid={testId} data-tip-kind={kind}>

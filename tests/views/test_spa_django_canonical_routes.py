@@ -272,9 +272,10 @@ class TestUxShellTemplateContracts:
         ).read_text(encoding="utf-8")
         assert "BP_PAGE_SIZE" in js
 
-    def test_session_explorer_ships_scroll_containment(self, client):
+    def test_session_explorer_ships_scroll_containment(self, client, tmp_path, monkeypatch):
         from django.contrib.auth.models import User
 
+        monkeypatch.setenv("SWARM_RESPONSES_DIR", str(tmp_path / "responses"))
         user = User.objects.create_user(username="uxsess", password="ux-sess-pass")
         client.force_login(user)
         response = client.get("/sessions/")

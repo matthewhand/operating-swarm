@@ -6,7 +6,8 @@
  * cannot land in the routing picker.
  */
 
-import { isOpenMousBotKind } from './remoteKinds'
+import { isDefaultOmbInstance, isOpenMousBotKind } from './remoteKinds'
+import { humanizeRemoteAgentLabel } from './remoteAgentLabels'
 
 export const OMB_BOT_REQUIRED_GAP = 'omb_bot_required'
 
@@ -70,7 +71,10 @@ function botList(payload: unknown): unknown[] {
 }
 
 /** Network list → compact {id, name} rows. Never copies `messages`. */
-export function ombBotsFromOperate(payload: unknown): OmbBotOption[] {
+export function ombBotsFromOperate(
+  payload: unknown,
+  options?: { allowNameFallback?: boolean },
+): OmbBotOption[] {
   const out: OmbBotOption[] = []
   const seen = new Set<string>()
   for (const item of botList(payload)) {
@@ -78,16 +82,35 @@ export function ombBotsFromOperate(payload: unknown): OmbBotOption[] {
       const id = item.trim()
       if (!id || seen.has(id)) continue
       seen.add(id)
-      out.push({ id, name: id })
+      // A bare id string is the same "row named nothing" case, reached by a
+      // different envelope. It gets the same treatment, or `['run_9']` leaks
+      // through a second door.
+      out.push({ id, name: humanizeRemoteAgentLabel(id) })
       continue
     }
     const rec = asRecord(item)
     if (!rec) continue
-    const id = rec.id != null ? String(rec.id).trim() : rec.bot_id != null ? String(rec.bot_id).trim() : ''
+    const rawId =
+      rec.id != null
+        ? String(rec.id).trim()
+        : rec.bot_id != null
+          ? String(rec.bot_id).trim()
+          : options?.allowNameFallback && rec.name != null
+            ? String(rec.name).trim()
+            : ''
+    const id = rawId
     if (!id || seen.has(id) || isOpenMousBotKind(id)) continue
     seen.add(id)
-    const nameRaw = rec.name != null ? String(rec.name).trim() : rec.title != null ? String(rec.title).trim() : ''
-    out.push({ id, name: nameRaw || id })
+    // A row with an id and no name of its own is exactly what a Hermes
+    // `models: {object, data}` entry looks like, and Hermes is the designed
+    // route into this envelope. Falling back to the id put `run_4711` on
+    // screen. `humanizeRemoteAgentLabel` spells it out instead; the id itself
+    // is the routing key and is left alone.
+    const displayLabel =
+      options?.allowNameFallback && typeof rec.display === 'string' && rec.display.trim()
+        ? rec.display.trim()
+        : humanizeRemoteAgentLabel(id, rec)
+    out.push({ id, name: displayLabel })
   }
   return out
 }
@@ -112,7 +135,8 @@ export function ombChiefOfStaffId(bots: readonly OmbBotOption[]): string {
 
 /**
  * The bot id a send should target. An explicit pick always wins; otherwise the
- * workspace Chief of Staff is the default. '' only when neither exists.
+ * default connection may fall back to its own Chief of Staff. A named
+ * instance requires a current bot ID from its own roster.
  */
 export function ombSendTarget(
   sessionId: string,
@@ -120,6 +144,11 @@ export function ombSendTarget(
   bots: readonly OmbBotOption[] = [],
 ): string {
   const session = sessionId.trim()
+  if (!isDefaultOmbInstance(remoteId)) {
+    return session !== remoteId.trim() && !isOpenMousBotKind(session) && bots.some(bot => bot.id === session)
+      ? session
+      : ''
+  }
   if (session && !isOpenMousBotKind(session) && session !== remoteId.trim()) return session
   return ombChiefOfStaffId(bots)
 }

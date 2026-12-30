@@ -1,10 +1,10 @@
-"""Routines-domain template pack (#1394).
+"""Routines-domain template pack.
 
 A pack is a recipe, not a clone. Export strips concrete repo, channel, and
 mailbox sender ids to named fill-in tokens (``{{owner_repo}}``,
 ``{{channel}}``, ``{{sender}}``) and lists those slots. History, next_run,
 routine ids, binaries, and secrets are refused. Slug, trigger-intent
-description, tool ids, and the model id travel with the row (#1668): a
+description, tool ids, and the model id travel with the row: a
 recipe whose tools were chosen by an operator must not import stripped.
 
 Only an operator's *explicit* tool list is pack content. Defaults are a
@@ -264,7 +264,7 @@ def _pack_tools(raw: dict[str, Any], *, index: int) -> list[str] | None:
 
 
 def _pack_model(raw: dict[str, Any]) -> str:
-    """The routine's model id, carried verbatim (#1668).
+    """The routine's model id, carried verbatim.
 
     A model id is an id, not prose: the pack has no provider field, so the
     importer cannot translate it, and rewriting it would be a guess. The same
@@ -513,7 +513,7 @@ def build_pack(
 
 
 def routines_section_for_pack(agent_id: str) -> dict[str, Any]:
-    """Secret-free ``routines`` section for an umbrella template pack (#1398)."""
+    """Secret-free ``routines`` section for an umbrella template pack."""
     try:
         pack = build_pack(agent_id)
     except PackValidationError:

@@ -19,15 +19,13 @@
  * mux without touching their code.
  */
 import { useCallback, useEffect, useRef, type Dispatch, type MutableRefObject, type RefObject, type SetStateAction } from 'react'
-import {
-  reconnectBackoffMs,
-  shouldAutoReconnect,
-  WS_AUTH_REQUIRED_CODE,
-} from '../../lib/chatReconnect'
+import { WS_AUTH_REQUIRED_CODE } from '../../lib/chatReconnect'
 import type { ChatWsEvent } from '../../lib/chatWs'
 import type { ChatConnectionStatus } from '../../lib/chatConnection'
 import {
+  onSpaConversationError,
   onSpaStatus,
+  reconnectSpaSocket,
   sendSpaChat,
   spaLastCloseCode,
   spaStatus,
@@ -38,6 +36,8 @@ import {
 import { notifyGenerationComplete } from '../../lib/railOrder'
 import { maybeNotifyAgentTurn } from '../../lib/agentNotifications'
 import { failStalePendingSends } from '../../lib/pendingSends'
+import { isUnboundSlot } from './responseSlots'
+import { replayManagedQuestions } from '../../lib/managedQuestions'
 import type { ChatMessage } from './chatMessages'
 
 interface NotifyCtx {
@@ -46,6 +46,7 @@ interface NotifyCtx {
 }
 
 interface UseChatWebSocketOptions {
+  enabled?: boolean
   connectAttempt: number
   conversationId: string
   runtimeBlueprint: string
@@ -65,6 +66,7 @@ interface UseChatWebSocketOptions {
 }
 
 export function useChatWebSocket({
+  enabled = true,
   connectAttempt,
   conversationId,
   runtimeBlueprint,
@@ -85,24 +87,55 @@ export function useChatWebSocket({
   const reconnectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const intentionalCloseRef = useRef(false)
 
-  const reconnect = useCallback(() => {
-    backoffAttemptRef.current = 0
+  // One owner for the pending-reconnect timer. Assigning a fresh handle without
+  // clearing the previous one leaves the earlier timer unreachable, so it fires
+  // after unmount and after the next teardown. Every 'closed' delivery schedules
+  // one, and a drop is not guaranteed to be delivered exactly once (the status
+  // fan-out replays on each transition, and setup re-reads the current status
+  // synchronously), so this has to be a single chokepoint rather than a
+  // clear-at-the-three-call-sites discipline.
+  const clearPendingReconnect = useCallback(() => {
     if (reconnectTimerRef.current) {
       clearTimeout(reconnectTimerRef.current)
       reconnectTimerRef.current = null
     }
-    setConnectAttempt((n) => n + 1)
   }, [])
 
+  // `threadKey` is a client-side map key (`seatThreadKey` in ChatPage), not a
+  // socket address, and it moves without any dependency of the setup effect
+  // moving: with `?session=` two rail seats on one blueprint share a
+  // conversation, and `newChatPerTask` can flip from a settings fetch or the
+  // editor's window event while `conversationId` stays pinned. The status
+  // listener is driven asynchronously by the mux, so it has to read the key at
+  // fire time.
+  //
+  // It is deliberately NOT another dependency. The socket is the shared sticky
+  // mux (ADR-017 PR-4) subscribed by `conversationId`, which is already a
+  // dependency, so a key change cannot change what the socket is subscribed to;
+  // re-running the effect would release and rebuild the subscription and reset
+  // status and backoff for nothing. `remoteFromUrl` is the opposite case and is
+  // read synchronously to pick the subscription blueprint, so it must stay a
+  // dependency.
+  const threadKeyRef = useRef(threadKey)
   useEffect(() => {
+    threadKeyRef.current = threadKey
+  })
+
+  const reconnect = useCallback(() => {
+    if (!enabled) return
+    backoffAttemptRef.current = 0
+    clearPendingReconnect()
+    reconnectSpaSocket()
+    setConnectAttempt((n) => n + 1)
+  }, [clearPendingReconnect, setConnectAttempt, enabled])
+
+  useEffect(() => {
+    if (!enabled) return
     intentionalCloseRef.current = false
     setStatus('connecting')
     setAuthRejected(false)
 
-    if (reconnectTimerRef.current) {
-      clearTimeout(reconnectTimerRef.current)
-      reconnectTimerRef.current = null
-    }
+    clearPendingReconnect()
 
     // Read SYNCHRONOUSLY at setup, so this is exactly the dependency a ref
     // cannot serve: there is no deferred callback here to read one in. #1731
@@ -112,7 +145,7 @@ export function useChatWebSocket({
     // for the new seat and the mux keeps the OLD blueprint in
     // `registry.blueprints` — replayed on every reconnect. A `?remote=` URL
     // string, so depending on it causes none of the churn the `threadKey` ref
-    // (below) exists to avoid.
+    // above exists to avoid.
     const blueprint = teamFromUrl
       ? undefined
       : remoteFromUrl
@@ -134,53 +167,84 @@ export function useChatWebSocket({
     // the per-socket era put in ws.onclose.
     const handleMuxStatus = (muxStatus: SpaStatus) => {
       if (released) return
-      sendAdapter.readyState = muxStatus === 'open' ? WebSocket.OPEN : WebSocket.CONNECTING
+      sendAdapter.readyState =
+        muxStatus === 'open'
+          ? WebSocket.OPEN
+          : muxStatus === 'connecting'
+            ? WebSocket.CONNECTING
+            : WebSocket.CLOSED
       setStatus(muxStatus as ChatConnectionStatus)
       if (muxStatus === 'open') {
+        clearPendingReconnect()
         backoffAttemptRef.current = 0
         if (spaLastCloseCode() === WS_AUTH_REQUIRED_CODE) setAuthRejected(true)
       } else if (muxStatus === 'closed' || muxStatus === 'failed') {
+        const droppedKey = threadKeyRef.current
         setAwaitingAssistant(false)
-        // #1168: the transport dropped — any in-flight pending-send watchdog
-        // can never be confirmed by this socket. Fail optimistic rows now so
-        // they do not hang past the grace window.
         disarmPendingSendWatchdogRef?.current?.()
-        setThreads((prev) => ({
-          ...prev,
-          [threadKey]: failStalePendingSends(prev[threadKey] ?? []),
-        }))
         const rejected = spaLastCloseCode() === WS_AUTH_REQUIRED_CODE
         setAuthRejected(rejected)
-        let interrupted = false
+        // Compute interruption outside React's batched updater so disconnect
+        // failure notifications actually fire when a turn was streaming.
+        let notifyInterrupted = false
         setThreads((prev) => {
-          const current = prev[threadKey]
-          if (!current || !current.some((m) => m.streaming)) return prev
-          interrupted = true
-          return {
-            ...prev,
-            [threadKey]: current.map((m) => (m.streaming ? { ...m, streaming: false } : m)),
+          // Physical mux loss terminates all its managed questions. Other
+          // chat threads must not retain a false pending card on return.
+          let reconciled = prev
+          for (const [key, rows] of Object.entries(prev)) {
+            if (!rows.some(row => row.question?.managed && !row.questionAnswered)) continue
+            if (reconciled === prev) reconciled = { ...prev }
+            reconciled[key] = rows.map(row => row.question?.managed && !row.questionAnswered
+              ? { ...row, questionAnswered: true, questionSettling: false, questionState: 'interrupted' }
+              : row)
           }
+          const current = reconciled[droppedKey] ?? []
+          const withFailedSends = failStalePendingSends(current)
+          const hasStreaming = withFailedSends.some((m) => m.streaming)
+          if (hasStreaming) {
+            notifyInterrupted = true
+            const dropUnbound = new Set(
+              withFailedSends
+                .filter((m) => m.streaming && isUnboundSlot(m))
+                .map((m) => m.key),
+            )
+            const survivors = withFailedSends.filter((m) => !dropUnbound.has(m.key))
+            return {
+              ...reconciled,
+              [droppedKey]: survivors.map((m) =>
+                m.streaming ? { ...m, streaming: false } : m,
+              ),
+            }
+          }
+          if (droppedKey in reconciled && withFailedSends === current) return reconciled
+          return { ...reconciled, [droppedKey]: withFailedSends }
         })
-        if (interrupted) {
+        queueMicrotask(() => {
+          if (!notifyInterrupted) return
           const { agentId, agentName } = notifyCtxRef.current
           if (agentId) {
             notifyGenerationComplete(agentId, { failed: true, agentName })
             maybeNotifyAgentTurn({ agentId, agentName, failed: true, selectedAgentId: agentId })
           }
-        }
-        const attempt = backoffAttemptRef.current
-        if (shouldAutoReconnect(spaLastCloseCode() ?? 1006, false, attempt)) {
-          const delay = reconnectBackoffMs(attempt)
-          backoffAttemptRef.current += 1
-          reconnectTimerRef.current = setTimeout(() => {
-            reconnectTimerRef.current = null
-            setConnectAttempt((n) => n + 1)
-          }, delay)
-        }
+        })
+        // Reconnect/backoff is owned solely by lib/spaSocket.ts; do not run
+        // a second competing retry loop here.
+        clearPendingReconnect()
       }
     }
 
     const statusSub: SpaSubscription = onSpaStatus(handleMuxStatus)
+    const errSub: SpaSubscription = onSpaConversationError(conversationId, (error, code) => {
+      if (released) return
+      if (code === WS_AUTH_REQUIRED_CODE) {
+        setAuthRejected(true)
+        return
+      }
+      handleWsEventRef.current?.({
+        kind: 'status',
+        text: error || 'Connection error',
+      })
+    })
     const sub = subscribeSpa(
       conversationId,
       (event) => {
@@ -194,22 +258,21 @@ export function useChatWebSocket({
     // is already in (a previously-mounted chat may have opened it already,
     // in which case no status transition will fire).
     handleMuxStatus(spaStatus())
+    if (spaStatus() === 'open') replayManagedQuestions(conversationId, event => handleWsEventRef.current?.(event))
 
     return () => {
       released = true
       statusSub.release()
+      errSub.release()
       sub.release()
       // Sticky: releasing the subscription does NOT unsubscribe the server
       // session (#1118). The mux singleton outlives this chat.
       if (wsRef.current === (sendAdapter as unknown as WebSocket)) wsRef.current = null
       intentionalCloseRef.current = true
-      if (reconnectTimerRef.current) {
-        clearTimeout(reconnectTimerRef.current)
-        reconnectTimerRef.current = null
-      }
+      clearPendingReconnect()
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [connectAttempt, conversationId, runtimeBlueprint, teamFromUrl, remoteFromUrl])
+  }, [connectAttempt, conversationId, runtimeBlueprint, teamFromUrl, remoteFromUrl, enabled])
 
   return { reconnect }
 }

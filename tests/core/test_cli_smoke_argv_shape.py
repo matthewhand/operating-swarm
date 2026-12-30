@@ -90,13 +90,12 @@ def test_codex_resume_keeps_provider_pin():
     assert argv[-2:] == ["--", PROMPT]
 
 
-def test_pi_print_flag_and_reachable_model_pin():
+def test_pi_print_flag_leaves_native_model_default():
     argv, stdin = _invocation("pi")
     # pi 0.74.2: the prompt is delivered on stdin, not argv. See
     # test_pi_argv_carries_no_flag_the_binary_rejects.
     assert stdin == PROMPT.encode("utf-8")
-    assert argv == ["pi", "-p", "--mode", "text", "--model", "litellm-fly/orchestration"]
-    assert argv[argv.index("--model") + 1] == "litellm-fly/orchestration"
+    assert argv == ["pi", "-p", "--mode", "text"]
     assert "--mode" in argv and "text" in argv
 
 
@@ -182,4 +181,4 @@ def test_flag_shaped_prompt_reaches_pi_on_stdin_unmarked():
     assert stdin == b"--model evil"
     assert "--" not in argv
     assert "--model evil" not in argv
-    assert argv == ["pi", "-p", "--mode", "text", "--model", "litellm-fly/orchestration"]
+    assert argv == ["pi", "-p", "--mode", "text"]

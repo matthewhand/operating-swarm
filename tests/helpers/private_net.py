@@ -2,7 +2,7 @@
 
 #1712. Thirty-one assertions across twenty test files asserted
 ``"10.0.0." not in <product string>``, and the repository-wide gate in
-``tests/test_tracked_files_sanitization.py`` was built on the same regex,
+``tests/contracts/repository/test_tracked_files_sanitization.py`` was built on the same regex,
 ``\\b10\\.0\\.0\\.\\d{1,3}\\b``. That needle covers one /24 out of the 16,777,216
 addresses in 10.0.0.0/8, so it was satisfied by removing one literal while
 42 real ones stayed invisible in tracked files -- including two in shipping
@@ -57,7 +57,7 @@ def assert_no_private_ip(text: str, *, where: str = "") -> None:
         f"the old \"10.0.0.\" needle would not have matched a different second "
         f"octet, which is how 42 literals shipped past it. Use a "
         f"documentation-range host ({DOC_HOST}) or a named exemption in "
-        f"tests/test_tracked_files_sanitization.py."
+        f"tests/contracts/repository/test_tracked_files_sanitization.py."
     )
 
 

@@ -90,6 +90,19 @@ describe('#1354 — generations entry + error surface', () => {
     expect(setGenerationsOpen).toHaveBeenCalledWith(true)
   })
 
+  it('leaves receipt-backed disconnects to the composer recovery controls', () => {
+    const setGenerationsOpen = vi.fn()
+    render(
+      <ChatHeader
+        {...(baseProps({
+          setGenerationsOpen,
+          messages: [{ key: 'pending-send', role: 'user', sendFailed: true, protectedComposerSend: true }],
+        }) as React.ComponentProps<typeof ChatHeader>)}
+      />
+    )
+    expect(setGenerationsOpen).not.toHaveBeenCalled()
+  })
+
   it('does not surface the panel when there is no error', () => {
     const setGenerationsOpen = vi.fn()
     render(

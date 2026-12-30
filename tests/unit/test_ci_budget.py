@@ -35,6 +35,9 @@ PR_OK = {
     # plus a module walk). Reconsider if minutes get tight -- but note that
     # removing it reopens #1334, and a dispatch-only gate gates nothing.
     "barebones-install.yml",
+    # Goal doctor strict hooks & CLI probes gate -- path-filtered to goal-doctor
+    # surfaces and tests so it costs nothing on unrelated PRs.
+    "goal-doctor.yml",
 }
 
 # Workflows allowed to keep a `push` trigger even though they are NOT

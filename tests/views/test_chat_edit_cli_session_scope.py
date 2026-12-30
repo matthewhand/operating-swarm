@@ -12,21 +12,11 @@ an unrelated default conversation in the same seat loses its own id instead.
 ``cli_sessions.thread_session_id`` owns the "which file holds THIS thread" rule;
 the view only has to ask it about the right thread.
 
-Reachability, stated honestly: the loop that collects the involved CLIs reads
-``turn["cli_name"]``, and no stored turn can carry that key.
-``chat_store._normalize_messages`` rebuilds every turn from a whitelist on *both*
-the write and the read, and ``chat_db._TURN_EXTRA_KEYS`` has no such slot
-either, so ``involved_clis`` is empty on every path the store can produce. The
-branch is dead code, not merely unexercised. These tests still pin it, because a
-call with a stale contract is a trap for whoever wires it up: the view tests
-hand the loader a thread that names a CLI (the only way to reach the branch)
-and then assert, on real files on disk, which record the clear landed on. The
-last test pins the store-level contract they rely on, which *is* live.
+The edit uses the bound CLI provider and the exact stored session record.
 """
 
 from __future__ import annotations
 
-import dataclasses
 import json
 
 import pytest
@@ -52,30 +42,6 @@ def client(user):
     c = Client()
     c.login(username="edit-cli-scope", password="pw")
     return c
-
-
-@pytest.fixture
-def names_the_cli(monkeypatch):
-    """Make the loaded thread name the CLI it was talking to.
-
-    The store cannot represent ``cli_name`` (module docstring), so this is the
-    only way to open the branch. Everything downstream of the loader — the
-    conversation the view resolves, the transcript write, and the
-    ``clear_cli_session`` call and its file writes — is the real thing.
-    """
-    from swarm.views import chat_persist_views
-
-    real_load_thread = chat_persist_views.load_thread
-
-    def _load(*args, **kwargs):
-        loaded = real_load_thread(*args, **kwargs)
-        turns = [
-            {**turn, "cli_name": "grok"} if turn.get("role") == "assistant" else turn
-            for turn in loaded.turns
-        ]
-        return dataclasses.replace(loaded, turns=turns)
-
-    monkeypatch.setattr(chat_persist_views, "load_thread", _load)
 
 
 def _seed(user, turns, *, conversation_id, session_id, cli_sessions):
@@ -139,7 +105,7 @@ def _seed_two_conversations(user):
 
 @pytest.mark.django_db
 def test_edit_clears_the_id_on_the_edited_conversation_only(
-    client, user, names_the_cli
+    client, user
 ):
     """THE regression: the clear follows the conversation, not the seat.
 
@@ -163,8 +129,8 @@ def test_edit_clears_the_id_on_the_edited_conversation_only(
 
 
 @pytest.mark.django_db
-def test_edit_clears_only_the_cli_the_thread_named(client, user, names_the_cli):
-    """The clear is driven by the thread's turns, not by the record's contents.
+def test_edit_clears_only_the_cli_bound_to_the_seat(client, user):
+    """The clear follows the native seat binding.
 
     A record-wide wipe would be a second, subtler way to get this wrong: it
     would drop an id for a CLI the user never ran in the edited conversation.
@@ -181,7 +147,7 @@ def test_edit_clears_only_the_cli_the_thread_named(client, user, names_the_cli):
 
 @pytest.mark.django_db
 def test_edit_on_the_default_conversation_still_clears_the_default_record(
-    client, user, names_the_cli
+    client, user
 ):
     """The pre-existing behaviour must survive the fix.
 

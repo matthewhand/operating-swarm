@@ -29,7 +29,11 @@ describe('supportAgents', () => {
   })
 
   it('maps special roles to distinct tones', () => {
-    expect(roleTone({ id: 'support', role: 'support' })).toBe('support')
+    // The hub's tone is its canonical role id. A stored `support` maps onto it —
+    // recognition resolves the retired spelling — while `roleTone` on a seat that
+    // carries no role at all still answers ''.
+    expect(roleTone({ id: 'starter-support', role: 'primary' })).toBe('primary')
+    expect(roleTone({ id: 'starter-support', role: 'support' })).toBe('primary')
     expect(roleTone({ id: 'gate', role: 'gate' })).toBe('gate')
     expect(roleTone({ id: 'skeptic', role: 'skeptic' })).toBe('skeptic')
     expect(roleTone({ id: 'codey', role: null })).toBe('')

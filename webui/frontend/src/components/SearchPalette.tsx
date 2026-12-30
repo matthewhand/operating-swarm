@@ -20,18 +20,30 @@ import {
   fetchTeamRosters,
 } from '../lib/api'
 import { openChromeOverlay, type ChromeOverlay } from '../lib/chromeOverlay'
-import { openSettingsSheet, SETTINGS_SEARCH_CONTENT, type SettingsSection } from './settings/kernel'
+import {
+  openSettingsSheet,
+  SETTINGS_SEARCH_CONTENT,
+  SETTINGS_SECTION_NAMES,
+  type SettingsSection,
+} from './settings/kernel'
 import { openTechSupportModal } from './TechSupportModal'
 import { agentMarkIndex, loadHiddenAgentIds, unhideAgentId } from '../lib/hiddenAgents'
 import { railSeatAgents } from '../lib/railSeats'
 import { agentLabel } from '../lib/supportAgent'
 import { remoteHideId, remoteDisplayName } from '../lib/remotesCatalog'
+import { isHerdrNativeEligible, isRemoteOpenEligible, projectHermesConnections, hermesProfileConnection } from '../lib/remotes'
 import { parseTeamRosters, teamHideId } from '../lib/teamRosters'
 import type { CliRailAgent, HerdrAgent, RemoteConnection } from '../lib/api/types'
 import { emptyArray } from '../lib/stableEmpty'
 import { dispatchToggleTheme } from '../lib/theme'
 import { searchShortcutLabel } from '../lib/keybindingTips'
+import { BLUEPRINTS_STALE_TIME_MS } from '../lib/blueprintsCatalog'
 import AgentAvatar from './AgentAvatar'
+// #1692: the palette is another seat surface, so it resolves a face through the
+// one resolver instead of copying `agent.avatar_path`. The Hidden-rail rows it
+// renders come from AgentSidebar through `options.hiddenRows`, which already
+// resolves; these are the recipe/blueprint rows the palette builds itself.
+import { seatAvatarSrc } from '../lib/seatAvatar'
 import { OverlayFocusTrap } from './OverlayFocusTrap'
 
 export {
@@ -73,33 +85,6 @@ export interface SearchPaletteProps {
   options?: SearchPaletteOptions
 }
 
-const SETTINGS_SECTION_NAMES: Record<SettingsSection, string> = {
-  general: 'General',
-  aesthetics: 'Aesthetics',
-  hostname: 'Hostname',
-  'about-me': 'About me',
-  rail: 'Rail',
-  providers: 'Providers',
-  'cli-agents': 'CLI agents',
-  'llm-profiles': 'LLM profiles',
-  remotes: 'Remotes',
-  sandboxes: 'Sandboxes',
-  'backend-audit': 'Backend audit',
-  'seat-doctor': 'Seat doctor',
-  'operator-activity': 'Operator activity',
-  mcp: 'MCP servers',
-  plugins: 'Plugins',
-  roles: 'Roles',
-  blueprint: 'Blueprints',
-  definition: 'Definition',
-  'image-gen': 'Image gen',
-  speech: 'Speech',
-  retention: 'Retention',
-  system: 'System',
-  experimental: 'Experimental',
-}
-
-
 export default function SearchPalette({ open, onClose, options }: SearchPaletteProps) {
   const [query, setQuery] = useState('')
   const [tab, setTab] = useState<SearchPaletteTab>('All')
@@ -109,11 +94,15 @@ export default function SearchPalette({ open, onClose, options }: SearchPaletteP
   const inputRef = useRef<HTMLInputElement | null>(null)
   const dialogRef = useRef<HTMLDivElement | null>(null)
   const navigate = useNavigate()
+  const botRows = options?.botRows
+  const botsOnly = botRows !== undefined
+  const searchLabel = botsOnly ? 'Find a bot' : 'Search'
 
   const blueprintsQuery = useQuery({
     queryKey: ['blueprints'],
     queryFn: fetchBlueprints,
-    enabled: open,
+    staleTime: BLUEPRINTS_STALE_TIME_MS,
+    enabled: open && !botsOnly,
     retry: 1,
   })
   // #677: the palette's universe is the whole rail, not just recipe seats —
@@ -123,25 +112,25 @@ export default function SearchPalette({ open, onClose, options }: SearchPaletteP
   const cliQuery = useQuery({
     queryKey: ['cli-agents'],
     queryFn: fetchCliAgents,
-    enabled: open,
+    enabled: open && !botsOnly,
     retry: 1,
   })
   const remotesQuery = useQuery({
     queryKey: ['remotes-list'],
     queryFn: fetchRemotes,
-    enabled: open,
+    enabled: open && !botsOnly,
     retry: 1,
   })
   const herdrQuery = useQuery({
     queryKey: ['herdr-agents'],
     queryFn: fetchHerdrAgents,
-    enabled: open,
+    enabled: open && !botsOnly,
     retry: 1,
   })
   const rostersQuery = useQuery({
     queryKey: ['team-rosters'],
     queryFn: fetchTeamRosters,
-    enabled: open,
+    enabled: open && !botsOnly,
     retry: 1,
   })
   // `?? []` would allocate a fresh array every render while a query is empty,
@@ -172,7 +161,7 @@ export default function SearchPalette({ open, onClose, options }: SearchPaletteP
         description: agent.description || `${agentLabel(agent)} agent`,
         href: `/chat?blueprint=${encodeURIComponent(agent.id)}`,
         agentId: agent.id,
-        avatarPath: agent.avatar_path,
+        avatarPath: seatAvatarSrc(agent),
       })
     }
     // Named CLI / API seats from /v1/cli-agents/ (rail list).
@@ -189,8 +178,9 @@ export default function SearchPalette({ open, onClose, options }: SearchPaletteP
         avatarPath: null,
       })
     }
-    // Configured remotes — each is a chat target of its own.
-    for (const remote of remoteConnections) {
+    // Configured remotes — each dispatchable remote is a chat target of its own.
+    for (const remote of projectHermesConnections(remoteConnections)) {
+      if (!isRemoteOpenEligible(remote)) continue
       const rid = remote.id
       if (!rid || seen.has(remoteHideId(rid))) continue
       seen.add(remoteHideId(rid))
@@ -199,13 +189,14 @@ export default function SearchPalette({ open, onClose, options }: SearchPaletteP
         tab: 'Agents',
         name: remoteDisplayName(remote),
         description: remote.kind ? `${remote.kind} remote` : 'Remote agent host',
-        href: `/chat?remote=${encodeURIComponent(rid)}`,
+        href: `/chat?remote=${encodeURIComponent(rid)}${hermesProfileConnection(remoteConnections,rid)? "&seatView=browse&hermesConnection=1":""}`,
         agentId: remoteHideId(rid),
         avatarPath: null,
       })
     }
-    // Herdr seats.
-    for (const seat of herdrAgents) {
+    // Native Herdr navigates by machine/workspace/tab, never a stale saved pane.
+    const legacyHerdrSeats = remoteConnections.some(isHerdrNativeEligible) ? [] : herdrAgents
+    for (const seat of legacyHerdrSeats) {
       const hid = `herdr:${seat.name}`
       if (!seat.name || seen.has(hid)) continue
       seen.add(hid)
@@ -303,7 +294,7 @@ export default function SearchPalette({ open, onClose, options }: SearchPaletteP
       {
         id: 'action-llm',
         tab: 'Actions',
-        name: 'Show LLM profiles',
+        name: 'Model providers',
         description: 'Open the connected models pane',
         action: () => openSettingsSheet({ section: 'llm-profiles' }),
       },
@@ -366,12 +357,27 @@ export default function SearchPalette({ open, onClose, options }: SearchPaletteP
 
   const visible = useMemo(() => {
     const q = query.trim().toLowerCase()
+    if (botRows) {
+      return botRows.filter(row => row.name.toLowerCase().includes(q)).map((row): PaletteRow => ({
+        id: row.id,
+        agentId: row.id,
+        tab: 'Agents',
+        name: row.name,
+        description: '',
+        avatarPath: row.avatarPath,
+        href: row.href,
+      }))
+    }
     // #908: dynamically derive matching Settings rows from SETTINGS_SEARCH_CONTENT
     const settingsRows: PaletteRow[] = []
     const seenSections = new Set<string>()
     for (const [sectionKey, keywords] of Object.entries(SETTINGS_SEARCH_CONTENT)) {
       const section = sectionKey as SettingsSection
-      const sectionLabel = SETTINGS_SECTION_NAMES[section] ?? section
+      // #1832 — derived from the nav registry, so this row and the nav button
+      // for the same section cannot disagree. They did: this map said "LLM
+      // profiles" and "Image gen" where the nav said "Show LLM profiles" and
+      // "Image generation", and nothing in the tree noticed.
+      const sectionLabel = SETTINGS_SECTION_NAMES[section]
       if (!q) {
         settingsRows.push({
           id: `settings-${section}-0`,
@@ -426,7 +432,7 @@ export default function SearchPalette({ open, onClose, options }: SearchPaletteP
         Boolean(row.keywords?.some((k) => k.toLowerCase().includes(q)))
       )
     })
-  }, [query, rows, extraHiddenRows, tab, hiddenOnly, hiddenIds])
+  }, [query, rows, extraHiddenRows, tab, hiddenOnly, hiddenIds, botRows])
 
   useEffect(() => {
     setActiveIdx(0)
@@ -467,7 +473,7 @@ export default function SearchPalette({ open, onClose, options }: SearchPaletteP
 
   const choose = useCallback(
     (row: PaletteRow | undefined) => {
-      if (!row) return
+      if (!row || (botsOnly && !row.href)) return
       onClose()
       if (row.action) {
         row.action()
@@ -481,7 +487,7 @@ export default function SearchPalette({ open, onClose, options }: SearchPaletteP
       if (row.href.startsWith('/chat')) navigate(row.href)
       else window.location.assign(row.href)
     },
-    [navigate, onClose],
+    [navigate, onClose, botsOnly],
   )
 
   useEffect(() => {
@@ -534,7 +540,7 @@ export default function SearchPalette({ open, onClose, options }: SearchPaletteP
         ref={dialogRef}
         role="dialog"
         aria-modal="true"
-        aria-label="Search"
+        aria-label={searchLabel}
         data-testid="os-search-palette"
         data-centered="true"
         className="os-search-palette os-search-palette--centered os-search-palette--large"
@@ -546,8 +552,8 @@ export default function SearchPalette({ open, onClose, options }: SearchPaletteP
             type="search"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="Search"
-            aria-label="Search"
+            placeholder={searchLabel}
+            aria-label={searchLabel}
             aria-controls="os-search-results"
             aria-activedescendant={
               visible[activeIdx] ? `os-search-row-${visible[activeIdx].id}` : undefined
@@ -562,7 +568,7 @@ export default function SearchPalette({ open, onClose, options }: SearchPaletteP
           ) : null}
         </div>
 
-        <div className="os-search-palette__tabs" role="tablist" aria-label="Search categories">
+        {!botsOnly && <div className="os-search-palette__tabs" role="tablist" aria-label="Search categories">
           {SEARCH_PALETTE_TABS.map((name) => {
             const selected = tab === name
             return (
@@ -578,9 +584,9 @@ export default function SearchPalette({ open, onClose, options }: SearchPaletteP
               </button>
             )
           })}
-        </div>
+        </div>}
 
-        {hiddenOnly && (
+        {!botsOnly && hiddenOnly && (
           <div
             className="flex items-center gap-1.5 px-3 py-1.5 bg-base-200/50 border-b border-base-300 text-xs text-base-content/70"
             data-testid="hidden-filter-indicator"
@@ -611,7 +617,7 @@ export default function SearchPalette({ open, onClose, options }: SearchPaletteP
               className="os-search-empty"
               data-testid={hiddenOnly ? 'search-empty-hidden' : undefined}
             >
-              {hiddenOnly ? 'No hidden agents found' : 'No results'}
+              {botsOnly ? 'No bots found' : hiddenOnly ? 'No hidden agents found' : 'No results'}
             </li>
           ) : (
             visible.map((row, idx) => (
@@ -620,6 +626,7 @@ export default function SearchPalette({ open, onClose, options }: SearchPaletteP
                 id={`os-search-row-${row.id}`}
                 role="option"
                 aria-selected={idx === activeIdx}
+                aria-disabled={botsOnly && !row.href || undefined}
                 className={
                   idx === activeIdx ? 'os-search-row os-search-row--active' : 'os-search-row'
                 }
@@ -636,9 +643,9 @@ export default function SearchPalette({ open, onClose, options }: SearchPaletteP
                 />
                 <span className="min-w-0 flex-1">
                   <span className="os-search-row__name">{row.name}</span>
-                  <span className="os-search-row__desc">{row.description}</span>
+                  {!botsOnly && <span className="os-search-row__desc">{row.description}</span>}
                 </span>
-                {row.agentId && hiddenIds.includes(row.agentId) && (
+                {!botsOnly && row.agentId && hiddenIds.includes(row.agentId) && (
                   <button
                     type="button"
                     className="btn btn-ghost btn-xs text-xs z-10 mr-1"

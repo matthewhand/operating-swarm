@@ -45,7 +45,7 @@ def fake_runtimes(monkeypatch):
 
     async def fake_remote(remote_id, prompt, *, brief=None, **_kwargs):
         calls.append(("remote", remote_id, brief))
-        return f"remote:{remote_id}:{prompt}"
+        return ex.RemoteLegOutcome(text=f"remote:{remote_id}:{prompt}")
 
     monkeypatch.setattr(ex, "_run_blueprint_member", fake_blueprint)
     monkeypatch.setattr(ex, "_run_cli_member", fake_cli)
@@ -131,7 +131,7 @@ async def test_per_member_timeout_is_isolated(monkeypatch):
         return "too late"
 
     async def fast(*_a, **_k):
-        return "quick"
+        return ex.RemoteLegOutcome(text="quick")
 
     monkeypatch.setattr(ex, "_run_cli_member", slow)
     monkeypatch.setattr(ex, "_run_remote_member", fast)
@@ -157,7 +157,7 @@ async def test_member_error_does_not_fail_the_team(monkeypatch):
         raise RuntimeError("kaboom")
 
     async def ok(*_a, **_k):
-        return "fine"
+        return ex.RemoteLegOutcome(text="fine")
 
     monkeypatch.setattr(ex, "_run_cli_member", boom)
     monkeypatch.setattr(ex, "_run_remote_member", ok)
@@ -254,6 +254,7 @@ async def test_remote_reply_text_extraction():
     assert ex._remote_reply_text(_R({}, detail="Hermes reply")) == ""
 
 
+@pytest.mark.django_db
 async def test_run_cli_member_uses_registry(monkeypatch):
     import swarm.blueprints.common.cli_fusion_support as support
 
@@ -272,6 +273,7 @@ async def test_run_cli_member_uses_registry(monkeypatch):
     assert text == "cli reply: be terse\n\nhi"
 
 
+@pytest.mark.django_db
 async def test_run_cli_member_raises_on_failure(monkeypatch):
     import swarm.blueprints.common.cli_fusion_support as support
 
@@ -303,8 +305,11 @@ async def test_run_remote_member_uses_operate(monkeypatch):
 
     monkeypatch.setattr(remotes, "operate", fake_operate)
 
-    text = await ex._run_remote_member("hermes", "hi", brief="brief", config={}, timeout=7.0)
-    assert text == "remote reply"
+    outcome = await ex._run_remote_member("hermes", "hi", brief="brief", config={}, timeout=7.0)
+    assert outcome.text == "remote reply"
+    # A chat-shaped remote carries no receipt: the field exists for a task
+    # harness, and an always-populated one would be a receipt about nothing.
+    assert outcome.external_task is None
     assert seen == {"remote_id": "hermes", "op": "send", "prompt": "brief\n\nhi", "timeout": 7.0}
 
 
@@ -427,3 +432,259 @@ async def test_unconfigured_cli_member_denied_with_reason(monkeypatch):
     assert "not configured" in (run.results[0].error or "")
     assert "Grok CLI: [failed:" in run.combined
 
+
+# =============================================================================
+# #1789 — streamed deltas must survive the final chunk
+# =============================================================================
+#
+# ``_run_blueprint_member`` is the only collector in the codebase that has to
+# reconstruct a blueprint's answer from the chunk stream itself: the interactive
+# chat appends each non-final piece to the DOM as it arrives and then renders the
+# final message over it, so it never needs to keep them. This collector does, and
+# it kept them in ``parts`` — but a ``final``-flagged chunk *overwrote* the answer
+# with whatever that one chunk carried, so a producer whose final chunk is the
+# tail of the same stream lost every delta before it. The team turn then rendered
+# a single trailing token.
+
+
+def _streaming_blueprint(monkeypatch, chunks):
+    """Install a blueprint whose ``run`` yields ``chunks`` verbatim."""
+    import swarm.views.utils as views_utils
+
+    class _Blueprint:
+        async def run(self, messages):
+            for chunk in chunks:
+                yield chunk
+
+    async def fake_get_instance(_blueprint_id):
+        return _Blueprint()
+
+    monkeypatch.setattr(views_utils, "get_blueprint_instance", fake_get_instance)
+
+
+async def test_run_blueprint_member_keeps_deltas_when_the_final_chunk_is_a_tail(
+    monkeypatch,
+):
+    """#1789 — the reported truncation, verbatim.
+
+    A chunk-at-a-time adapter streams the body and marks its *terminal frame*
+    final, so the last token only ever arrives on the final chunk. Before the fix
+    the answer was that one token: the streamed body was discarded.
+    """
+    _streaming_blueprint(
+        monkeypatch,
+        [
+            {"messages": [{"role": "assistant", "content": "The deploy "}]},
+            {"messages": [{"role": "assistant", "content": "finished in "}]},
+            {"messages": [{"role": "assistant", "content": "42 seconds."}], "final": True},
+        ],
+    )
+
+    text = await ex._run_blueprint_member("jeeves", "how long did the deploy take?")
+
+    assert text == "The deploy finished in 42 seconds."
+
+
+async def test_run_blueprint_member_does_not_double_a_repeated_terminal_delta(
+    monkeypatch,
+):
+    """A terminal frame that re-sends a streamed token must not be appended twice.
+
+    The other end of the disambiguation: the final chunk *reproduces* the tail
+    of the stream, so it is the same text arriving twice, not twice the text.
+    """
+    _streaming_blueprint(
+        monkeypatch,
+        [
+            {"messages": [{"role": "assistant", "content": "Rolling back now."}]},
+            {"messages": [{"role": "assistant", "content": "Rolling back now."}], "final": True},
+        ],
+    )
+
+    text = await ex._run_blueprint_member("cli_agent", "abort the deploy")
+
+    assert text == "Rolling back now."
+
+
+async def test_run_blueprint_member_keeps_deltas_when_the_final_chunk_is_punctuation(
+    monkeypatch,
+):
+    """#1789 — the ``"."`` case from the report: a lone trailing token."""
+    _streaming_blueprint(
+        monkeypatch,
+        [
+            {"messages": [{"role": "assistant", "content": "All three checks are green"}]},
+            {"messages": [{"role": "assistant", "content": "."}], "final": True},
+        ],
+    )
+
+    text = await ex._run_blueprint_member("jeeves", "status?")
+
+    assert text == "All three checks are green."
+
+
+async def test_run_blueprint_member_does_not_double_a_final_that_repeats_the_stream(
+    monkeypatch,
+):
+    """The in-tree shape must not regress into a doubled answer.
+
+    ``blueprint_remote_harness`` streams each delta *and* finishes with the
+    assembled text (the ``final`` flag is a short-circuit hint for the API, not a
+    promise that the content is disjoint from the stream). The final chunk
+    reproduces what came before, so it wins outright.
+    """
+    assembled = "Shipped the fix and the regression test."
+    _streaming_blueprint(
+        monkeypatch,
+        [
+            {"messages": [{"role": "assistant", "content": "Shipped the fix "}]},
+            {"messages": [{"role": "assistant", "content": "and the regression test."}]},
+            {"messages": [{"role": "assistant", "content": assembled}], "final": True},
+        ],
+    )
+
+    text = await ex._run_blueprint_member("remote_harness", "what did you do?")
+
+    assert text == assembled
+
+
+async def test_run_blueprint_member_joins_deltas_when_no_final_chunk_arrives(
+    monkeypatch,
+):
+    """``blueprint_cli_agent``'s streaming success path ends with no final chunk.
+
+    The answer is then the whole delta stream, and nothing may be dropped.
+    """
+    _streaming_blueprint(
+        monkeypatch,
+        [
+            {"messages": [{"role": "assistant", "content": "Ran the suite: "}]},
+            {"messages": [{"role": "assistant", "content": "8 passed, 0 failed."}]},
+        ],
+    )
+
+    text = await ex._run_blueprint_member("cli_agent", "run the suite")
+
+    assert text == "Ran the suite: 8 passed, 0 failed."
+
+
+async def test_run_blueprint_member_ignores_progress_and_notice_chunks(
+    monkeypatch,
+):
+    """Side-channel chunks must not leak into the reconstructed answer.
+
+    ``progress_chunk`` / ``session_notice_chunk`` are shaped so
+    ``_extract_message_from_chunk`` returns ``None``; a collector that appended
+    on a looser condition would paste CLI progress banners into a team turn.
+    """
+    _streaming_blueprint(
+        monkeypatch,
+        [
+            {"type": "fusion_progress", "content": "_Coordinator reasoning…_"},
+            {"type": "cli_session_notice", "content": "new session"},
+            {"messages": [{"role": "assistant", "content": "Real answer."}], "final": True},
+        ],
+    )
+
+    text = await ex._run_blueprint_member("hybrid_team", "hello")
+
+    assert text == "Real answer."
+
+
+async def test_run_blueprint_member_still_answers_when_a_final_chunk_is_empty(
+    monkeypatch,
+):
+    """An empty final must neither resurrect a stream nor trip the empty guard."""
+    _streaming_blueprint(
+        monkeypatch,
+        [
+            {"messages": [{"role": "assistant", "content": "partial answer"}]},
+            {"messages": [{"role": "assistant", "content": ""}], "final": True},
+        ],
+    )
+
+    text = await ex._run_blueprint_member("jeeves", "ping")
+
+    assert text == "partial answer"
+
+
+def test_resolve_members_for_target_comma_separated():
+    roster = {
+        "members": [
+            {"id": "m1", "source": "blueprint:jeeves"},
+            {"id": "m2", "source": "blueprint:code_reviewer"},
+            {"id": "m3", "source": "blueprint:skeptic"},
+        ]
+    }
+    resolved = ex.resolve_members_for_target(roster, "m1,m3")
+    assert [m["id"] for m in resolved] == ["m1", "m3"]
+    spaced = ex.resolve_members_for_target(roster, " m3 , m1 , m3 ")
+    assert [m["id"] for m in spaced] == ["m3", "m1"]
+    assert ex.resolve_members_for_target(roster, "m1,") == [roster["members"][0]]
+    # One unknown piece fails the whole list. A quiet subset would deliver
+    # the message to someone the operator did not exclusively name.
+    assert ex.resolve_members_for_target(roster, "m1,missing") == []
+    assert ex.resolve_members_for_target(roster, ",,") == []
+
+
+def test_team_turn_lock_member_keeps_subsets_on_the_team_lock():
+    assert ex.team_turn_lock_member("m1") == "m1"
+    assert ex.team_turn_lock_member("  m1  ") == "m1"
+    # A trailing comma is still one member. The resolver already returns
+    # that member; the lock must not treat the comma as a shared transcript.
+    assert ex.team_turn_lock_member("m1,") == "m1"
+    assert ex.team_turn_lock_member(" , m1 , ") == "m1"
+    assert ex.team_turn_lock_member("m1,m3") == ""
+    # Repeated ids are two pieces. The resolver collapses them later; the
+    # lock stays on the shared transcript, matching the composer.
+    assert ex.team_turn_lock_member("m1,m1") == ""
+    assert ex.team_turn_lock_member("all") == ""
+    assert ex.team_turn_lock_member("*") == ""
+    assert ex.team_turn_lock_member("") == ""
+    assert ex.team_turn_lock_member(None) == ""
+
+
+
+
+@pytest.mark.parametrize("ordered", [True, False])
+async def test_member_quota_stops_entire_roster_before_first_leg(monkeypatch, fake_runtimes, ordered):
+    from swarm.core import usage_guardrails as guard
+
+    _patch_roster(monkeypatch, _roster([
+        _member("first", "cli", "cli:first"),
+        _member("second", "remote", "remote:limited"),
+    ]))
+    rule = guard.ProviderQuotaLimit(provider_id="limited", unit="tokens", hard_stop=50, fanout_hard_stop=0)
+    monkeypatch.setattr(guard, "get_quota_limits", lambda: ({"limited": rule}, None))
+    run = await ex.execute_roster("t1", "all", "hello", config={}, sequential=ordered)
+    assert fake_runtimes == []
+    assert "limited" in run.quota_error
+    assert not run.combined
+    single = await ex.execute_roster("t1", "second", "hello", config={})
+    assert single.any_ok and fake_runtimes == [("remote", "limited", None)]
+
+
+@pytest.mark.parametrize("ordered", [False, True])
+async def test_shared_roster_reserves_duplicate_provider_legs_atomically(
+    monkeypatch, fake_runtimes, tmp_path, ordered,
+):
+    from swarm.core import usage_guardrails as guard
+
+    monkeypatch.setenv("SWARM_USAGE_DB", str(tmp_path / "usage.sqlite"))
+    _patch_roster(monkeypatch, _roster([
+        _member("one", "cli", "cli:common"),
+        _member("two", "cli", "cli:common"),
+    ]))
+    guard.set_quota_limits(provider_limits={
+        "common": guard.ProviderQuotaLimit("common", hard_stop=100, fanout_hard_stop=10),
+    })
+    run = await ex.execute_roster("t1", "all", "abcd" * 6, config={}, sequential=ordered,
+                                  usage_session="owned", usage_receipt="batch")
+    assert "cap 10" in run.quota_error
+    assert not fake_runtimes
+    assert guard.get_default_ledger().session_totals("owned")["tokens"] == 0
+    guard.clear_quota_limits()
+    run = await ex.execute_roster("t1", "all", "abcd" * 6, config={}, sequential=ordered,
+                                  usage_session="owned", usage_receipt="batch")
+    assert run.any_ok and len(fake_runtimes) == 2
+    assert guard.get_default_ledger().session_totals("owned")["tokens"] > 12

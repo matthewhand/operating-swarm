@@ -44,7 +44,7 @@ test.describe('#1447 config vs routines IA', () => {
         body: JSON.stringify({ data: [] }),
       }),
     )
-    await page.route('**/health**', (route) =>
+    await page.route(/\/health(?:\/|\?|$)/, (route) =>
       route.fulfill({
         status: 200,
         contentType: 'application/json',

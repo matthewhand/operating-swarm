@@ -463,7 +463,9 @@ class TestTeamsExportView:
 class TestTeamRostersJson:
     """REQ-23 roster file — not the Django LLM-alias /v1/teams/ admin."""
 
-    def test_team_rosters_json_is_a_roster_list(self, client):
+    def test_team_rosters_json_is_a_roster_list(self, client, monkeypatch):
+        # Exercise the static demo fallback regardless of the configured registry.
+        monkeypatch.setattr("swarm.views.web_views.load_team_rosters_safe", lambda: {})
         response = client.get("/team_rosters.json")
         assert response.status_code == 200
         data = json.loads(response.content)

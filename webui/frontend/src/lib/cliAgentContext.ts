@@ -26,7 +26,8 @@ export const MANAGE_CLI_HREF = '/chat?settings=cli-agents'
 export function isCliBlueprintId(id: string): boolean {
   const norm = id.trim().toLowerCase()
   if (norm.startsWith('cli_') || norm.startsWith('cli:') || norm === 'cli') return true
-  return (KNOWN_CLI_NAMES as readonly string[]).includes(norm)
+  const name = norm.endsWith('_agent') ? norm.slice(0, -'_agent'.length) : norm
+  return (KNOWN_CLI_NAMES as readonly string[]).includes(name)
 }
 
 /**
@@ -53,11 +54,24 @@ export function resolveCurrentCli(options: {
   param: string
   persisted: string
   declared: string
+  namedSeatCli?: string
+  approvedSwitch?: { id: string; target: string; model?: string; conversationId: string; agentId: string } | null
+  switchId?: string
+  conversationId?: string
+  seatId?: string
   discovered: string[]
   preferred: (discovered: string[]) => string
 }): CliResolution {
   if (!options.isCliSeat) return { cli: '', source: 'none' }
   const param = options.param.trim()
+  // A named native seat is not a generic CLI router. Ignore stale preference
+  // and URL values unless an explicit, server-verified handoff is being restored.
+  const named = options.namedSeatCli?.trim()
+  const receipt = options.approvedSwitch
+  const approved = Boolean(param && receipt && options.switchId && options.switchId === receipt.id &&
+    options.conversationId && options.conversationId === receipt.conversationId &&
+    options.seatId === receipt.agentId && param === receipt.target)
+  if (named && !approved) return { cli: named, source: 'declared' }
   if (param) return { cli: param, source: 'param' }
   const persisted = options.persisted.trim()
   if (persisted) return { cli: persisted, source: 'persisted' }
@@ -90,6 +104,12 @@ export function isCliAgentContext(options: {
 export function isApiBlueprintId(id: string | null | undefined): boolean {
   const norm = (id ?? '').trim().toLowerCase()
   return norm === 'api_agent' || norm === 'api' || norm.startsWith('api:')
+}
+
+// Project seats seeded from Antigravity carry an `-agy` suffix and retain
+// that identity when another CLI runs in their working directory.
+export function isAgyProjectSeatId(id: string | null | undefined): boolean {
+  return typeof id === 'string' && id.endsWith('-agy')
 }
 
 export interface DesignedCliSeat {
@@ -170,12 +190,11 @@ export function discoverChatClis(
   return out
 }
 
-/** Keep the running/selected CLI; otherwise prefer grok, then the first name. */
-export function preferredChatCli(names: string[], current?: string | null): string {
+/** Preserve an explicit selection; never auto-select Grok merely because installed. */
+export function preferredChatCli(_names: string[], current?: string | null): string {
   const trimmed = (current ?? '').trim()
   if (trimmed) return trimmed
-  if (names.includes('grok')) return 'grok'
-  return names[0] ?? ''
+  return '' // An unverified discovered name is not an explicit routing choice.
 }
 
 /**

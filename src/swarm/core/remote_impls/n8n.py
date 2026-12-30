@@ -1,4 +1,4 @@
-"""#812 slice 5 — n8n impl bodies, moved verbatim out of
+"""slice 5 — n8n impl bodies, moved verbatim out of
 ``swarm.core.remotes``. References to other moved names go
 through ``R`` (the remotes module object) so monkeypatching on
 ``remotes`` still lands: behaviorally this is the same code.
@@ -137,7 +137,7 @@ def _n8n_list(spec: RemoteSpec, timeout: float, query: str = "") -> OperateResul
     data: dict[str, Any] = {"sessions": normalized, "source": "n8n"}
     if result.status in R._UP:
         return R.OperateResult(
-            remote="n8n",
+            remote=spec.id,
             op="list",
             ok=True,
             detail=f"listed {len(normalized)} n8n flow(s)",
@@ -146,7 +146,7 @@ def _n8n_list(spec: RemoteSpec, timeout: float, query: str = "") -> OperateResul
         )
     if result.status in R._AUTH:
         return R.OperateResult(
-            remote="n8n",
+            remote=spec.id,
             op="list",
             ok=False,
             detail=(
@@ -158,7 +158,7 @@ def _n8n_list(spec: RemoteSpec, timeout: float, query: str = "") -> OperateResul
             data=data,
         )
     return R.OperateResult(
-        remote="n8n",
+        remote=spec.id,
         op="list",
         ok=False,
         detail=result.error or f"n8n list failed (http {result.status})",
@@ -239,7 +239,7 @@ def _n8n_send(
     wf_id, webhook_path = _n8n_split_session(sid)
     if not wf_id or not webhook_path:
         return R.OperateResult(
-            remote="n8n",
+            remote=spec.id,
             op="send",
             ok=False,
             detail=(
@@ -250,22 +250,25 @@ def _n8n_send(
             gap="n8n_workflow_required",
         )
     if not prompt.strip():
-        return R.OperateResult(remote="n8n", op="send", ok=False, detail="prompt is required")
+        return R.OperateResult(remote=spec.id, op="send", ok=False, detail="prompt is required")
     body = {
         "action": "sendMessage",
         "sessionId": sid,
         "chatInput": prompt,
     }
     headers = R._auth_headers(spec)
-    prod = f"{spec.base_url}/webhook/{webhook_path}"
+    encoded_path = "/".join(
+        quote(seg, safe="") for seg in webhook_path.split("/") if seg and seg != ".."
+    )
+    prod = f"{spec.base_url}/webhook/{encoded_path}"
     result = R.http_json("POST", prod, headers=headers, body=body, timeout=timeout)
     if result.status == 404:
-        test_url = f"{spec.base_url}/webhook-test/{webhook_path}"
+        test_url = f"{spec.base_url}/webhook-test/{encoded_path}"
         result = R.http_json("POST", test_url, headers=headers, body=body, timeout=timeout)
     reply = _n8n_reply_text(result.body, result.text)
     if result.status in R._UP and reply:
         return R.OperateResult(
-            remote="n8n",
+            remote=spec.id,
             op="send",
             ok=True,
             detail=f"n8n replied in flow {wf_id}",
@@ -274,7 +277,7 @@ def _n8n_send(
         )
     if result.status in R._AUTH:
         return R.OperateResult(
-            remote="n8n",
+            remote=spec.id,
             op="send",
             ok=False,
             detail="n8n chat requires a valid API key (Settings → n8n API).",
@@ -283,7 +286,7 @@ def _n8n_send(
         )
     if result.status in R._UP and not reply:
         return R.OperateResult(
-            remote="n8n",
+            remote=spec.id,
             op="send",
             ok=False,
             detail="n8n returned an empty chat reply",
@@ -291,7 +294,7 @@ def _n8n_send(
             data=result.body or result.text,
         )
     return R.OperateResult(
-        remote="n8n",
+        remote=spec.id,
         op="send",
         ok=False,
         detail=result.error or f"n8n send failed (http {result.status})",

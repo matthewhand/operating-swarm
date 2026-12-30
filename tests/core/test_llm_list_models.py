@@ -220,6 +220,50 @@ def test_discover_second_call_does_not_reprobe(monkeypatch, tmp_path: Path):
     assert count.read_text().strip() == "1"
 
 
+def test_nonblocking_cold_miss_does_not_pin_discovery_cache(monkeypatch, tmp_path: Path):
+    """A cold nonblocking probe must not become the cached discovery result.
+
+    The helper reports a background probe and catalog presets without running
+    the CLI. The next call, which waits, has to run that CLI. Caching the
+    placeholder under the CLI-name key serves it for the discovery TTL instead.
+    """
+    count = tmp_path / "count"
+    count.write_text("0")
+    script = tmp_path / "probe.py"
+    script.write_text(
+        "from pathlib import Path\n"
+        f"p = Path({str(count)!r})\n"
+        "p.write_text(str(int(p.read_text() or '0') + 1))\n"
+        "print('probed-model')\n"
+    )
+    monkeypatch.setitem(cli_catalog.LIST_MODELS, "grok", [sys.executable, str(script)])
+    monkeypatch.setattr(
+        "swarm.core.cli_models._schedule_refresh",
+        lambda names, timeout: None,
+    )
+    llm_list_models.clear_discovery_cache()
+    cold, source, warnings = llm_list_models.discover_cli_model_lists(
+        {"cli_agents": {"grok": {}}},
+        probe=True,
+        nonblocking=True,
+    )
+    assert source == llm_list_models.SOURCE_REQ44
+    assert cold[0]["cli"] == "grok"
+    assert cold[0]["models"] != ["probed-model"]
+    assert any("background probe in flight" in (w or "") for w in warnings)
+    waited, _, _ = llm_list_models.discover_cli_model_lists(
+        {"cli_agents": {"grok": {}}},
+        probe=True,
+    )
+    cached, _, _ = llm_list_models.discover_cli_model_lists(
+        {"cli_agents": {"grok": {}}},
+        probe=True,
+    )
+    assert waited[0]["models"] == ["probed-model"]
+    assert cached[0]["models"] == ["probed-model"]
+    assert count.read_text().strip() == "1"
+
+
 def test_discover_probes_configured_clis_concurrently(monkeypatch):
     sleeper = [sys.executable, "-c", "import time; time.sleep(0.55); print('m')"]
     monkeypatch.setitem(cli_catalog.LIST_MODELS, "grok", sleeper)

@@ -1,4 +1,4 @@
-# Generated manually for #1311 scoped workspace library.
+# Generated manually for scoped workspace library.
 
 from django.db import migrations, models
 

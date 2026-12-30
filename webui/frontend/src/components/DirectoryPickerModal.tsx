@@ -5,11 +5,11 @@
  * Folder (process cwd) can be selected instead of typed. Confined to the
  * server's permitted roots; never shown for remote agents.
  */
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { ChevronUp, Folder, GitBranch, Loader2 } from 'lucide-react'
 import { Button, Modal } from './DaisyUI'
-import { fetchDirectories, type FsDirectoryEntry } from '../lib/api'
+import { fetchDirectories, type FsDirectoryListing } from '../lib/api'
 
 export interface DirectoryPickerModalProps {
   open: boolean
@@ -17,13 +17,95 @@ export interface DirectoryPickerModalProps {
   onSelect: (path: string) => void
   /** Path to open the browser at; defaults to the server home directory. */
   initialPath?: string
+  host?: string
 }
 
-function Segments({ path }: { path: string }) {
+function isPermittedAncestor(ancestorPath: string, roots?: string[]): boolean {
+  if (!roots || roots.length === 0) return true
+  const norm = ancestorPath.replace(/\/+$/, '') || '/'
+  return roots.some((root) => {
+    const normRoot = root.replace(/\/+$/, '') || '/'
+    if (norm === normRoot) return true
+    if (normRoot === '/') return true
+    return norm.startsWith(normRoot + '/')
+  })
+}
+
+interface SegmentsProps {
+  path: string
+  roots?: string[]
+  loading: boolean
+  onNavigate: (targetPath: string) => void
+}
+
+function Segments({ path, roots, loading, onNavigate }: SegmentsProps) {
   const parts = path.split('/').filter(Boolean)
+  if (parts.length === 0) {
+    return (
+      <span className="truncate flex items-center gap-1" data-testid="directory-picker-crumbs">
+        <span className="font-semibold text-base-content" aria-current="location">
+          /
+        </span>
+      </span>
+    )
+  }
+
+  const crumbs = parts.map((part, index) => {
+    const targetPath = '/' + parts.slice(0, index + 1).join('/')
+    const isCurrent = index === parts.length - 1
+    const isPermitted = isPermittedAncestor(targetPath, roots)
+    return {
+      name: part,
+      targetPath,
+      isCurrent,
+      isPermitted,
+    }
+  })
+
   return (
-    <span className="truncate" data-testid="directory-picker-crumbs">
-      {parts.length === 0 ? '/' : `/${parts.join(' / ')}`}
+    <span
+      className="flex items-center gap-1 overflow-x-auto whitespace-nowrap scrollbar-thin py-0.5"
+      data-testid="directory-picker-crumbs"
+    >
+      <span className="text-base-content/40 select-none shrink-0" aria-hidden="true">
+        /
+      </span>
+      {crumbs.map((crumb, idx) => (
+        <span key={crumb.targetPath} className="inline-flex items-center gap-1 shrink-0">
+          {crumb.isCurrent ? (
+            <span
+              className="font-semibold text-base-content shrink-0"
+              aria-current="location"
+              data-testid="directory-crumb-current"
+            >
+              {crumb.name}
+            </span>
+          ) : crumb.isPermitted ? (
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => onNavigate(crumb.targetPath)}
+              className="hover:underline text-primary hover:text-primary-focus focus-visible:underline focus:outline-none shrink-0 font-medium"
+              aria-label={`Jump to ${crumb.name}`}
+              data-testid={`directory-crumb-${crumb.name}`}
+            >
+              {crumb.name}
+            </button>
+          ) : (
+            <span
+              className="text-base-content/50 shrink-0"
+              data-testid={`directory-crumb-disabled-${crumb.name}`}
+            >
+              {crumb.name}
+            </span>
+          )}
+          {idx < crumbs.length - 1 && (
+            <span className="text-base-content/40 select-none shrink-0" aria-hidden="true">
+              /
+            </span>
+          )}
+        </span>
+      ))}
     </span>
   )
 }
@@ -33,31 +115,45 @@ export default function DirectoryPickerModal({
   onClose,
   onSelect,
   initialPath = '',
+  host,
 }: DirectoryPickerModalProps) {
-  const [listing, setListing] = useState<{ path: string; parent: string | null; entries: FsDirectoryEntry[] } | null>(null)
+  const [listing, setListing] = useState<FsDirectoryListing | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [failedPath, setFailedPath] = useState('')
+  const requestId = useRef(0)
 
   const load = useCallback(async (path: string) => {
+    const id = ++requestId.current
     setLoading(true)
     setError(null)
+    setListing(null)
+    setFailedPath(path)
     try {
-      const data = await fetchDirectories(path)
-      setListing({ path: data.path, parent: data.parent, entries: data.entries })
+      const data = await (host ? fetchDirectories(path, host) : fetchDirectories(path))
+      if (id !== requestId.current) return
+      setListing(data)
+      setFailedPath('')
     } catch (err) {
+      if (id !== requestId.current) return
       setError(err instanceof Error ? err.message : 'Could not read that directory.')
     } finally {
-      setLoading(false)
+      if (id === requestId.current) setLoading(false)
     }
-  }, [])
+  }, [host])
 
   useEffect(() => {
     if (!open) {
       setListing(null)
       setError(null)
+      setFailedPath('')
+      setLoading(false)
       return
     }
     void load(initialPath)
+    // Navigation and each open cycle share one request owner. Invalidate it on
+    // close, initial-path change, or unmount before an older response settles.
+    return () => { requestId.current += 1 }
   }, [open, initialPath, load])
 
   const currentPath = listing?.path ?? ''
@@ -81,7 +177,7 @@ export default function DirectoryPickerModal({
             variant="outline"
             size="sm"
             onClick={() => load(listing?.parent ?? '')}
-            disabled={!listing?.parent}
+            disabled={!listing?.parent || loading}
             aria-label="Go up one directory"
             data-testid="directory-picker-up"
           >
@@ -89,10 +185,15 @@ export default function DirectoryPickerModal({
             Up
           </Button>
           <div
-            className="flex-1 truncate rounded-lg border border-base-300 bg-base-200/50 px-3 py-1.5 font-mono text-xs"
+            className="flex-1 min-w-0 rounded-lg border border-base-300 bg-base-200/50 px-3 py-1.5 font-mono text-xs overflow-hidden"
             title={currentPath}
           >
-            <Segments path={currentPath} />
+            <Segments
+              path={currentPath}
+              roots={listing?.roots}
+              loading={loading}
+              onNavigate={load}
+            />
           </div>
         </div>
 
@@ -107,8 +208,16 @@ export default function DirectoryPickerModal({
               Loading…
             </div>
           ) : error ? (
-            <div className="p-4 text-sm text-error" data-testid="directory-picker-error">
-              {error}
+            <div className="p-4 text-sm text-error" role="alert" data-testid="directory-picker-error">
+              <p>{error}</p>
+              <button
+                type="button"
+                className="btn btn-xs btn-outline mt-2 min-h-11"
+                data-testid="directory-picker-retry"
+                onClick={() => void load(failedPath)}
+              >
+                Retry
+              </button>
             </div>
           ) : listing && listing.entries.length === 0 ? (
             <div className="p-4 text-sm text-base-content/60" data-testid="directory-picker-empty">
@@ -153,9 +262,9 @@ export default function DirectoryPickerModal({
             type="button"
             variant="primary"
             size="sm"
-            disabled={!currentPath || loading}
+            disabled={!currentPath || loading || Boolean(error)}
             onClick={() => {
-              if (currentPath) onSelect(currentPath)
+              if (currentPath && !loading && !error) onSelect(currentPath)
             }}
             data-testid="directory-picker-select"
           >

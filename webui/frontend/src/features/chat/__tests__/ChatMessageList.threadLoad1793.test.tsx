@@ -286,6 +286,18 @@ describe('#1793 a failed load is never an empty thread', () => {
     expect(screen.queryByText('Message TrueForge')).not.toBeInTheDocument()
   })
 
+  it.each([false, true])('defers the auth-labelled failure to the dock (cached rows: %s)', (cached) => {
+    render(<ChatMessageList {...baseProps(cached ? [row(0)] : [], {
+      threadReady: true,
+      hydrateError: 'Session ended',
+      hydrateRequiresSignIn: true,
+    })} />)
+    expect(screen.queryByTestId('chat-hydrate-error')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('chat-thread-stale-error')).not.toBeInTheDocument()
+    expect(screen.queryByText('Message TrueForge')).not.toBeInTheDocument()
+    if (cached) expect(screen.getByText('message 0')).toBeInTheDocument()
+  })
+
   it('says so even when a previous copy is still on screen', () => {
     render(
       <ChatMessageList

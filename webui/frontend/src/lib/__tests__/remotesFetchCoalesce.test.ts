@@ -109,7 +109,7 @@ describe('#680 throttled remotes fetch is never cached as empty', () => {
         ok: false,
         status,
         headers: { get: (name: string) => (name.toLowerCase() === 'retry-after' ? '1' : null) },
-        json: async () => ({ detail: 'Request was throttled. Expected available in 1 second.' }),
+        json: async () => ({ detail: status === 429 ? 'Request was throttled.' : 'Request failed.' }),
       } as unknown as Response
     })
     vi.stubGlobal('fetch', fetchMock)
@@ -128,9 +128,13 @@ describe('#680 throttled remotes fetch is never cached as empty', () => {
     await expect(fetchConfiguredRemotes()).rejects.toMatchObject({ name: 'ApiThrottleError' })
   })
 
-  it('still returns [] for a plain server error (non-throttle failure)', async () => {
-    throttleFetch([500])
+  it.each([401, 403, 500, 503])('rejects HTTP %i without caching a false empty list', async status => {
+    throttleFetch([status, 200])
+    const requests = () => fetchMock.mock.calls.filter(([url]) => String(url).includes('/v1/remotes'))
+    await expect(fetchConfiguredRemotes()).rejects.toMatchObject({ status })
+    expect(requests()).toHaveLength(1)
     const rows = await fetchConfiguredRemotes()
-    expect(rows).toEqual([])
+    expect(rows.map(row => row.id)).toEqual(['omb'])
+    expect(requests()).toHaveLength(2)
   })
 })

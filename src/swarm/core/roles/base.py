@@ -1,4 +1,4 @@
-"""Role base class (REQ-852 / #206) — roles as behavior, not parallel tables.
+"""Role base class (REQ-852) — roles as behavior, not parallel tables.
 
 A *role* is behavior attached to a seat that shapes the inputs/outputs of the
 agent (or the user's message) flowing through it. Behavior previously lived
@@ -67,7 +67,7 @@ class RoleOutcome:
 
     All fields are additive and optional:
 
-    * ``status_note`` — non-persistent status chrome (advisor #181 pattern)
+    * ``status_note`` — non-persistent status chrome (advisor pattern)
     * ``messages`` — persistent appended messages
     * ``tool`` — a tool spec exposed to the calling agent (ambition d)
     * ``retry_directive`` — ask the calling agent to revise (ambition c,
@@ -89,7 +89,7 @@ class Role(ABC):  # noqa: B024 (intentional interface base: hooks default to no-
     classes, aliases, and the descriptor served by ``/v1/roles/``.
     Subclasses set ``id`` at minimum; the registry derives the rest.
 
-    The behavioral taxonomy (#814) layers four sub-bases between ``Role``
+    The behavioral taxonomy layers four sub-bases between ``Role``
     and the concrete adapters: ``WorkerRole`` (ordinary turns),
     ``VerifierRole`` (bounded yes/no review), ``AdvisoryRole`` (pure
     status/chrome), and ``SupervisorRole`` (lifecycle + topology authority
@@ -126,7 +126,7 @@ class Role(ABC):  # noqa: B024 (intentional interface base: hooks default to no-
         ctx: RoleContext,  # noqa: ARG002 (seam: subclasses may read params)
         payload: dict[str, Any] | Any,
     ) -> list[dict[str, str]]:
-        """Mode B invocation engine (ADR-010 / #814).
+        """Mode B invocation engine (ADR-010).
 
         When other agents invoke a role agent via ``as_tool`` or handoff,
         the model context is *strictly* ``[execution_prompt, caller_context,
@@ -189,7 +189,7 @@ class WorkerRole(Role):
 
 
 class VerifierRole(Role):
-    """Bounded yes/no review over completed work — gate, skeptic (#814).
+    """Bounded yes/no review over completed work — gate, skeptic.
 
     Subclasses share the standard :class:`Verdict` schema and the unified
     ``execute_verification`` seam; verdicts **fail closed** — an undetermined
@@ -214,7 +214,7 @@ class VerifierRole(Role):
 
 
 class AdvisoryRole(Role):
-    """Pure status/chrome output — advisor, suggestions (#814).
+    """Pure status/chrome output — advisor, suggestions.
 
     Never mutates the persistent transcript with agent-visible content;
     produces status notes, chips, or tool specs only.
@@ -224,7 +224,7 @@ class AdvisoryRole(Role):
 
 
 class SupervisorRole(Role):
-    """Lifecycle + topology authority over other seats — admin, CoS (#814).
+    """Lifecycle + topology authority over other seats — admin, CoS.
 
     The only sub-base permitted ``allowed_everywhere``: supervisors span
     sections and teams by definition.
@@ -235,7 +235,7 @@ class SupervisorRole(Role):
 
 @dataclass
 class Verdict:
-    """Standard verifier outcome schema shared by gate and skeptic (#814).
+    """Standard verifier outcome schema shared by gate and skeptic.
 
     ``approved`` — the verified work may proceed.
     ``failed``   — verification ran and rejected (drives bounded retries).

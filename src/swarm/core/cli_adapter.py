@@ -41,7 +41,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field, replace
 from typing import Any
 
-from swarm.core.proc import spawn_kwargs
+from swarm.core.proc import create_subprocess_exec, spawn_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +50,15 @@ PROMPT_TOKEN = "{prompt}"
 WORKDIR_TOKEN = "{workdir}"
 # Injected into resume_argv when a stored CLI session id is replayed.
 SESSION_TOKEN = "{session_id}"
+EXACT_RESUME_MODE = "exact-resume"
+_CONFLICTING_SESSION_OPTIONS = frozenset({
+    "--continue", "--conversation", "--conversation-id", "--fork", "--fork-session",
+    "--last", "--new-session", "--no-session", "--resume", "--session", "--session-id",
+})
+_SHORT_SESSION_OPTIONS = {
+    "claude": {"-r"}, "gemini": {"-r"}, "grok": {"-r", "-s"},
+    "omp": {"-r"}, "opencode": {"-s"}, "pi": {"-r"}, "qwen": {"-r"},
+}
 # Flags that consume the next argv token as the prompt. A bare `-p --help`
 # would otherwise treat the user text as a sibling flag; attach as `-p=`.
 _PROMPT_VALUE_FLAGS = frozenset({"-p", "--print", "--prompt", "--single"})
@@ -66,6 +75,7 @@ AUTH_TIMEOUT = 30.0
 AUTH_AUTHENTICATED = "authenticated"
 AUTH_UNAUTHENTICATED = "unauthenticated"
 AUTH_UNKNOWN = "unknown"  # no auth_check configured, or the probe was inconclusive
+AUTH_PROBE_FAILED = "probe_failed"  # the auth argv ran but said nothing about credentials
 AUTH_NOT_INSTALLED = "not_installed"
 
 # Smoke-probe states: does the configured cmd actually *return* in print mode?
@@ -154,6 +164,10 @@ class CliAgentConfig:
     timeout: float = DEFAULT_TIMEOUT
     mode: str = "default"
     auth_check: list[str] | None = None
+    # Lowercase substrings the ``auth_check`` argv prints when the answer is
+    # "not authenticated". A non-zero exit that matches none of them is an
+    # execution failure, not a denial — see :meth:`check_auth`.
+    auth_denials: list[str] | None = None
     # Designate this agent as a CONSENSUS agent: calling it runs a panel instead
     # of a single inference. ``True`` => panel of all available CLIs; a list =>
     # a preferred whitelist (falls back to all-available if none match); a dict
@@ -164,8 +178,16 @@ class CliAgentConfig:
     resume_argv: list[str] | None = None
     resume_insert: int | None = None
     session_id_paths: list[str] | None = None
-    # Issue #180: optional remote serve endpoint {host, port, username, password_env}.
+    # Whether this CLI's sessions are tied to the directory they ran in.
+    # ``None`` (default) takes the catalog's answer for ``name``, which is
+    # fail-closed — see ``cli_catalog.session_workspace_scoped``. Set it only
+    # with the same evidence the catalog entries carry.
+    session_workspace_scoped: bool | None = None
+    # optional remote serve endpoint {host, port, username, password_env}.
     remote: dict[str, Any] | None = None
+    # Provider session store override (Codex home, omp sessions, …).
+    list_store_dir: str | None = None
+    provider_default_model: bool = False
 
     def __post_init__(self) -> None:
         if not self.cmd:
@@ -188,6 +210,13 @@ class CliAgentConfig:
             raise CliAdapterError(
                 f"CLI adapter '{self.name}': auth_check must be a non-empty list of strings"
             )
+        if self.auth_denials is not None and (
+            not isinstance(self.auth_denials, list)
+            or not all(isinstance(p, str) for p in self.auth_denials)
+        ):
+            raise CliAdapterError(
+                f"CLI adapter '{self.name}': auth_denials must be a list of strings"
+            )
         if self.resume_argv is not None and (
             not isinstance(self.resume_argv, list)
             or not all(isinstance(p, str) for p in self.resume_argv)
@@ -208,6 +237,14 @@ class CliAgentConfig:
             raise CliAdapterError(
                 f"CLI adapter '{self.name}': session_id_paths must be a list of strings"
             )
+        if self.session_workspace_scoped is not None and not isinstance(
+            self.session_workspace_scoped, bool
+        ):
+            raise CliAdapterError(
+                f"CLI adapter '{self.name}': session_workspace_scoped must be a "
+                f"boolean or null (null = take the catalog's answer), got "
+                f"{self.session_workspace_scoped!r}"
+            )
 
 
 @dataclass
@@ -226,6 +263,14 @@ class CliResult:
     session_id: str | None = None
     # True when the user stopped this run via rail Terminate (REQ-114).
     terminated: bool = False
+    # True when this invocation opened a new ACP session (not a reuse).
+    fresh_session: bool = False
+    # ``False`` only when the transport positively proved the prompt was never
+    # delivered (launch/gate failure before the prompt send). ``None`` means
+    # unknown — after a prompt starts, a failure is ambiguous and must not be
+    # replayed.
+    prompt_started: bool | None = None
+    routing_refused: bool = False
 
 
 @dataclass
@@ -430,7 +475,7 @@ def normalize_cli_cmd(name: str, cmd: list[str]) -> list[str]:
 
 
 def _normalize_adapter_remote(name: str, raw: Any) -> dict[str, Any] | None:
-    """Issue #180: persist host/port/auth_env only (no plaintext password)."""
+    """persist host/port/auth_env only (no plaintext password)."""
     from swarm.core.cli_remote import normalize_remote_endpoint
 
     return normalize_remote_endpoint(raw, cli_name=name)
@@ -451,13 +496,19 @@ class CliAdapter:
         """Build an adapter from a config dict (see :class:`CliAgentConfig`)."""
         if not isinstance(raw, dict):
             raise CliAdapterError(f"CLI adapter '{name}' config must be a dict")
+        if name == "pi":
+            from swarm.core.pi_native_default import normalize_pi_default_profile
+            raw = normalize_pi_default_profile(raw)
         cmd = raw.get("cmd")
         if not isinstance(cmd, list) or not all(isinstance(p, str) for p in cmd):
             raise CliAdapterError(f"CLI adapter '{name}': 'cmd' must be a list of strings")
+        prompt_mode = raw.get("prompt_mode", "stdin" if name == "pi" else "arg")
+        if name == "pi" and "prompt_mode" not in raw:
+            cmd = [part for part in cmd if PROMPT_TOKEN not in part]
         cfg = CliAgentConfig(
             name=name,
             cmd=normalize_cli_cmd(name, list(cmd)),
-            prompt_mode=raw.get("prompt_mode", "arg"),
+            prompt_mode=prompt_mode,
             parse=raw.get("parse", "text"),
             cwd=raw.get("cwd"),
             env=dict(raw.get("env", {})),
@@ -468,12 +519,18 @@ class CliAdapter:
             timeout=float(raw.get("timeout") or DEFAULT_TIMEOUT),
             mode=raw.get("mode", "default"),
             auth_check=raw.get("auth_check"),
+            auth_denials=raw.get("auth_denials"),
             consensus=raw.get("consensus"),
             mcp_servers=raw.get("mcp_servers") or raw.get("mcpServers"),
             resume_argv=raw.get("resume_argv"),
             resume_insert=raw.get("resume_insert"),
             session_id_paths=raw.get("session_id_paths"),
+            session_workspace_scoped=raw.get("session_workspace_scoped"),
             remote=_normalize_adapter_remote(name, raw.get("remote")),
+            provider_default_model=(name == "pi" and not raw.get("remote") and raw.get("model_source") == "provider_default"),
+            list_store_dir=(str(raw.get("list_store_dir")).strip() or None)
+            if raw.get("list_store_dir")
+            else None,
         )
         return cls(cfg)
 
@@ -492,12 +549,21 @@ class CliAdapter:
         if paths is None:
             paths = list(catalog.get("session_id_paths") or [])
         strip = catalog.get("resume_strip") or []
+        # Config wins over catalog, then the catalog's fail-closed default —
+        # resolved here rather than at the call site so the whole per-harness
+        # session contract is answerable from one resolved policy dict.
+        from swarm.core.cli_catalog import session_workspace_scoped as _scoped
+
+        scoped = self.config.session_workspace_scoped
+        if scoped is None:
+            scoped = _scoped(self.name)
         return {
             "resume_argv": list(resume_argv) if resume_argv else [],
             "resume_insert": int(insert) if insert is not None else 1,
             "session_id_paths": list(paths),
+            "session_workspace_scoped": bool(scoped),
             "can_resume": bool(resume_argv),
-            # #1658: True when this CLI says anything at all about resuming —
+            # True when this CLI says anything at all about resuming —
             # either a real argv, or an explicit non-resumable declaration. Only
             # a CLI with NO declared policy may be guessed at, so a declared
             # "cannot resume" is never overridden by the conventional --resume.
@@ -505,6 +571,10 @@ class CliAdapter:
             "resume_unsupported_reason": catalog.get("resume_unsupported_reason") or "",
             "notes": catalog.get("notes") or "",
             "resume_strip": list(strip) if isinstance(strip, (list, tuple)) else [],
+            "fork_argv": list(catalog.get("fork_argv") or []),
+            # The provider-store kind this CLI reads its own sessions from.
+            # Only a kind in LOCKED_SESSION_STORES has a writer lock to honour.
+            "list_store": catalog.get("list_store") or "",
         }
 
     def can_resume(self) -> bool:
@@ -526,11 +596,6 @@ class CliAdapter:
         resolved = which_cli(argv[0])
         if not resolved:
             return argv
-        if os.name == "nt":
-            from swarm.utils.cli_path import npm_shim_argv
-            target = npm_shim_argv(resolved)
-            if target:
-                return [*target, *argv[1:]]
         return [resolved, *argv[1:]]
 
     def _build_invocation(
@@ -539,12 +604,18 @@ class CliAdapter:
         workdir: str,
         session_id: str | None = None,
         resume_session_id: str | None = None,
+        session_mode: str | None = None,
     ) -> tuple[list[str], bytes | None]:
         """Return (argv, stdin_bytes) for the given prompt.
 
         First-turn catalog cmds stay one-shot. Resume argv is inserted only
         when ``session_id`` / ``resume_session_id`` is set and this CLI has a
         resume policy. ``resume_session_id`` is an alias of ``session_id``.
+
+        ``session_mode="fork"`` asks for a *new* thread that continues from
+        ``session_id``. A CLI that declares ``fork_argv`` gets them; one that
+        declares none gets a genuinely fresh session, because resuming the old
+        thread concurrently is the second writer the mode refuses.
 
         ``ocr`` workspace review rejects ``--resume`` before the model runs.
         A caller-supplied id is dropped unless this prompt is a range, commit,
@@ -568,14 +639,43 @@ class CliAdapter:
             from swarm.core.cli_remote import apply_remote_attach
 
             argv = apply_remote_attach(argv, self.name, self.config.remote)
-        if sid:
+        pinned_pi = self.name == "pi" and self.config.parse == "json:pi.final"
+        if pinned_pi and raw_sid and session_mode == "fork":
+            raise CliAdapterError("Selected Pi session is busy. Retry after its current turn finishes.")
+        if session_mode == EXACT_RESUME_MODE or (pinned_pi and raw_sid):
+            argv = self._exact_resume_argv(argv, sid if sid == raw_sid else None)
+            if pinned_pi:
+                from swarm.core.cli_session_stores import provider_store_dir
+                from swarm.core.pi_print import verified_session_file
+
+                store = self.config.list_store_dir or provider_store_dir("pi")
+                try:
+                    if not store or not sid or self.session_policy()["resume_argv"] != ["--session", SESSION_TOKEN]:
+                        raise ValueError
+                    argv[argv.index("--session") + 1] = verified_session_file(store, workdir, sid)
+                except (OSError, ValueError) as exc:
+                    raise CliAdapterError("Cannot verify a unique Pi session in this workspace.") from exc
+        elif sid:
             policy = self.session_policy()
+            forked = session_mode == "fork"
+            pieces = policy["resume_argv"]
+            if forked:
+                # Fork means "start a new thread **from** this one", so it needs
+                # the provider's own fork argv. A harness that declares none
+                # cannot be forked here, and falling back to ``resume_argv``
+                # would be the exact opposite of what was asked for: two
+                # concurrent writers on one native thread, which is the only
+                # thing this mode exists to prevent. So inject nothing and let
+                # the run start a fresh session instead.
+                pieces = policy.get("fork_argv") or []
             extra = [
-                part.replace(SESSION_TOKEN, sid) for part in policy["resume_argv"]
+                part.replace(SESSION_TOKEN, sid) for part in pieces
             ]
             if extra:
                 insert = min(int(policy["resume_insert"]), len(argv))
                 argv = argv[:insert] + extra + argv[insert:]
+            elif forked:
+                pass  # a fresh session; the stored id was a fork source, nothing more
             elif self.config.resume_argv is None and not policy.get("resume_declared"):
                 # No catalog/config policy at all: append the common --resume
                 # flag as a best guess. A CLI that *declared* it cannot resume
@@ -588,6 +688,73 @@ class CliAdapter:
             stdin_bytes = prompt.encode("utf-8")
         return argv, stdin_bytes
 
+    def _exact_resume_argv(self, argv: list[str], sid: str | None) -> list[str]:
+        """Insert the declared selector or refuse before a subprocess exists."""
+        policy = self.session_policy()
+        pieces = policy["resume_argv"]
+        if not sid or not any(SESSION_TOKEN in part for part in pieces) or "--" in pieces:
+            raise CliAdapterError("The command cannot resume the requested native session.")
+
+        insert = int(policy["resume_insert"])
+        boundary = argv.index("--") if "--" in argv else len(argv)
+        if not 1 <= insert <= boundary:
+            raise CliAdapterError("The native resume selector would be outside the command options.")
+
+        # Strip only declared incompatible options. Preserve positional prompt
+        # bytes, even if they look exactly like an option.
+        before = [argv[0], *_strip_resume_conflicts(argv[1:insert], policy.get("resume_strip"))]
+        after = _strip_resume_conflicts(argv[insert:boundary], policy.get("resume_strip"))
+        selectors = _CONFLICTING_SESSION_OPTIONS | {pieces[0].split("=", 1)[0]}
+        selectors |= _SHORT_SESSION_OPTIONS.get(self.name, set())
+        if pieces[0] in {"resume", "fork"}:
+            selectors |= {"resume", "fork"}
+        if any(part.split("=", 1)[0] in selectors for part in [*before[1:], *after]):
+            raise CliAdapterError("The command already contains a conflicting native session selector.")
+        return [*before, *(part.replace(SESSION_TOKEN, sid) for part in pieces), *after, *argv[boundary:]]
+
+    def _continuation_store_dir(self) -> str | None:
+        """The native store this adapter's writer lock lives in, or ``None``.
+
+        Only a store kind that owns a writer-lock contract is eligible. A CLI
+        without one is not gated: there is nothing to observe, so guessing
+        would refuse launches that were always legal.
+        """
+        from swarm.core import cli_catalog
+
+        kind = self.session_policy().get("list_store")
+        if kind not in cli_catalog.LOCKED_SESSION_STORES:
+            return None
+        if self.config.list_store_dir:
+            return os.path.expanduser(self.config.list_store_dir)
+        return cli_catalog.list_sessions_store_dir(self.name)
+
+    def _continuation_refusal(
+        self, session_id: str | None, session_mode: str | None
+    ) -> str:
+        """Why this launch must not spawn a writer, or ``""`` when it may.
+
+        Refusing here — before the process exists — is the whole point: a
+        second writer on a natively-locked thread corrupts that thread for
+        whoever holds the lock, so no pid is started to discover it.
+        ``observe`` never spawns by definition, and a locked thread refuses
+        ``resume``/``join`` unless the caller explicitly forks.
+        """
+        from swarm.core.cli_sessions import sanitize_cli_session_id
+
+        sid = sanitize_cli_session_id(session_id)
+        if not sid:
+            return ""
+        store_dir = self._continuation_store_dir()
+        if not store_dir:
+            return ""
+        from swarm.core.codex_native import launch_continuation, writer_lock_held
+
+        _mode, error = launch_continuation(
+            "resume" if session_mode == EXACT_RESUME_MODE else session_mode,
+            locked=writer_lock_held(store_dir, sid),
+        )
+        return error or ""
+
     def _extract_session_id(self, stdout: str) -> str | None:
         """Capture a CLI session id from JSON/JSONL stdout when present."""
         from swarm.core.cli_sessions import extract_session_id
@@ -596,8 +763,72 @@ class CliAdapter:
 
     def _parse_output(self, stdout: str) -> tuple[str, str | None, str | None]:
         """Return (text, parse_error, session_id). parse_error is None on success."""
-        session_id = self._extract_session_id(stdout)
         spec = self.config.parse or "text"
+        if self.name == "pi" and spec == "json:pi.final":
+            from swarm.core.pi_print import parse_print
+
+            return parse_print(stdout)
+        session_id = self._extract_session_id(stdout)
+        if self.name == "codex" and spec == "jsonl:codex.final":
+            from swarm.core.cli_sessions import extract_exact_session_id
+
+            answer = None
+            for line in stdout.splitlines():
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(event, dict) or event.get("type") != "item.completed":
+                    continue
+                item = event.get("item")
+                if isinstance(item, dict) and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                    answer = item["text"]
+            identity = extract_exact_session_id(stdout, self.session_policy()["session_id_paths"])
+            if not answer or not identity:
+                return "", "Codex did not confirm its native session and answer.", None
+            return answer, None, identity
+        if self.name == "opencode" and spec == "jsonl:opencode.final":
+            from swarm.core.cli_sessions import extract_exact_session_id
+
+            parts = []
+            for line in stdout.splitlines():
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(event, dict):
+                    continue
+                if event.get("type") == "error":
+                    error = event.get("error")
+                    if not isinstance(error, dict):
+                        error = {}
+                    data = error.get("data")
+                    status = error.get("status")
+                    if status is None and isinstance(data, dict):
+                        status = data.get("statusCode")
+                    error_kind = error.get("type") or error.get("name")
+                    if status in (401, 403) or error_kind in ("ProviderAuthError", "provider.auth"):
+                        return "", "OpenCode authorization failed.", None
+                    response = error.get("response")
+                    if not isinstance(response, dict):
+                        response = {}
+                    try:
+                        body = json.loads(response.get("body") or "{}")
+                        code = body["error"].get("code")
+                    except (AttributeError, KeyError, TypeError, ValueError):
+                        code = None
+                    if status == 402 or code == "insufficient_quota" or error_kind in (
+                        "InsufficientQuotaError", "QuotaExceededError",
+                    ):
+                        return "", "OpenCode provider quota is exhausted.", None
+                    return "", "OpenCode refused the configured provider turn.", None
+                part = event.get("part")
+                if event.get("type") == "text" and isinstance(part, dict) and isinstance(part.get("text"), str):
+                    parts.append(part["text"])
+            identity = extract_exact_session_id(stdout, [".sessionID"])
+            if not parts or not identity:
+                return "", "OpenCode did not confirm its native session and answer.", None
+            return "\n".join(parts), None, identity
         if spec == "ocr":
             from swarm.core.ocr_review import render_ocr_stdout
 
@@ -631,6 +862,7 @@ class CliAdapter:
         workdir: str | None = None,
         extra_env: dict[str, str] | None = None,
         session_id: str | None = None,
+        session_mode: str | None = None,
         run_owner: dict[str, str] | None = None,
     ) -> CliResult:
         """Launch the CLI, await its answer, and parse the result.
@@ -647,6 +879,7 @@ class CliAdapter:
             workdir=workdir,
             extra_env=extra_env,
             session_id=session_id,
+            session_mode=session_mode,
             run_owner=run_owner,
         ):
             if chunk.final:
@@ -661,6 +894,7 @@ class CliAdapter:
         workdir: str | None = None,
         extra_env: dict[str, str] | None = None,
         session_id: str | None = None,
+        session_mode: str | None = None,
         run_owner: dict[str, str] | None = None,
     ) -> AsyncIterator[CliStreamChunk]:
         """Like :meth:`run`, but yield stdout incrementally as it arrives.
@@ -674,8 +908,21 @@ class CliAdapter:
         adapters. Never raises for runtime failures.
         """
         cfg = self.config
+        pi_events = cfg.name == "pi" and cfg.parse == "json:pi.final"
+        opencode_events = cfg.name == "opencode" and cfg.parse == "jsonl:opencode.final"
+        buffered_events = pi_events or opencode_events
+        if cfg.name.lower() == "omp" and str(session_mode or "").strip().lower() == "exact":
+            yield CliStreamChunk(
+                final=True,
+                result=CliResult(
+                    name=cfg.name, ok=False, text="",
+                    error="Exact OMP turns require a live ACP session; raw launch refused",
+                    prompt_started=False,
+                ),
+            )
+            return
         # API/WS callers (cli_agent, fusion, chat WS) must pass a confined
-        # workdir. os.getcwd() remains only for local CLI / desktop (#576)
+        # workdir. os.getcwd() remains only for local CLI / desktop
         # when this adapter is invoked without a cwd.
         if workdir:
             effective_workdir = (
@@ -688,10 +935,32 @@ class CliAdapter:
                 if cfg.cwd
                 else process_cwd
             )
-        argv, stdin_bytes = self._build_invocation(
-            prompt, effective_workdir, session_id=session_id
-        )
+        try:
+            argv, stdin_bytes = self._build_invocation(
+                prompt,
+                effective_workdir,
+                session_id=session_id,
+                session_mode=session_mode,
+            )
+        except CliAdapterError as exc:
+            yield CliStreamChunk(final=True, result=CliResult(
+                name=cfg.name, ok=False, text="", error=str(exc), prompt_started=False,
+            ))
+            return
         env = self._build_env(prompt, effective_workdir, extra_env)
+        # Saved/default/queued route params are not a current consent token.
+        # The current app has no verified one-turn Grok authorization flow.
+        from swarm.blueprints.common import cli_fusion_support as route_policy
+        from swarm.core.grok_route_policy import MESSAGE, known_grok_route
+        from types import SimpleNamespace
+        registry = SimpleNamespace(get=lambda _name: self)
+        if (route_policy.is_grok_target(cfg.name, registry)
+                or known_grok_route(*route_policy.routing_env_values(env))):
+            yield CliStreamChunk(final=True, result=CliResult(
+                name=cfg.name, ok=False, text="", error=MESSAGE, prompt_started=False, routing_refused=True,
+            ))
+            return
+
         mcp_path = None
         if cfg.mcp_servers:
             from swarm.core.cli_mcp import cleanup_mcp_config_file, inject_mcp_argv
@@ -710,14 +979,71 @@ class CliAdapter:
                 result=CliResult(
                     name=cfg.name, ok=False, text="",
                     error=f"executable not found on PATH: {cfg.cmd[0]!r}",
+                    prompt_started=False,
+                ),
+            )
+            return
+
+        refusal = self._continuation_refusal(session_id, session_mode)
+        if refusal:
+            if mcp_path:
+                from swarm.core.cli_mcp import cleanup_mcp_config_file
+
+                cleanup_mcp_config_file(mcp_path)
+            yield CliStreamChunk(
+                final=True,
+                result=CliResult(
+                    name=cfg.name,
+                    ok=False,
+                    text="",
+                    error=refusal,
+                    prompt_started=False,
                 ),
             )
             return
 
         argv = self._resolved_argv(argv)
+        if cfg.name == "pi" and not cfg.remote:
+            from swarm.core.pi_native_default import pin_native_pi_default, _model_option, verify_model_endpoint
+            from swarm.core.local_native_gateway import ERROR as LOCAL_GATEWAY_ERROR, policy_enabled, require_gateway
+
+            inherited = cfg.provider_default_model and not _model_option(cfg.cmd)
+            try:
+                declared_overrides, _ = route_policy._routing_overrides(argv)
+                if known_grok_route(*declared_overrides):
+                    raise ValueError(MESSAGE)
+                if inherited:
+                    overrides, ambiguous = route_policy._routing_overrides(argv)
+                    if overrides or ambiguous:
+                        raise ValueError(LOCAL_GATEWAY_ERROR)
+                    argv = await pin_native_pi_default(argv, env, effective_workdir)
+                    if policy_enabled():
+                        await require_gateway(route_policy._declared_model(argv, {}) or "", env, effective_workdir)
+                else:
+                    verify_model_endpoint(argv, env)
+            except ValueError as exc:
+                if mcp_path:
+                    from swarm.core.cli_mcp import cleanup_mcp_config_file
+                    cleanup_mcp_config_file(mcp_path)
+                yield CliStreamChunk(final=True, result=CliResult(
+                    name=cfg.name, ok=False, text="", error=str(exc),
+                    prompt_started=False, routing_refused=True,
+                ))
+                return
+        routing_overrides, _ = route_policy._routing_overrides(argv)
+        effective_model = route_policy._declared_model(argv, {})
+        if known_grok_route(effective_model, *routing_overrides):
+            if mcp_path:
+                from swarm.core.cli_mcp import cleanup_mcp_config_file
+
+                cleanup_mcp_config_file(mcp_path)
+            yield CliStreamChunk(final=True, result=CliResult(
+                name=cfg.name, ok=False, text="", error=MESSAGE, prompt_started=False, routing_refused=True,
+            ))
+            return
         start = time.monotonic()
         try:
-            proc = await asyncio.create_subprocess_exec(
+            proc = await create_subprocess_exec(
                 *argv,
                 stdin=asyncio.subprocess.PIPE if stdin_bytes is not None else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
@@ -727,6 +1053,14 @@ class CliAdapter:
                 **spawn_kwargs(),
             )
         except (OSError, ValueError) as exc:
+            # asyncio can raise after spawning the process while connecting its
+            # pipes. Only a stdin-only prompt could still be proven unsent.
+            stdin_only = (
+                stdin_bytes is not None
+                and not any(PROMPT_TOKEN in part for part in cfg.cmd)
+                and not any(PROMPT_TOKEN in value for value in cfg.env.values())
+                and PROMPT_TOKEN not in (cfg.cwd or "")
+            )
             if mcp_path:
                 from swarm.core.cli_mcp import cleanup_mcp_config_file
 
@@ -736,6 +1070,7 @@ class CliAdapter:
                 result=CliResult(
                     name=cfg.name, ok=False, text="",
                     error=f"failed to launch: {exc}", duration=time.monotonic() - start,
+                    prompt_started=False if stdin_only else None,
                 ),
             )
             return
@@ -754,22 +1089,13 @@ class CliAdapter:
                 agent_id=str(owner.get("agent_id") or "cli_agent"),
                 conversation_id=str(owner.get("conversation_id") or ""),
                 pid=proc.pid or 0,
+                **({"job_id": owner["job_id"]} if owner.get("job_id") else {}),
             )
 
-        if stdin_bytes is not None and proc.stdin is not None:
-            try:
-                proc.stdin.write(stdin_bytes)
-                await proc.stdin.drain()
-            except (BrokenPipeError, ConnectionResetError, OSError):
-                pass
-            finally:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
-
-        # Drain stderr concurrently so its pipe can never fill and deadlock the
-        # process while we are only reading stdout.
+        # Read both pipes while stdin is written. A child that fills stdout
+        # or stderr before it finishes reading its prompt blocks the write
+        # otherwise: drain() cannot finish until the child reads, and the
+        # child cannot read until this side consumes the full pipe.
         stderr_buf: list[bytes] = []
 
         async def _drain_stderr() -> None:
@@ -783,7 +1109,23 @@ class CliAdapter:
             except (asyncio.CancelledError, OSError):
                 pass
 
+        async def _write_stdin() -> None:
+            if stdin_bytes is None or proc.stdin is None:
+                return
+            try:
+                proc.stdin.write(stdin_bytes)
+                await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            finally:
+                if proc.stdin is not None:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+
         stderr_task = asyncio.ensure_future(_drain_stderr())
+        stdin_task = asyncio.ensure_future(_write_stdin())
 
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         out_parts: list[str] = []
@@ -791,6 +1133,7 @@ class CliAdapter:
         deadline = start + cfg.timeout
         assert proc.stdout is not None
         try:
+            pending_cr = False
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -805,31 +1148,47 @@ class CliAdapter:
                     break
                 text = decoder.decode(blob)
                 if text:
-                    out_parts.append(text)
-                    yield CliStreamChunk(delta=text)
+                    if pending_cr:
+                        text = "\r" + text
+                        pending_cr = False
+                    if text.endswith("\r"):
+                        pending_cr = True
+                        text = text[:-1]
+                    text = text.replace("\r\n", "\n")
+                    if text:
+                        out_parts.append(text)
+                        if not buffered_events:
+                            yield CliStreamChunk(delta=text)
 
             tail = decoder.decode(b"", final=True)
+            if pending_cr:
+                tail = "\r" + tail
             if tail:
+                tail = tail.replace("\r\n", "\n")
                 out_parts.append(tail)
-                yield CliStreamChunk(delta=tail)
+                if not buffered_events:
+                    yield CliStreamChunk(delta=tail)
 
             duration = time.monotonic() - start
             stdout = "".join(out_parts)
 
-            captured_session = self._extract_session_id(stdout)
+            captured_session = None if buffered_events else self._extract_session_id(stdout)
+            partial = "" if buffered_events else stdout.strip()
 
             if timed_out:
                 await self._terminate(proc)
-                stderr_task.cancel()
-                try:
-                    await stderr_task
-                except asyncio.CancelledError:
-                    pass
+                for pipe_task in (stderr_task, stdin_task):
+                    if not pipe_task.done():
+                        pipe_task.cancel()
+                    try:
+                        await pipe_task
+                    except asyncio.CancelledError:
+                        pass
                 stderr = b"".join(stderr_buf).decode("utf-8", errors="replace")
                 yield CliStreamChunk(
                     final=True,
                     result=CliResult(
-                        name=cfg.name, ok=False, text=stdout.strip(), returncode=proc.returncode,
+                        name=cfg.name, ok=False, text=partial, returncode=proc.returncode,
                         duration=duration, timed_out=True, stderr=stderr.strip(),
                         error=f"timed out after {cfg.timeout}s",
                         session_id=captured_session,
@@ -837,6 +1196,10 @@ class CliAdapter:
                 )
                 return
 
+            try:
+                await stdin_task
+            except asyncio.CancelledError:
+                pass
             await proc.wait()
             try:
                 await stderr_task
@@ -851,7 +1214,7 @@ class CliAdapter:
                 yield CliStreamChunk(
                     final=True,
                     result=CliResult(
-                        name=cfg.name, ok=False, text=stdout.strip(), returncode=proc.returncode,
+                        name=cfg.name, ok=False, text=partial, returncode=proc.returncode,
                         duration=duration, stderr=stderr.strip(),
                         error="terminated",
                         session_id=captured_session,
@@ -861,18 +1224,54 @@ class CliAdapter:
                 return
 
             if proc.returncode != 0:
+                parse_error = None
+                if buffered_events:
+                    _, parse_error, _ = self._parse_output(stdout)
+                error = f"exited {proc.returncode}: {stderr.strip()[:500]}"
+                if opencode_events:
+                    parse_error = parse_error or "OpenCode exited before confirming a completed reply."
+                    error = parse_error
+                elif pi_events and parse_error:
+                    error = parse_error
                 yield CliStreamChunk(
                     final=True,
                     result=CliResult(
-                        name=cfg.name, ok=False, text=stdout.strip(), returncode=proc.returncode,
+                        name=cfg.name, ok=False, text=partial, returncode=proc.returncode,
                         duration=duration, stderr=stderr.strip(),
-                        error=f"exited {proc.returncode}: {stderr.strip()[:500]}",
+                        error=error,
+                        parse_error=parse_error,
                         session_id=captured_session,
                     ),
                 )
                 return
 
             text, parse_error, parsed_session = self._parse_output(stdout)
+            if session_mode == EXACT_RESUME_MODE:
+                from swarm.core.cli_sessions import extract_exact_session_id
+
+                confirmed_session = extract_exact_session_id(stdout, self.session_policy()["session_id_paths"])
+            else:
+                confirmed_session = parsed_session or captured_session
+            if pi_events and (
+                parse_error or not parsed_session or parsed_session != confirmed_session
+                or (session_id and session_mode != "fork" and parsed_session != session_id)
+            ):
+                yield CliStreamChunk(final=True, result=CliResult(
+                    name=cfg.name, ok=False, text="", returncode=0, duration=duration,
+                    error=parse_error or "Pi did not confirm the requested session. Check it before retrying.",
+                    parse_error=parse_error,
+                ))
+                return
+            if opencode_events and (
+                parse_error or not parsed_session or parsed_session != confirmed_session
+                or (session_id and session_mode != "fork" and parsed_session != session_id)
+            ):
+                error = parse_error or "OpenCode did not confirm the requested native session."
+                yield CliStreamChunk(final=True, result=CliResult(
+                    name=cfg.name, ok=False, text="", returncode=0, duration=duration,
+                    error=error, parse_error=error,
+                ))
+                return
             gateway_error = gateway_error_from_cli_text(text)
             if gateway_error is None:
                 try:
@@ -890,7 +1289,7 @@ class CliAdapter:
                     parse_error=parse_error,
                     stderr=stderr.strip(),
                     error=gateway_error,
-                    session_id=parsed_session or captured_session,
+                    session_id=confirmed_session,
                 ),
             )
         finally:
@@ -903,26 +1302,20 @@ class CliAdapter:
                 await asyncio.shield(self._terminate(proc))
             except asyncio.CancelledError:
                 pass
-            if not stderr_task.done():
-                stderr_task.cancel()
-                try:
-                    await stderr_task
-                except asyncio.CancelledError:
-                    pass
+            for pipe_task in (stderr_task, stdin_task):
+                if not pipe_task.done():
+                    pipe_task.cancel()
+                    try:
+                        await pipe_task
+                    except asyncio.CancelledError:
+                        pass
             if mcp_path:
                 from swarm.core.cli_mcp import cleanup_mcp_config_file
 
                 cleanup_mcp_config_file(mcp_path)
 
     # Always-passed vars so a locked-down CLI can still run and resolve itself.
-    _ESSENTIAL_ENV = (
-        "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "SHELL", "TERM",
-        # Required by native Windows runtimes and user-local auth/config stores.
-        # These are OS locations, not an expansion of the API-key allowlist.
-        "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT",
-        "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP",
-        "HOMEDRIVE", "HOMEPATH", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA",
-    )
+    _ESSENTIAL_ENV = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "SHELL", "TERM")
 
     def _build_env(
         self, prompt: str, workdir: str, extra_env: dict[str, str] | None
@@ -946,8 +1339,15 @@ class CliAdapter:
         """Probe whether this CLI is authenticated.
 
         Returns one of AUTH_NOT_INSTALLED (executable missing), AUTH_UNKNOWN
-        (no ``auth_check`` configured, or the probe errored/timed out),
-        AUTH_AUTHENTICATED (``auth_check`` exited 0), or AUTH_UNAUTHENTICATED.
+        (no ``auth_check`` configured, or the probe could not be run at all),
+        AUTH_AUTHENTICATED (``auth_check`` exited 0), AUTH_UNAUTHENTICATED
+        (non-zero exit whose output matched a configured ``auth_denials``
+        marker), or AUTH_PROBE_FAILED (non-zero exit that says nothing about
+        credentials — a rejected argv, a crash, a config error).
+
+        The last two are separate on purpose: a probe that errored is not
+        evidence of an unauthenticated account, and reporting it as one sends
+        an operator to re-authenticate a CLI whose argv is simply wrong.
         Never raises.
         """
         cfg = self.config
@@ -958,7 +1358,7 @@ class CliAdapter:
         workdir = os.getcwd()
         argv = self._resolved_argv([_apply_tokens(p, "", workdir) for p in cfg.auth_check])
         try:
-            proc = await asyncio.create_subprocess_exec(
+            proc = await create_subprocess_exec(
                 *argv,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
@@ -969,11 +1369,19 @@ class CliAdapter:
         except (OSError, ValueError):
             return AUTH_UNKNOWN
         try:
-            await asyncio.wait_for(proc.communicate(), timeout=min(cfg.timeout, AUTH_TIMEOUT))
+            out, err = await asyncio.wait_for(
+                proc.communicate(), timeout=min(cfg.timeout, AUTH_TIMEOUT)
+            )
         except asyncio.TimeoutError:
             await self._terminate(proc)
             return AUTH_UNKNOWN
-        return AUTH_AUTHENTICATED if proc.returncode == 0 else AUTH_UNAUTHENTICATED
+        if proc.returncode == 0:
+            return AUTH_AUTHENTICATED
+        denials = [str(marker).lower() for marker in (cfg.auth_denials or [])]
+        haystack = f"{out!r}\n{err!r}".lower()
+        if any(marker in haystack for marker in denials):
+            return AUTH_UNAUTHENTICATED
+        return AUTH_PROBE_FAILED
 
     async def smoke_check(
         self, *, prompt: str = DEFAULT_SMOKE_PROMPT, timeout: float | None = None

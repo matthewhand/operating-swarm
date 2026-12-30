@@ -12,6 +12,11 @@ Locks the doctrine of the swarm/chat mixin move:
    none remain defined twice (no shadowing duplicates in the kernel).
 4. Hygiene: the kernel class keeps the hot path; the mixin bases precede
    ``AsyncWebsocketConsumer`` in the MRO so moved methods win.
+
+``CONVERSATIONS`` is the exact specification of what the mixin holds, so a
+method that no longer exists drops out of it rather than being stubbed to
+keep the tuple stable. The user-reaction body is present because operator
+feedback on assistant messages was restored; its owner remains this mixin.
 """
 
 from unittest.mock import patch
@@ -39,12 +44,21 @@ CONVERSATIONS = (
     "delete_conversation",
 )
 STUBS = (
+    "_deliver_subagent_wake_followup",
     "_emit_new_cli_session_notice",
+    "_emit_remote_notice",
+    # #1743: the two filter-seam helpers ``respond_with_blueprint`` calls. They
+    # belong on this mixin rather than the kernel class for the same reason the
+    # moved methods do — the mixin is the turn-assembly owner, and a consumer
+    # transport is not where a policy question belongs.
+    "_filter_in_blocks_prompt",
+    "_filter_out_blocks_reply",
     "respond_with_team_stub",
     "respond_with_roster_run",
     "respond_with_demo",
     "respond_with_bootstrap",
     "respond_with_blueprint",
+    "respond_with_subagent_stub",
 )
 MOVED = set(ADVICE) | set(CONVERSATIONS) | set(STUBS)
 

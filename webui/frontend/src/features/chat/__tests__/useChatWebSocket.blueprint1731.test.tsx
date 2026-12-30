@@ -46,6 +46,8 @@ vi.mock('../../../lib/spaSocket', () => ({
       },
     }
   },
+  onSpaConversationError: (): SpaSubscription => ({ release: () => {} }),
+  reconnectSpaSocket: () => {},
   // #1731: the blueprint argument is RECORDED, not discarded. Without this the
   // remote path is unobservable — the hook can pass anything and the test
   // cannot tell.

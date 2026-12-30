@@ -4,7 +4,8 @@ import { expect, test, type Page } from '@playwright/test'
 import { artifactsDir } from './helpers/artifacts'
 
 /**
- * #1389 visual proof — real SPA Identity / rail / header / pack preview.
+ * #1389 visual proof — Basics (name, description, colour) then Advanced
+ * (title, chrome, pack preview), plus rail and header.
  * Secret-free fixture values only (no tokens, keys, or live credentials).
  */
 const OUT_DOCS = path.resolve(process.cwd(), '../../docs/screenshots/1389-profile')
@@ -137,7 +138,7 @@ async function stubProfileApis(page: Page) {
       body: JSON.stringify({ object: 'image_gen_settings', enabled: false, avatars: {} }),
     })
   })
-  await page.route('**/health**', async (route) => {
+  await page.route(/\/health(?:\/|\?|$)/, async (route) => {
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
@@ -256,19 +257,31 @@ test('1389 product screenshots: identity, rail, header, pack preview', async ({ 
   })
   const editor = page.locator('#os-agent-editor')
   await expect(editor).toBeVisible()
-  await expect(editor.getByLabel('Name')).toBeVisible()
+  await editor.getByTestId('agent-field-name-trigger').click()
+  await editor.getByLabel('Name', { exact: true }).fill('Honey Bee')
+  await editor.getByLabel('Name', { exact: true }).press('Enter')
+  await expect(editor.getByTestId('agent-field-name-trigger')).toHaveText('Honey Bee')
 
-  await editor.getByLabel('Name').fill('Honey Bee')
-  await editor.getByLabel('Description').fill('Short storefront blurb')
-  await editor.getByLabel('Title').fill('Guide')
-  await editor.getByLabel('Avatar shape').selectOption('hexagon')
+  await editor.getByTestId('agent-field-description-trigger').click()
+  await editor.getByLabel('Description', { exact: true }).fill('Short storefront blurb')
+  await editor.getByLabel('Description', { exact: true }).press('Control+Enter')
+  await expect(editor.getByTestId('agent-field-description-trigger')).toHaveText('Short storefront blurb')
+
+  await editor.getByTestId('agent-editor-avatar-trigger').click()
   await editor.locator('input[name="agent-avatar-color"]').fill('#f59e0b')
+  await editor.getByRole('button', { name: 'Close colour and shape' }).click()
 
-  await expect(editor.getByLabel('Name')).toHaveValue('Honey Bee')
+  await editor.getByRole('tab', { name: 'Advanced', exact: true }).click()
+  await editor.getByTestId('agent-field-title-trigger').click()
+  await editor.getByLabel('Title', { exact: true }).fill('Guide')
+  await editor.getByLabel('Title', { exact: true }).press('Enter')
+  await expect(editor.getByTestId('agent-field-title-trigger')).toHaveText('Guide')
+  await editor.getByLabel('Chrome shape').selectOption('hexagon')
+
   await expect(editor.getByTestId('agent-profile-preview-name').first()).toHaveText('Honey Bee')
   await expect(editor.getByTestId('agent-editor-profile-chrome')).toBeVisible()
 
-  await saveShot(page, '1389-identity-edit', page.locator('#agent-editor-panel-identity'))
+  await saveShot(page, '1389-identity-edit', page.locator('#agent-editor-panel-advanced'))
 
   const packPanel = editor.getByTestId('agent-template-pack-panel')
   await packPanel.scrollIntoViewIfNeeded()

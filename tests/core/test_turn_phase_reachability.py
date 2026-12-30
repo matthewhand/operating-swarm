@@ -65,8 +65,18 @@ class Recorder:
     async def __call__(self, payload: dict[str, Any]) -> None:
         self.frames.append(payload)
 
+    def tool_frames(self) -> list[dict[str, Any]]:
+        """Only the ``tool_status`` frames.
+
+        The session's ``emit_fn`` carries the participant announcement
+        (``seat_running``) as well, because one wire beats a parallel event
+        stream. The assertions here are about tool calls, so they read the tool
+        frames explicitly rather than assuming every frame is one.
+        """
+        return [f for f in self.frames if f.get("type") == "tool_status"]
+
     def statuses(self) -> list[str]:
-        return [f["status"] for f in self.frames]
+        return [f["status"] for f in self.tool_frames()]
 
 
 def make_session(*, agent_id: str = "chatbot", channel: str = CHANNEL_API,
@@ -151,6 +161,7 @@ class TestTheDefaultSeatUsesThisPath:
     @pytest.mark.parametrize("module_path,class_name", [
         ("swarm.blueprints.agent_router.blueprint_agent_router", "AgentRouterBlueprint"),
         ("swarm.blueprints.hybrid_swarm.blueprint_hybrid_swarm", "HybridSwarmBlueprint"),
+        ("swarm.blueprints.support.blueprint_support", "SupportBlueprint"),
     ])
     def test_the_other_shadowing_seats_are_named(self, module_path, class_name) -> None:
         import importlib
@@ -163,7 +174,7 @@ class TestTheDefaultSeatUsesThisPath:
         import importlib  # noqa: F401 - used below; kept local to the walk
 
         # Enumerate every ApiKindBase subclass the package actually ships and
-        # require the set that shadows `run` to be exactly the three named
+        # require the set that shadows `run` to be exactly the four named
         # above. A new shadowing blueprint nobody wired up would otherwise be a
         # silent coverage gap — the whole class of bug this file exists for.
         #
@@ -208,6 +219,7 @@ class TestTheDefaultSeatUsesThisPath:
             "swarm.blueprints.agent_router.blueprint_agent_router.AgentRouterBlueprint",
             "swarm.blueprints.chatbot.blueprint_chatbot.ChatbotBlueprint",
             "swarm.blueprints.hybrid_swarm.blueprint_hybrid_swarm.HybridSwarmBlueprint",
+            "swarm.blueprints.support.blueprint_support.SupportBlueprint",
         ], (
             "an API seat now shadows ApiKindBase.run; it must either inherit the "
             "turn-phase attach or be added to this list with its factory proven"
@@ -327,7 +339,7 @@ class TestRealRunsEmitFrames:
         # The point of the test: a real tool call, on a real run, on a path that
         # never touches ApiKindBase.run, still reaches the socket.
         assert rec.statuses() == ["running", "done"]
-        frame = rec.frames[0]
+        frame = rec.tool_frames()[0]
         assert frame["type"] == "tool_status"
         assert frame["name"] == "read_file"
         assert frame["id"], "chatWs.ts drops a frame with an empty id"

@@ -33,7 +33,7 @@ describe('#1227 fontFamily', () => {
 
   it('exposes the ticket presets with labels and stacks', () => {
     // #1244 added the self-hosted Hack code font; #1227 shipped the rest.
-    expect(FONT_FAMILIES).toEqual(['omarchy', 'hack', 'monospace', 'sans', 'serif', 'custom'])
+    expect(FONT_FAMILIES).toEqual(['inter', 'omarchy', 'hack', 'monospace', 'sans', 'serif', 'custom'])
     for (const id of FONT_FAMILIES) {
       expect(FONT_FAMILY_LABELS[id]).toBeTruthy()
     }
@@ -45,18 +45,18 @@ describe('#1227 fontFamily', () => {
   })
 
   it('defaults to the Omarchy-compatible stack', () => {
-    expect(DEFAULT_FONT_FAMILY).toBe('omarchy')
-    expect(loadFontFamily()).toBe('omarchy')
-    expect(parseFontFamily(null)).toBe('omarchy')
-    expect(parseFontFamily('')).toBe('omarchy')
-    expect(parseFontFamily(42)).toBe('omarchy')
+    expect(DEFAULT_FONT_FAMILY).toBe('inter')
+    expect(loadFontFamily()).toBe('inter')
+    expect(parseFontFamily(null)).toBe('inter')
+    expect(parseFontFamily('')).toBe('inter')
+    expect(parseFontFamily(42)).toBe('inter')
   })
 
   it('parses known presets, folds legacy system, and maps raw stacks to custom', () => {
     expect(parseFontFamily('monospace')).toBe('monospace')
     expect(parseFontFamily('sans')).toBe('sans')
     expect(parseFontFamily('serif')).toBe('serif')
-    expect(parseFontFamily('system')).toBe('omarchy')
+    expect(parseFontFamily('system')).toBe('inter')
     expect(parseFontFamily("'My Font', sans-serif")).toBe('custom')
   })
 
@@ -111,7 +111,7 @@ describe('#1227 fontFamily', () => {
     applyFontFamily('sans')
     expect(document.documentElement.getAttribute(OS_FONT_FAMILY_ATTR)).toBe('sans')
     applyFontFamily()
-    expect(document.documentElement.getAttribute(OS_FONT_FAMILY_ATTR)).toBe('omarchy')
-    expect(rootVar()).toContain("'JetBrainsMono Nerd Font'")
+    expect(document.documentElement.getAttribute(OS_FONT_FAMILY_ATTR)).toBe('inter')
+    expect(rootVar()).toContain("'Inter'")
   })
 })

@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertCircle, Pencil, Plug, Plus, Trash2 } from 'lucide-react'
 import { Alert, Button, Input, Select, useToast } from './DaisyUI'
@@ -10,6 +10,7 @@ import {
 } from '../lib/api'
 import { useCurrentAgent } from '../lib/currentAgent'
 import AgentPluginPackPane from './AgentPluginPackPane'
+import { useSettingsUnsavedDraft } from './settings/unsavedEdits'
 import {
   MCP_SERVER_TEMPLATES,
   OPENAPI_PROXY_ARGS,
@@ -58,6 +59,40 @@ function parseArgs(text: string): string[] {
     .filter(Boolean)
 }
 
+/**
+ * #2194 — one comparable line for every field an operator can type into this
+ * form. It is `JSON.stringify` of the ordered field list, so two different field
+ * sets can never collapse into the same snapshot: a `"` or a `,` inside a value
+ * is escaped rather than acting as a separator.
+ */
+function formSnapshot(f: {
+  kind: McpServerKind
+  source: McpServerSource
+  name: string
+  command: string
+  argsText: string
+  url: string
+  specSource: string
+  envName: string
+  headerName: string
+  headerEnv: string
+  note: string
+}): string {
+  return JSON.stringify([
+    f.kind,
+    f.source,
+    f.name,
+    f.command,
+    f.argsText,
+    f.url,
+    f.specSource,
+    f.envName,
+    f.headerName,
+    f.headerEnv,
+    f.note,
+  ])
+}
+
 export default function PluginsServersPane() {
   const { success, error: toastError } = useToast()
   const queryClient = useQueryClient()
@@ -81,6 +116,30 @@ export default function PluginsServersPane() {
   const [headerEnv, setHeaderEnv] = useState('')
   const [note, setNote] = useState('')
   const [originalId, setOriginalId] = useState('')
+  /** #2194 — the field set `fillForm` loaded, so "changed since loaded" is a fact. */
+  const loadedFormRef = useRef('')
+
+  // #2194 — this form is pane-local state that reaches the server only on
+  // submit, and the sheet swaps the element tree on a section switch, so an edit
+  // in progress used to disappear without a word. Two cases, because "is any
+  // field non-empty" is wrong for one of them:
+  //   * ADD (`originalId` empty): nothing here exists yet. The OpenAPI wizard
+  //     even arrives PREFILLED with the proxy command, and that server is still
+  //     unsaved, so it counts as a draft from the moment the picker is chosen.
+  //   * EDIT (`originalId` set): `fillForm` fills every field from the PERSISTED
+  //     record, so an untouched edit has nothing to lose and comparing against
+  //     "non-empty" would warn about a form the operator has not typed in.
+  useSettingsUnsavedDraft(
+    'plugins',
+    !editing
+      ? null
+      : originalId
+        ? formSnapshot({ kind, source, name, command, argsText, url, specSource, envName, headerName, headerEnv, note }) ===
+            loadedFormRef.current
+          ? null
+          : 'A plugin server edit you started here has not been saved.'
+        : 'A plugin server you added here has not been saved.',
+  )
 
   const servers = serversFromApi(query.data)
 
@@ -107,23 +166,44 @@ export default function PluginsServersPane() {
   }
 
   const fillForm = (entry: McpServerEntry) => {
+    const nextSource: McpServerSource = isOpenApiSource(entry) ? 'openapi' : 'generic'
+    const nextArgsText = (entry.args || []).join(' ')
+    const envKeys = Object.keys(entry.env || {}).filter((key) => key !== 'OPENAPI_SPEC_URL')
+    const nextEnvName = envKeys[0] || ''
+    const headerKeys = Object.keys(entry.headers || {})
+    const nextHeaderName = headerKeys[0] || ''
+    const headerVal = headerKeys[0] ? entry.headers?.[headerKeys[0]] || '' : ''
+    const match = headerVal.match(/^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/)
+    const nextHeaderEnv = match?.[1] || ''
     setEditing(entry)
     setOriginalId(entry.id)
     setKind(entry.kind)
-    setSource(isOpenApiSource(entry) ? 'openapi' : 'generic')
+    setSource(nextSource)
     setName(entry.name)
     setCommand(entry.command || '')
-    setArgsText((entry.args || []).join(' '))
+    setArgsText(nextArgsText)
     setUrl(entry.url || '')
     setSpecSource(entry.openapi_spec_url || '')
-    const envKeys = Object.keys(entry.env || {}).filter((key) => key !== 'OPENAPI_SPEC_URL')
-    setEnvName(envKeys[0] || '')
-    const headerKeys = Object.keys(entry.headers || {})
-    setHeaderName(headerKeys[0] || '')
-    const headerVal = headerKeys[0] ? entry.headers?.[headerKeys[0]] || '' : ''
-    const match = headerVal.match(/^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/)
-    setHeaderEnv(match?.[1] || '')
+    setEnvName(nextEnvName)
+    setHeaderName(nextHeaderName)
+    setHeaderEnv(nextHeaderEnv)
     setNote(entry.note || '')
+    // #2194 — remember what the form was FILLED with, so an edit the operator
+    // has not touched is not mistaken for a draft. Derived from the same locals
+    // the setters above just used, so it cannot drift from what is on screen.
+    loadedFormRef.current = formSnapshot({
+      kind: entry.kind,
+      source: nextSource,
+      name: entry.name,
+      command: entry.command || '',
+      argsText: nextArgsText,
+      url: entry.url || '',
+      specSource: entry.openapi_spec_url || '',
+      envName: nextEnvName,
+      headerName: nextHeaderName,
+      headerEnv: nextHeaderEnv,
+      note: entry.note || '',
+    })
   }
 
   const startAdd = (nextKind: McpServerKind, nextSource: McpServerSource) => {

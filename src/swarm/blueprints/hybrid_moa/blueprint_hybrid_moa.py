@@ -99,6 +99,14 @@ class HybridMoABlueprint(TeamKindBase):
 
         settings = self._moa_settings()
         backend = str(settings.get("backend") or "fake")
+        if backend.lower() == "grok":
+            yield unavailable.cannot_answer_chunk(
+                self.blueprint_id,
+                why="Grok/xAI execution has no verified current operator authorization",
+                remedy="Choose a different MoA backend. Saved settings and model parameters do not authorize Grok.",
+                backends=["grok"],
+            )
+            return
         participants = settings.get("participants") or ["analyst", "critic"]
         if isinstance(participants, str):
             participants = [p.strip() for p in participants.split(",") if p.strip()]

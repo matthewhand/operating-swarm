@@ -1,4 +1,4 @@
-"""#1314 — Django ActivityEvent row (admin + durable copy of the JSONL spine)."""
+"""Django ActivityEvent row (admin + durable copy of the JSONL spine)."""
 
 from __future__ import annotations
 

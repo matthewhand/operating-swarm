@@ -1,14 +1,14 @@
-"""Per-bot plugin tool allowlist (#805 / #516 / #1313).
+"""Per-bot plugin tool allowlist.
 
 The SPA sends ``params.enabled_tools`` — ids the operator turned On for the
 current bot. Catalog / fixture plugin tools that are Off are excluded.
 Blueprint-native functions that are not in the catalog stay available.
 
-#1313 persists those ids as ``mcp_tool_grants`` on the agent-settings bag so
+persists those ids as ``mcp_tool_grants`` on the agent-settings bag so
 a turn without ``enabled_tools`` still honours the bot's grant set, and a
 client cannot widen it.
 
-#502 extends the catalog with discovered MCP tool names from configured
+extends the catalog with discovered MCP tool names from configured
 servers (see ``swarm.core.mcp_plugins.plugin_catalog_ids``).
 """
 
@@ -135,8 +135,8 @@ def apply_chat_plugin_allowlist(
 ) -> list[str]:
     """Filter plugin tools on a loaded blueprint's agents (in place).
 
-    Returns the sorted names removed (#1263) so the caller can log an honest
-    per-turn count. Also patches a ``_plugin_factory_tools`` registry (#1263):
+    Returns the sorted names removed so the caller can log an honest
+    per-turn count. Also patches a ``_plugin_factory_tools`` registry:
     when tool attachment wrapped ``create_starting_agent``, the allowlist
     drops any registry tool NOT in ``enabled_tools`` from the factory path so
     a toggled-off plugin stays off for agents built later in the same turn.
@@ -157,7 +157,7 @@ def apply_chat_plugin_allowlist(
     if starting is not None and not callable(starting):
         removed.extend(_filter_agent(starting, enabled_tools, catalog_ids=catalog_ids))
 
-    # #1263: keep the factory registry consistent with this chat's allowlist.
+    # keep the factory registry consistent with this chat's allowlist.
     registry = getattr(blueprint, "_plugin_factory_tools", None)
     if isinstance(registry, list):
         allowed = {str(item).strip() for item in (enabled_tools or []) if str(item).strip()}

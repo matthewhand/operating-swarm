@@ -13,7 +13,7 @@
 1. **Browser (this machine)** stays the native default (Playwright). Already catalogued.
 2. **Isolated computer** = Docker sibling sandbox. Copy **Rakazo’s `SandboxProvider` contract** (supervisor owns the Docker socket). Do not give the swarm API process an unrestricted socket.
 3. **Host desktop (“This computer”)** = **placed OpenMousBot or Rakazo remote**, not a swarm-owned driver. Global enable ≠ per-agent assign. Auto never selects the host.
-4. **SaaS** (E2B, Daytona, Box, hosted browsers) stays greyed TODO.
+4. **SaaS** (E2B, Box, hosted browsers) stays greyed TODO.
 
 This ADR is **feasibility-first**. It records what OMB, Rakazo, and open-swarm do today, then picks one adaptation. It does **not** wire a driver, provision a sandbox, or change chrome.
 
@@ -126,7 +126,7 @@ SSE `computer` / `computer-control` events drive the panel. LAN auth (Bearer / s
 
 ## 3. Evidence: Rakazo (local only)
 
-Matthew’s fork is [matthewhand/rakazo](https://github.com/matthewhand/rakazo) (upstream elie222/rakazo). Agent runtime (Pi) and computer runtime are separate. SaaS providers (E2B, Daytona, Box) are documented only as **deferred**.
+Matthew’s fork is [matthewhand/rakazo](https://github.com/matthewhand/rakazo) (upstream elie222/rakazo). Agent runtime (Pi) and computer runtime are separate. SaaS providers (E2B, Box) are documented only as **deferred**.
 
 ### 3.1 Entry points
 
@@ -145,7 +145,7 @@ Matthew’s fork is [matthewhand/rakazo](https://github.com/matthewhand/rakazo) 
 |---|---|---|---|
 | **`docker`** (default) | Sibling containers | Supervisor on the internal network holds the Docker socket. API/worker call HTTP. Image `rakazo/computer:local` (Xvfb / Fluxbox / browser) | Team Computer shared by default; Private optional. Persistent home under `/home/rakazo`. Multi-screen via extra Xvfb. |
 | **`desktop` / this-mac** | None | Commands on the API/worker host; graphical tools are **placeholders** (`graphical: false`, `takeover: false`) | Electron asks once. “Runs as you.” Forbidden on a public/shared host. **Not** a CUA desktop. |
-| E2B / Daytona / Box | Remote SaaS | `SandboxProvider` adapters | Deferred |
+| E2B / Box | Remote SaaS | `SandboxProvider` adapters | Deferred |
 
 `SANDBOX_PROVIDER=desktop` is an explicit host-shell provider. It is **not** OMB-style GUI control.
 
@@ -175,7 +175,7 @@ Swarm remotes today: `GET /health`, `POST /rpc/bots/list`, `POST /rpc/threads/se
 
 ### 3.6 What not to copy
 
-- E2B / Daytona / Box.
+- E2B / Box.
 - Making Better Auth the only swarm computer API (we already have Bearer).
 - Treating `desktop` provider as “real GUI host control.”
 - Giving Django the Docker socket.
@@ -260,7 +260,7 @@ SPA Monitor icon ──► ComputerControlSheet (one catalog)
 | Rakazo first-run Docker vs host prompt | **Yes** (copy) | First time operator enables computer |
 | Rakazo Team vs Private computer | **Yes** (map) | Swarm Team vs per-agent |
 | Rakazo `desktop` placeholder GUI | **No** | Host GUI = placed OMB/Rakazo |
-| E2B / Daytona / Box / Polar | **No** | SaaS deferred |
+| E2B / Box / Polar | **No** | SaaS deferred |
 | New xdotool / robotjs / third CUA bind | **No** | — |
 
 ### 5.3 Bare-metal vs Compose
@@ -325,7 +325,7 @@ CoS files these when Matthew picks. Titles only; #645 stays the **programme** pa
 4. **Docker sandbox sidecar (optional native)** — Compose service: supervisor + `computer` image. API talks HTTP with a token. Copy Rakazo contract (observe / batched act / exec / files / takeover). **Or** document “place a local Rakazo with `SANDBOX_PROVIDER=docker`” and skip a native sidecar if Matthew prefers zero new images. Tests: fake supervisor; no Docker socket on the web service.
 5. **Safety tightening for computer/shell** — Server-side Always-allow keys; destructive/sensitive guards; host-scope block; take/release hold. Decision log optional. Tests: `Bash:git` does not grant `Bash:rm`; host click not Always-allowed.
 6. **Host desktop via placed remote** — Enable the “This computer” row only when a placed OMB/Rakazo reports host-control ready. Preview ≠ control. Auto never selects. LAN loopback viewer guard. Depends on (3) + (5).
-7. **SaaS providers** — Parked. Keep the grey row. No E2B/Daytona/Box keys in v1.
+7. **SaaS providers** — Parked. Keep the grey row. No E2B/Box keys in v1.
 
 Suggested parent text: “Programme: REQ-189 / #645. This Issue does not close #645.”
 

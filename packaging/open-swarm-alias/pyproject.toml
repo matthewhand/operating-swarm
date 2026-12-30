@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "open-swarm"
-version = "0.6.0a1"
+version = "0.5.5"
 description = "Deprecated alias for Operating Swarm. Installs os-core; this is not the product."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
 authors = [
-    { name = "Matthew Hand", email = "matthewhandau@gmail.com" },
+    { name = "Matthew Hand" },
 ]
 classifiers = [
     "Development Status :: 7 - Inactive",
@@ -22,7 +22,7 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    "os-core>=0.6.0a1,<0.7",
+    "os-core",
 ]
 
 [project.urls]

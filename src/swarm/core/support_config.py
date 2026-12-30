@@ -1,4 +1,4 @@
-"""#854 — universal configuration assistant with self-preservation guardrails.
+"""universal configuration assistant with self-preservation guardrails.
 
 Support can now *perform* configuration across app domains, not just talk
 about it, guarded by two mechanisms:

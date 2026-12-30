@@ -1,4 +1,4 @@
-"""#1081 Phase 1 — Pi RPC driver contract tests.
+"""Pi RPC driver contract tests.
 
 Hermetic: the "Pi subprocess" is a fake Python script that speaks the
 documented JSONL protocol (accept → stream text_delta → agent_end →
@@ -9,9 +9,10 @@ touches the network or requires the real CLI.
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,7 @@ from swarm.core.pi_rpc_driver import (
     chunk_events_from_records,
     default_pi_command,
 )
+from swarm.utils.cli_path import host_cli_path
 
 FAKE_PI = """\
 import json, sys, time
@@ -95,6 +97,21 @@ def records_of_session(events: list[dict]) -> list[dict]:
     return list(events)
 
 
+def wait_for_turn(session: PiSession, events: list[dict], timeout: float = 10.0) -> None:
+    """Block until the fake's terminal ``agent_settled`` record is dispatched.
+
+    ``prompt()``/``_call()`` return when the child *accepts* the command; the
+    records behind that response are read afterwards, on the reader thread.
+    The stdout pipe is FIFO and the fake writes ``agent_settled`` last, so
+    once that record is in ``events`` the whole turn has been dispatched —
+    which is exactly the condition every stream assertion depends on.
+    Asserting on ``events`` the instant the call returns races the reader.
+    """
+    assert session.wait_for(
+        lambda: any(e.get("type") == "agent_settled" for e in events), timeout
+    ), "fake pi never settled: no agent_settled record within timeout"
+
+
 class TestDefaultPiCommand:
     def test_env_override_wins(self, monkeypatch):
         monkeypatch.setenv("SWARM_PI_BIN", "/opt/pi/bin/pi --mode rpc")
@@ -102,13 +119,80 @@ class TestDefaultPiCommand:
 
     def test_unset_and_missing_binary_resolves_empty(self, monkeypatch):
         monkeypatch.delenv("SWARM_PI_BIN", raising=False)
-        monkeypatch.setattr(pi_rpc_driver.shutil, "which", lambda _: None)
+        monkeypatch.setattr(
+            pi_rpc_driver.shutil, "which", lambda _name, path=None: None
+        )
         assert default_pi_command() == []
 
     def test_found_on_path(self, monkeypatch):
         monkeypatch.delenv("SWARM_PI_BIN", raising=False)
-        monkeypatch.setattr(pi_rpc_driver.shutil, "which", lambda name: f"/usr/bin/{name}")
+        monkeypatch.setattr(
+            pi_rpc_driver.shutil,
+            "which",
+            lambda name, path=None: f"/usr/bin/{name}",
+        )
         assert default_pi_command() == ["/usr/bin/pi"]
+
+    def test_resolves_on_host_cli_path_not_ambient_path(self, monkeypatch):
+        """The driver must pick the same ``pi`` every other seat spawns.
+
+        A Node CLI is routinely installed twice — a stale user-bin copy and a
+        current one under an nvm prefix — and ``extra_cli_path_dirs`` orders
+        the nvm prefixes first *because* the static dirs hold the stale build.
+        Resolving on ambient PATH here would hand a ``PiAgentKind`` a
+        different pi version than the catalog argv was verified against, and
+        the driver is the one launch site in ``swarm.core`` that could.
+        """
+        seen: dict[str, str | None] = {}
+
+        def _which(name, path=None):
+            seen["name"] = name
+            seen["path"] = path
+            return "/nvm/current/bin/pi"
+
+        monkeypatch.delenv("SWARM_PI_BIN", raising=False)
+        monkeypatch.setattr(pi_rpc_driver.shutil, "which", _which)
+        assert default_pi_command() == ["/nvm/current/bin/pi"]
+        assert seen["name"] == "pi"
+        assert seen["path"] == host_cli_path()
+
+    def test_double_installed_pi_resolves_to_the_new_nvm_copy(self, tmp_path, monkeypatch):
+        """End-to-end version of the rule above, without mocking ``which``.
+
+        Mirrors ``test_cli_path_discovery``: the stale user-bin copy comes
+        first on ambient PATH and is the one bare ``shutil.which`` would find.
+        """
+        home = tmp_path / "home"
+        npm_global = home / ".npm-global" / "bin"
+        npm_global.mkdir(parents=True)
+        if sys.platform == "win32":
+            stale = npm_global / "pi.cmd"
+            stale.write_text("@echo off\r\nexit /b 0\r\n", encoding="utf-8")
+        else:
+            stale = npm_global / "pi"
+            stale.write_text("#!/bin/sh\nexit 0\n")
+            stale.chmod(0o755)
+
+        nvm_bin = home / ".nvm" / "versions" / "node" / "v22.23.2" / "bin"
+        nvm_bin.mkdir(parents=True)
+        if sys.platform == "win32":
+            current = nvm_bin / "pi.cmd"
+            current.write_text("@echo off\r\nexit /b 0\r\n", encoding="utf-8")
+        else:
+            current = nvm_bin / "pi"
+            current.write_text("#!/bin/sh\nexit 0\n")
+            current.chmod(0o755)
+
+        monkeypatch.delenv("SWARM_PI_BIN", raising=False)
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("PATH", f"{npm_global}{os.pathsep}/usr/bin{os.pathsep}/bin")
+
+        assert os.path.normcase(shutil.which("pi") or "") == os.path.normcase(str(stale)), (
+            "premise: ambient PATH finds the stale copy"
+        )
+        resolved = default_pi_command()
+        assert len(resolved) == 1
+        assert os.path.normcase(resolved[0]) == os.path.normcase(str(current))
 
 
 class TestPiSession:
@@ -124,14 +208,26 @@ class TestPiSession:
             # prompt() returns on accept; the fake streams the whole turn
             # immediately. Wait for the settle event so the assertion sees
             # the full record set regardless of reader-thread timing.
-            deadline = time.monotonic() + 10
-            while not any(e.get("type") == "agent_settled" for e in events):
-                assert time.monotonic() < deadline, "fake pi never settled"
-                time.sleep(0.05)
+            wait_for_turn(session, events)
             chunks = list(chunk_events_from_records(records_of_session(events)))
             assert [c["type"] for c in chunks] == ["text", "text", "text", "text", "end"]
             text = "".join(c["text"] for c in chunks if c["type"] == "text")
             assert text == "Hello from Pi"
+        finally:
+            session.close()
+
+    def test_wait_for_reports_timeout_instead_of_blocking_forever(self, tmp_path):
+        # The bounded wait is the point of the helper: a condition that never
+        # holds must surface as False so the caller can fail with a message,
+        # not hang. No command is written here, so the fake emits no records
+        # and the predicate can never become true.
+        events: list[dict] = []
+        session = PiSession(command=write_fake_pi(tmp_path, FAKE_PI), on_event=events.append)
+        try:
+            assert session.wait_for(
+                lambda: any(e.get("type") == "agent_settled" for e in events), 0.2
+            ) is False
+            assert events == []
         finally:
             session.close()
 
@@ -160,13 +256,16 @@ class TestPiSession:
     def test_command_timeout_raises_and_pending_call_is_dropped(self, tmp_path):
         events: list[dict] = []
         session = PiSession(
-            command=write_fake_pi(tmp_path, FAKE_PI + "\n" * 0 or FAKE_PI),
+            command=write_fake_pi(tmp_path, FAKE_PI),
             on_event=events.append,
         )
         try:
             # 'slow' sleeps 30s in the fake; a 0.2s budget must time out.
             with pytest.raises(PiRpcError, match="timed out"):
                 session._call({"type": "slow"}, timeout=0.2)
+            # The abandoned id must not linger, or a later response with the
+            # same id would resolve a call nobody is waiting on.
+            assert session._pending == {}
         finally:
             session.close()
 
@@ -193,28 +292,32 @@ class TestPiSession:
             b.close()
 
     def test_malformed_lines_are_ignored(self, tmp_path):
+        # The fake emits an unparseable line ahead of every record it writes,
+        # so a driver that surfaced garbage would leak it as an event and
+        # desync the stream. Wait for the turn to settle first: the pipe is
+        # FIFO, so the malformed line has certainly been read (and dropped) by
+        # the time the terminal record lands. Asserting straight after
+        # prompt() would only prove the reader had not run yet.
         body = FAKE_PI.replace(
             'cmd = json.loads(line)',
             'sys.stdout.write("NOT JSON\\n"); sys.stdout.flush(); cmd = json.loads(line)',
         )
         events: list[dict] = []
-        from threading import Event
-
-        settled = Event()
-
-        def on_event(event):
-            events.append(event)
-            if event.get("type") == "agent_settled":
-                settled.set()
-
-        session = PiSession(command=write_fake_pi(tmp_path, body), on_event=on_event)
+        session = PiSession(command=write_fake_pi(tmp_path, body), on_event=events.append)
         try:
             session.prompt("hi")
-            assert settled.wait(10), "fake pi never settled after malformed output"
-            assert events  # the real events still arrived
-            chunks = list(chunk_events_from_records(events))
-            assert "".join(c.get("text", "") for c in chunks) == "Hello from Pi"
-            assert chunks[-1] == {"type": "end"}
+            wait_for_turn(session, events)
+            # The turn completed, and nothing derived from "NOT JSON" reached
+            # the event stream: exactly the well-formed records, in order.
+            assert [e.get("type") for e in events] == [
+                "message_update",
+                "message_update",
+                "message_update",
+                "message_update",
+                "agent_end",
+                "agent_settled",
+            ], f"malformed line leaked or stream desynced: {events}"
+            assert not [e for e in events if "NOT JSON" in json.dumps(e)]
         finally:
             session.close()
 
@@ -242,13 +345,16 @@ class TestChunkMapping:
 
 
 class TestBelayGateChannel:
-    """#1081 Phase 3 — the child→parent `belay_gate_request` control channel."""
+    """Belay ToolGate contracts over the child→parent `belay_gate_request` channel."""
 
-    def _settle(self, events: list[dict], needle: str) -> None:
-        deadline = time.monotonic() + 10
-        while not any(e.get("type") == "agent_end" and e.get("gate", {}).get("verdict") == needle for e in events):
-            assert time.monotonic() < deadline, f"gate answer never arrived (want {needle})"
-            time.sleep(0.05)
+    def _settle(self, session: PiSession, events: list[dict], needle: str) -> None:
+        assert session.wait_for(
+            lambda: any(
+                e.get("type") == "agent_end" and e.get("gate", {}).get("verdict") == needle
+                for e in events
+            ),
+            10.0,
+        ), f"gate answer never arrived (want {needle})"
 
     def test_wired_gate_approval_flows_to_child(self, tmp_path):
         events: list[dict] = []
@@ -265,7 +371,7 @@ class TestBelayGateChannel:
         )
         try:
             session._call({"type": "gated", "tool": "read_file", "arguments": {"path": "x"}}, timeout=10)
-            self._settle(events, "ALLOW_ALWAYS")
+            self._settle(session, events, "ALLOW_ALWAYS")
             assert gate_calls == [
                 {"tool": "read_file", "arguments": {"path": "x"}, "agent_id": ""}
             ]
@@ -285,7 +391,7 @@ class TestBelayGateChannel:
         )
         try:
             session._call({"type": "gated", "tool": "bash", "arguments": {"cmd": "rm -rf /"}}, timeout=10)
-            self._settle(events, "ELICIT_DENY")
+            self._settle(session, events, "ELICIT_DENY")
             gate_event = next(e for e in events if e.get("type") == "agent_end" and "gate" in e)
             assert gate_event["gate"]["approved"] is False
         finally:
@@ -296,7 +402,7 @@ class TestBelayGateChannel:
         session = PiSession(command=write_fake_pi(tmp_path, FAKE_PI), on_event=events.append)
         try:
             session._call({"type": "gated", "tool": "bash", "arguments": {}}, timeout=10)
-            self._settle(events, "unwired")
+            self._settle(session, events, "unwired")
             gate_event = next(e for e in events if e.get("type") == "agent_end" and "gate" in e)
             assert gate_event["gate"]["approved"] is False
             assert gate_event["gate"]["verdict"] == "unwired"
@@ -316,7 +422,7 @@ class TestBelayGateChannel:
         )
         try:
             session._call({"type": "gated", "tool": "bash", "arguments": {}}, timeout=10)
-            self._settle(events, "gate-error: websocket elicitor exploded")
+            self._settle(session, events, "gate-error: websocket elicitor exploded")
             gate_event = next(e for e in events if e.get("type") == "agent_end" and "gate" in e)
             assert gate_event["gate"]["approved"] is False
         finally:
@@ -327,7 +433,7 @@ class TestBelayGateChannel:
         session = PiSession(command=write_fake_pi(tmp_path, FAKE_PI), on_event=events.append)
         try:
             session._call({"type": "gated", "tool": "read_file", "arguments": {}}, timeout=10)
-            self._settle(events, "unwired")
+            self._settle(session, events, "unwired")
             assert not any(e.get("type") == "belay_gate_request" for e in events)
         finally:
             session.close()

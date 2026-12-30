@@ -185,3 +185,78 @@ describe('#1088 computeRailNavSequence — pinned ids win over their unpinned ro
     expect(new Set(ids).size).toBe(ids.length)
   })
 })
+
+/**
+ * The caller owns the ordering — this function does not regroup.
+ *
+ * Every fixture above passes rows whose array order already happens to match the
+ * rail's rendered order, which made the wrong input invisible here: a caller can
+ * hand over the flat, pre-section catalog order indefinitely and this suite
+ * stays green, because a pure function cannot know what the rail drew.
+ *
+ * So this block uses a fixture whose order is deliberately NOT grouped by
+ * section — the kinds interleave, exactly as the flat catalog order interleaves
+ * them — and pins the rule that the sequence is the order handed over, verbatim,
+ * pins first. If a future change starts sorting or bucketing rows in here, this
+ * is what catches it.
+ */
+describe('computeRailNavSequence — the caller owns the ordering', () => {
+  // Not grouped by section: remote, CLI, team, API, remote, agent.
+  const interleaved: RailRow[] = [
+    { kind: 'remote', id: 'remote:herdr', remote: { id: 'herdr', label: 'Herdr' } },
+    { kind: 'agent', id: 'cli_1', agent: { id: 'cli_1', name: 'CLI One', kind: 'cli' } },
+    { kind: 'team', id: 'team:squad', team: { id: 'squad', name: 'Squad' } },
+    { kind: 'agent', id: 'api_agent', agent: { id: 'api_agent', name: 'API Agent' } },
+    { kind: 'remote', id: 'remote:swarmx', remote: { id: 'swarmx', label: 'SwarmX' } },
+    { kind: 'agent', id: 'rakazo', agent: { id: 'rakazo', name: 'Rakazo' } },
+  ]
+  const pins = [{ id: 'support', name: 'Support' }]
+
+  it('preserves the handed-over order verbatim — no regrouping by kind or section', () => {
+    const seq = computeRailNavSequence({ visiblePins: pins, orderedRows: interleaved })
+    expect(seq.map((t) => t.id)).toEqual([
+      'support',
+      'remote:herdr',
+      'cli_1',
+      'team:squad',
+      'api_agent',
+      'remote:swarmx',
+      'rakazo',
+    ])
+    // Explicitly not bucketed: the two remotes stay where they were handed,
+    // with a CLI seat and a team between them.
+    expect(seq.map((t) => t.id).filter((id) => id.startsWith('remote:'))).toEqual([
+      'remote:herdr',
+      'remote:swarmx',
+    ])
+    expect(seq.map((t) => t.kind)).toEqual([
+      'pin',
+      'remote',
+      'agent',
+      'team',
+      'agent',
+      'remote',
+      'agent',
+    ])
+  })
+
+  it('a collapsed section reaches the caller as an absent row, never as a regroup', () => {
+    // Collapsing is the caller's filter, applied before this function is called.
+    // Its only job here is to not resurrect the row — the contract the
+    // integration test actually exercises end to end.
+    const withRemoteCollapsed = interleaved.filter((row) => row.id !== 'remote:herdr')
+    const seq = computeRailNavSequence({
+      visiblePins: pins,
+      orderedRows: withRemoteCollapsed,
+    })
+    expect(seq.map((t) => t.id)).toEqual([
+      'support',
+      'cli_1',
+      'team:squad',
+      'api_agent',
+      'remote:swarmx',
+      'rakazo',
+    ])
+    expect(seq.some((t) => t.id === 'remote:herdr')).toBe(false)
+  })
+})

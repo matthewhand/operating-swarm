@@ -13,9 +13,41 @@ Rakazo seats.
 | `skeptic` | `os-agent-role-skeptic` `data-role="skeptic"` | Reviews whether the original prompt was accomplished via `submit_skeptic_verdict` (pass/fail). |
 | `chief_of_staff` (`cos`) | `os-agent-role-chief_of_staff` `data-role="chief_of_staff"` | Talks to any team. API CoS also gets create/archive tools (REQ-154). CLI CoS does not (v1). |
 | `engineer` | `os-agent-role-engineer` `data-role="engineer"` | Implementer seat (software-dev / Chatty). Badge only. |
-| `suggestions` | `os-agent-role-suggestions` `data-role="suggestions"` | Prepares 2–5 quick-select chips after a turn (REQ-85). |
+| `suggestions` | `os-agent-role-suggestions` `data-role="suggestions"` | Prepares 3–4 quick-select chips after a turn (REQ-85). Chips come from the `{"suggestions": [...]}` JSON contract; free-form text is dropped. |
+| `filter_in` (`filter-in`) | `os-agent-role-filter_in` `data-role="filter_in"` | #1743. Boolean gate on the **user's prompt**, before the main model runs. `submit_filter_in_verdict(verdict="allow"\|"block")`. |
+| `filter_out` (`filter-out`) | `os-agent-role-filter_out` `data-role="filter_out"` | #1743. Boolean gate on the **assistant's reply**, before it is shown or stored. `submit_filter_out_verdict(verdict="allow"\|"block")`. |
 
 Chrome stays **badge-only** (REQ-67 / #396): no row fill or left-border accent.
+
+## The two filter seats (#1743)
+
+A filter seat is addressed `filter_in@<rig>` / `filter_out@<rig>` and resolves
+the same way `gate@<rig>` does: exactly one seat of that role in the caller's own
+rig, or an error rather than a guess (`swarm.core.filter_dispatch`).
+
+* **Canonical ids are underscored.** `normalize_agent_role` folds `-` to `_`
+  *before* the registry lookup, so a hyphenated canonical id would be unreachable
+  and would silently degrade to `default`. The hyphen spellings are published as
+  aliases instead.
+* **The allowlist is two values.** `allow` and `block`. A bare boolean,
+  `{"allow": bool}` or the token are the three accepted shapes; anything else —
+  a missing `allow`, a string `"allow": "no"`, `1`/`0`, prose, an empty body — is a
+  **no answer**, and a no answer means **no action**. There is no confidence
+  floor and no abstention threshold: the repository holds no measurement for one.
+  See `swarm.core.filter_verdict`.
+* **A filter that takes no action is not silent.** The turn continues and a
+  status line says which filter, about what, and why (`not_configured`,
+  `malformed_answer`, `filter_not_consultable: ambiguous_role`, …).
+* **Backends.** `signal: service` posts to a decision endpoint
+  (`SYSTEM1_BASE_URL` by default — the System1 categorizer is the default
+  backend), `signal: llm` asks the resolved chat model for a strict structured
+  boolean. Configured per seat in the operator environment
+  (`SWARM_FILTER_IN_DECISION`, `SWARM_FILTER_OUT_DECISION`); unset is `off`, which
+  is the pre-1743 behaviour exactly. A configured backend that fails takes no
+  action and is **never** replaced by the other one.
+* **Streaming limit.** `filter_out` redacts before persistence. Partials a
+  genuinely streaming seat already put on the wire cannot be retracted;
+  non-streaming suppression is the hard property.
 
 ## Two invocation modes (REQ-191)
 
@@ -27,6 +59,30 @@ A seat with a role runs in two modes. Full contract: [ADR-010](./adr/010-role-ag
 | **B — as-tool / handoff** | Other agents / graph | Execution prompt + **caller context** and the **latest message**. Not the role agent’s private configure thread. |
 
 SPA Chat shows a dismissable tip on the pane when the selected agent has a role. Role-less seats (`default` / `none`) skip it. Mode B payload wiring is a follow-up; mailbox `send_message` (ADR-009) is Mode A on the target chat.
+
+## Conversation input and output role bots
+
+A separate conversation-scoped plan assigns eligible API bots to ordered
+input and output transformations around the main direct API turn. Unlike
+global role badges and Boolean filter seats, these assignments are local to
+the conversation; an eligible bot can contribute a plain-text transform
+without changing its global role.
+
+An active signed-in owner assigns up to four input and four output stages
+from the conversation header. The input plan is applied to the admitted
+plain-text message; the output plan acts on the approved main answer.
+Each assigned bot uses its exact configured API model, with no tools or
+inherited conversation history. Configured Boolean gates are consulted for
+changed intermediate text before it is passed onwards. Structured action
+payloads are preserved. Stable stage receipts and producer links bind the
+approved final reply to the main bot and producing role. Cancellation and
+interruption retain their receipt; assigned role stages are not replayed
+automatically. The background completion wake does not bypass an assigned role plan.
+
+See [workspace instructions](guides/workspace.md#assign-input-and-output-role-bots)
+and internal reference omitted from source export.
+The conversation role plan is distinct from team roster edges, the
+`filter_in` / `filter_out` Boolean roles, and automatic background work.
 
 ## Blueprint default role (REQ-75)
 
@@ -99,6 +155,11 @@ Lifecycle (REQ-154 / #562): Support and API CoS share `create_agent` /
 * `swarm.core.classifier_verdict` — verdict tools + continue nudges (REQ-108)
 * `swarm.core.tool_gate` — `approve_pending_tool_call` (fail-open when unwired)
 * `swarm.core.skeptic` — `run_with_skeptic` (bounded as-tool loop)
+* `swarm.core.gate_dispatch` — routes a pending call to the rig's `gate` seat
+* `swarm.core.persona_dispatch` — dispatches work to `engineer@rig` and gates it
+  on `skeptic@rig`
+* `swarm.core.persona_tools` — deny-all-then-re-allow tool grants, narrowed at
+  construction
 * Team Creator select **Agent role** → generated `AGENT_SPECS[].role` + metadata
   `gate_agent` / `skeptic_agent` / `agents[{name,role}]`
 * `GET /v1/blueprints/` includes `role`, `agents`, `gate_agent`, `skeptic_agent`, `suggestions_agent`, `workflow`, `webui`
@@ -106,3 +167,36 @@ Lifecycle (REQ-154 / #562): Support and API CoS share `create_agent` /
 
 Unwired gate proof: `tests/core/test_tool_gate.py` asserts `elicit_fn` is never
 called when no gate is on the team.
+
+## Where the skeptic's verdict is consumed
+
+`swarm.core.skeptic` is the bounded as-tool loop; `swarm.core.persona_dispatch`
+is the dispatch that *gates* on it, and the gate is one predicate —
+`PairRecord.releasable`. The order is fixed and stated:
+
+1. the **engineer** runs, and its output is **staged** on the pair record
+   (`pdis_…`), never returned to the caller;
+2. the **skeptic** reviews, seeing the prompt plus the staged output
+   (ADR-010 mode B);
+3. **`pass`** releases the staged output — the only path out;
+4. **`fail`** discards the staged output, hands the findings back to the
+   engineer, and advances the retry counter;
+5. retries exhausted, the skeptic unresolved, or the skeptic resolved
+   *ambiguously* → escalate to the operator and release nothing.
+
+There is no code path that returns the engineer's work without a
+`submit_skeptic_verdict(pass)` behind it. `tests/unit/test_persona_dispatch_1955.py`
+asserts this by constructing a dispatcher that releases anyway and requiring the
+predicate to catch it.
+
+Two policy numbers are named configuration rather than constants:
+`persona_review_retries` (default **2**, the bound this document already states
+above) and `persona_max_inflight_pairs` (default **2**, equal to the delegation
+registry's per-parent leg cap). Both resolve environment → `swarm_config.json` →
+default. The cap bounds concurrency, not admission: a pair over it is a durable
+`queued` record, never a refusal.
+
+A rig with **two** skeptic seats escalates rather than picking one, matching
+`gate_dispatch`'s fail-closed rule. A rig with **no** skeptic escalades too — a
+review that cannot happen is not the same as no review being needed — whereas a
+rig with no engineer does not dispatch at all and withholds nothing.

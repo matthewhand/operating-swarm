@@ -13,6 +13,7 @@ import { TOAST_KIND_WS_DISCONNECT, type Toast } from '../../components/DaisyUI'
 import {
   isPinnedToTranscriptBottom,
   measureComposerDockInset,
+  publishDockClearance,
   scrollTranscriptToBottom,
 } from '../../lib/composerInset'
 import { countableChatCount } from '../../lib/chatLog'
@@ -25,6 +26,7 @@ import {
 } from '../../lib/unreadAgents'
 import type { ChatConnectionStatus } from '../../lib/chatConnection'
 import type { ChatMessage } from './chatMessages'
+import { isChromeRevealBand } from './mobileChromeReveal'
 
 export interface UseTranscriptLayoutOptions {
   messages: ChatMessage[]
@@ -35,8 +37,7 @@ export interface UseTranscriptLayoutOptions {
   workspaceSubtitle: string
   status: ChatConnectionStatus
   connectAttempt: number
-  authRejected: boolean
-  signInHref: string
+  signInRequired: boolean
   seatUnread: boolean
   activeChatAgentId: string
   conversationId: string
@@ -65,8 +66,7 @@ export function useTranscriptLayout(opts: UseTranscriptLayoutOptions) {
     workspaceSubtitle,
     status,
     connectAttempt,
-    authRejected,
-    signInHref,
+    signInRequired,
     seatUnread,
     activeChatAgentId,
     conversationId,
@@ -112,10 +112,33 @@ export function useTranscriptLayout(opts: UseTranscriptLayoutOptions) {
     return () => observer.disconnect()
   }, [applyComposerInset])
 
+  /**
+   * The dock's band, published for the bottom-anchored toast stack to sit above.
+   *
+   * This page owns the composer's box, and the toast is an overlay at the app
+   * root that cannot see it — the transcript's own inset is an inline style on
+   * the scroll pane, which a `position: fixed` stack inherits nothing from. So
+   * the measurement has to be handed across explicitly, and it has to be
+   * measured: a constant would be wrong the moment an attachment grows the
+   * composer, which is the same class of lie as a fixed `bottom-4` gutter.
+   */
+  useLayoutEffect(() => publishDockClearance(bottomDockRef.current), [])
+
   useLayoutEffect(() => {
     const box = scrollBoxRef.current
     if (!box) return undefined
-    const apply = () => setTranscriptHeightPx(box.clientHeight)
+    let previousHeight = box.clientHeight
+    const apply = () => {
+      const height = box.clientHeight
+      // Opening Team, inspecting a worker or expanding details can shorten
+      // the transcript without a new message. Respect a reader who scrolled up.
+      if (height > 0 && height < previousHeight && pinnedToBottomRef.current &&
+        box.closest('[data-team-band="true"]')) {
+        scrollTranscriptToBottom(box)
+      }
+      previousHeight = height
+      setTranscriptHeightPx(height)
+    }
     apply()
     if (typeof ResizeObserver === 'undefined') return undefined
     const observer = new ResizeObserver(apply)
@@ -195,16 +218,31 @@ export function useTranscriptLayout(opts: UseTranscriptLayoutOptions) {
       const atBottom = isPinnedToTranscriptBottom(el, composerInsetPx)
       pinnedToBottomRef.current = atBottom
 
+      // The chrome is gated on POSITION, and only on the reveal side.
+      //
+      // It used to be gated on direction alone: `scrollTop <= 24` revealed it,
+      // and ANY upward delta revealed it too — so re-reading a message deep in a
+      // thread surrendered the reading surface, and on a phone brought the
+      // platform's own chrome back with it, because the band the app restores
+      // sits at the top of the visual viewport. Scrolling up means "I missed
+      // something", and the answer to that is more transcript, not less.
+      //
+      // The two edges are deliberately ASYMMETRIC, and downward travel is tested
+      // first on purpose. Retracting costs nothing — the transcript simply grows
+      // into the space — so the chrome goes as soon as the operator travels down.
+      // Restoring is what moves the platform's chrome and shrinks the pane under
+      // their thumb, so it waits until the top is actually in reach.
+      // `mobileChromeReveal` owns that band, as a fraction of the pane, so the
+      // share of the reading surface it claims is the same on every device rather
+      // than a fixed run of pixels.
       const diff = scrollTop - lastScrollTopRef.current
-      if (scrollTop <= 24) {
-        setMobileHeaderHidden(false)
-      } else if (diff > 12) {
-        // Scrolled down
+      if (diff > 12) {
         setMobileHeaderHidden(true)
-      } else if (diff < -12) {
-        // Scrolled up
+      } else if (isChromeRevealBand({ scrollTop, clientHeight: el.clientHeight })) {
         setMobileHeaderHidden(false)
       }
+      // Clear of the band and not travelling down: the chrome stays where it is.
+      // There is no third branch, and its absence is the fix.
       lastScrollTopRef.current = Math.max(0, scrollTop)
 
       if (!atBottom || !seatUnread || !activeChatAgentId) return
@@ -219,27 +257,24 @@ export function useTranscriptLayout(opts: UseTranscriptLayoutOptions) {
     const wasOpen = prevStatusRef.current === 'open'
     prevStatusRef.current = status
     if (status === 'open' && !wasOpen && connectAttempt > 0) {
+      // A queued edit can stay open while the socket reconnects.
+      if (bottomDockRef.current?.querySelector('.os-queued-row__editor :focus')) return
       composerRef.current?.focus()
     }
-  }, [status, connectAttempt])
+  }, [status, connectAttempt, bottomDockRef, composerRef])
 
 
   useEffect(() => {
-    if (status === 'open') {
+    // The persistent composer notice owns the sole sign-in action.
+    if (signInRequired || status === 'open') {
       dismissByKind(TOAST_KIND_WS_DISCONNECT)
       return
     }
     if (status !== 'failed' && status !== 'closed') return
-    const title = authRejected
-      ? 'Chat unavailable — sign in required'
-      : status === 'failed'
-        ? 'Chat websocket unreachable'
-        : 'Chat disconnected'
-    const detail = authRejected
-      ? 'Live chat needs a Django session cookie. Sign in, then reconnect.'
-      : status === 'failed'
-        ? 'ASGI is not serving /ws/ or Origin does not match ALLOWED_HOSTS.'
-        : 'The chat websocket closed. Message history is kept.'
+    const title = status === 'failed' ? 'Chat websocket unreachable' : 'Chat disconnected'
+    const detail = status === 'failed'
+      ? 'ASGI is not serving /ws/ or Origin does not match ALLOWED_HOSTS.'
+      : 'The chat websocket closed. Message history is kept.'
     addToast({
       kind: TOAST_KIND_WS_DISCONNECT,
       type: 'error',
@@ -247,11 +282,6 @@ export function useTranscriptLayout(opts: UseTranscriptLayoutOptions) {
       message: (
         <span>
           {detail}{' '}
-          {authRejected ? (
-            <a href={signInHref} className="link">
-              Sign in
-            </a>
-          ) : null}{' '}
           <button type="button" className="link" onClick={reconnect}>
             Reconnect
           </button>
@@ -260,7 +290,7 @@ export function useTranscriptLayout(opts: UseTranscriptLayoutOptions) {
       position: 'bottom-right',
       sticky: true,
     })
-  }, [status, authRejected, signInHref, addToast, dismissByKind, reconnect])
+  }, [status, signInRequired, addToast, dismissByKind, reconnect])
 
 
   // #595: one signal for the composer's trailing controls — the Stop button

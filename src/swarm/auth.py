@@ -1,5 +1,6 @@
 import hmac
 import logging
+from functools import wraps
 
 from django.conf import settings
 
@@ -8,6 +9,7 @@ from django.contrib.auth import get_user_model
 
 # Import AnonymousUser
 from django.contrib.auth.models import AnonymousUser
+from django.http import JsonResponse
 from django.utils.translation import gettext_lazy as _
 from rest_framework import exceptions
 from rest_framework.authentication import BaseAuthentication, SessionAuthentication
@@ -40,23 +42,8 @@ class StaticTokenAuthentication(BaseAuthentication):
         Attempts to authenticate using a static token against all accepted keys.
         """
         logger.debug("[Auth][StaticToken] Attempting static token authentication.")
-        # Preferred: multi-key list. Fall back to single SWARM_API_KEY.
-        accepted = list(getattr(settings, 'SWARM_API_KEYS', None) or [])
-        if not accepted:
-            single = getattr(settings, 'SWARM_API_KEY', None)
-            if single:
-                accepted = [single]
-
-        # If no tokens configured, this method cannot authenticate.
-        if not accepted:
-            logger.error(
-                "[Auth][StaticToken] SWARM_API_KEY(S) not set in Django settings. "
-                "Cannot use static token auth."
-            )
-            return None  # Indicate authentication method did not run or failed pre-check
-
         # Extract the provided token from standard Authorization header or
-        # custom X-API-Key header.
+        # custom X-API-Key header first so non-token callers never trigger noise.
         provided_token = None
         auth_header = request.META.get('HTTP_AUTHORIZATION', '').split()
         if len(auth_header) == 2 and auth_header[0].lower() == self.keyword.lower():
@@ -71,6 +58,21 @@ class StaticTokenAuthentication(BaseAuthentication):
         if not provided_token:
             logger.debug("[Auth][StaticToken] No token found in relevant headers.")
             return None  # Indicate authentication method did not find credentials
+
+        # Preferred: multi-key list. Fall back to single SWARM_API_KEY.
+        accepted = list(getattr(settings, 'SWARM_API_KEYS', None) or [])
+        if not accepted:
+            single = getattr(settings, 'SWARM_API_KEY', None)
+            if single:
+                accepted = [single]
+
+        # If no tokens configured, this method cannot authenticate.
+        if not accepted:
+            logger.error(
+                "[Auth][StaticToken] SWARM_API_KEY(S) not set in Django settings. "
+                "Cannot use static token auth."
+            )
+            return None  # Indicate authentication method did not run or failed pre-check
 
         # Constant-time compare against each accepted token (small N).
         provided_str = str(provided_token)
@@ -297,6 +299,20 @@ class _CsrfCheck:
         return self._mw.process_view(request, callback, (), {})
 
 
+def session_json_required(view_func):
+    """Require the browser session on a JSON-only view, without a login redirect."""
+    @wraps(view_func)
+    def wrapped(request, *args, **kwargs):
+        if not request.user.is_authenticated:
+            response = JsonResponse({"error": "Please sign in and try again."}, status=401)
+            response["Cache-Control"] = "no-store"
+            return response
+        return view_func(request, *args, **kwargs)
+
+    wrapped.session_json_api = True
+    return wrapped
+
+
 def enforce_api_auth(view_func):
     """Same auth contract as DRF ``/v1/*`` REST views, for function views.
 
@@ -305,9 +321,6 @@ def enforce_api_auth(view_func):
     CSRF (AUTH.md). Django middleware is skipped via ``csrf_exempt`` so token
     clients work; this decorator re-enforces CSRF for cookie sessions.
     """
-    from functools import wraps
-
-    from django.http import JsonResponse
     from rest_framework import exceptions as drf_exceptions
 
     @wraps(view_func)

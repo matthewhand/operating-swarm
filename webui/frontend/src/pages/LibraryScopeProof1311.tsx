@@ -27,7 +27,7 @@ export function LibraryScopeProof1311() {
   }, [])
 
   return (
-    <div className="min-h-screen bg-base-100 text-base-content p-4" data-testid="library-scope-proof-1311">
+    <div className="os-app-viewport-min bg-base-100 text-base-content p-4" data-testid="library-scope-proof-1311">
       <p
         data-testid="proof-url-1311"
         className="mb-3 rounded bg-neutral px-2 py-1 font-mono text-xs text-neutral-content"

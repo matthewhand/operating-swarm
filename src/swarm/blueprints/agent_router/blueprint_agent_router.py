@@ -15,6 +15,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import uuid
+from collections.abc import Callable, Mapping
 from typing import Any, ClassVar
 
 try:
@@ -29,13 +31,27 @@ except ImportError:
     Handoff = Any
 
 from swarm.blueprints.agent_router.engines import RouterEnginesMixin
+from swarm.core.agent_roles import ROLE_SKEPTIC
 from swarm.core.agent_run_timeout import agent_run_timeout
 from swarm.core.agent_types import AGENT_TYPE_CATALOG, agent_type_for_kind, public_personas
+from swarm.core.delegation_registry import (
+    DelegationLeg,
+    delegations,
+    inline_wait_s,
+)
 from swarm.core.kind_bases import ApiKindBase
 from swarm.core.blueprint_spec import BLUEPRINT_AGENT_BRIEF, BLUEPRINT_ONE_LINER
 from swarm.core.cli_catalog import listed_cli_specs
 from swarm.core.remote_teams import listed_remote_specs
 from swarm.core.operator_profile import instructions_with_about_me
+from swarm.core.persona_dispatch import (
+    PAIR_ESCALATED,
+    PAIR_RELEASED,
+    PAIR_REVIEWING,
+    PAIR_STAGED,
+    PersonaDispatcher,
+    personas,
+)
 from swarm.core.router_designs import load_designs
 
 logger = logging.getLogger(__name__)
@@ -43,13 +59,102 @@ logger = logging.getLogger(__name__)
 # Router itself is already the page orchestrator — do not list it twice.
 _SKIP_BLUEPRINT_IDS = {"agent_router"}
 
+
+def _engineer_grant_for(catalogue: list[Any]):
+    """The engineer's declared policy against *catalogue*."""
+    from swarm.core.persona_dispatch import engineer_grant
+
+    return engineer_grant(catalogue)
+
+
+def _run_skeptic(
+    skeptic: Any, prompt: str, staged: str, dispatcher: Any, handle: str
+) -> dict[str, Any]:
+    """Run the skeptic seat until it calls ``submit_skeptic_verdict``.
+
+    Uses :func:`swarm.core.classifier_verdict.run_classifier_until_verdict`, so
+    the nudge-then-fail-closed behaviour REQ-108 already defines is inherited
+    rather than reimplemented: a skeptic that never states a verdict returns
+    ``failed_closed`` and the pair treats that as a fail. Nothing here parses
+    PASS/FAIL out of prose.
+    """
+    from swarm.core.classifier_verdict import run_classifier_until_verdict
+
+    result = run_classifier_until_verdict(
+        agent=skeptic,
+        prompt=f"{prompt}\n\n--- engineer's output under review ---\n{staged}",
+        role=ROLE_SKEPTIC,
+    )
+    if result.failed_closed:
+        logger.info(
+            "Pair %s: skeptic never called its verdict tool after %d nudge(s)",
+            handle,
+            result.nudges,
+        )
+    return dict(result.payload or {})
+
+
+def _persona_pair_result(dispatcher: PersonaDispatcher, handle: str) -> str:
+    """What the caller is told about a pair that has not been released.
+
+    Read straight off the record rather than through
+    :meth:`PersonaDispatcher.escalation`, because a pair can be *withheld but
+    still retryable* — going through the escalation view would report that as an
+    operator escalation and lose the findings, which is the one thing the
+    engineer needs in order to act.
+
+    Two outcomes and no third: the engineer's released output, or a withheld
+    notice naming the findings. There is deliberately no phrasing that returns
+    the work without a pass behind it.
+    """
+    record = dispatcher.get(handle)
+    if record is None:
+        return f"No persona pair with handle {handle!r}."
+    if record.status == PAIR_RELEASED and record.releasable:
+        return record.staged or "The engineer reported no output."
+
+    findings = "\n".join(f"- {item}" for item in record.findings) or "- none recorded"
+    reviewer = record.skeptic_address or record.skeptic_id or "the skeptic"
+    if record.status == PAIR_ESCALATED:
+        closing = (
+            "The retry ceiling is spent, so this is an operator escalation: "
+            f"pair {handle} is recorded and can be inspected or re-issued."
+        )
+    else:
+        closing = (
+            f"Pair {handle} is recorded and still has retry "
+            f"{record.retries + 1} of the configured ceiling. Do not act on the "
+            "engineer's output; address the findings."
+        )
+    reason = record.error or f"{reviewer} withheld the work"
+    return (
+        f"WITHHELD by {reviewer} — the engineer's work is not delivered. "
+        f"Reason: {reason}. Findings:\n{findings}\n{closing}"
+    )
+
+
+def _persona_pair_status(dispatcher: PersonaDispatcher, handle: str) -> str:
+    """Read a pair back by handle, the way an agent reads a delegation."""
+    record = dispatcher.get(handle)
+    if record is None:
+        return f"No persona pair with handle {handle!r}."
+    if record.status == PAIR_RELEASED and record.releasable:
+        return record.staged or "The engineer reported no output."
+    if record.status in {PAIR_ESCALATED, PAIR_STAGED, PAIR_REVIEWING}:
+        return _persona_pair_result(dispatcher, handle)
+    return (
+        f"Persona pair {handle} is {record.status}; the engineer's work is "
+        f"withheld until {record.skeptic_address or 'the skeptic'} passes it. "
+        "Ask again once it settles."
+    )
+
 # The router's own built-in personas (``_initialize_agents`` /
 # ``_initialize_basic_agents``). They are openai-agents objects bound on *this*
 # instance: no blueprint package exists for them and none is expected. Same ids
 # as ``swarm.core.router_designs.RESERVED_IDS`` minus ``consensus`` (a routing
 # strategy, never a persona).
 #
-# #426 Option B fixed these as rail chrome: they stay on the roster, honestly
+# Option B fixed these as rail chrome: they stay on the roster, honestly
 # labelled with ``chat_model: None``, and are reached through the ``agent_router``
 # seat. Aliasing them to ``agent_router`` was rejected there because it would
 # silently drop the persona. Pinned by
@@ -80,7 +185,7 @@ def _discovered_blueprints() -> dict[str, Any]:
 
     Empty when discovery itself fails. Every recipe-backed seat then reads as
     unloadable and drops out of ``GET /v1/agents/`` — the honest direction
-    (#426: "advertise nothing rather than advertise a 404") — while
+    ("advertise nothing rather than advertise a 404") — while
     ``_ROUTER_PERSONA_IDS`` rail chrome survives, since it never claimed a
     recipe.
     """
@@ -96,6 +201,36 @@ def _discovered_blueprints() -> dict[str, Any]:
         )
         return {}
     return found if isinstance(found, dict) else {}
+
+
+def _seat_role(agent_id: str, declared: Mapping[str, str]) -> str:
+    """The rail/header role badge for one seat, read from the canonical owner.
+
+    There is **one** durable runtime role owner — ``agent_settings``'s
+    ``profile.role`` — and the badge is whatever that owner resolves to, via
+    :func:`swarm.core.agent_settings.canonical_seat_role_for`. A role written by
+    the AgentEditor's ``PATCH /v1/agents/<id>/profile/`` is therefore what every
+    client sees, in every surface, and emptying that field really does leave the
+    seat with no badge.
+
+    ``declared`` is the creation-time role from the designer or the Add-agent
+    library. It is a **seed, not a competitor**: it is used only while the seat
+    has never recorded a decision, so an install whose seats predate the
+    canonical owner still resolves the role they were created with — with no
+    write at read time. That is the whole difference from the previous two-owner
+    precedence, which preferred the design and made a cleared profile role
+    unreachable.
+
+    A read failure is not a 500 on ``GET /v1/agents/`` — an unreadable role store
+    yields no badge, the same honest "no role" the feed already gave.
+    """
+    try:
+        from swarm.core.agent_settings import canonical_seat_role_for
+
+        return canonical_seat_role_for(agent_id, declared=declared)
+    except Exception:  # pragma: no cover - a store read must not break the rail
+        logger.debug("seat role unreadable for %s", agent_id, exc_info=True)
+        return ""
 
 
 def _is_incomplete_seat(agent_id: str, kind: str, recipes: dict[str, Any]) -> bool:
@@ -127,7 +262,7 @@ def _unloadable_reason(agent_id: str, kind: str, recipes: dict[str, Any]) -> str
     resolves through ``resolve_chat_blueprint_id`` into the discovered blueprint
     map, so a seat whose recipe is missing from that map renders on the rail and
     then fails every turn in ~2s with ``blueprint '<id>' was not found`` — the
-    defect #426 opened on this roster.
+    defect opened on this roster.
 
     A recipe is missing when its blueprint package failed to import, because
     ``discover_blueprints`` excludes anything that raises. That is why the two
@@ -282,6 +417,11 @@ class AgentRouterBlueprint(ApiKindBase, RouterEnginesMixin):
         self._agent_contexts: dict[str, dict[str, Any]] = {}
         self._conversations: list[dict[str, Any]] = []
         self._delegations: list[dict[str, Any]] = []
+        # Identifies this turn as the *parent* of any background delegation it
+        # starts, so an interrupt can reach exactly this turn's outstanding
+        # legs and nobody else's. Minted per run(); the empty default is the
+        # honest "no turn yet" for a consult invoked outside run().
+        self._turn_id: str = ""
         
         if HAS_AGENTS:
             try:
@@ -514,33 +654,218 @@ class AgentRouterBlueprint(ApiKindBase, RouterEnginesMixin):
                 if other_agent != agent_copy:
                     other_agent.tools.append(tool)
 
-    def _create_agent_delegation_tool(self, agent_id: str, agent: Agent) -> callable:
-        """Create a tool function that delegates work to a specific agent."""
-        def delegation_tool(query: str, context: str = "") -> str:
-            """Execute a query using the specified agent and return the result."""
-            import concurrent.futures
+        self._add_delegation_lifecycle_tools()
 
-            def _run():
+    def _add_delegation_lifecycle_tools(self) -> None:
+        """Give every seat the two tools that make a handle actionable.
+
+        A handle nobody can read or stop is a log line, not a contract. These
+        are what turn "the work survived" into something an agent can actually
+        do: collect the answer later, or stop spending on it. Registered once,
+        after the per-agent consult tools, so each seat gets exactly one copy.
+        """
+        for name, factory, blurb in (
+            (
+                "delegation_status",
+                self._create_delegation_lookup_tool,
+                "Read a background delegation's result by the handle a consult returned.",
+            ),
+            (
+                "cancel_delegation",
+                self._create_delegation_cancel_tool,
+                "Cancel one outstanding background delegation by its handle.",
+            ),
+        ):
+            tool_func = factory()
+            try:
+                tool = function_tool(
+                    tool_func, name_override=name, description_override=blurb
+                )
+            except TypeError:
+                tool = function_tool(tool_func)
+            self._tools[name] = tool
+            for agent in self._agents.values():
+                tools = getattr(agent, "tools", None)
+                if isinstance(tools, list) and tool not in tools:
+                    tools.append(tool)
+
+        self._add_persona_dispatch_tool()
+
+    def _add_persona_dispatch_tool(self) -> None:
+        """Register the persona-pair tool on the router agent.
+
+        Registered on the **router** rather than on every seat: dispatching work
+        to a rig's engineer/skeptic pair is an orchestration act, and a
+        specialist seat that could call it would be able to start a review of
+        itself. It is added after the consult tools so it is offered alongside
+        them rather than instead of them — both are ways of reaching another
+        agent, and the persona one is the one with a gate on it.
+        """
+        if not HAS_AGENTS:
+            return
+        tool_func = self._create_persona_dispatch_tool()
+        try:
+            tool = function_tool(
+                tool_func,
+                name_override="dispatch_to_persona_pair",
+                description_override=(
+                    "Hand a task to this rig's engineer; a skeptic reviews the "
+                    "result and withholds it unless it passes."
+                ),
+            )
+        except TypeError:
+            tool = function_tool(tool_func)
+        self._tools["dispatch_to_persona_pair"] = tool
+        router_agent = getattr(self, "_router_agent", None)
+        tools = getattr(router_agent, "tools", None)
+        if isinstance(tools, list) and tool not in tools:
+            tools.append(tool)
+
+    def _create_agent_delegation_tool(self, agent_id: str, agent: Agent) -> callable:
+        """Create a tool function that delegates work to a specific agent.
+
+        The consult is a **durable leg with a stable handle**, not a thread
+        this turn is blocked on. That is the difference this shape exists to
+        make: a delegated run that outlived the inline wait used to return the
+        string "Error consulting X: timed out after 8s" into the parent's
+        context, and the ``with`` block around the pool then tore the child
+        down mid-flight — so the answer was unreachable, unrecorded and
+        unrecoverable. The parent could not distinguish a slow child from a
+        dead one, and paying for the same work twice was the only remedy.
+
+        Now the record is written before the child starts, the child runs on
+        the process-wide registry rather than a turn-scoped pool, and past the
+        wait the parent gets the **handle** — the work is still running and
+        still resolvable, in this turn or a later one.
+        """
+        registry = delegations()
+        registry.configure(self._config)
+        registry.register_resolver(self._delegation_resolver)
+
+        def delegation_tool(query: str, context: str = "") -> str:
+            """Execute a query using the specified agent and return the result.
+
+            Returns the reply when it lands within the inline wait. Otherwise
+            returns the delegation handle: the consult keeps running in the
+            background and its result can be read back by that handle, so a
+            slow child is never silently discarded.
+            """
+            name = getattr(agent, "name", agent_id)
+            wait = inline_wait_s(self._config)
+
+            def _work() -> str:
                 from agents import Runner
                 result = Runner.run_sync(starting_agent=agent, input=query)
                 return result.final_output if hasattr(result, "final_output") else str(result)
 
-            try:
-                # Cap nested sync runs so consult_* cannot wedge the ASGI worker
-                # when called from inside async Runner.run (wait_for cannot cancel
-                # a blocking run_sync on the event-loop thread otherwise).
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                    fut = pool.submit(_run)
-                    out = fut.result(timeout=8.0)
-                return f"Response from {agent.name}: {out}"
-            except concurrent.futures.TimeoutError:
-                logger.error("Delegation to %s timed out after 8s", getattr(agent, "name", agent_id))
-                return f"Error consulting {agent.name}: timed out after 8s"
-            except Exception as e:
-                logger.exception("Delegation to %s failed", getattr(agent, "name", agent_id))
-                return f"Error consulting {agent.name}: {e}"
-                
+            handle = registry.submit(
+                parent=self._turn_id,
+                agent_id=agent_id,
+                label=name,
+                query=query,
+                work=_work,
+            )
+            # The wait is bounded only because this runs on the event-loop
+            # thread and wait_for cannot cancel a blocking run_sync. The
+            # deadline no longer decides the child's fate — the handle does.
+            leg = registry.resolve(handle, wait=wait)
+            if leg is None:
+                logger.error("Delegation %s to %s vanished from the store", handle, name)
+                return f"Error consulting {name}: delegation {handle} could not be recorded"
+            if leg.status == "done":
+                return f"Response from {name}: {leg.result}"
+            if leg.status == "error":
+                logger.error("Delegation %s to %s failed: %s", handle, name, leg.error)
+                return f"Error consulting {name}: {leg.error}"
+            if leg.status == "cancelled":
+                return f"Delegation to {name} was cancelled (handle {handle})"
+            # Still running past the wait. Hand back the handle, not an error:
+            # the work is alive and the record is durable.
+            logger.info(
+                "Delegation %s to %s still %s after %ss; handle returned so the "
+                "work stays reachable",
+                handle,
+                name,
+                leg.status,
+                wait,
+            )
+            return (
+                f"Delegation to {name} is still {leg.status} after {wait:g}s. "
+                f"It was NOT abandoned — it continues in the background under "
+                f"handle {handle}. Call delegation_status(\"{handle}\") to read "
+                f"the result, or cancel_delegation(\"{handle}\") to stop it."
+            )
+
         return delegation_tool
+
+    def _delegation_resolver(self, leg: DelegationLeg) -> Callable[[], str] | None:
+        """Rebuild a persisted leg's work from its durable fields.
+
+        A worker restart destroys the closure that ran the child, so a
+        persisted leg is only resumable if the agent can be found again by id.
+        Returning None is the honest answer when it cannot — the registry then
+        settles the leg with a reason instead of pretending it ran.
+        """
+        agent = self._agents.get(leg.agent_id)
+        if agent is None:
+            return None
+        query = leg.query
+
+        def _work() -> str:
+            from agents import Runner
+            result = Runner.run_sync(starting_agent=agent, input=query)
+            return result.final_output if hasattr(result, "final_output") else str(result)
+
+        return _work
+
+    def _create_delegation_lookup_tool(self) -> callable:
+        """Read a background delegation back by its handle."""
+        registry = delegations()
+
+        def delegation_status(handle: str) -> str:
+            """Read a background delegation by the handle a consult returned.
+
+            Use this after a consult hands back a handle instead of a reply, to
+            collect the answer once the child has finished. Safe to call long
+            after the turn that started it — the record is durable. This is a
+            read and does not block; ask again if the leg has not settled.
+            """
+            leg = registry.resolve(str(handle or "").strip())
+            if leg is None:
+                return f"No delegation with handle {handle!r}."
+            if leg.status == "done":
+                return f"Response from {leg.label}: {leg.result}"
+            if leg.status == "error":
+                return f"Delegation {leg.handle} to {leg.label} failed: {leg.error}"
+            if leg.status == "cancelled":
+                return f"Delegation {leg.handle} to {leg.label} was cancelled."
+            return (
+                f"Delegation {leg.handle} to {leg.label} is {leg.status}; "
+                f"ask again once it settles."
+            )
+
+        return delegation_status
+
+    def _create_delegation_cancel_tool(self) -> callable:
+        """Stop one background delegation leg by handle."""
+        registry = delegations()
+
+        def cancel_delegation(handle: str) -> str:
+            """Cancel one outstanding background delegation by its handle.
+
+            Stops that leg only; other delegations keep running. A leg that
+            has not started yet never runs at all, and a leg already running
+            has its result discarded rather than delivered.
+            """
+            key = str(handle or "").strip()
+            if registry.cancel(key):
+                return f"Cancelled delegation {key}."
+            leg = registry.resolve(key)
+            if leg is None:
+                return f"No delegation with handle {handle!r}."
+            return f"Delegation {key} is already {leg.status}; nothing to cancel."
+
+        return cancel_delegation
 
     def _create_handoffs(self) -> None:
         """Create handoff rules between agents for automatic routing."""
@@ -761,6 +1086,25 @@ Remember to provide a clear, unified response to the user, even when multiple ag
                 "seat is advertised (only the router's own rail-chrome personas)"
             )
 
+        # Creation-time role declarations, read **once** for the whole roster:
+        # `_seat_role` resolves through the canonical owner and only consults
+        # these for a seat that has never recorded a decision. Reading them per
+        # seat would re-open the design store and the library once per row.
+        try:
+            from swarm.core.role_cardinality import declared_seat_roles
+
+            declared_roles = declared_seat_roles()
+        except Exception:  # pragma: no cover - a broken side store is not a 500
+            logger.warning("role declarations unreadable for the roster", exc_info=True)
+            declared_roles = {}
+        # The router's own persona seats carry their role on the agent object
+        # (researcher/writer/analyst/coder/router) and have no design row and no
+        # settings row, so the in-memory declaration is part of the same seed set.
+        for seat_id, seat in self._agents.items():
+            carried = str(getattr(seat, "role", "") or "").strip()
+            if carried:
+                declared_roles[str(seat_id)] = carried
+
         for agent_id, agent in self._agents.items():
             meta = getattr(agent, "metadata", {}) or {}
             kind = meta.get("kind", getattr(agent, "kind", "builtin")) or "builtin"
@@ -804,11 +1148,11 @@ Remember to provide a clear, unified response to the user, even when multiple ag
                 "model": meta.get("model") if isinstance(meta.get("model"), str) else "",
                 "parent_id": meta.get("parent_id") or "",
                 "remote_id": meta.get("remote_id") or "",
-                "role": meta.get("role") or getattr(agent, "role", "") or "",
+                "role": _seat_role(agent_id, declared_roles),
                 "personas": personas,
                 "mcp_mode": mcp_mode,
                 "mcp_servers": mcp_servers,
-                # #1658: one gate, two honest outcomes. A seat with NO runnable
+                # one gate, two honest outcomes. A seat with NO runnable
                 # recipe is dropped above (it would 404 on every turn). A seat
                 # whose recipe exists but is an acknowledged placeholder — its
                 # blueprint declares `metadata["status"] = "incomplete"` and
@@ -848,7 +1192,37 @@ Remember to provide a clear, unified response to the user, even when multiple ag
         return "router"
 
     async def run(self, messages: list[dict[str, Any]], **kwargs) -> Any:
-        """Main execution method that handles message routing and agent orchestration."""
+        """Main execution method that handles message routing and agent orchestration.
+
+        Wraps :meth:`_run_turn` so an **interrupt** reaches the background
+        delegations this turn started. ``aclose()`` on a suspended generator
+        raises :class:`GeneratorExit` at the yield point, and the WS layer does
+        exactly that on client disconnect; ``CancelledError`` is the task-level
+        equivalent. Catching them here is what stops an interrupted turn
+        orphaning children that keep spending with nobody watching.
+
+        Normal exhaustion is deliberately *not* a cancel: a turn that simply
+        finished must leave its background consults running, because that
+        durability is the point. Cancelling in a ``finally`` would have thrown
+        the fix away.
+        """
+        self._turn_id = f"turn-{uuid.uuid4().hex[:12]}"
+        messages = self.prepare_turn_messages(messages, **kwargs)
+        try:
+            async for chunk in self._run_turn(messages, **kwargs):
+                yield chunk
+        except (GeneratorExit, asyncio.CancelledError):
+            stopped = delegations().cancel_parent(self._turn_id)
+            if stopped:
+                logger.info(
+                    "Turn %s interrupted; cancelled %d outstanding delegation leg(s)",
+                    self._turn_id,
+                    stopped,
+                )
+            raise
+
+    async def _run_turn(self, messages: list[dict[str, Any]], **kwargs) -> Any:
+        """Route one inbound turn. See :meth:`run` for the interrupt wrapper."""
         self.load_designed_agents()
         params = dict(self._params)
         
@@ -939,10 +1313,21 @@ Remember to provide a clear, unified response to the user, even when multiple ag
             from swarm.core.operator_profile import apply_operator_profile_to_agent
 
             apply_operator_profile_to_agent(self._router_agent, messages)
-            run_result = await asyncio.wait_for(
-                Runner.run(starting_agent=self._router_agent, input=user_content),
-                timeout=agent_run_timeout(self._config),
-            )
+            if kwargs.get("stream") is True:
+                from swarm.core.chat_attachments import resume_tool_context
+                from swarm.core.turn_seam import run_with_turn_seam
+
+                run_result = await run_with_turn_seam(
+                    self._router_agent, resume_tool_context(messages, user_content),
+                    timeout=agent_run_timeout(self._config), stream=True,
+                )
+                if run_result is None:
+                    return
+            else:
+                run_result = await asyncio.wait_for(
+                    Runner.run(starting_agent=self._router_agent, input=user_content),
+                    timeout=agent_run_timeout(self._config),
+                )
             out = run_result.final_output if hasattr(run_result, 'final_output') else str(run_result)
             yield {"content": out, "role": "assistant", "agent": "Agent Router"}
         except asyncio.TimeoutError:
@@ -1109,6 +1494,256 @@ Remember to provide a clear, unified response to the user, even when multiple ag
     def get_delegations(self) -> list[dict[str, Any]]:
         """List inter-agent delegation timeline events."""
         return list(self._delegations)
+
+    # -- persona dispatch: `role@rig` with a gate ----------------------------
+
+    def _persona_catalogue(self, seat_id: str = "") -> list[Any]:
+        """Every tool a persona seat could be offered, as one catalogue.
+
+        When *seat_id* is given the catalogue is that seat's **own** effective
+        MCP selection — the per-agent ``mcp_servers`` / ``mcp_tools`` grant from
+        :mod:`swarm.core.agent_mcp` — plus the router's shared tools. This is
+        where OS's advantage over the reference implementation lives: it has
+        per-agent MCP selection, so a skeptic can be offered a different tool set
+        from an engineer at all. Without that, there is nothing to narrow.
+
+        With no *seat_id*, the union across seats, which is what an operator
+        asking "what could this rig hand out" wants.
+        """
+        catalogue: list[Any] = []
+        seen: set[str] = set()
+
+        def _extend(items: Any) -> None:
+            for item in items or []:
+                name = item if isinstance(item, str) else str(getattr(item, "name", "") or "")
+                if name and name not in seen:
+                    seen.add(name)
+                    catalogue.append(name)
+
+        if seat_id:
+            try:
+                from swarm.core.agent_mcp import catalog_tools
+
+                _extend(
+                    [
+                        row.get("name")
+                        for row in catalog_tools(
+                            seat_id, config=self._config if isinstance(self._config, dict) else None
+                        )
+                    ]
+                )
+            except Exception:
+                logger.info(
+                    "MCP catalogue unavailable for %s; narrowing against shared tools only",
+                    seat_id,
+                    exc_info=True,
+                )
+        for name, tool in self._tools.items():
+            if name not in seen:
+                seen.add(name)
+                catalogue.append(name)
+            if tool is not None and not isinstance(tool, str):
+                _extend([getattr(tool, "name", None) or name])
+        if not seat_id:
+            for agent in self._agents.values():
+                _extend(getattr(agent, "tools", None) or [])
+        return catalogue
+
+    def _persona_seats(self) -> dict[str, Any]:
+        """Invocable seat handles, keyed by id, for the persona resolver."""
+        seats: dict[str, Any] = {}
+        for agent_id, agent in self._agents.items():
+            seats[agent_id] = agent
+            meta = getattr(agent, "metadata", {}) or {}
+            role = str(meta.get("role") or "").strip()
+            if role:
+                # The catalog reads role off the row; attach it so a seat that
+                # carries its role in metadata is still addressable as role@rig.
+                try:
+                    agent.role = role
+                except Exception:
+                    pass
+        return seats
+
+    def _persona_rig_context(self) -> tuple[Any, Any]:
+        """``(rosters, sections)`` — the rig stores, read live.
+
+        Best-effort, and a store that cannot be read means no persona applies,
+        which is the documented default rather than a new block. Mirrors
+        :func:`swarm.core.gate_dispatch.live_gate_session_params`: the persona
+        layer resolves against the same stores the gate layer does, so a seat's
+        rig cannot differ between the two.
+        """
+        from swarm.core import agent_sections
+        from swarm.core.team_rosters import load_team_rosters
+
+        try:
+            sections = agent_sections.load_sections()
+        except Exception:
+            logger.info("sections store unreadable; no persona applies", exc_info=True)
+            sections = None
+        try:
+            rosters = load_team_rosters()
+        except Exception:
+            logger.info("roster store unreadable; no persona applies", exc_info=True)
+            rosters = None
+        return rosters, sections
+
+    def _resolve_personas(self, caller_seat: str = "") -> Any:
+        """The one resolution path the router's persona surface uses."""
+        dispatcher = personas()
+        dispatcher.configure(self._config)
+        rosters, sections = self._persona_rig_context()
+        return dispatcher.resolve(
+            caller_seat or "router",
+            seats=self._persona_seats(),
+            rosters=rosters,
+            sections=sections,
+            catalogue=self._persona_catalogue(),
+        )
+
+    def resolve_persona_dispatch(self, caller_seat: str = "") -> dict[str, Any]:
+        """Resolve ``engineer@rig`` and ``skeptic@rig`` for *caller_seat*.
+
+        The consumer seam: an operator asking "who would review this, and with
+        what tools" gets an answer without running anything. Returns
+        :meth:`PersonaDispatch.as_dict` — including the resolved grants and the
+        ``withheld_reason`` — so the answer is inspectable rather than a bool.
+        """
+        return self._resolve_personas(caller_seat).as_dict()
+
+    def _narrow_per_agent(self, dispatcher, seats: dict[str, Any], dispatch) -> Any:
+        """Resolve each persona's grant against its own tool catalogue.
+
+        The union catalogue says what the rig *could* hand out; each seat's own
+        MCP selection says what *it* was offered. Narrowing the skeptic against
+        the engineer's catalogue would be meaningless — it would measure the rig
+        rather than the persona — so each grant is resolved against its own seat
+        and the two are then compared.
+        """
+        from swarm.core.persona_dispatch import skeptic_grant
+        from swarm.core.persona_tools import resolve_grant
+
+        try:
+            engineer_catalogue = self._persona_catalogue(dispatch.engineer.seat_id)
+            skeptic_catalogue = self._persona_catalogue(dispatch.skeptic.seat_id)
+            dispatch.engineer_grant = resolve_grant(
+                _engineer_grant_for(engineer_catalogue), engineer_catalogue
+            )
+            dispatch.skeptic_grant = resolve_grant(skeptic_grant(skeptic_catalogue), skeptic_catalogue)
+        except Exception:
+            logger.warning("per-agent persona narrowing unavailable", exc_info=True)
+        return dispatch
+
+    def _create_persona_dispatch_tool(self) -> callable:
+        """The tool a turn uses to hand work to the rig's engineer/skeptic pair.
+
+        This is the wiring the issue asks for: OS dispatches the work, not a
+        hand-written brief. The tool takes a task, the pair runs, and what comes
+        back is the engineer's output **only if the skeptic passed it** — the
+        withheld case returns an escalation naming the findings, so the caller
+        cannot mistake "review failed" for "here is your answer".
+
+        Both legs run as durable delegation legs, so a review that outlives the
+        inline wait is still resolvable by handle rather than discarded.
+        """
+        registry = delegations()
+        registry.configure(self._config)
+        registry.register_resolver(self._delegation_resolver)
+        dispatcher = personas()
+        dispatcher.configure(self._config)
+
+        def dispatch_to_persona_pair(task: str, handle: str = "") -> str:
+            """Hand a task to this rig's engineer, gated by its skeptic.
+
+            The engineer implements; a skeptic reviews what it produced; the
+            output is withheld unless the skeptic returns ``pass``. On a fail the
+            findings come back here rather than the work.
+
+            If this returns a ``pdisp_`` handle, the pair is still in review —
+            read it back with that handle later in this or a later turn.
+            """
+            # A handle read comes first: reading a pair back is not dispatching,
+            # and a caller holding a handle should not also have to supply a task.
+            if handle:
+                return _persona_pair_status(dispatcher, handle)
+
+            task_text = str(task or "").strip()
+            if not task_text:
+                return "Nothing to dispatch: the task was empty."
+
+            seats = self._persona_seats()
+            rosters, sections = self._persona_rig_context()
+            dispatch = dispatcher.resolve(
+                getattr(self, "_turn_id", "") or "router",
+                seats=seats,
+                rosters=rosters,
+                sections=sections,
+                catalogue=self._persona_catalogue(),
+            )
+            if dispatch.dispatchable:
+                # Re-resolve each persona's grant against *its own* MCP
+                # selection, so the narrowing is per-agent. The reference has MCP
+                # globally with no per-agent selection, which is exactly why it
+                # could not hand a skeptic a narrower tool set than an engineer.
+                dispatch = self._narrow_per_agent(dispatcher, seats, dispatch)
+            if not dispatch.dispatchable:
+                # Escalate rather than guess. Two skeptics, or a rig with no
+                # skeptic, both mean no single reviewer — the operator decides.
+                return (
+                    f"Persona dispatch unavailable ({dispatch.withheld_reason or dispatch.error}): "
+                    f"{dispatch.message or 'the rig does not hold exactly one engineer and one skeptic.'} "
+                    "Nothing was dispatched, so nothing is withheld."
+                )
+            if not dispatch.narrowed:
+                return (
+                    "Persona dispatch refused: the skeptic's tool set is not "
+                    "narrower than the engineer's, so the review would not be "
+                    "independent. Nothing was dispatched."
+                )
+
+            record = dispatcher.stage(task_text, dispatch=dispatch)
+            engineer = dispatch.engineer.seat
+            wait = inline_wait_s(self._config)
+
+            def _engineer_work() -> str:
+                from agents import Runner
+
+                result = Runner.run_sync(starting_agent=engineer, input=task_text)
+                return (
+                    result.final_output
+                    if hasattr(result, "final_output")
+                    else str(result)
+                )
+
+            leg = registry.submit(
+                parent=getattr(self, "_turn_id", "") or "router",
+                agent_id=dispatch.engineer.seat_id,
+                label=f"engineer@{dispatch.rig}",
+                query=task_text,
+                work=_engineer_work,
+            )
+            record.engineer_leg = leg
+            settled = registry.resolve(leg, wait=wait)
+            if settled is None or settled.status != "done":
+                status = "vanished" if settled is None else settled.status
+                dispatcher.escalate(record.handle, f"engineer leg {leg} is {status}")
+                return (
+                    f"The engineer leg {leg} is {status}. The pair "
+                    f"{record.handle} is recorded and withheld; the work is "
+                    "still reachable under that handle."
+                )
+
+            record = dispatcher.stage_output(record.handle, settled.result)
+            record = dispatcher.review_pair(
+                record.handle,
+                lambda prompt, staged: _run_skeptic(
+                    dispatch.skeptic.seat, prompt, staged, dispatcher, record.handle
+                ),
+            )
+            return _persona_pair_result(dispatcher, record.handle)
+
+        return dispatch_to_persona_pair
 
     def list_agents(self) -> list[dict[str, Any]]:
         """List all available agents with their metadata."""

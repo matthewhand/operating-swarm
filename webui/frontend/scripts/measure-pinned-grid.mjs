@@ -29,6 +29,17 @@ import { mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { CHROMIUM_ARGS, resolveChromium } from './chromiumBinary.mjs'
+import {
+  AVATAR_ONLY_THRESHOLD,
+  FAV_GRID_GAP_PX,
+  FAV_GRID_MARGIN_PX,
+  FAV_TILE_TRACK_PX,
+  MAX_RAIL_WIDTH,
+  RAIL_CHROME_PX,
+  railColumnDetents,
+  topColumnDetent,
+  railWidthForColumns,
+} from '../src/lib/railResize.ts'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const ROOT = join(HERE, '..')
@@ -37,8 +48,13 @@ const jsonOut = process.argv.includes('--json')
 const shotIdx = process.argv.indexOf('--shots')
 const SHOTS = shotIdx > -1 ? process.argv[shotIdx + 1] : null
 
-// Mirrors railResize.ts: track 5.25rem @16px, gap 0.5rem, margin 0.75rem.
-const DETENTS = [88, 118, 210, 302, 394, 420]
+// The ladder and the sweep floor, DERIVED from `railResize.ts` rather than
+// restated. #2005 moved every column detent, and this file also computed each pin
+// count's topmost detent INLINE (see `top` below) — so a stale copy here is not
+// cosmetic: the per-pin wobble audit splits its sweep at that number, and a 6px
+// error would audit a band the app never quantises. It was already stale in one
+// place, carrying 88px as the ultra-compact detent, which has been 70 since #1875.
+const SWEEP_FLOOR = AVATAR_ONLY_THRESHOLD
 const TILES = 6
 /**
  * #1683 — the pin counts the detent rule is defined over, and the rigid/free
@@ -76,6 +92,12 @@ const browser = await chromium.launch({
 const page = await browser.newPage({ viewport: { width: 900, height: 700 } })
 await page.setContent(page_html(), { waitUntil: 'load' })
 
+// The grid tracks scale in rem while dragging and storage use CSS pixels.
+// Split the sweep at the same scaled detents as the rendered sidebar.
+const rootPx = await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).fontSize))
+if (!(rootPx > 0)) throw new Error('Could not measure the rail root font size')
+const DETENTS = [AVATAR_ONLY_THRESHOLD, ...railColumnDetents(4, rootPx), MAX_RAIL_WIDTH]
+
 async function measure(width) {
   return page.evaluate((w) => {
     const rail = document.getElementById('rail')
@@ -99,7 +121,7 @@ async function measure(width) {
 }
 
 const sweep = []
-for (let w = 88; w <= 420; w += 1) sweep.push(await measure(w))
+for (let w = SWEEP_FLOOR; w <= MAX_RAIL_WIDTH; w += 1) sweep.push(await measure(w))
 for (const w of DETENTS) {
   if (!sweep.some((r) => r.railWidth === w)) sweep.push(await measure(w))
 }
@@ -151,7 +173,7 @@ const byPins = []
 for (const pins of BY_PINS) {
   await page.setContent(page_html(Math.max(pins, 1)), { waitUntil: 'load' })
   const rows = []
-  for (let w = 88; w <= 420; w += 1) {
+  for (let w = SWEEP_FLOOR; w <= MAX_RAIL_WIDTH; w += 1) {
     rows.push(await page.evaluate((width) => {
       document.getElementById('rail').style.setProperty('--w', `${width}px`)
       const grid = document.getElementById('grid')
@@ -164,9 +186,13 @@ for (const pins of BY_PINS) {
       }
     }, w))
   }
-  // The topmost column detent for this pin count, straight from the rule in
-  // railResize.ts: 84·n + 8·(n-1) + 24 margin + 10 chrome, n = min(pins, 4).
-  const top = pins === 0 ? 88 : Math.min(pins, 4) * 84 + (Math.min(pins, 4) - 1) * 8 + 24 + 10
+  // The topmost column detent for this pin count, read from the RULE in
+  // railResize.ts rather than re-derived here. This used to be spelled out as
+  // `n*84 + (n-1)*8 + 24 + 10`, which is a second copy of the geometry in a file
+  // whose whole job is to check that geometry — and the wobble audit below splits
+  // its sweep at this number, so a copy that is even 1px out audits the wrong
+  // band. #2005 moved the margin to 18, which is exactly such a 6px error.
+  const top = topColumnDetent(pins, rootPx)
   const free = rows.filter((r) => r.w > top)
   const rigid = rows.filter((r) => r.w <= top)
   const xsOver = (band, i) => [...new Set(band.map((r) => r.x[i]).filter((v) => v !== undefined))]
@@ -181,8 +207,8 @@ for (const pins of BY_PINS) {
   byPins.push({
     pins,
     topColumnDetent: top,
-    freeBand: [top + 1, 420],
-    rigidBand: [88, top],
+    freeBand: [top + 1, MAX_RAIL_WIDTH],
+    rigidBand: [SWEEP_FLOOR, top],
     freeCols: [...new Set(free.map((r) => r.cols))],
     // THE ASSERTION: no pinned tile moves anywhere in its own free band.
     freeTileMoves: freeMoves,
@@ -211,7 +237,9 @@ for (const pins of BY_PINS) {
  * documented top shape, this exits non-zero rather than reporting an invariant
  * it never exercised.
  */
-const EXPECTED_TOP_COLUMNS = 4 // railWidthForColumns(4)=394 fits MAX_RAIL_WIDTH=420
+// railWidthForColumns(4, rootPx) fits inside MAX_RAIL_WIDTH; the fifth does not. The
+// count itself is the module's, so a re-tune of the ladder moves this with it.
+const EXPECTED_TOP_COLUMNS = MAX_RAIL_WIDTH >= railWidthForColumns(4, rootPx) ? 4 : 3
 
 /** The distinct column counts the sweep passed through, in order. */
 const progression = []
@@ -240,14 +268,14 @@ if (!sweep.length) {
 if (regressions.length) {
   progressionProblems.push(
     `a WIDER rail seated FEWER agents at ${regressions.length} width(s), ` +
-      `first at ${regressions[0].railWidth}px (${regressions[0 - 1].cols} -> ${regressions[0].cols})`,
+      `first at ${regressions[0].railWidth}px (${sweep[sweep.indexOf(regressions[0]) - 1].cols} -> ${regressions[0].cols})`,
   )
 }
 if (widest && widest.cols < EXPECTED_TOP_COLUMNS) {
   progressionProblems.push(
     `the widest rail (${widest.railWidth}px) seats only ${widest.cols} column(s); the ` +
-      `documented shape is ${EXPECTED_TOP_COLUMNS} (railWidthForColumns(4)=394 fits ` +
-      `inside MAX_RAIL_WIDTH=420). A grid that can never seat 2, 3 or 4 pinned ` +
+      `documented shape is ${EXPECTED_TOP_COLUMNS} (railWidthForColumns(4, rootPx)=${railWidthForColumns(4, rootPx)} fits ` +
+      `inside MAX_RAIL_WIDTH=${MAX_RAIL_WIDTH}). A grid that can never seat 2, 3 or 4 pinned ` +
       `agents satisfies the tile-x invariant trivially and pins nothing.`,
   )
 }

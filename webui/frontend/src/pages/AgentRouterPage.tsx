@@ -26,6 +26,7 @@ import type { Agent, ChatMessage, RoutingStrategy } from '../types/agent'
 import { agentTypeLabel, defaultRemoteMemberId, remoteMembersOf } from '../lib/agent-types'
 import { isSupportAgent } from '../lib/starter-agents'
 import { buildSupportBriefing, inferenceConfigured, supportQuickstarts } from '../lib/support-briefing'
+import { currentViewportTier } from '../lib/responsivePrefs'
 
 const DESIGNED_KINDS = new Set(['personality', 'swarm', 'cli', 'remote', 'blueprint', 'api'])
 
@@ -91,6 +92,7 @@ function routeRequest(
 import { AVATAR_THEMES, AVATAR_EYES } from '../types/agent'
 import { useSearchParams } from 'react-router-dom'
 import { useAgentStore } from '../lib/agent-store'
+import { readAgentModelDefault } from '../lib/agentModelStore'
 import { 
   fetchAgents, 
   fetchRoutingOptions, 
@@ -103,6 +105,7 @@ import {
   routeMessage 
 } from '../lib/agent-api'
 import { fetchBlueprints } from '../lib/api'
+import { BLUEPRINTS_STALE_TIME_MS } from '../lib/blueprintsCatalog'
 import { AgentAvatar } from '../components/AgentSidebar/AgentAvatar'
 import { AgentMessageBubble, AgentStatusBadge, BotCommPopup, AgentDesigner, EditableField, BackendSelect, AgentRoles, defaultBackendFor, backendRouteParams } from '../components/AgentChat'
 import { OPEN_TEAMS_EVENT } from '../lib/chromeOverlay'
@@ -198,10 +201,13 @@ export default function AgentRouterPage() {
   const briefingKeyRef = useRef<string | null>(null)
 
   useEffect(() => {
-    const narrow = typeof window.matchMedia === 'function'
-      ? window.matchMedia('(max-width: 767px)').matches
-      : window.innerWidth < 768
-    if (narrow) {
+    // `currentViewportTier()` rather than a `matchMedia('(max-width: 767px)')`
+    // probe. 767px was a SECOND breakpoint scheme: this page read one tier and
+    // the shell read another (`MOBILE_MAX_PX` = 639), so between the two widths
+    // the rail opened here on a viewport the rest of the app considered a
+    // tablet. Asking the module that owns the tiers is also why there is no
+    // `matchMedia`/`innerWidth` fallback pair to disagree with itself.
+    if (currentViewportTier() === 'mobile') {
       useAgentStore.setState({ sidebarOpen: false })
       setInspectorOpen(false)
     }
@@ -298,8 +304,15 @@ export default function AgentRouterPage() {
   const backendValue = selectedAgent
     ? (backendByAgent[selectedAgent.agent_id] || defaultBackendFor(selectedAgent))
     : 'api'
-  const agentLlmValue = selectedAgent ? (llmProfileByAgent[selectedAgent.agent_id] || '') : ''
-  const resolvedAgentLlm = agentLlmValue || resolvedDefaultLlm
+  // #1834 — the one ladder. `agent` (the server home) is only consulted when a
+  // settings payload for this seat is in hand, which the editor supplies; the
+  // panel's own field stays the editor it always was.
+  const agentLlmValue = selectedAgent
+    ? (llmProfileByAgent[selectedAgent.agent_id] || '')
+    : ''
+  const resolvedAgentLlm =
+    readAgentModelDefault(selectedAgent?.agent_id ?? '', null, resolvedDefaultLlm).model ||
+    resolvedDefaultLlm
   const agentCliModel = selectedAgent ? (cliModelByAgent[selectedAgent.agent_id] || '') : ''
   const remoteMemberOptions = selectedAgent ? remoteMembersOf(selectedAgent, agents) : []
   const agentRemoteMember = selectedAgent
@@ -308,6 +321,7 @@ export default function AgentRouterPage() {
   const blueprintsQuery = useQuery({
     queryKey: ['blueprints'],
     queryFn: fetchBlueprints,
+    staleTime: BLUEPRINTS_STALE_TIME_MS,
   })
   const blueprintOptions = (blueprintsQuery.data?.data ?? []).map((bp) => ({
     id: bp.id,
@@ -410,7 +424,11 @@ export default function AgentRouterPage() {
           assigneeId,
           assigneeId,
           backend,
-          state.llmProfileByAgent[assigneeId] || state.defaultLlmProfile || resolvedDefaultLlm,
+          // #1834 — one ladder for "which model does this agent use", not a
+          // second inline `||` chain. It reads the server home first and falls
+          // through to the two stores this page used to consult on its own.
+          readAgentModelDefault(assigneeId, null, state.defaultLlmProfile || resolvedDefaultLlm)
+            .model,
           state.cliModelByAgent[assigneeId] || '',
           state.remoteMemberByAgent[assigneeId] || '',
           state.blueprintByAgent[assigneeId] || '',
@@ -691,7 +709,7 @@ export default function AgentRouterPage() {
   }
 
   return (
-    <div className="flex h-full w-full overflow-hidden bg-base-100 font-sans text-base-content antialiased">
+    <div className="flex h-full w-full overflow-hidden bg-base-100 text-base-content antialiased">
       {/* 2. Middle Panel: Dynamic Chat & Execution View */}
       <main className="flex-1 flex flex-col h-full min-w-0 bg-base-100 relative">
         {/* Chat Header Bar */}
@@ -861,7 +879,8 @@ export default function AgentRouterPage() {
                   Get started
                 </div>
                 <div className="text-xs text-base-content/60 mb-4">
-                  Create a team, add a remote, or wire a CLI — one pane, no Settings maze.
+                  Create a team, or learn how rigs, roles, and harnesses fit — one pane, no
+                  Settings maze.
                 </div>
 
                 <div className="space-y-2">

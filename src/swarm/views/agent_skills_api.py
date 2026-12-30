@@ -1,4 +1,4 @@
-"""Per-agent skills CRUD + pack (#1392).
+"""Per-agent skills CRUD + pack.
 
 GET/POST ``/v1/agents/<id>/skills/``
 GET/PATCH/DELETE ``/v1/agents/<id>/skills/<name>/``
@@ -6,7 +6,7 @@ POST ``/v1/agents/<id>/pack/`` — selected skills as prose
 POST ``/v1/agents/<id>/pack/import/`` — recreate skills; mark gettingStarted first-run
 POST ``/v1/agent-packs/validate/`` — validate without writing
 
-SPA editor is #1393. No secrets.
+No secrets.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from rest_framework import status
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from swarm.auth import api_permission_classes
 
 from swarm.core.agent_pack import (
     PackValidationError,
@@ -72,7 +73,8 @@ def _fail(exc: Exception) -> Response:
 class AgentSkillsAPIView(APIView):
     """GET/POST/PATCH /v1/agents/<agent_id>/skills/"""
 
-    permission_classes = SKILLS_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_agent_skills_list",
@@ -127,7 +129,8 @@ class AgentSkillsAPIView(APIView):
 class AgentSkillDetailAPIView(APIView):
     """GET/PATCH/DELETE /v1/agents/<agent_id>/skills/<name>/"""
 
-    permission_classes = SKILLS_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_agent_skill_get",
@@ -170,7 +173,8 @@ class AgentSkillDetailAPIView(APIView):
 class AgentPackAPIView(APIView):
     """POST /v1/agents/<agent_id>/pack/ — pack selected skills as prose."""
 
-    permission_classes = SKILLS_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_agent_pack_export",
@@ -205,7 +209,8 @@ class AgentPackAPIView(APIView):
 class AgentPackImportAPIView(APIView):
     """POST /v1/agents/<agent_id>/pack/import/ — recreate skills; mark first-run."""
 
-    permission_classes = SKILLS_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_agent_pack_import",
@@ -226,7 +231,8 @@ class AgentPackImportAPIView(APIView):
 class AgentPackValidateAPIView(APIView):
     """POST /v1/agent-packs/validate/ — validate without writing."""
 
-    permission_classes = SKILLS_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_agent_pack_validate",

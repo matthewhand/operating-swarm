@@ -31,7 +31,7 @@ const PAYLOAD = {
     routing_models: { compact: 'mini' },
     config_path: '/home/me/.swarm/config.yaml',
     not_a_secret_value: 'plain',
-    api_key: 'sk-ant-should-not-render',
+    api_key: 'sk-ant-sfixture_firender',
     db_password: 'hunter2',
   },
   server_facts: {
@@ -81,7 +81,7 @@ describe('#907 TechSupportModal', () => {
   it('redacts secret-shaped keys even from a malformed server payload', async () => {
     render(<TechSupportModal open onClose={vi.fn()} />)
     await screen.findByTestId('tech-support-modal')
-    expect(screen.queryByText(/sk-ant-should-not-render/)).toBeNull()
+    expect(screen.queryByText(/sk-ant-sfixture_firender/)).toBeNull()
     expect(screen.queryByText(/hunter2/)).toBeNull()
     expect(screen.getByText('plain')).toBeInTheDocument()
   })
@@ -103,7 +103,7 @@ describe('#907 TechSupportModal', () => {
     await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1))
     const copied = JSON.stringify(writeText.mock.calls[0][0])
     // What lands on the clipboard is exactly what the modal shows: masked.
-    expect(copied).not.toContain('sk-ant-should-not-render')
+    expect(copied).not.toContain('sk-ant-sfixture_firender')
     expect(copied).not.toContain('hunter2')
     expect(copied).toContain('plain')
     expect(screen.getByTestId('tech-support-copied')).toBeInTheDocument()

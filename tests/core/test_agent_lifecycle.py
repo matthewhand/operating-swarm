@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import pytest
 
 from swarm.core.agent_lifecycle import (
     ARCHIVE_TOOL_NAME,
@@ -110,6 +111,11 @@ def test_create_agent_requires_a_company():
 
 def test_create_agent_attaches_explicit_company_and_default_model():
     stores = LifecycleStores(
+        remotes_cfg={"llm": {"orchestration": {
+            "provider": "litellm", "model": "operator-orchestration",
+            "base_url": "https://gateway.example.invalid/v1",
+            "api_key": "test-only-key",
+        }}},
         companies={
             "fleet": {
                 "id": "fleet",
@@ -117,9 +123,9 @@ def test_create_agent_attaches_explicit_company_and_default_model():
                 "name": "Fleet",
                 "model_policy": {
                     "mode": "allowlist",
-                    "allowed_models": ["cli/agy"],
+                    "allowed_models": ["orchestration"],
                     "denied_models": [],
-                    "default_model": "cli/agy",
+                    "default_model": "orchestration",
                 },
             }
         }
@@ -128,8 +134,24 @@ def test_create_agent_attaches_explicit_company_and_default_model():
     result = ctx.create_agent("Desk Bot", "api", company_id="fleet")
     assert result["ok"] is True
     assert result["agent"]["company_id"] == "fleet"
-    assert result["agent"]["model"] == "cli/agy"
+    assert result["agent"]["model"] == "orchestration"
 
+
+
+def test_api_seat_cannot_inherit_foreign_cli_company_default():
+    stores = LifecycleStores(companies={ACME_ID: _acme_company(default_model="cli/agy")}, remotes_cfg={"llm": {}})
+    result = _ctx(stores=stores).create_agent("Desk Bot", "api")
+    assert not result["ok"] and result["error"] == "model_not_configured"
+    assert not stores.library["custom"]
+
+
+def test_native_seat_does_not_copy_api_company_default():
+    stores = LifecycleStores(companies={ACME_ID: _acme_company(default_model="orchestration")}, remotes_cfg={"llm": {
+        "orchestration": {"provider": "litellm", "model": "api-slug"},
+    }})
+    result = _ctx(stores=stores).create_agent("Native CLI", "cli", command="agy")
+    assert result["ok"], result
+    assert "model" not in result["agent"]
 
 def test_create_agent_unknown_company_is_refused():
     ctx = _ctx()
@@ -140,16 +162,20 @@ def test_create_agent_unknown_company_is_refused():
 
 def test_create_agent_denied_model_is_refused():
     stores = LifecycleStores(
+        remotes_cfg={"llm": {
+            "allowed-profile": {"provider": "litellm", "model": "allowed-model"},
+            "denied-profile": {"provider": "openai", "model": "denied-model"},
+        }},
         companies={
             ACME_ID: _acme_company(
                 mode="allowlist",
-                allowed_models=["cli/agy"],
-                default_model="cli/agy",
+                allowed_models=["allowed-profile"],
+                default_model="allowed-profile",
             )
         }
     )
     ctx = _ctx(stores=stores)
-    result = ctx.create_agent("Desk Bot", "api", model="openai/gpt-4o")
+    result = ctx.create_agent("Desk Bot", "api", model="denied-profile")
     assert result["ok"] is False
     assert result["error"] == ERROR_MODEL_DENIED
 
@@ -339,3 +365,22 @@ def test_retention_days_env(monkeypatch):
     assert retention_days() == 30
     monkeypatch.setenv("SWARM_ARCHIVED_AGENT_RETENTION_DAYS", "14")
     assert retention_days() == 14
+
+
+@pytest.mark.django_db
+def test_agent_tool_hides_only_for_its_owner_and_supports_visible_opt_out(django_user_model, tmp_path):
+    from swarm.core.user_preferences import HIDDEN_KEY
+    from swarm.models.preferences import UserPreference
+
+    user = django_user_model.objects.create_user(username="tool-owner")
+    other = django_user_model.objects.create_user(username="other-operator")
+    ctx = _ctx("primary", user_key=f"u{user.pk}", chat_base_dir=tmp_path)
+    create = ctx.as_callables()[0]
+    hidden = create("Created by agent", "api")
+    visible = create("Visible by request", "api", show_in_sidebar=True)
+    manual = ctx.create_agent("Manual bot", "api")
+    assert all(result["ok"] for result in (hidden, visible, manual))
+    assert hidden["sidebar_hidden"] is True
+    assert hidden["agent"]["archived"] is False
+    assert UserPreference.objects.get(user=user).values[HIDDEN_KEY] == ["created_by_agent"]
+    assert not UserPreference.objects.filter(user=other).exists()

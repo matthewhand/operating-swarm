@@ -1,4 +1,4 @@
-"""Agent pack: selected skills as prose + gettingStarted (#1392).
+"""Agent pack: selected skills as prose + gettingStarted.
 
 A pack is a recipe, not a clone. Skills travel as name / description /
 instructions text. Binaries, assets, scripts, and secrets are refused.

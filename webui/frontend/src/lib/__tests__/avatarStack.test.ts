@@ -10,6 +10,7 @@ import {
   stackAnimationDelayMs,
   teamSidepaneStack,
   markStackWorking,
+  orderedFacesByRecency,
   type StackFace,
 } from '../avatarStack'
 
@@ -87,7 +88,7 @@ describe('avatarStack', () => {
     expect(five.remainder).toBe(0)
   })
 
-  it('teamSidepaneStack (REQ-891): orders faces most-recently-active first (startedAt desc) when anyWorking is true', () => {
+  it('teamSidepaneStack (REQ-891, #2369): orders faces most-recently-active first when anyWorking is true, prioritizing active workers', () => {
     const five = [
       face('m1', 100),
       face('m2', 200),
@@ -96,18 +97,18 @@ describe('avatarStack', () => {
       face('m5', 400),
     ]
     const working = teamSidepaneStack(five, true)
-    // Most recent startedAt desc: m3 (500), m5 (400), m4 (300)
+    // When all faces are idle, most recent startedAt desc: m3 (500), m5 (400), m4 (300)
     expect(working.faces.map((f) => f.id)).toEqual(['m3', 'm5', 'm4'])
     expect(working.remainder).toBe(0)
 
-    // Also orders by startedAt desc when individual face has working: true without passing explicit anyWorking
+    // #2369: Active worker m2 sorts first ahead of idle members (even m3 with higher startedAt)
     const withWorkingFace = [
       face('m1', 100),
       { ...face('m2', 200), working: true },
       face('m3', 500),
     ]
     const autoWorking = teamSidepaneStack(withWorkingFace)
-    expect(autoWorking.faces.map((f) => f.id)).toEqual(['m3', 'm2', 'm1'])
+    expect(autoWorking.faces.map((f) => f.id)).toEqual(['m2', 'm3', 'm1'])
     expect(autoWorking.remainder).toBe(0)
   })
 
@@ -137,5 +138,85 @@ describe('avatarStack', () => {
     expect(parseStartedAt(1500, 9)).toBe(1500)
     expect(parseStartedAt('2020-01-01T00:00:00.000Z', 9)).toBe(Date.parse('2020-01-01T00:00:00.000Z'))
     expect(parseStartedAt(undefined, 4)).toBe(4)
+  })
+
+  describe('#2369: active-agent identity and sidepane animation ordering', () => {
+    it('negative control: identifies actual worker when first roster item (e.g. grok_cli) is idle', () => {
+      // Roster: [grok_cli, claude_cli, gemini_cli]
+      // grok_cli is default talk-to / chat target, but claude_cli is the worker producing output.
+      const roster: StackFace[] = [
+        { id: 'grok_cli', name: 'Grok', startedAt: 100, working: false },
+        { id: 'claude_cli', name: 'Claude', startedAt: 200, working: true },
+        { id: 'gemini_cli', name: 'Gemini', startedAt: 50, working: false },
+      ]
+
+      // teamChatFaceStack must resolve to the active worker, NOT grok_cli
+      const chatFace = teamChatFaceStack(roster, 'grok_cli')
+      expect(chatFace.face?.id).toBe('claude_cli')
+      expect(chatFace.face?.working).toBe(true)
+
+      // orderedFacesByRecency must place claude_cli at index 0
+      const recency = orderedFacesByRecency(roster)
+      expect(recency[0]?.id).toBe('claude_cli')
+
+      // teamSidepaneStack must place claude_cli at index 0
+      const sidepane = teamSidepaneStack(roster)
+      expect(sidepane.faces[0]?.id).toBe('claude_cli')
+    })
+
+    it('follows each roster member as turns hand off across workers', () => {
+      const faces: StackFace[] = [
+        { id: 'grok_cli', name: 'Grok', startedAt: 100, working: false },
+        { id: 'claude_cli', name: 'Claude', startedAt: 200, working: false },
+        { id: 'gemini_cli', name: 'Gemini', startedAt: 300, working: false },
+      ]
+
+      // Turn 1: grok_cli active
+      const turn1 = faces.map((f) => ({ ...f, working: f.id === 'grok_cli' }))
+      expect(teamChatFaceStack(turn1, 'grok_cli').face?.id).toBe('grok_cli')
+
+      // Turn 2: handoff to claude_cli (grok_cli finished)
+      const turn2 = faces.map((f) => ({ ...f, working: f.id === 'claude_cli' }))
+      expect(teamChatFaceStack(turn2, 'grok_cli').face?.id).toBe('claude_cli')
+
+      // Turn 3: handoff to gemini_cli (claude_cli finished)
+      const turn3 = faces.map((f) => ({ ...f, working: f.id === 'gemini_cli' }))
+      expect(teamChatFaceStack(turn3, 'grok_cli').face?.id).toBe('gemini_cli')
+
+      // Turn 4: all completed / idle -> returns chat target grok_cli
+      const turn4 = faces.map((f) => ({ ...f, working: false }))
+      expect(teamChatFaceStack(turn4, 'grok_cli').face?.id).toBe('grok_cli')
+    })
+
+    it('resolves concurrent workers deterministically by recency and stable tie-breaker', () => {
+      const concurrent: StackFace[] = [
+        { id: 'worker_b', name: 'Worker B', startedAt: 300, working: true },
+        { id: 'worker_a', name: 'Worker A', startedAt: 300, working: true },
+        { id: 'worker_c', name: 'Worker C', startedAt: 400, working: true },
+        { id: 'grok_cli', name: 'Grok', startedAt: 500, working: false },
+      ]
+
+      // worker_c is most recent (400). Between worker_a and worker_b (both 300), worker_a wins by localeCompare.
+      const ordered = orderedFacesByRecency(concurrent)
+      expect(ordered.map((f) => f.id)).toEqual(['worker_c', 'worker_a', 'worker_b', 'grok_cli'])
+
+      const chat = teamChatFaceStack(concurrent)
+      expect(chat.face?.id).toBe('worker_c')
+    })
+
+    it('selectStackedFaces prioritizes active workers into visible stack slots', () => {
+      // 5 members, only 3 visible. Worker is at index 4 (m5), idle members at 0..3
+      const faces: StackFace[] = [
+        face('m1', 100),
+        face('m2', 200),
+        face('m3', 300),
+        face('m4', 400),
+        { ...face('m5', 50), working: true },
+      ]
+      const stack = selectStackedFaces(faces, 3)
+      expect(stack.faces[0]?.id).toBe('m5')
+      expect(stack.faces[0]?.working).toBe(true)
+      expect(stack.remainder).toBe(2)
+    })
   })
 })

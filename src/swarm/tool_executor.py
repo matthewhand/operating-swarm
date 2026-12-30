@@ -84,7 +84,7 @@ __CTX_VARS_NAME__ = "context_variables"
 # without re-typing — and silently drifting from — the producers.
 #
 #   DENIED_RESULT_PREFIX          -> f"DENIED: tool call {name!r} was not approved"
-#   COMMAND_DENIED_RESULT_PREFIX  -> the #1312 command-allowlist denial
+# COMMAND_DENIED_RESULT_PREFIX  -> the command-allowlist denial
 #   ERROR_RESULT_KEY              -> every failure result is ``{"error": ...}``
 DENIED_RESULT_PREFIX = "DENIED: "
 COMMAND_DENIED_RESULT_PREFIX = "COMMAND_DENIED: "
@@ -324,7 +324,7 @@ async def handle_tool_calls(
 async def _maybe_deny_tool(tool_name: str, tool_call_id: str, args: dict) -> dict | None:
     """API-agent Safety pause. CLI/remote sessions skip swarm approval.
 
-    #1312: the per-bot exact-command allowlist is enforced here, before any
+    the per-bot exact-command allowlist is enforced here, before any
     dispatch. A policy ``deny`` is final and channel-independent (it also
     covers CLI/remote tool paths that never elicit).
     """
@@ -398,22 +398,22 @@ async def _emit_pr_opened_if_any(result_content: str) -> None:
     await maybe_await(session.emit_fn(payload))
 
 
-async def emit_tool_status(tool_call_id: str, tool_name: str, status: str) -> None:
+async def emit_tool_status(tool_call_id: str, tool_name: str, status: str, *, backgroundable: bool | None = None) -> None:
     """Send one ``tool_status`` frame on the current session's ``emit_fn``.
 
-    Renamed from ``_emit_tool_status`` in #1684: the turn-phase hooks
+    Renamed from ``_emit_tool_status``: the turn-phase hooks
     (:mod:`swarm.core.turn_phase`) are now a second, *live* producer, so the
     frame builder is shared API rather than a module-private detail. Keeping
     one builder is what guarantees the approval path and the hook path cannot
     drift into two different payload shapes for the same client parser.
 
-    #1684: the emit gate is **not** ``uses_swarm_approval()``. That predicate
+    the emit gate is **not** ``uses_swarm_approval()``. That predicate
     answers "may this seat *ask a human to approve* a tool?" — a safety
     question, and it stays on the approval gate in :func:`_maybe_deny_tool`.
     Emitting a status frame answers a different question: "may we tell the UI
     what this tool is doing?" Gating that on approval meant CLI and remote
     seats — the seats with no approval flow at all — could never report a tool
-    in flight, which is exactly the gap #1684 closes.
+    in flight, which is exactly the gap closes.
     """
     try:
         from swarm.core.safety import current_safety_session, maybe_await
@@ -422,6 +422,8 @@ async def emit_tool_status(tool_call_id: str, tool_name: str, status: str) -> No
     session = current_safety_session()
     if session is None or session.emit_fn is None:
         return
+    from swarm.core.coordination import active_direct_identity
+    direct = active_direct_identity()
     await maybe_await(
         session.emit_fn(
             {
@@ -430,6 +432,8 @@ async def emit_tool_status(tool_call_id: str, tool_name: str, status: str) -> No
                 "name": tool_name,
                 "status": status,
                 "agent_id": session.agent_id,
+                **({"backgroundable": backgroundable} if backgroundable is not None else {}),
+                **({"conversation_id": direct[2]} if direct else {}),
             }
         )
     )

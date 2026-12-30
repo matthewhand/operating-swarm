@@ -50,8 +50,26 @@ def test_spa_wires_agent_avatar_as_default():
     assert "os-agent-dot" not in sidebar
     assert "agentMarkIndex" not in sidebar
     assert "AgentAvatar" in chat
-    # Chat header uses the shared AgentAvatar; custom path wins, data-URI is fallback.
-    assert "selectedAgent?.avatar_path" in chat
+    # #1869: the chat surface must NOT read one avatar field by hand. This line
+    # used to pin the literal `selectedAgent?.avatar_path`, which is exactly the
+    # subset read #1869 removed — it was a proxy for "the surface hands the shared
+    # AgentAvatar the seat's custom face", and the proxy outlived the thing it
+    # stood for, which is how a source-pin goes stale without anyone noticing.
+    #
+    # The invariant is now STRONGER, not weaker: the surface asks the one
+    # resolver, and the single-field read is asserted *absent* so it cannot come
+    # back. The rendered property — that the face a row draws equals
+    # `seatAvatarSrc(seat)` for each of the four spellings — is asserted where a
+    # DOM exists, in
+    # `webui/frontend/src/features/chat/__tests__/ChatMessageList.avatarResolver1869.test.tsx`.
+    #
+    # Still a source pin, deliberately: this file is a source-pin suite (see
+    # `helpers/source_surface`), the property is a TypeScript expression, and
+    # asserting it here is the only place a Python gate can see it at all. The
+    # ~78 source pins in this tree are why real failures got called
+    # "pre-existing" all session; converting them is a separate piece of work.
+    assert "seatAvatarSrc" in chat
+    assert "selectedAgent?.avatar_path" not in chat
     assert chat.count("<AgentAvatar") >= 1
 
 

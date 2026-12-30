@@ -12,7 +12,7 @@ Tests for API views covering:
 Uses mocks for blueprint discovery and external calls; no network.
 """
 
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from rest_framework import status
@@ -220,6 +220,31 @@ class TestBlueprintsListView:
         assert "tags" in bp
         assert "role" in bp
         assert bp["role"] == "default"
+
+    def test_recipe_identity_is_opt_in_and_does_not_fold_custom_sources(
+        self, api_client, mock_blueprints_dict, monkeypatch
+    ):
+        from swarm.core import blueprint_source
+
+        ids = list(mock_blueprints_dict)
+        origins = {ids[0]: "bundled", ids[1]: "custom", ids[2]: "custom"}
+        monkeypatch.setattr("swarm.views.api_views.get_available_blueprints",
+                            AsyncMock(return_value=mock_blueprints_dict))
+        monkeypatch.setattr("swarm.views.api_views.personas_for_blueprint",
+                            lambda _: {"count": 0, "personas": []})
+        monkeypatch.setattr(blueprint_source, "resolve_blueprint_origin", origins.get)
+        monkeypatch.setattr(blueprint_source, "bundled_directory_id", lambda _: "canonical-recipe")
+        monkeypatch.setattr("swarm.views.api_views._custom_blueprint_code",
+                            lambda item: "VALUE = 1" if item == ids[1] else "")
+        plain = api_client.get("/v1/blueprints/")
+        assert all("recipe_origin" not in row for row in plain.json()["data"])
+        response = api_client.get("/v1/blueprints/?recipe_identity=1")
+        assert response.status_code == 200
+        rows = {row["id"]: row for row in response.json()["data"]}
+        assert rows[ids[0]]["recipe_id"] == "canonical-recipe"
+        assert rows[ids[1]]["recipe_origin"] == "custom"
+        assert "recipe_id" not in rows[ids[1]]
+        assert rows[ids[2]]["recipe_origin"] is None
 
     @patch("swarm.views.api_views.get_available_blueprints")
     def test_list_blueprints_exposes_support_role(

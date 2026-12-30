@@ -12,6 +12,11 @@ export interface SubagentTaskInfo {
   status?: 'running' | 'completed' | 'failed' | 'idle' | string
   summary?: string
   task?: string
+  prompt?: string
+  result?: string
+  events?: import('./dynamicSubagents').SubagentRunEvent[]
+  startedAt?: number
+  finishedAt?: number
   avatar_path?: string
 }
 
@@ -104,11 +109,26 @@ export function parseSubagentFanOut(value: unknown): SubagentFanOutData | null {
             ? String(item.task).trim()
             : undefined
         const task = item.task ? String(item.task).trim() : undefined
+        const prompt = item.prompt
+          ? String(item.prompt).trim()
+          : task
+        const result = item.result ? String(item.result).trim() : undefined
         const parentAgentId =
           item.parentAgentId || item.parent_agent_id
             ? String(item.parentAgentId || item.parent_agent_id).trim()
             : undefined
         const avatar_path = item.avatar_path ? String(item.avatar_path).trim() : undefined
+        const startedAt = Number(item.startedAt ?? item.started_at ?? item.timestamp)
+        const finishedAt = Number(item.finishedAt ?? item.finished_at)
+        const rawEvents = Array.isArray(item.events) ? item.events : []
+        const events = rawEvents
+          .filter((event: unknown): event is Record<string, unknown> => Boolean(event && typeof event === 'object'))
+          .map((event: Record<string, unknown>) => ({
+            kind: event.kind === 'tool' ? 'tool' as const : event.kind === 'result' ? 'result' as const : 'output' as const,
+            name: event.name ? String(event.name) : undefined,
+            text: event.text ? String(event.text) : undefined,
+            output: event.output ? String(event.output) : undefined,
+          }))
         subagents.push({
           id,
           name,
@@ -116,6 +136,11 @@ export function parseSubagentFanOut(value: unknown): SubagentFanOutData | null {
           status,
           summary,
           task,
+          prompt,
+          result,
+          events: events.length > 0 ? events : undefined,
+          startedAt: Number.isFinite(startedAt) && startedAt > 0 ? startedAt : undefined,
+          finishedAt: Number.isFinite(finishedAt) && finishedAt > 0 ? finishedAt : undefined,
           parentAgentId,
           avatar_path,
         })

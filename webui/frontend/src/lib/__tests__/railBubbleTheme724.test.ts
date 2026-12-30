@@ -27,8 +27,15 @@ describe('#724 bubble theme lives in the rail agent menu', () => {
     expect(railMenu).toMatch(/['"]bubble-theme['"]/)
   })
 
-  it('AgentSidebar dispatches setAgentBubbleTheme from the submenu', () => {
-    expect(sidebarSurface).toMatch(/agentBubbleThemeOverrides\(\)/)
+  it('AgentSidebar dispatches the bubble theme from the submenu', () => {
+    // The submenu must resolve through the ONE chain in lib/bubbleTheme rather
+    // than reading a store itself. It used to assert `agentBubbleThemeOverrides()`
+    // here, which pinned the opposite: a sidebar that read the per-SEAT map
+    // directly could only ever describe the seat, so a chat row's submenu
+    // reported the seat's choice as the chat's. `bubbleThemeLayers` is what
+    // answers both levels now; the behaviour it feeds is driven end-to-end in
+    // components/__tests__/RailBubbleThemePerSession.test.tsx.
+    expect(sidebarSurface).toMatch(/bubbleThemeLayers\(/)
     expect(sidebarSurface).toMatch(/setAgentBubbleTheme\(/)
     expect(sidebarSurface).toMatch(/parentId === ['"]bubble-theme['"]/)
   })

@@ -1,4 +1,19 @@
-"""REQ-67: role chrome is the badge only — no row fill/border."""
+"""REQ-67: role chrome is the badge only — no row fill/border.
+
+The badge half of REQ-67 is not asserted in this file and used to be. It was
+asserted by asking whether the row's own ``className`` template spelled
+``os-agent-role-badge`` next to the role class, which stopped being true for a
+reason no substring can express: the badge is ``RoleBadgeIcon``, and that
+component owns the base class and joins the caller's classes onto it. So the
+class list is assembled in two places and exists in neither of them as text.
+
+Both halves of the requirement are still enforced, on the rendered element,
+where the class list actually is:
+``webui/frontend/src/components/__tests__/RoleBadgeClassAssembly.test.tsx``
+asserts that the badge carries the component's base classes, the row's role
+colour class and its layout class, and that the row itself carries no role
+class at all — the property the test below is about.
+"""
 
 import re
 from pathlib import Path
@@ -37,6 +52,12 @@ def test_css_has_no_role_row_fill_or_border():
 
 
 def test_spa_rows_do_not_apply_role_fill_classes():
+    """No role fill class reaches the agent ROW's own class list.
+
+    Scoped to the row, which is what the name says and what the CSS half of this
+    file checks. The badge's own class list is not checkable from here — see the
+    module docstring.
+    """
     # #856 slice G: the row markup moved verbatim into sidebar/rowsRender.tsx.
     tsx = "\n".join(
         p.read_text(encoding="utf-8")
@@ -44,16 +65,6 @@ def test_spa_rows_do_not_apply_role_fill_classes():
     )
     assert "os-agent-row--${role}" not in tsx
     assert "os-agent-row--cos" not in tsx
-    assert "roleCssClass(role)" in tsx
-    assert "os-agent-role-badge" in tsx
-    # Badge still carries the role class (shrink-0 was added for the name-row
-    # pill); the row className does not.
-    badge = re.search(
-        r"className=\{`os-agent-role-badge([^`]*)\$\{roleCssClass\(role\)\}`\}",
-        tsx,
-    )
-    assert badge, "expected role badge className template with roleCssClass"
-    assert badge.group(1).strip() == "shrink-0"
     row_class = re.search(r"const className = `os-agent-row[^`]+`", tsx)
     assert row_class, "expected agent row className template"
     assert not ROLE_ROW_CLASS.search(row_class.group(0))

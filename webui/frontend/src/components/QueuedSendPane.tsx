@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { SendHorizontal, X } from 'lucide-react'
+import { useId, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Pencil, Trash2 } from 'lucide-react'
+import { ALL_MEMBERS_TARGET } from '../lib/teamRosters'
 import { Textarea } from './DaisyUI'
 import {
   QUEUED_PANE_MAX_HEIGHT_CLASS,
@@ -15,24 +16,32 @@ export function QueuedSendPane({
   onChangeText,
   onDelete,
   onHoldIdsChange,
-  interruptible = false,
-  /** #1232: send this specific row now (interrupting if needed) — others stay queued. */
-  onSendImmediately,
+  waitingLabel = "Waiting for turn",
+  sendingRowId,
+  recipientHolds = [],
+  onRequestSend,
 }: {
   rows: QueuedSendRow[]
   maxHeightPx?: number
   onChangeText: (id: string, text: string) => void
   onDelete: (id: string) => void
-  /** #223: drop every queued row ("Clear all") — no backend call. */
   onHoldIdsChange: (ids: string[]) => void
-  /** #198: when true, the top row shows the "enter to interrupt" hint. */
-  interruptible?: boolean
-  /** #1232: per-row immediate send; omit for legacy mounts. */
-  onSendImmediately?: (id: string) => void
+  waitingLabel?: string
+  sendingRowId?: string
+  recipientHolds?: readonly string[]
+  onRequestSend?: (id: string) => void
 }) {
+  const paneId = useId()
   const [editingId, setEditingId] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
   const editorRef = useRef<HTMLTextAreaElement | null>(null)
+  const restoreEditFocus = useRef<string | null>(null)
+
+  const closeEditor = (id: string) => {
+    restoreEditFocus.current = id
+    setEditingId(null)
+    setDraft('')
+  }
 
   useEffect(() => {
     if (editingId && !rows.some((row) => row.id === editingId)) {
@@ -41,10 +50,8 @@ export function QueuedSendPane({
     }
   }, [editingId, rows])
 
-  useEffect(() => {
-    if (!editingId) return
-    const id = window.setTimeout(() => editorRef.current?.focus(), 0)
-    return () => window.clearTimeout(id)
+  useLayoutEffect(() => {
+    if (editingId) editorRef.current?.focus()
   }, [editingId])
 
   const holdIds = useMemo(() => {
@@ -52,8 +59,11 @@ export function QueuedSendPane({
     return [editingId]
   }, [editingId])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     onHoldIdsChange(holdIds)
+    return () => {
+      if (holdIds.length) onHoldIdsChange([])
+    }
   }, [holdIds, onHoldIdsChange])
 
   if (rows.length === 0) return null
@@ -61,9 +71,9 @@ export function QueuedSendPane({
   const maxHeight = maxHeightPx > 0 ? `${maxHeightPx}px` : QUEUED_PANE_MAX_HEIGHT_STYLE
 
   const commitEdit = (id: string) => {
+    if (!draft.trim()) return
     onChangeText(id, draft)
-    setEditingId(null)
-    setDraft('')
+    closeEditor(id)
   }
 
   return (
@@ -78,6 +88,13 @@ export function QueuedSendPane({
       <ul className="os-queued-pane__list" role="list">
         {rows.map((row) => {
           const editing = editingId === row.id
+          const prioritized = sendingRowId === row.id
+          const held = recipientHolds.includes(row.id)
+          const recipientId = row.teamTarget || row.remoteModel || held ? `${paneId}-recipient-${row.id}` : undefined
+          const preview = queuedPreviewText(row.text)
+          const sendLabel = held
+            ? row.remoteModel ? 'Check the original session and model' : 'Select the original recipient to send'
+            : prioritized ? waitingLabel : 'Send now'
           return (
             <li
               key={row.id}
@@ -86,7 +103,18 @@ export function QueuedSendPane({
               data-status="queued"
               data-queued-id={row.id}
             >
-              <span className="badge badge-ghost badge-sm os-queued-row__badge">Queued</span>
+              <span className="badge badge-ghost badge-sm os-queued-row__badge">
+                {row.manualOnly ? 'Retry manually' : 'Queued'}
+              </span>
+              {(row.teamTarget || row.remoteModel || held) && (
+                <span id={recipientId} className="os-queued-row__recipient min-w-0 text-xs [overflow-wrap:anywhere]">
+                  {row.teamTarget
+                    ? `${held ? 'Held for' : 'To'} ${row.teamTarget === ALL_MEMBERS_TARGET ? 'all members' : row.teamTarget}`
+                    : row.remoteModel
+                      ? (held ? 'Held · check the session and model. ' : 'Model · ') + (row.remoteModel.id || 'Session default')
+                      : 'Held · unknown recipient. Copy into a new message to resend.'}
+                </span>
+              )}
               {editing ? (
                 <div className="os-queued-row__editor">
                   <Textarea
@@ -96,17 +124,11 @@ export function QueuedSendPane({
                     className="w-full min-h-16"
                     value={draft}
                     onChange={(event) => setDraft(event.target.value)}
-                    onBlur={() => commitEdit(row.id)}
                     onKeyDown={(event) => {
-                      if (event.key === 'Escape') {
+                      if (event.key === 'Escape' && !event.nativeEvent.isComposing && event.keyCode !== 229) {
                         event.preventDefault()
                         event.stopPropagation()
-                        setEditingId(null)
-                        setDraft('')
-                      }
-                      if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
-                        event.preventDefault()
-                        commitEdit(row.id)
+                        closeEditor(row.id)
                       }
                     }}
                   />
@@ -114,18 +136,14 @@ export function QueuedSendPane({
                     <button
                       type="button"
                       className="btn btn-ghost btn-xs"
-                      onMouseDown={(event) => event.preventDefault()}
-                      onClick={() => {
-                        setEditingId(null)
-                        setDraft('')
-                      }}
+                      onClick={() => closeEditor(row.id)}
                     >
                       Cancel
                     </button>
                     <button
                       type="button"
                       className="btn btn-primary btn-xs"
-                      onMouseDown={(event) => event.preventDefault()}
+                      disabled={!draft.trim()}
                       onClick={() => commitEdit(row.id)}
                     >
                       Save
@@ -139,45 +157,47 @@ export function QueuedSendPane({
                     queuedPreviewIsTruncated(row.text) ? ' is-truncated' : ''
                   }`}
                   title={row.text}
+                  aria-label={'Edit queued message: ' + preview}
+                  disabled={editingId !== null}
+                  ref={(button) => {
+                    if (button && restoreEditFocus.current === row.id) {
+                      restoreEditFocus.current = null
+                      button.focus()
+                    }
+                  }}
                   onClick={() => {
                     setEditingId(row.id)
                     setDraft(row.text)
                   }}
                 >
-                  {queuedPreviewText(row.text)}
+                  <span>{preview}</span>
+                  <Pencil className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 </button>
               )}
-              {interruptible && row.id === rows[0]?.id && (
-                <span
-                  className="os-queued-row__hint kbd kbd-xs"
-                  data-testid="queued-interrupt-hint"
-                  title="Enter on the empty composer interrupts the running turn and sends this"
-                >
-                  ↵ interrupt
-                </span>
-              )}
-              {onSendImmediately ? (
+              {!editing && <div className="os-queued-row__controls">
+                {onRequestSend && (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs os-queued-row__send"
+                    data-testid="queued-row-send"
+                    aria-label={(prioritized ? waitingLabel : 'Send now') + ': ' + preview}
+                    aria-describedby={recipientId}
+                    disabled={held || Boolean(sendingRowId)}
+                    title={sendLabel}
+                    onClick={() => onRequestSend(row.id)}
+                  >
+                    {prioritized ? waitingLabel : 'Send Now'}
+                  </button>
+                )}
                 <button
                   type="button"
-                  className="btn btn-ghost btn-xs btn-square os-queued-row__send"
-                  data-testid="queued-row-send"
-                  aria-label="Send queued message immediately"
-                  title="Send immediately"
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => onSendImmediately(row.id)}
+                  className="btn btn-ghost btn-xs btn-square os-queued-row__remove"
+                  aria-label={'Delete queued message: ' + preview}
+                  onClick={() => onDelete(row.id)}
                 >
-                  <SendHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
-              ) : null}
-              <button
-                type="button"
-                className="btn btn-ghost btn-xs btn-square os-queued-row__remove"
-                aria-label="Remove queued message"
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => onDelete(row.id)}
-              >
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
+              </div>}
             </li>
           )
         })}

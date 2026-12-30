@@ -99,6 +99,7 @@ from swarm.core.llm_profile_probe import (
     hint_for,
 )
 from swarm.core.llm_profile_probe import sanitize_ui_warning as _sanitize_hint
+from swarm.core import provider_vendors as vendor_vendors
 from swarm.core.remotes import (
     HttpResult,
     _looks_like_forbidden_llm_proxy,
@@ -158,21 +159,29 @@ CLI_FLEET_SEAT_IDS: frozenset[str] = frozenset(
 )
 
 #: Display names for the LiteLLM ``custom_llm_provider`` slugs seen on this
-#: gateway. A slug we have never seen renders as itself (slugified), so an
-#: unrecognised vendor is still *named* rather than silently dropped — dropping
-#: it would understate the pool, which is the direction this module must not err.
+#: gateway. Derived from :mod:`swarm.core.provider_vendors` for the vendors the
+#: catalogue declares, and slugified for every other slug — this gateway reports
+#: slugs OpenRig has never heard of (``nvidia_nim``, ``custom_openai``,
+#: ``cloudflare``), and a slug we have never seen renders as itself rather than
+#: being silently dropped, because dropping it would understate the pool, which
+#: is the direction this module must not err.
+#:
+#: Kept as a module-level mapping because callers and tests read it directly;
+#: what is *in* it is no longer hand-maintained.
 _VENDOR_LABELS: dict[str, str] = {
-    "nvidia_nim": "nvidia-nim",
-    "custom_openai": "custom-openai",
-    "openai": "openai",
-    "groq": "groq",
-    "gemini": "gemini",
-    "cloudflare": "cloudflare",
-    "anthropic": "anthropic",
-    "mistral": "mistral",
-    "bedrock": "bedrock",
-    "vertex_ai": "vertex-ai",
-    "azure": "azure",
+    key: key.replace("_", "-")
+    for key in (
+        *(v.key for v in vendor_vendors.VENDORS),
+        *(alias for v in vendor_vendors.VENDORS for alias in v.routing_aliases),
+        # Slugs this gateway reports that OpenRig does not vendor. Listed so the
+        # mapping is complete for every slug seen in production, and so a future
+        # one that *is* vendored resolves through the catalogue above instead.
+        "nvidia_nim",
+        "custom_openai",
+        "gemini",
+        "vertex_ai",
+        "cloudflare",
+    )
 }
 
 

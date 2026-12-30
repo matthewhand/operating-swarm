@@ -67,7 +67,11 @@ def _seed_source(agent_id: str = "storefront-bee") -> None:
             "display_name": "Storefront Bee",
             "description": "Short storefront blurb for the rail and pack card.",
             "title": "Guide",
-            "role": "support",
+            # An assignable role, like the shipped fixture and its frontend
+            # mirror: #1762 refuses a NEW retired-role assignment, and this
+            # seeds a fresh seat. `support` here raised ValueError at
+            # `agent_settings._reject_new_retired_role` on every import test.
+            "role": "advisor",
             "avatar_shape": "hexagon",
             "avatar_color": "#f59e0b",
             "avatar_path": "/avatars/bee/bee-profile-worker.svg",

@@ -131,16 +131,6 @@ class TestOperateRouting:
         assert out == "OK"  # adapter forwards the impl's result unchanged
         m.assert_called_once()
 
-    def test_registered_kind_routes_through_registry(self):
-        from swarm.core import remotes
-
-        spec = _spec("omb")
-        with patch.object(remotes, "load_remote", return_value=spec), \
-                patch.object(remotes, "is_configured", return_value=True), \
-                patch.object(remotes, "_omb_list", return_value="OK") as m:
-            remotes.operate("omb", "list", timeout=8.0)
-        m.assert_called_once()
-
     def test_trueforge_routines_route_through_adapter(self):
         from swarm.core import remotes
 
@@ -197,23 +187,23 @@ class TestSlice2Forwarding:
             HerdrAdapter(spec, config={"c": 1}).list(6.0, query="p")
         m.assert_called_once_with(spec, 6.0, {"c": 1})
 
-    def test_herdr_send_forwards_target_and_config(self):
+    def test_herdr_legacy_send_is_refused_without_transport(self):
         from swarm.core import remotes
         from swarm.remotes.herdr import HerdrAdapter
 
         spec = _spec("herdr")
         with patch.object(remotes, "_herdr_send", return_value="S") as m:
-            HerdrAdapter(spec, config={"c": 1}).send("hi", 7.0, target="w3:p1")
-        m.assert_called_once_with(spec, "hi", "w3:p1", 7.0, {"c": 1})
+            assert not HerdrAdapter(spec, config={"c": 1}).send("hi", 7.0, target="w3:p1").ok
+        m.assert_not_called()
 
-    def test_herdr_interrogate_forwards(self):
+    def test_herdr_legacy_interrogate_is_refused_without_transport(self):
         from swarm.core import remotes
         from swarm.remotes.herdr import HerdrAdapter
 
         spec = _spec("herdr")
         with patch.object(remotes, "_herdr_interrogate", return_value="I") as m:
-            HerdrAdapter(spec, config=None).interrogate("w3:p1", 8.0, {"c": 1})
-        m.assert_called_once_with(spec, "w3:p1", 8.0, {"c": 1})
+            assert not HerdrAdapter(spec, config=None).interrogate("w3:p1", 8.0, {"c": 1}).ok
+        m.assert_not_called()
 
     def test_hermes_list_ignores_query(self):
         from swarm.core import remotes
@@ -282,9 +272,9 @@ class TestSlice2Forwarding:
 
     @pytest.mark.parametrize(
         "kind,module,cls",
-        [("omb", "swarm.remotes.omb", "OmbAdapter"), ("rakazo", "swarm.remotes.rakazo", "RakazoAdapter"), ("swarm", "swarm.remotes.swarm", "SwarmAdapter")],
+        [("omb", "swarm.remotes.omb", "OmbAdapter"), ("rakazo", "swarm.remotes.rakazo", "RakazoAdapter")],
     )
-    def test_omb_rakazo_swarm_forward_positionally(self, kind, module, cls):
+    def test_omb_rakazo_forward_positionally(self, kind, module, cls):
         import importlib
 
         from swarm.core import remotes
@@ -297,12 +287,26 @@ class TestSlice2Forwarding:
             adapter_cls(spec).list(8.0, query="q")
             adapter_cls(spec).send("hi", 9.0, target="t", session_id="s1")
         ml.assert_called_once_with(spec, 8.0)
-        if kind == "swarm":
-            # OS-peer send forwards the stored child thread so a follow-up turn
-            # lands in the same conversation (conversation_id on the payload).
-            ms.assert_called_once_with(spec, "hi", "t", 9.0, session_id="s1")
-        else:
-            ms.assert_called_once_with(spec, "hi", "t", 9.0)
+        ms.assert_called_once_with(spec, "hi", "t", 9.0)
+
+    def test_swarm_forwards_the_session_id_rather_than_dropping_it(self):
+        """A nested swarm's session id IS the child's ``resp_*`` id.
+
+        It used to be asserted away alongside omb/rakazo, which was true only
+        while a swarm send carried no session at all. Swallowing it now would
+        silently turn every continuation into a first turn, so swarm is asserted
+        on its own: the id reaches the impl, by keyword.
+        """
+        from swarm.core import remotes
+        from swarm.remotes.swarm import SwarmAdapter
+
+        spec = _spec("swarm")
+        with patch.object(remotes, "_swarm_list", return_value="L") as ml, \
+                patch.object(remotes, "_swarm_send", return_value="S") as ms:
+            SwarmAdapter(spec).list(8.0, query="q")
+            SwarmAdapter(spec).send("hi", 9.0, target="t", session_id="resp_child_7")
+        ml.assert_called_once_with(spec, 8.0)
+        ms.assert_called_once_with(spec, "hi", "t", 9.0, session_id="resp_child_7")
 
 
 class TestSlice2Operate:

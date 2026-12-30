@@ -213,6 +213,24 @@ async def _capture_runner(agent=None, instruction=None, **kwargs):
     return _ProfileResult()
 
 
+def _assert_timezone_then_operator_card(instructions: str) -> None:
+    """Time awareness owns the first line. The About me card is the next block, once."""
+    first, newline, rest = instructions.partition("\n")
+    assert newline == "\n"
+    assert first.startswith("User timezone:")
+    assert rest.startswith("\n" + OPERATOR_PROFILE_PREFIX)
+    assert instructions.count(OPERATOR_PROFILE_PREFIX) == 1
+
+
+def _assert_turn_is_exactly_hello(instruction: str) -> None:
+    """The runner sees one stamped user turn whose text is exactly hello."""
+    from swarm.core.time_awareness import is_already_stamped, strip_message_timestamp
+
+    assert isinstance(instruction, str)
+    assert is_already_stamped(instruction)
+    assert strip_message_timestamp(instruction) == "hello"
+
+
 ROUTER_MODULE = "swarm.blueprints.agent_router.blueprint_agent_router"
 
 
@@ -252,6 +270,9 @@ async def test_api_kind_run_keeps_operator_card_on_instructions(monkeypatch):
     from swarm.core.kind_bases import ApiKindBase
 
     monkeypatch.delenv("SWARM_TEST_MODE", raising=False)
+    monkeypatch.setenv("LITELLM_BASE_URL", "https://example.invalid/operator/v1")
+    monkeypatch.setenv("LITELLM_API_KEY", "operator-fixture-only")
+    monkeypatch.setenv("LITELLM_MODEL", "operator-fixture-model")
     monkeypatch.setattr(agents.Runner, "run", staticmethod(_capture_runner))
 
     class StubApi(ApiKindBase):
@@ -268,12 +289,10 @@ async def test_api_kind_run_keeps_operator_card_on_instructions(monkeypatch):
     chunks = [c async for c in bp.run(messages)]
     assert chunks[-1]["final"] is True
     seen = _capture_runner.seen
-    assert seen["instructions"].startswith(OPERATOR_PROFILE_PREFIX)
+    _assert_timezone_then_operator_card(seen["instructions"])
     assert "Ada" in seen["instructions"]
     assert "Base instructions." in seen["instructions"]
-    # The operator card still reaches instructions, and the full conversation
-    # now reaches Runner instead of silently dropping earlier turns.
-    assert seen["instruction"] == messages
+    _assert_turn_is_exactly_hello(seen["instruction"])
 
 
 @pytest.mark.asyncio
@@ -295,11 +314,11 @@ async def test_chatbot_run_keeps_operator_card_on_instructions(monkeypatch):
     chunks = [c async for c in bp.run(messages)]
     assert chunks[-1]["final"] is True
     seen = _capture_runner.seen
-    assert seen["instructions"].startswith(OPERATOR_PROFILE_PREFIX)
+    _assert_timezone_then_operator_card(seen["instructions"])
     assert "Ada" in seen["instructions"]
     assert "Be brief." in seen["instructions"]
     assert "helpful chatbot" in seen["instructions"]
-    assert seen["instruction"] == "hello"
+    _assert_turn_is_exactly_hello(seen["instruction"])
 
 
 @pytest.mark.asyncio

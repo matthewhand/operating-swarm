@@ -1,0 +1,933 @@
+{
+  "format": "oswarm-model-replay/v1",
+  "provenance": "local-model-synthetic-prompt",
+  "model_revision": "recorded-local/fd9d86fbd332a100/v1",
+  "recording": {
+    "model": "fixture-local-model",
+    "provider": "llamacpp",
+    "seed": 17,
+    "temperature": 0,
+    "max_tokens_per_call": 96,
+    "elapsed_s": 5.86,
+    "model_identity_sha256": "fd9d86fbd332a1007b2e58175ddc52b043b2c7854441fb6c869694755761db9e"
+  },
+  "cases": [
+    {
+      "path": "/v1/chat/completions",
+      "request": {
+        "model": "fixture-local-model",
+        "messages": [
+          {
+            "role": "user",
+            "content": "Use fixture_lookup exactly once to obtain a color. After the tool result, answer only with the returned color."
+          }
+        ],
+        "seed": 17,
+        "temperature": 0,
+        "max_tokens": 96,
+        "tools": [
+          {
+            "type": "function",
+            "function": {
+              "name": "fixture_lookup",
+              "description": "Return a fixed synthetic color",
+              "parameters": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+              }
+            }
+          }
+        ],
+        "tool_choice": {
+          "type": "function",
+          "function": {
+            "name": "fixture_lookup"
+          }
+        },
+        "stream": true
+      },
+      "request_key": "ed1c70374310baed38743250732043b8d88bcd0c8c8fd6e61bae15639f1a372b",
+      "status": 200,
+      "response_type": "sse",
+      "response": [
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "role": "assistant",
+                "content": null
+              }
+            }
+          ],
+          "created": 1798536018,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": "Use"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": " fixture"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": "_lookup"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": " exactly"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": " once"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": " to"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": " obtain"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": " a"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": " color"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": "."
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": " After"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": " tool"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": " result"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": ","
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": " answer"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": " only"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": " with"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": " returned"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": " color"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": ".\n\n"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": "We"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": " need"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": " to"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": " call"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": " fixture"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": "_lookup"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": " exactly"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": " once"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "reasoning_content": "."
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "content": "I'll"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "content": " call"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "content": " fixture"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "content": "_lookup"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "content": " once"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "content": " to"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "content": " obtain"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "content": " the"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "content": " color"
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "content": "."
+              }
+            }
+          ],
+          "created": 1798536019,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "id": "ymnnvlwo2Snr6agp27i5aka5wON232G3",
+                    "type": "function",
+                    "function": {
+                      "name": "fixture_lookup",
+                      "arguments": "{"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1798536020,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": null,
+              "index": 0,
+              "delta": {
+                "tool_calls": [
+                  {
+                    "index": 0,
+                    "function": {
+                      "arguments": "}"
+                    }
+                  }
+                ]
+              }
+            }
+          ],
+          "created": 1798536020,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk"
+        },
+        {
+          "choices": [
+            {
+              "finish_reason": "tool_calls",
+              "index": 0,
+              "delta": {}
+            }
+          ],
+          "created": 1798536020,
+          "id": "chatcmpl-ghuKU7q1WocJHD3qS2oGJJArMvx63cj0",
+          "model": "fixture-local-model",
+          "system_fingerprint": "b1-b4db4eb",
+          "object": "chat.completion.chunk",
+          "timings": {
+            "cache_n": 0,
+            "prompt_n": 666,
+            "prompt_ms": 2244.554,
+            "prompt_per_token_ms": 3.3702012012012013,
+            "prompt_per_second": 296.7181898942953,
+            "predicted_n": 83,
+            "predicted_ms": 1394.196,
+            "predicted_per_token_ms": 17.00239024390244,
+            "predicted_per_second": 58.81525983434181,
+            "draft_n": 91,
+            "draft_n_accepted": 69
+          },
+          "__lmstudio": {
+            "model_input": "<|begin_of_text|><|start|>system<|message|>You are an open source large language model trained by Meta Superintelligence Labs\n\nKnowledge cutoff: 2026-02-28.\n\nCurrent date: 2026-12-29.\n\nIn this environment you have access to a set of tools you can use to answer the user's question.\n\nYou can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\nString and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\nHere are the functions available in JSONSchema format:\n// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas\n{\"name\": \"fixture_lookup\", \"description\": \"Return a fixed synthetic color\", \"parameters\": {\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}}\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\nto=example_tool_name_1.example_function_name_1\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nto=example_tool_name_2.example_function_name_2\n\n<atem:function_calls>\n<atem:invoke name=\"example_tool_name_2.example_function_name_2\">\n<atem:parameter name=\"example_parameter_2\">This is the value for the second parameter\nthat can span\n\"multiple\" lines\n</atem:parameter>\n<atem:parameter name=\"example_parameter_3\">value_3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>\n\nTool Use Constraints:\nYou can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.\n\nReasoning strength: 512.\n\nUse the appropriate recipient for each message:\n\n- \"self\": private reasoning and tool planning.\n- \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n- \"tool\" or \"[tool name]\": the name of the tool to call.\n- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., fixture_lookup)\", \"user\".<|eot|><|start|>user<|message|>Use fixture_lookup exactly once to obtain a color. After the tool result, answer only with the returned color.<|eot|><|start|>assistant",
+            "model_output": " to=self<|message|>Use fixture_lookup exactly once to obtain a color. After tool result, answer only with returned color.\n\nWe need to call fixture_lookup exactly once.<|eom|><|start|>assistant to=commentary<|message|>I'll call fixture_lookup once to obtain the color.<|eom|><|start|>assistant to=fixture_lookup<|message|><atem:function_calls>\n<atem:invoke name=\"fixture_lookup\">\n</atem:invoke>\n</atem:function_calls><|eot|>",
+            "stop_type": "eos",
+            "stopping_word": "",
+            "tokens_predicted": 83,
+            "truncated": false,
+            "generation_settings": {
+              "seed": 17,
+              "temperature": 0.0,
+              "dynatemp_range": 0.0,
+              "dynatemp_exponent": 1.0,
+              "top_k": 64,
+              "top_p": 0.949999988079071,
+              "min_p": 0.05000000074505806,
+              "top_n_sigma": -1.0,
+              "xtc_probability": 0.0,
+              "xtc_threshold": 0.10000000149011612,
+              "typical_p": 1.0,
+              "repeat_last_n": 64,
+              "repeat_penalty": 1.0,
+              "presence_penalty": 0.0,
+              "frequency_penalty": 0.0,
+              "dry_multiplier": 0.0,
+              "dry_base": 1.75,
+              "dry_allowed_length": 2,
+              "dry_penalty_last_n": 64,
+              "dry_sequence_breakers": [
+                "\n",
+                ":",
+                "\"",
+                "*"
+              ],
+              "mirostat": 0,
+              "mirostat_tau": 5.0,
+              "mirostat_eta": 0.10000000149011612,
+              "adaptive_target": -1.0,
+              "adaptive_decay": 0.8999999761581421,
+              "stop": [],
+              "max_tokens": 96,
+              "n_predict": 96,
+              "n_keep": 0,
+              "n_discard": 0,
+              "ignore_eos": false,
+              "stream": true,
+              "logit_bias": [],
+              "n_probs": 0,
+              "min_keep": 0,
+              "grammar": "analysis ::= \" to=self<|message|>\" until-5 \"<|eom|>\"\naside ::= analysis | preamble\npreamble ::= \" to=commentary<|message|>\" until-15 \"<|eom|>\"\nroot ::= (start aside)* start tool-call\nspace ::= | \" \" | \"\\n\"{1,2} [ \\t]{0,20}\nstart ::= \"<|start|>assistant\"\ntool-0 ::= (\" to=\" until-47 \"<|message|><atem:function_calls>\" space \"<atem:invoke name=\\\"\" \"fixture_lookup\" \"\\\">\" space) space space (\"</atem:invoke>\" space \"</atem:function_calls>\")\ntool-call ::= (tool-0) (\"<|eom|>\" start (tool-0))*\nuntil-15 ::= | [<] until-15-01 | [^<] until-15\nuntil-15-01 ::= | [<] until-15-01 | [|] until-15-02 | [^<|] until-15\nuntil-15-02 ::= | [<] until-15-01 | [e] until-15-03 | [^<e] until-15\nuntil-15-03 ::= | [<] until-15-01 | [o] until-15-04 | [^<o] until-15\nuntil-15-04 ::= | [<] until-15-01 | [m] until-15-05 | [^<m] until-15\nuntil-15-05 ::= | [<] until-15-01 | [|] until-15-06 | [^<|] until-15\nuntil-15-06 ::= | [<] until-15-01 | [^<>] until-15\nuntil-47 ::= | [<] until-47-01 | [^<] until-47\nuntil-47-01 ::= | [<] until-47-01 | [|] until-47-02 | [^<|] until-47\nuntil-47-02 ::= | [<] until-47-01 | [m] until-47-03 | [^<m] until-47\nuntil-47-03 ::= | [<] until-47-01 | [e] until-47-04 | [^<e] until-47\nuntil-47-04 ::= | [<] until-47-01 | [s] until-47-05 | [^<s] until-47\nuntil-47-05 ::= | [<] until-47-01 | [s] until-47-06 | [^<s] until-47\nuntil-47-06 ::= | [<] until-47-01 | [a] until-47-07 | [^<a] until-47\nuntil-47-07 ::= | [<] until-47-01 | [g] until-47-08 | [^<g] until-47\nuntil-47-08 ::= | [<] until-47-01 | [e] until-47-09 | [^<e] until-47\nuntil-47-09 ::= | [<] until-47-01 | [|] until-47-10 | [^<|] until-47\nuntil-47-10 ::= | [<] until-47-01 | [^<>] until-47\nuntil-5 ::= | [<] until-5-01 | [^<] until-5\nuntil-5-01 ::= | [<] until-5-01 | [|] until-5-02 | [^<|] until-5\nuntil-5-02 ::= | [<] until-5-01 | [e] until-5-03 | [^<e] until-5\nuntil-5-03 ::= | [<] until-5-01 | [o] until-5-04 | [^<o] until-5\nuntil-5-04 ::= | [<] until-5-01 | [m] until-5-05 | [^<m] until-5\nuntil-5-05 ::= | [<] until-5-01 | [|] until-5-06 | [^<|] until-5\nuntil-5-06 ::= | [<] until-5-01 | [^<>] until-5\n",
+              "grammar_lazy": false,
+              "grammar_triggers": [
+                {
+                  "type": 2,
+                  "value": "<\\|start\\|>assistant( to=(?!self<\\|message\\|>)(?!commentary<\\|message\\|>)(?!user<\\|message\\|>)[^<]*?<\\|message\\|>)"
+                }
+              ],
+              "preserved_tokens": [
+                200007,
+                200008,
+                200022,
+                200023
+              ],
+              "chat_format": "peg-native",
+              "reasoning_format": "deepseek",
+              "reasoning_in_content": false,
+              "generation_prompt": "<|start|>assistant",
+              "samplers": [
+                "penalties",
+                "dry",
+                "top_n_sigma",
+                "top_k",
+                "typ_p",
+                "top_p",
+                "min_p",
+                "xtc",
+                "temperature"
+              ],
+              "speculative.types": "none,draft-dflash2",
+              "timings_per_token": false,
+              "post_sampling_probs": false,
+              "backend_sampling": false,
+              "lora": []
+            }
+          }
+        }
+      ]
+    },
+    {
+      "path": "/v1/chat/completions",
+      "request": {
+        "model": "fixture-local-model",
+        "messages": [
+          {
+            "role": "user",
+            "content": "Use fixture_lookup exactly once to obtain a color. After the tool result, answer only with the returned color."
+          },
+          {
+            "role": "assistant",
+            "tool_calls": [
+              {
+                "id": "ymnnvlwo2Snr6agp27i5aka5wON232G3",
+                "type": "function",
+                "function": {
+                  "name": "fixture_lookup",
+                  "arguments": "{}"
+                }
+              }
+            ]
+          },
+          {
+            "role": "tool",
+            "tool_call_id": "ymnnvlwo2Snr6agp27i5aka5wON232G3",
+            "content": "BLUE"
+          }
+        ],
+        "seed": 17,
+        "temperature": 0,
+        "max_tokens": 96
+      },
+      "request_key": "4ca6e13e0e987ee1ce06f9ad3d84e68e0e846b5d2fca5fe4d7e298fa9a5ca75d",
+      "status": 200,
+      "response_type": "json",
+      "response": {
+        "choices": [
+          {
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {
+              "role": "assistant",
+              "content": "BLUE",
+              "reasoning_content": "Use fixture_lookup exactly once to obtain a color. After the tool result, answer only with the returned color.\n\nWe called fixture_lookup, got BLUE.\n\nNow answer only with the returned color.\n\nSo output: BLUE\n\nProbably exactly that."
+            }
+          }
+        ],
+        "created": 1798536022,
+        "model": "fixture-local-model",
+        "system_fingerprint": "b1-b4db4eb",
+        "object": "chat.completion",
+        "usage": {
+          "completion_tokens": 58,
+          "prompt_tokens": 226,
+          "total_tokens": 284,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          }
+        },
+        "id": "chatcmpl-dL1lNw2ijmhRZurWk4TTzvfReQ38Yh9s",
+        "timings": {
+          "cache_n": 0,
+          "prompt_n": 226,
+          "prompt_ms": 899.142,
+          "prompt_per_token_ms": 3.978504424778761,
+          "prompt_per_second": 251.3507321424202,
+          "predicted_n": 58,
+          "predicted_ms": 1180.9,
+          "predicted_per_token_ms": 20.717543859649126,
+          "predicted_per_second": 48.26826996358709,
+          "draft_n": 77,
+          "draft_n_accepted": 46
+        }
+      }
+    }
+  ]
+}

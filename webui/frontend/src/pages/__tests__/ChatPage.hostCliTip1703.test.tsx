@@ -129,6 +129,8 @@ describe('ChatPage #1703 host CLI detected tip', () => {
     await openChat(cliAgentsPayload(['opencode']))
     const tip = await screen.findByTestId('host-cli-tip')
     expect(screen.getByTestId('host-cli-tip-title')).toHaveTextContent('opencode detected')
+    expect(tip).toHaveTextContent('Operating Swarm found opencode in its server or container environment.')
+    expect(tip).not.toHaveTextContent('OpenRig')
     expect(tip).toHaveAttribute('data-cli', 'opencode')
     // Chat stays fully usable behind the tip.
     expect(screen.getByRole('textbox', { name: 'Chat message' })).toBeInTheDocument()
@@ -209,7 +211,24 @@ describe('ChatPage #1703 host CLI detected tip', () => {
     await openChat()
     const composer = await screen.findByRole('textbox', { name: 'Chat message' })
     expect(await screen.findByTestId('host-cli-tip')).toBeInTheDocument()
-    fireEvent.keyDown(composer, { key: 'Escape' })
+    // A blocking overlay owns Escape. An ordinary popover must not trap it.
+    const modal = document.createElement('dialog')
+    const overlay = document.createElement('div')
+    document.body.append(modal, overlay)
+    try {
+      modal.open = true
+      fireEvent.keyDown(composer, { key: 'Escape' })
+      expect(screen.getByTestId('host-cli-tip')).toBeInTheDocument()
+      modal.remove()
+      overlay.setAttribute('role', 'alertdialog')
+      fireEvent.keyDown(composer, { key: 'Escape' })
+      expect(screen.getByTestId('host-cli-tip')).toBeInTheDocument()
+      overlay.setAttribute('role', 'dialog')
+      fireEvent.keyDown(composer, { key: 'Escape' })
+    } finally {
+      modal.remove()
+      overlay.remove()
+    }
     await waitFor(() => {
       expect(screen.queryByTestId('host-cli-tip')).not.toBeInTheDocument()
     })

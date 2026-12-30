@@ -1,4 +1,4 @@
-"""#858 & #860: Assist APIs for prompt enhancement and inline autocompletion."""
+"""&: Assist APIs for prompt enhancement and inline autocompletion."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from drf_spectacular.utils import extend_schema
 from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from swarm.auth import api_permission_classes
 
 from swarm.core.llm_assist import enhance_user_prompt
 from swarm.core.llm_autocomplete import generate_autocomplete
@@ -20,7 +21,8 @@ logger = logging.getLogger(__name__)
 class EnhancePromptAPIView(APIView):
     """POST /v1/assist/enhance-prompt — expand and refine draft prompt via tiny model."""
 
-    permission_classes = SETTINGS_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_assist_enhance_prompt",
@@ -56,7 +58,8 @@ class EnhancePromptAPIView(APIView):
 class ChatAutocompleteAPIView(APIView):
     """POST /v1/chat/autocomplete — inline ghost text completions via autocomplete model."""
 
-    permission_classes = SETTINGS_API_PERMISSIONS
+    def get_permissions(self):
+        return [perm() for perm in api_permission_classes()]
 
     @extend_schema(
         operation_id="v1_chat_autocomplete",

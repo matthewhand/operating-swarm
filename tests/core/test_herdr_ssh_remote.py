@@ -109,9 +109,10 @@ def test_persist_refuses_private_key_and_http_remote(tmp_path: Path):
             ssh_identity_env="-----BEGIN OPENSSH PRIVATE KEY-----\nbogus\n",
             config_path=cfg,
         )
-    with pytest.raises(remotes_core.RemoteError, match="SSH-shaped"):
+    with pytest.raises(remotes_core.RemoteError, match="does not accept a base_url"):
         remotes_core.persist_remote(
             "herdr",
+            herdr_mode="local",
             base_url="http://herdr.example.test:9",
             config_path=cfg,
         )
@@ -143,7 +144,7 @@ def test_missing_ssh_config_is_clear_error():
     assert "ssh_host" in listed.detail or "SSH-shaped" in listed.detail
 
 
-def test_local_herdr_health_list_send_without_ssh():
+def test_local_herdr_health_list_and_legacy_dispatch_refused_without_ssh():
     cfg = {"remotes": {"herdr": {"herdr_mode": "local"}}}
     calls: list[list[str]] = []
 
@@ -177,15 +178,15 @@ def test_local_herdr_health_list_send_without_ssh():
     assert "no SSH" in health.detail
     assert listed.ok is True
     assert listed.data["members"][0]["name"] == "w3:p1"
-    assert sent.ok is True
-    assert probed.ok is True
+    assert not sent.ok and not probed.ok
+    assert not any("prompt" in argv or "read" in argv for argv in calls)
     for argv in calls:
         assert argv[0] == "herdr"
         assert "ssh" not in argv
         assert "--remote" not in argv
 
 
-def test_remote_herdr_health_list_send_interrogate_over_stub_ssh():
+def test_remote_herdr_health_list_and_legacy_dispatch_refused_over_stub_ssh():
     cfg = {
         "remotes": {
             "herdr": {
@@ -213,17 +214,64 @@ def test_remote_herdr_health_list_send_interrogate_over_stub_ssh():
     assert "ssh herdr@herdr.example.test" in health.detail
     assert listed.ok is True
     assert [m["name"] for m in listed.data["members"]] == ["w3:p1", "w3"]
-    assert sent.ok is True
-    # #470 send contract: the reply is pane text read after the wait, and the
-    # detail names the hop — the agent_prompted ACK alone is not a reply.
-    assert sent.detail == "Herdr reply from w3:p1 via ssh herdr@herdr.example.test"
-    assert sent.data["text"] == "grok: HERDR_PING_OK acknowledged"
-    assert probed.ok is True
-    assert probed.data["target"] == "w3:p1"
+    assert not sent.ok and not probed.ok
     ssh_calls = [c for client in spies for c in getattr(client, "_test_calls", [])]
     assert ssh_calls
+    assert not any("prompt" in remote_command_from_ssh_argv(call) or "read" in remote_command_from_ssh_argv(call) for call in ssh_calls)
     assert all(call[0] == "ssh" for call in ssh_calls)
     assert any(remote_command_from_ssh_argv(call)[:2] == ["herdr", "agent"] for call in ssh_calls)
+
+
+def _probe_adapter_spec(monkeypatch):
+    seen: dict = {}
+
+    class _Adapter:
+        def __init__(self, spec, config=None):
+            del config
+            seen["ssh_agent"] = spec.ssh_agent
+
+        def health(self, _timeout):
+            return remotes_core.HealthResult(remote="herdr", ok=True, state="UP", detail="stub")
+
+    monkeypatch.setattr(
+        "swarm.remotes.registry.create_remote_adapter",
+        lambda spec, config=None: _Adapter(spec, config),
+    )
+    return seen
+
+
+def test_unsaved_herdr_probe_treats_ssh_agent_false_string_as_off(monkeypatch):
+    """Pre-save probe must use the same boolean coercion as persist.
+
+    ``bool("false")`` is True, so a form value of ``false`` used to probe with
+    the SSH agent enabled.
+    """
+    monkeypatch.delenv("HERDR_SSH_AGENT", raising=False)
+    seen = _probe_adapter_spec(monkeypatch)
+    result = remotes_core.probe_candidate_remote(
+        kind="herdr",
+        herdr_mode="ssh",
+        ssh_host="herdr.example.test",
+        ssh_user="herdr",
+        ssh_agent="false",
+    )
+    assert seen["ssh_agent"] is False
+    assert result.ok is True
+
+
+def test_unsaved_herdr_probe_lets_ssh_agent_env_override_the_form(monkeypatch):
+    """A saved load applies ``HERDR_SSH_AGENT``. The unsaved probe must match."""
+    monkeypatch.setenv("HERDR_SSH_AGENT", "0")
+    seen = _probe_adapter_spec(monkeypatch)
+    result = remotes_core.probe_candidate_remote(
+        kind="herdr",
+        herdr_mode="ssh",
+        ssh_host="herdr.example.test",
+        ssh_user="herdr",
+        ssh_agent=True,
+    )
+    assert seen["ssh_agent"] is False
+    assert result.ok is True
 
 
 def test_http_remotes_unchanged_by_herdr_ssh_fields():

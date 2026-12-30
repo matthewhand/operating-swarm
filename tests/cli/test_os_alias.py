@@ -1,8 +1,9 @@
-"""`os` is a shortcut for `os-cli`; bare invocation opens the TUI."""
+"""Preferred `oswarm` and legacy command names share one Typer app."""
 
 from __future__ import annotations
 
 from pathlib import Path
+import tomllib
 
 from typer.testing import CliRunner
 
@@ -12,17 +13,25 @@ REPO = Path(__file__).resolve().parents[2]
 runner = CliRunner()
 
 
-def test_pyproject_ships_os_as_os_cli_alias():
-    text = (REPO / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'os-cli = "swarm.core.swarm_cli:app"' in text
-    assert 'os = "swarm.core.swarm_cli:app"' in text
+def test_package_registers_one_callable_under_preferred_and_legacy_cli_names():
+    config = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
+    scripts = config["project"]["scripts"]
+    for name in ("oswarm", "os-cli", "os"):
+        assert scripts[name] == "swarm.core.swarm_cli:app"
+    # API/service CLI is a separate executable and must not be altered by
+    # renaming the interactive command.
+    assert scripts["os-api"] == "swarm.core.swarm_api:main"
 
 
-def test_root_help_names_os_shortcut_and_lists_tui_and_chat():
+def test_root_help_names_oswarm_and_legacy_aliases_and_lists_tui_and_chat():
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0, result.stderr
     out = result.stdout
-    assert "shortcut" in out.lower() or "`os`" in out
+    # Typer/Rich can render Markdown backticks as styled text or raw text.
+    # Assert the message, not a particular terminal formatting implementation.
+    assert "oswarm" in out.lower()
+    assert "os-cli" in out.lower()
+    assert "legacy" in out.lower()
     assert "tui" in out
     assert "chat" in out
 

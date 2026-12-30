@@ -21,6 +21,10 @@ test('Rail avatar theme offers an enabled 3D robot option (REQ-194 Phase 1)', as
   const themes = dialog.getByTestId('installed-avatar-themes')
   await expect(themes).toBeVisible()
 
+  // 3D robot is an advanced look. It stays out of the everyday checklist until
+  // that disclosure is opened; the install itself is unchanged.
+  await expect(themes.getByRole('checkbox', { name: '3D robot' })).toHaveCount(0)
+  await themes.getByText('Advanced / legacy looks').click()
   const robot3d = themes.getByRole('checkbox', { name: '3D robot' })
   await expect(robot3d).toBeVisible()
   await expect(robot3d).not.toBeDisabled()

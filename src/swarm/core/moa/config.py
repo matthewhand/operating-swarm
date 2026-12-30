@@ -36,14 +36,14 @@ from typing import Any
 # (backend + seats [+ fake_responses for CI]). Team mode is CLI/model-path, not
 # a preset field — see module docstring.
 DEFAULT_MOA_BLOCK: dict[str, Any] = {
-    "backend": "grok",
+    "backend": "",  # Require an explicit live provider.
     "participants": ["analyst", "critic"],
     "permission": "approve-reads",
     "default_timeout": 300,
     "presets": {
-        # Live multi-seat Grok panel (same as top-level defaults).
+        # Unconfigured until the owner selects a live backend.
         "default": {
-            "backend": "grok",
+            "backend": "",
             "participants": ["analyst", "critic"],
         },
         # Deterministic panel for CI / Open WebUI smoke (no live CLI).
@@ -75,7 +75,6 @@ OPENWEBUI_MOA_CONNECTION: dict[str, Any] = {
     "base_url": "http://localhost:8000/v1",
     "api_key": "${SWARM_API_KEY}",
     "params": {
-        "backend": "grok",
         "participants": ["analyst", "critic"],
     },
     "notes": (

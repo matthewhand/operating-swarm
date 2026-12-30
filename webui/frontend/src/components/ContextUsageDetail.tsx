@@ -48,7 +48,7 @@ function BreakdownRow({ label, value }: { label: string; value: number }) {
     <div className="flex items-center justify-between gap-3 text-xs">
       <span className="text-base-content/70">{label}</span>
       <span className="tabular-nums font-medium" data-testid={`context-usage-${label.toLowerCase().replace(/\s+/g, '-')}`}>
-        ~{formatUsageTokens(value)}
+        {formatUsageTokens(value)}
       </span>
     </div>
   )
@@ -103,12 +103,9 @@ export function ContextUsageDetail({
   }, [agentId])
 
   const label = usage ? formatContextUsageLabel(usage) : 'No estimate yet'
-  const windowKnown = usage?.window != null && usage.window > 0
-  const pct = usage?.pct
-  const barMax = windowKnown && usage?.window ? usage.window : Math.max(usage?.tokens ?? 0, 1)
-  const barPct = usage
-    ? Math.min(100, Math.round((Math.max(0, usage.tokens) / barMax) * 100))
-    : 0
+  const limit = usage?.window ?? 0
+  const occupied = usage && limit > 0 ? Math.min(limit, Math.max(0, usage.tokens)) : null
+  const pct = occupied === null ? null : Math.round(occupied * 100 / limit)
 
   return (
     <section
@@ -134,17 +131,17 @@ export function ContextUsageDetail({
           <span className="text-xs text-base-content/60 tabular-nums">{pct}%</span>
         ) : null}
       </div>
-      <div className="h-1.5 w-full overflow-hidden rounded-full bg-base-300">
+      {occupied !== null && <div className="h-1.5 w-full overflow-hidden rounded-full bg-base-300">
         <div
           className="h-full rounded-full bg-primary transition-all duration-300"
-          style={{ width: `${Math.max(usage && usage.tokens > 0 ? 4 : 0, barPct)}%` }}
+          style={{ width: `${pct}%` }}
           role="progressbar"
           aria-valuemin={0}
-          aria-valuemax={barMax}
-          aria-valuenow={usage?.tokens ?? 0}
+          aria-valuemax={limit}
+          aria-valuenow={occupied}
           aria-label="Context window usage"
         />
-      </div>
+      </div>}
       {usage ? (
         <div className="space-y-1">
           <BreakdownRow label="Messages" value={usage.breakdown.messages} />

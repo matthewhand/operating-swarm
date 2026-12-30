@@ -30,10 +30,16 @@ from functools import partial
 
 class _Router(BaseHTTPRequestHandler):
     routes: dict[tuple[str, str], tuple[int, dict | list | str]] = {}
+    receipts: list[tuple[str,str,dict]] = []
 
     def _handle(self, method: str) -> None:
         key = (method, self.path.split("?", 1)[0])
-        status, body = self.routes.get(key, (404, {"error": "no route"}))
+        raw = self.rfile.read(int(self.headers.get("Content-Length","0")))
+        submitted = json.loads(raw) if raw else {}
+        self.receipts.append((*key, submitted))
+        # A transport-level absent endpoint is plain HTTP404, not an
+        # upstream JSON error from a handler that may have dispatched.
+        status, body = self.routes.get(key, (404, "no route"))
         payload = json.dumps(body).encode("utf-8") if not isinstance(body, str) else body.encode()
         self.send_response(status)
         ctype = "application/json"
@@ -71,6 +77,7 @@ def http_router():
     server.shutdown()
     server.server_close()
     _Router.routes = {}
+    _Router.receipts = []
 
 
 def _cfg(host: str, port: int, **extra: dict) -> dict:
@@ -83,8 +90,8 @@ def _cfg(host: str, port: int, **extra: dict) -> dict:
 _WORKSPACES = {
     "workspaces": [
         {
-            "slug": "teamstinky",
-            "name": "TeamStinky",
+            "slug": "demo-bastion",
+            "name": "demo-bastion",
             "threads": [
                 {"slug": "f8c17211-9d11-4fc7-879a-42c19975b130", "name": "latest hacker news?"},
                 {"slug": "aaa11111-0000-0000-0000-000000000000", "name": "onboarding docs"},
@@ -188,14 +195,14 @@ def test_list_threads_as_sessions(http_router):
     assert result.http_status == 200
     sessions = sessions_from_operate(result)
     ids = [s.id for s in sessions]
-    assert "teamstinky:f8c17211-9d11-4fc7-879a-42c19975b130" in ids
-    assert "teamstinky:aaa11111-0000-0000-0000-000000000000" in ids
-    assert "teamstinky" in ids
+    assert "demo-bastion:f8c17211-9d11-4fc7-879a-42c19975b130" in ids
+    assert "demo-bastion:aaa11111-0000-0000-0000-000000000000" in ids
+    assert "demo-bastion" in ids
     assert "empty-ws" in ids
     thread = next(s for s in sessions if s.id.endswith("f8c17211-9d11-4fc7-879a-42c19975b130"))
     assert thread.title == "latest hacker news?"
     assert thread.source == "anythingllm"
-    assert thread.channel == "TeamStinky"
+    assert thread.channel == "demo-bastion"
     assert thread.thread_ts == "f8c17211-9d11-4fc7-879a-42c19975b130"
     assert len(sessions) == 4
 
@@ -227,18 +234,18 @@ def test_send_requires_existing_thread(http_router):
 
 def test_send_via_target_hits_thread_chat(http_router):
     host, port, router = http_router
-    key = ("POST", "/api/v1/workspace/teamstinky/thread/f8c17211-9d11-4fc7-879a-42c19975b130/chat")
+    key = ("POST", "/api/v1/workspace/demo-bastion/thread/f8c17211-9d11-4fc7-879a-42c19975b130/chat")
     router.routes[key] = (200, {"textResponse": "PONG from target", "sources": []})
     result = remotes_core.operate(
         "anythingllm",
         "send",
         prompt="say pong",
-        target="teamstinky:f8c17211-9d11-4fc7-879a-42c19975b130",
+        target="demo-bastion:f8c17211-9d11-4fc7-879a-42c19975b130",
         config=_cfg(host, port),
     )
     assert result.ok is True
     assert result.data["response"] == "PONG from target"
-    assert result.data["thread"] == "teamstinky:f8c17211-9d11-4fc7-879a-42c19975b130"
+    assert result.data["thread"] == "demo-bastion:f8c17211-9d11-4fc7-879a-42c19975b130"
 
 
 def test_list_sessions_are_searchable(http_router):
@@ -249,7 +256,7 @@ def test_list_sessions_are_searchable(http_router):
 
     filtered = filter_anythingllm_sessions(listed.data["sessions"], "onboarding")
     assert [row["id"] for row in filtered] == [
-        "teamstinky:aaa11111-0000-0000-0000-000000000000",
+        "demo-bastion:aaa11111-0000-0000-0000-000000000000",
     ]
     result = remotes_core.operate(
         "anythingllm", "list", config=_cfg(host, port), query="hacker"
@@ -257,30 +264,30 @@ def test_list_sessions_are_searchable(http_router):
     assert result.ok is True
     sessions = sessions_from_operate(result)
     assert [s.id for s in sessions] == [
-        "teamstinky:f8c17211-9d11-4fc7-879a-42c19975b130",
+        "demo-bastion:f8c17211-9d11-4fc7-879a-42c19975b130",
     ]
 
 
 def test_send_into_existing_thread(http_router):
     host, port, router = http_router
-    key = ("POST", "/api/v1/workspace/teamstinky/thread/f8c17211-9d11-4fc7-879a-42c19975b130/chat")
+    key = ("POST", "/api/v1/workspace/demo-bastion/thread/f8c17211-9d11-4fc7-879a-42c19975b130/chat")
     router.routes[key] = (200, {"textResponse": "PONG from AnythingLLM", "sources": []})
     result = remotes_core.operate(
         "anythingllm",
         "send",
         prompt="say pong",
         config=_cfg(host, port),
-        session_id="teamstinky:f8c17211-9d11-4fc7-879a-42c19975b130",
+        session_id="demo-bastion:f8c17211-9d11-4fc7-879a-42c19975b130",
     )
     assert result.ok is True
     assert result.http_status == 200
     assert result.data["response"] == "PONG from AnythingLLM"
-    assert result.data["thread"] == "teamstinky:f8c17211-9d11-4fc7-879a-42c19975b130"
+    assert result.data["thread"] == "demo-bastion:f8c17211-9d11-4fc7-879a-42c19975b130"
 
 
 def test_send_surfaces_gateway_error(http_router):
     host, port, router = http_router
-    key = ("POST", "/api/v1/workspace/teamstinky/thread/f8c17211-9d11-4fc7-879a-42c19975b130/chat")
+    key = ("POST", "/api/v1/workspace/demo-bastion/thread/f8c17211-9d11-4fc7-879a-42c19975b130/chat")
     # AnythingLLM returns HTTP 200 with an abort/error body when its chat
     # model is misconfigured — we must surface that, never fake a reply.
     router.routes[key] = (
@@ -292,7 +299,7 @@ def test_send_surfaces_gateway_error(http_router):
         "send",
         prompt="say pong",
         config=_cfg(host, port),
-        session_id="teamstinky:f8c17211-9d11-4fc7-879a-42c19975b130",
+        session_id="demo-bastion:f8c17211-9d11-4fc7-879a-42c19975b130",
     )
     assert result.ok is False
     assert "Connection error" in result.detail
@@ -316,8 +323,8 @@ def test_harness_registered_and_callable(http_router):
     result = harness.list(spec, timeout=3)
     assert result.ok is True
     ids = [s.id for s in sessions_from_operate(result)]
-    assert any(sid.startswith("teamstinky:") for sid in ids)
-    assert "teamstinky" in ids
+    assert any(sid.startswith("demo-bastion:") for sid in ids)
+    assert "demo-bastion" in ids
     # Health is config-aware (see test_req203_remote_harness patterns): the
     # harness resolves the target from config, so pass the same config used
     # for the list call above.
@@ -330,14 +337,14 @@ def test_session_id_passes_sanitize():
     """Resume keys (workspace:thread) must survive the session-id sanitizer."""
     from swarm.core.cli_sessions import sanitize_cli_session_id
 
-    sid = "teamstinky:f8c17211-9d11-4fc7-879a-42c19975b130"
+    sid = "demo-bastion:f8c17211-9d11-4fc7-879a-42c19975b130"
     assert sanitize_cli_session_id(sid) == sid
-    assert sanitize_cli_session_id("teamstinky") == "teamstinky"
+    assert sanitize_cli_session_id("demo-bastion") == "demo-bastion"
 
 
 def test_send_into_workspace_main_chat(http_router):
     host, port, router = http_router
-    router.routes[("POST", "/api/v1/workspace/teamstinky/chat")] = (
+    router.routes[("POST", "/api/v1/workspace/demo-bastion/chat")] = (
         200,
         {"textResponse": "workspace pong", "sources": []},
     )
@@ -346,11 +353,11 @@ def test_send_into_workspace_main_chat(http_router):
         "send",
         prompt="say pong",
         config=_cfg(host, port),
-        session_id="teamstinky",
+        session_id="demo-bastion",
     )
     assert result.ok is True
     assert result.data["response"] == "workspace pong"
-    assert result.data["thread"] == "teamstinky"
+    assert result.data["thread"] == "demo-bastion"
 
 
 def test_stream_chat_yields_deltas(http_router):
@@ -361,7 +368,7 @@ def test_stream_chat_yields_deltas(http_router):
     )
     key = (
         "POST",
-        "/api/v1/workspace/teamstinky/thread/f8c17211-9d11-4fc7-879a-42c19975b130/stream-chat",
+        "/api/v1/workspace/demo-bastion/thread/f8c17211-9d11-4fc7-879a-42c19975b130/stream-chat",
     )
     router.routes[key] = (200, sse)
     result = remotes_core.operate(
@@ -369,7 +376,7 @@ def test_stream_chat_yields_deltas(http_router):
         "send",
         prompt="hi",
         config=_cfg(host, port),
-        session_id="teamstinky:f8c17211-9d11-4fc7-879a-42c19975b130",
+        session_id="demo-bastion:f8c17211-9d11-4fc7-879a-42c19975b130",
     )
     assert result.ok is True
     assert result.data["response"] == "Hello"
@@ -389,3 +396,106 @@ def test_list_fetches_threads_when_nested_missing(http_router):
     ids = [s.id for s in sessions_from_operate(result)]
     assert "docs" in ids
     assert "docs:t1" in ids
+
+@pytest.mark.parametrize("status,payload", [
+    (400, {"error": "Invalid model name"}),
+    (401, {"error": "Unauthorized"}),
+    (403, {"error": "Forbidden"}),
+    (404, {"error": "Workspace or thread invalid"}),
+    (500, {"error": "Provider has failed"}),
+    (200, ""),
+    (200, 'data: {"textResponse":"Partial","close":false}\n\n'),
+])
+def test_anythingllm_never_resends_uncertain_or_failed_stream(http_router,status,payload):
+    host, port, router = http_router
+    path = "/api/v1/workspace/docs/thread/owned"
+    router.routes[("POST", path + "/stream-chat")] = (status,payload)
+    router.routes[("POST", path + "/chat")] = (200,{"textResponse":"must-not-resend"})
+    result = remotes_core.operate("anythingllm","send",prompt="one unique user draft",
+        session_id="docs:owned",config=_cfg(host,port))
+    assert not result.ok
+    posts=[x for x in router.receipts if x[0]=="POST"]
+    assert posts == [("POST",path+"/stream-chat",{"message":"one unique user draft","mode":"chat"})]
+    assert "must-not-resend" not in result.detail
+    if status==400:
+        assert "Invalid model name" in result.detail
+    if status==200:
+        assert "Check" in result.detail
+        assert result.data["thread"]=="docs:owned"
+        assert result.data["delivery"]=="unknown"
+        assert result.data["retry_safe"] is False
+
+
+@pytest.mark.parametrize("status",[404,405,501])
+def test_only_definitively_missing_stream_endpoint_can_fall_back_exactly_once(http_router,status):
+    host,port,router=http_router
+    path="/api/v1/workspace/docs/thread/owned"
+    router.routes[("POST",path+"/stream-chat")]=(status,"no route")
+    router.routes[("POST",path+"/chat")]=(200,{"textResponse":"real accepted response"})
+    result=remotes_core.operate("anythingllm","send",prompt="unique draft",
+        session_id="docs:owned",config=_cfg(host,port))
+    assert result.ok and result.data["response"]=="real accepted response"
+    assert router.receipts==[
+        ("POST",path+"/stream-chat",{"message":"unique draft","mode":"chat"}),
+        ("POST",path+"/chat",{"message":"unique draft","mode":"chat"}),
+    ]
+
+
+def test_transport_error_before_first_chunk_never_reposts(monkeypatch):
+    from swarm.core.remote_impls import anythingllm
+    spec=remotes_core.default_spec("anythingllm")
+    monkeypatch.setattr(anythingllm,"_anythingllm_post_events",lambda *a,**k:iter([(None,None,"timeout")]))
+    def refuse(*a,**k):
+        pytest.fail("uncertain delivery must not produce a second POST")
+    monkeypatch.setattr(remotes_core,"http_json",refuse)
+    rows=list(anythingllm.iter_anythingllm_chat(spec,"one draft",session_id="docs:owned"))
+    assert rows and rows[-1][1] and "Check" in rows[-1][2]
+
+
+def test_empty_authoritative_nested_threads_skip_nonexistent_endpoint(http_router):
+    host,port,router=http_router
+    router.routes[("GET","/api/v1/workspaces")]=(200,{"workspaces":[{"slug":"empty","threads":[]}]})
+    result=remotes_core.operate("anythingllm","list",config=_cfg(host,port))
+    assert result.ok
+    assert router.receipts==[("GET","/api/v1/workspaces",{})]
+
+
+def test_refused_workspace_catalog_never_uses_untrusted_rows(http_router):
+    host,port,router=http_router
+    router.routes[("GET","/api/v1/workspaces")]=(403,{"workspaces":[{"slug":"foreign"}]})
+    result=remotes_core.operate("anythingllm","send",prompt="do not send",config=_cfg(host,port))
+    assert not result.ok
+    assert all(method!="POST" for method,_,_ in router.receipts)
+
+
+@pytest.mark.parametrize("status,body", [(404, "workspace missing"), (405, ["model declined"]), (501, "upstream failed")])
+def test_ambiguous_stream_error_never_posts_to_sync_endpoint(http_router, status, body):
+    host, port, router = http_router
+    route = "/api/v1/workspace/docs/thread/owned"
+    router.routes[("POST", route + "/stream-chat")] = (status, body)
+    router.routes[("POST", route + "/chat")] = (200, {"textResponse": "duplicate"})
+    result = remotes_core.operate("anythingllm", "send", prompt="one turn", session_id="docs:owned", config=_cfg(host, port))
+    assert not result.ok
+    assert [receipt[1] for receipt in router.receipts] == [route + "/stream-chat"]
+
+
+def test_close_without_text_has_unknown_delivery(monkeypatch):
+    from swarm.core.remote_impls import anythingllm
+    spec = remotes_core.default_spec("anythingllm")
+    monkeypatch.setattr(anythingllm, "_anythingllm_post_events", lambda *args, **kwargs: iter([({"close": True}, 200, "")]))
+    rows = list(anythingllm.iter_anythingllm_chat(spec, "one turn", session_id="docs:owned"))
+    assert len(rows) == 1
+    assert "delivery status unknown" in rows[0][2]
+
+
+def test_sync_fallback_with_truncated_response_has_unknown_delivery(monkeypatch):
+    from http.client import IncompleteRead
+    from swarm.core.remote_impls import anythingllm
+    spec = remotes_core.default_spec("anythingllm")
+    monkeypatch.setattr(anythingllm, "_anythingllm_post_events", lambda *args, **kwargs: iter([(None, 404, "stream endpoint unsupported")]))
+    def truncated(*args, **kwargs):
+        raise IncompleteRead(b'{"partial":', 40)
+    monkeypatch.setattr(remotes_core, "http_json", truncated)
+    rows = list(anythingllm.iter_anythingllm_chat(spec, "one turn", session_id="docs:owned"))
+    assert len(rows) == 1
+    assert "delivery status unknown" in rows[0][2]

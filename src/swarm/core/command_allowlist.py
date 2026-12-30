@@ -1,4 +1,4 @@
-"""Per-bot exact command allowlist (#1312).
+"""Per-bot exact command allowlist.
 
 Operators can constrain *which exact shell / tool commands* a bot may run —
 not just per-tool toggles. Enforcement is **server-side** at the execution

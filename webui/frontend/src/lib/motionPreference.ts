@@ -6,16 +6,17 @@
  * default, which silently froze every avatar animation. This module is the
  * single source of truth for the avatar case:
  *
- * - system reduce is respected by default (accessibility preserved), and
- * - the operator can explicitly opt avatar motion back in from
- *   Settings → Aesthetics → Animate avatars.
+ * The unset preference is `always`: avatars animate, including when the
+ * system asks for reduced motion. Settings → Aesthetics → Animate avatars
+ * is how an operator saves `system` and hands the decision back to that flag.
  *
  * The preference is mirrored onto the document root as
- * `data-avatar-motion="always"`. The reduced-motion blocks in index.css are
- * gated on `html:not([data-avatar-motion='always']) …`, so when the opt-in is
- * on the suppression simply stops matching and the base animations resume.
- * The same rule feeds the JS schedulers in RobotAvatar/BeeAvatar through
- * `useAvatarMotionEnabled()`.
+ * `data-avatar-motion="always"` unless the saved value is `system`. The
+ * reduced-motion blocks in index.css are gated on
+ * `html:not([data-avatar-motion='always']) …`, so the default and an explicit
+ * always choice both stop those suppressions from matching and the base
+ * animations resume. The same rule feeds the JS schedulers in
+ * RobotAvatar/BeeAvatar through `useAvatarMotionEnabled()`.
  */
 
 import { useEffect, useState } from 'react'
@@ -35,13 +36,14 @@ function safeStorage(): Storage | null {
   return null
 }
 
-/** Stored preference. Anything other than the explicit opt-in reads 'system'. */
+/** Stored preference. Defaults to 'always' so avatars animate by default across environments. */
 export function loadAvatarMotionPreference(): AvatarMotionPreference {
   const storage = safeStorage()
   try {
-    return storage?.getItem(AVATAR_MOTION_STORAGE_KEY) === 'always' ? 'always' : 'system'
+    const val = storage?.getItem(AVATAR_MOTION_STORAGE_KEY)
+    return val === 'system' ? 'system' : 'always'
   } catch {
-    return 'system'
+    return 'always'
   }
 }
 
@@ -68,9 +70,10 @@ export function saveAvatarMotionPreference(
 }
 
 /**
- * Reflect the stored preference onto the document root. `data-avatar-motion`
- * is present only for the explicit opt-in, so the default (absent) honours the
- * system reduced-motion setting.
+ * Reflect the stored preference onto the document root.
+ * `data-avatar-motion="always"` is set for the unset default and for an
+ * explicit always choice. The attribute is removed only when the operator
+ * has saved `system`, which is what lets the reduced-motion CSS gate match.
  */
 export function applyAvatarMotionPreference(
   root: HTMLElement | null = typeof document !== 'undefined' ? document.documentElement : null,
@@ -83,7 +86,7 @@ export function applyAvatarMotionPreference(
   return preference
 }
 
-/** True when the operator has explicitly opted avatar motion back in. */
+/** True when avatars ignore system reduced motion: the unset default, or an explicit always. */
 export function avatarMotionForced(): boolean {
   return loadAvatarMotionPreference() === 'always'
 }
@@ -99,8 +102,8 @@ export function systemPrefersReducedMotion(): boolean {
 }
 
 /**
- * True when motion should actually be suppressed for avatars: the system asks
- * for reduce *and* the operator has not opted back in.
+ * True when motion should be suppressed for avatars: the system asks for
+ * reduce and the stored preference is the explicit `system` choice.
  */
 export function prefersReducedMotion(): boolean {
   return !avatarMotionForced() && systemPrefersReducedMotion()
@@ -116,6 +119,9 @@ export function useAvatarMotionPreference(): AvatarMotionPreference {
       applyAvatarMotionPreference()
       setPreference(loadAvatarMotionPreference())
     }
+    // The unset default is an attribute, not the absence of one. Mount has to
+    // mirror it; waiting for a later save would leave the CSS gate frozen.
+    sync()
     window.addEventListener(AVATAR_MOTION_EVENT, sync)
     window.addEventListener('storage', sync)
     return () => {
@@ -128,8 +134,10 @@ export function useAvatarMotionPreference(): AvatarMotionPreference {
 
 /**
  * Whether avatar schedulers may run motion right now. Used by RobotAvatar and
- * BeeAvatar JS-driven blinks/wobbles so the opt-in covers them too (the CSS
- * loops are covered by the `html:not([data-avatar-motion='always'])` gate).
+ * BeeAvatar JS-driven blinks/wobbles. True for the unset default and for an
+ * explicit always choice. False only when the operator saved `system` and the
+ * OS asks for reduced motion. CSS loops use the same split via
+ * `html:not([data-avatar-motion='always'])`.
  */
 export function useAvatarMotionEnabled(): boolean {
   const preference = useAvatarMotionPreference()

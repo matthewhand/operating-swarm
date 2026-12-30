@@ -1,4 +1,4 @@
-"""Remote/headless CLI endpoints (Issue #180).
+"""Remote/headless CLI endpoints.
 
 Catalog CLIs that can serve remotely (opencode, kilocode) attach via
 ``--attach http://host:port``. Unset remote falls back to a local one-shot.
@@ -203,6 +203,10 @@ def normalize_remote_endpoint(
     if password_env and not _looks_like_env_name(password_env):
         password_env = ""
     box = str(raw.get("box") or raw.get("id") or "").strip()
+    target_id = str(raw.get("id") or "").strip()
+    kind = str(raw.get("kind") or raw.get("capability") or raw.get("how") or "").strip()
+    auth = str(raw.get("auth") or "").strip()
+    routing = raw.get("routing")
     out: dict[str, Any] = {"host": host, "port": port}
     if username:
         out["username"] = username[:120]
@@ -210,6 +214,14 @@ def normalize_remote_endpoint(
         out["password_env"] = password_env[:120]
     if box:
         out["box"] = box[:64]
+    if target_id:
+        out["id"] = target_id[:64]
+    if kind:
+        out["kind"] = kind[:32]
+    if auth:
+        out["auth"] = auth[:32]
+    if routing and isinstance(routing, (dict, list, str)):
+        out["routing"] = routing
     return out
 
 

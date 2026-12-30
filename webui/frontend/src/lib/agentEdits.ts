@@ -11,12 +11,13 @@
  */
 
 import type { AgentRole, BlueprintWorkflow } from './api'
-import { profileDisplayName } from './agentProfile'
+import { peekAgentProfile, primarySeatDisplayName, profileDisplayName } from './agentProfile'
 import {
   normalizeInferenceList,
   serializeInferenceList,
   type InferenceSeat,
 } from './inferenceList'
+import { repoSlugFromRemote, safeRemoteUrl } from './gitRemote'
 
 export const AGENT_EDITS_KEY = 'swarm_agent_edits'
 export const AGENT_EDITS_CHANGED_EVENT = 'swarm:agent-edits-changed'
@@ -37,6 +38,25 @@ export interface AgentEdit {
   folder?: string
   /** Last known git branch for the bound Folder (navbar subtitle, #65). */
   gitBranch?: string
+  /**
+   * #1900 — the bound Folder's own remote, `host/path`, ALREADY SANITIZED.
+   *
+   * Sanitization happens at the write (`persistSessionWorkspace`), not at the
+   * render, precisely so no credential can be stored here waiting for a future
+   * paint to leak it. Never store the raw URL in this field.
+   */
+  gitRemote?: string
+  /**
+   * #1900 — `owner/repo` derived from that remote, kept alongside it because the
+   * sanitized URL alone is ambiguous once the host is dropped for github:
+   * `github.com/org/repo` reads as either a host-qualified remote or an owner
+   * literally named `github.com`. Deriving once at the write means the
+   * credential-bearing string is parsed exactly once, at the boundary, rather
+   * than on every render.
+   */
+  gitRepo?: string
+  /** #1900 — short sha when the Folder is on a detached HEAD. No branch then. */
+  gitDetachedSha?: string
   /** REQ-166 Phase 0 — GitHub repo bind (chrome + local persist; no checkout). */
   githubRepo?: string
   /** REQ-166 Phase 0 — worktree scale-out toggle (chrome only; stays off until Phase 3). */
@@ -142,12 +162,39 @@ export function saveAgentEdit(agentId: string, patch: AgentEdit): AgentEdit {
     const prev = (current.folder || '').trim()
     if (folder) next.folder = folder
     else delete next.folder
-    if (folder !== prev && patch.gitBranch === undefined) delete next.gitBranch
+    // #1900: branch AND remote both describe a checkout, so re-pointing the
+    // folder retires the old checkout's facts together. Leaving a stale
+    // `owner/repo` next to a new folder would name a repository the folder no
+    // longer points at — a worse lie than showing no repo at all.
+    if (folder !== prev) {
+      if (patch.gitBranch === undefined) delete next.gitBranch
+      if (patch.gitRemote === undefined) delete next.gitRemote
+      if (patch.gitRepo === undefined) delete next.gitRepo
+      if (patch.gitDetachedSha === undefined) delete next.gitDetachedSha
+    }
   }
   if (patch.gitBranch !== undefined) {
     const gitBranch = patch.gitBranch.trim()
     if (gitBranch) next.gitBranch = gitBranch
     else delete next.gitBranch
+  }
+  if (patch.gitRemote !== undefined) {
+    // Sanitized at the boundary too: this is the storage layer, so the guarantee
+    // holds for a caller that reaches `saveAgentEdit` directly and skips
+    // `persistSessionWorkspace`.
+    const gitRemote = safeRemoteUrl(patch.gitRemote)
+    if (gitRemote) next.gitRemote = gitRemote
+    else delete next.gitRemote
+  }
+  if (patch.gitRepo !== undefined) {
+    const gitRepo = repoSlugFromRemote(patch.gitRepo)
+    if (gitRepo) next.gitRepo = gitRepo
+    else delete next.gitRepo
+  }
+  if (patch.gitDetachedSha !== undefined) {
+    const sha = patch.gitDetachedSha.trim()
+    if (sha) next.gitDetachedSha = sha
+    else delete next.gitDetachedSha
   }
   if (patch.githubRepo !== undefined) {
     const githubRepo = patch.githubRepo.trim()
@@ -239,10 +286,10 @@ export function assignedBlueprintId(agentId: string): string {
 }
 
 /** Display name: storefront profile, then editor override, then catalog name, then id. */
-export function editedAgentLabel(agent: { id: string; name?: string | null }): string {
+export function editedAgentLabel(agent: { id: string; name?: string | null; role?: unknown }): string {
   const fromProfile = profileDisplayName(agent)
-  if (fromProfile) return fromProfile
-  const override = loadAgentEdit(agent.id).name?.trim()
-  if (override) return override
-  return agent.name || agent.id
+  const edit = loadAgentEdit(agent.id)
+  const name = fromProfile || edit.name?.trim() || agent.name || agent.id
+  const role = peekAgentProfile(agent.id)?.role || edit.role || agent.role
+  return primarySeatDisplayName(name, role)
 }

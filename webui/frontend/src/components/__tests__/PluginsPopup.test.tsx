@@ -40,6 +40,32 @@ describe('PluginsPopup', () => {
     localStorage.removeItem(MCP_SERVERS_KEY)
   })
 
+  it('keeps one centered dialog mounted for enabled → Add → Back', async () => {
+    const onClose = vi.fn()
+    render(<MemoryRouter><PluginsPopup open localSeat="api_agent" composerStart onClose={onClose} /></MemoryRouter>)
+    const shell = screen.getByRole('dialog',{name:'Plugins'})
+    expect(shell).toHaveAttribute('data-enabled-face','true')
+    expect(screen.queryByRole('combobox',{name:'Filter tools'})).toBeNull()
+    fireEvent.click(screen.getByRole('button',{name:/Add tools or skills/}))
+    expect(screen.getByRole('dialog',{name:'Plugins'})).toBe(shell)
+    expect(screen.getAllByRole('dialog')).toHaveLength(1)
+    expect(shell).toHaveAttribute('data-enabled-face','false')
+    expect(screen.getByTestId('os-install-search')).toBeVisible()
+    const back = screen.getByRole('button', { name: 'Back to enabled plugins' })
+    expect(fireEvent.keyDown(back, { key: 'Enter' })).toBe(true)
+    expect(fireEvent.keyDown(back, { key: ' ' })).toBe(true)
+    fireEvent.click(back)
+    expect(screen.getByRole('dialog',{name:'Plugins'})).toBe(shell)
+    expect(shell).toHaveAttribute('data-enabled-face','true')
+    expect(onClose).not.toHaveBeenCalled()
+  })
+
+  it('opens the catalog without a Back button when no composer seat is set', () => {
+    render(<MemoryRouter><PluginsPopup open composerStart onClose={() => {}} /></MemoryRouter>)
+    expect(screen.getByRole('combobox', { name: 'Filter tools' })).toBeVisible()
+    expect(screen.queryByRole('button', { name: 'Back to enabled plugins' })).toBeNull()
+  })
+
   it('#402 list padding clears the sticky footer so the last row is not clipped', async () => {
     const { readFileSync } = await import('node:fs')
     const { join } = await import('node:path')

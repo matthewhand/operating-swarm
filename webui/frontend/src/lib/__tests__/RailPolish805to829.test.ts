@@ -15,6 +15,8 @@ import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
+import { declarations, rule } from './helpers/cssRules'
+
 const src = (p: string) => readFileSync(join(__dirname, '..', '..', p), 'utf8')
 const css = () => src('index.css')
 const sidebar = () =>
@@ -119,7 +121,23 @@ describe('#824 disabled + menu items never highlight on hover', () => {
 
 describe('#825 pinned grid clears the search divider', () => {
   it('keeps a top margin on .os-fav-grid', () => {
-    expect(ruleBlock(css(), '.os-fav-grid {')).toMatch(/margin:\s*0\.35rem 0\.75rem 0\.5rem/)
+    // The contract here is the TOP margin — the grid has to clear the search
+    // divider above it. The horizontal value is not this test's business, and it
+    // used to pin the whole shorthand anyway, so #2005's narrowing of the grid's
+    // horizontal margin (24px -> 18px, out of the margin rather than out of the
+    // tile track) failed an assertion that was never about it.
+    //
+    // So the top is asserted as the contract it is, and the horizontal inset is
+    // cross-checked against the constant the detent geometry is derived from —
+    // which is the assertion that would actually catch a drift, and it lives in
+    // RailOneColNarrower2005.test.ts / test_rail_one_col_narrower_2005.py rather
+    // than here, since that is the file about the geometry.
+    const grid = declarations(ruleBlock(css(), '.os-fav-grid {'))
+    const parts = (grid['margin'] ?? '').split(/\s+/)
+    expect(parts).toHaveLength(3)
+    const rem = (v: string) => Number.parseFloat(v) * 16
+    expect(rem(parts[0])).toBeGreaterThan(0)
+    expect(rem(parts[2])).toBeGreaterThan(0)
   })
 })
 
@@ -180,16 +198,34 @@ describe('#934 pinned tile labels are readable', () => {
     expect(tile).not.toMatch(/width:\s*4\.5rem/)
   })
 
-  it('the label wraps to two lines with ellipsis instead of one hard clip', () => {
-    const name = ruleBlock(css(), '.os-fav-tile__name {')
-    expect(name).toMatch(/display:\s*-webkit-box/)
-    expect(name).toMatch(/-webkit-line-clamp:\s*2/)
-    expect(name).toMatch(/-webkit-box-orient:\s*vertical/)
-    expect(name).toMatch(/overflow:\s*hidden/)
-    // #1071: long words wrap instead of overflowing the clamp box
-    expect(name).toMatch(/word-break:\s*break-word/)
-    // a single clipped line is the bug
-    expect(name).not.toMatch(/white-space:\s*nowrap/)
+  it('the label is cut with an ellipsis instead of wrapping to two lines', () => {
+    // #1898 SUPERSEDES the two-line clamp this used to pin. The clamp answered
+    // the 4.5rem cramp in the assertion above, and the tile was widened to
+    // 5.25rem in the same change — so the constraint it bought is gone while
+    // its cost is not: `.os-fav-tile`'s height is a `min-height` floor, so a
+    // second line grew the tile out of its fixed-width grid track. One line
+    // plus an ellipsis is the same cut `.os-rail-row-name` has, and two rail
+    // surfaces truncating differently is the defect.
+    //
+    // #1071's `word-break: break-word` went with it: under `white-space:
+    // nowrap` there is no wrap for it to break, and `max-width` + `overflow`
+    // hold the line inside the tile, which is the stronger bound. Both the
+    // removal and the replacements are asserted rather than assumed.
+    const name = declarations(rule(css(), '.os-fav-tile__name'))
+    // the parsed read, not a needle: `ruleBlock` matches this rule's own
+    // comment, which names the very property the last assertion requires gone.
+    expect(name).toMatchObject({
+      'white-space': 'nowrap',
+      overflow: 'hidden',
+      'text-overflow': 'ellipsis',
+      display: 'block',
+      'max-width': '100%',
+    })
+    // the clamp, in either half of its three declarations, cannot come back
+    expect(name['-webkit-line-clamp']).toBeUndefined()
+    expect(name['-webkit-box-orient']).toBeUndefined()
+    // a long word is bounded by the box, not by wrapping into a second line
+    expect(name['word-break']).toBeUndefined()
   })
 })
 
@@ -247,12 +283,8 @@ describe('#1067 footer icons share one vertical axis', () => {
     expect(btn).toMatch(/padding-inline:\s*0/)
   })
 
-  it('expanded: the server icon matches the 16px icon column of the nav rows', () => {
-    const sidebarSrc = sidebar()
-    // the server button drops its bespoke h-5 w-5 / h-3.5 sizing
-    expect(sidebarSrc).not.toMatch(/os-rail-hostname-icon[^"']*btn-square h-5 w-5/)
-    expect(sidebarSrc).toMatch(/os-rail-hostname-icon[^"']*h-4 w-4/)
-  })
+  // e2e/rail-geometry.spec.ts measures the mounted remote launcher glyph
+  // and its hit target instead of requiring a particular icon component.
 })
 
 describe('#1068 hostname row shares the footer rhythm', () => {

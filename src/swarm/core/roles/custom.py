@@ -1,4 +1,4 @@
-"""Dynamic Custom Role implementation (REQ-852 / #206).
+"""Dynamic Custom Role implementation (REQ-852).
 
 Allows defining and registering custom agent roles with specific badges,
 mechanisms, aliases, and descriptors without editing static tables.

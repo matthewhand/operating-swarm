@@ -58,3 +58,36 @@ def test_empty_store_shape():
     assert store["schema"] == 1
     assert store["sections"] == []
     assert store["membership"] == {}
+
+
+def test_normalize_store_and_public_section_folder_handling():
+    from swarm.core.agent_sections import public_section
+
+    # Whitespace folder is treated as unset in public_section
+    sec = {"id": "sec_1", "folder": "   "}
+    assert "folder" not in public_section(sec)
+
+    # Valid folder is trimmed
+    sec_valid = {"id": "sec_1", "folder": "  /work/dir  "}
+    assert public_section(sec_valid)["folder"] == "/work/dir"
+
+    # Normalize store drops unassigned/empty section ids and trims folders
+    normalized = normalize_store({
+        "sections": [
+            {"id": "   ", "name": "bad"},
+            {"id": " sec_1 ", "name": "Work", "folder": "  /work/dir  "},
+        ],
+        "membership": {" coder ": " sec_1 "},
+    })
+    assert normalized["sections"] == [
+        {
+            "id": "sec_1",
+            "name": "Work",
+            "archived": False,
+            "archived_at": None,
+            "internal_only": False,
+            "folder": "/work/dir",
+        }
+    ]
+    assert normalized["membership"] == {"coder": "sec_1"}
+

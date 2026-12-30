@@ -1,4 +1,4 @@
-"""Teams / Plugins / Skills marketplace catalog (REQ-887 / #292).
+"""Teams / Plugins / Skills marketplace catalog (REQ-887).
 
 Three sources of truth — do not invent a second store:
 
@@ -64,7 +64,7 @@ class MarketplaceCatalogError(Exception):
         super().__init__(message)
         self.code = code
         self.status = status
-        # #1327: when a source stalls after assembling items, carry the partial
+        # when a source stalls after assembling items, carry the partial
         # payload so the API can return 200 with what is available instead of a
         # bare error status that hides the catalog.
         self.partial = partial
@@ -184,7 +184,7 @@ def catalog_plugins(
         seen.add(item["id"])
         items.append(item)
 
-    # Optional Composio source (#1327). Default off; never an error.
+    # Optional Composio source. Default off; never an error.
     if composio_enabled is None:
         composio_enabled = composio_catalog.composio_enabled_from_config()
     composio = composio_catalog.fetch_composio_servers(
@@ -397,7 +397,7 @@ def _catalog_payload(
 ) -> dict[str, Any]:
     status = list(source_status or [])
     # Top-level stall reason is the first *enabled* source that stalled; a
-    # disabled/unconfigured source must not masquerade as an outage (#1327).
+    # disabled/unconfigured source must not masquerade as an outage.
     stalled_reason = next(
         (
             entry.get("stalled_reason")

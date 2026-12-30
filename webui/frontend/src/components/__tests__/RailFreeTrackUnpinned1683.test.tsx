@@ -38,6 +38,7 @@ import {
   RAIL_SNAP_THRESHOLD,
   railSnapPointsForPins,
   railSnapThresholdForPins,
+  snapRailWidthToPoints,
   topColumnDetent,
   RAIL_WIDTH_STORAGE_KEY,
 } from '../../lib/railResize'
@@ -113,23 +114,51 @@ describe('#1683 unpinned rail free-tracks between the two real stops', () => {
     expect(below3.result.current.railWidth).toBe(TWO_COL_RAIL_WIDTH)
   })
 
-  it('with 4+ pins the free band closes — the ladder fills the rail (#1683)', () => {
-    // The topmost column detent for 4 pins is the 4-column width (394), and the
-    // ceiling is 420: a 26px band, with 14px of snap slop at each end. So there
-    // is NO width a 4-pin rail can free-track to — it is rigid end to end.
-    //
-    // That is the rule working, not failing. Four columns is all the rail can
-    // seat, so a rail holding four pins has nothing left to scale into: the
-    // operator's own pins have consumed the whole range. Worth pinning because
-    // it is a real behaviour of the design, and because it falls out of
-    // MAX_PINNED_COLUMNS rather than anything hand-written.
+  it('with 4+ pins, free-tracking is limited to the band above the four-column detent', () => {
     expect(topColumnDetent(4)).toBe(FOUR_COL_RAIL_WIDTH)
-    expect(MAX_RAIL_WIDTH - FOUR_COL_RAIL_WIDTH).toBeLessThan(2 * RAIL_SNAP_THRESHOLD)
-    // 340 is below 394 → rigid → the nearest earned detent is 302.
-    const below = dragTo(340 - START_WIDTH, 4)
+
+    // At a 16px root, the four-column stop is 388px. The 430px ceiling also
+    // accommodates four tiles at the larger default root size. At 16px the
+    // 14px snap tolerance at either edge leaves 403–415px free to track.
+    const freeInterior = Array.from(
+      { length: MAX_RAIL_WIDTH - FOUR_COL_RAIL_WIDTH - 1 },
+      (_, i) => FOUR_COL_RAIL_WIDTH + 1 + i,
+    ).filter(
+      (width) =>
+        Math.abs(width - FOUR_COL_RAIL_WIDTH) > RAIL_SNAP_THRESHOLD &&
+        Math.abs(MAX_RAIL_WIDTH - width) > RAIL_SNAP_THRESHOLD,
+    )
+    expect(freeInterior[0]).toBe(403)
+    expect(freeInterior.at(-1)).toBe(415)
+    expect(freeInterior).toHaveLength(13)
+
+    // The part of the claim that IS still true, and the part that matters: nothing
+    // in the band changes the COLUMN COUNT. A tile's column is `index % cols`, so a
+    // width at which the grid reflows is where the #1262 wobble lives, and three
+    // pixels between two detents that each seat the same four columns cannot
+    // reflow it. Measured in a real renderer by `measure-pinned-grid.mjs --by-pins`.
+    for (const width of freeInterior) {
+      // Above the topmost detent, so it free-tracks rather than quantising.
+      expect(railSnapThresholdForPins(width, 4)).toBe(RAIL_SNAP_THRESHOLD)
+      // …and "free-tracks" means it is returned unchanged on release, which is
+      // exactly what being outside every detent's slop is for.
+      expect(
+        snapRailWidthToPoints(width, undefined, RAIL_SNAP_THRESHOLD, 4),
+        `${width}px snapped despite being further than ${RAIL_SNAP_THRESHOLD}px from ` +
+          `both ${FOUR_COL_RAIL_WIDTH} and ${MAX_RAIL_WIDTH}`,
+      ).toBe(width)
+    }
+
+    // A width below the topmost detent is rigid → the nearest earned detent. Stated
+    // as a midpoint rather than as 340, so the sample cannot drift out of the gap
+    // it is probing when the ladder is re-tuned.
+    const below = dragTo(
+      (THREE_COL_RAIL_WIDTH + FOUR_COL_RAIL_WIDTH) / 2 - START_WIDTH,
+      4,
+    )
     expect(below.result.current.railWidth).toBe(THREE_COL_RAIL_WIDTH)
-    // 410 is above 394, but only 10px from the ceiling → still a detent.
-    const near = dragTo(410 - START_WIDTH, 4)
+    // A width above it, but within the slop of the ceiling → the ceiling.
+    const near = dragTo(MAX_RAIL_WIDTH - 10 - START_WIDTH, 4)
     expect(near.result.current.railWidth).toBe(MAX_RAIL_WIDTH)
   })
 
@@ -144,8 +173,8 @@ describe('#1683 unpinned rail free-tracks between the two real stops', () => {
     expect(compact.result.current.railWidth).toBe(ULTRACOMPACT_RAIL_WIDTH)
     expect(compact.result.current.isAvatarOnly).toBe(true)
 
-    // Dragged width 412 → within the 14px slop of the ceiling.
-    const wide = dragTo(412 - START_WIDTH, 0)
+    // Release just inside the snap band at the ceiling.
+    const wide = dragTo(MAX_RAIL_WIDTH - RAIL_SNAP_THRESHOLD + 1 - START_WIDTH, 0)
     expect(wide.result.current.railWidth).toBe(MAX_RAIL_WIDTH)
 
     // Dragged past the ceiling → clamped, never parked beyond it.

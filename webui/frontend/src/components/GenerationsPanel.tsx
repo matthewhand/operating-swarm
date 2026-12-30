@@ -21,6 +21,7 @@ import { Check, ChevronDown, ChevronRight, Copy, X } from 'lucide-react'
 import { ToolStatusBadge } from './ToolCallPopup'
 import type { ToolCallState } from '../lib/safety'
 import { SidepaneConcealButton } from './SidepaneConceal'
+import { apiGet, isAuthError } from '../lib/api'
 
 /** Tool calls as rendered in the panel; args/output appear when the backend sends them. */
 export interface PanelToolCall extends ToolCallState {
@@ -52,6 +53,7 @@ export interface GenerationsPanelProps {
   activeContextId: string
   onSwitchContext: (conversationId: string) => void
   toolCalls: PanelToolCall[]
+  signInRequired?: boolean
 }
 
 export function GenerationsPanel({
@@ -63,6 +65,7 @@ export function GenerationsPanel({
   activeContextId,
   onSwitchContext,
   toolCalls,
+  signInRequired = false,
 }: GenerationsPanelProps) {
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set())
   // #1354: Raw (exactly what the model sees) is the reason to open this
@@ -70,6 +73,7 @@ export function GenerationsPanel({
   const [rawOpen, setRawOpen] = useState(true)
   const [rawData, setRawData] = useState<RawContextPayload | null>(null)
   const [rawLoading, setRawLoading] = useState(false)
+  const [rawAuthRejected, setRawAuthRejected] = useState(false)
   const [rawError, setRawError] = useState<string | null>(null)
   const [copied, setCopied] = useState(false)
   const panelRef = useRef<HTMLElement>(null)
@@ -131,22 +135,29 @@ export function GenerationsPanel({
       setRawOpen(true)
       setRawData(null)
       setRawError(null)
+      setRawAuthRejected(false)
       setCopied(false)
     }
   }, [open])
 
   useEffect(() => {
-    if (!rawOpen || !open || !activeContextId) return
+    setRawAuthRejected(false)
+    setRawData(null)
+    setRawError(null)
+    setRawLoading(false)
+    setCopied(false)
+    // The existing chat sign-in action is the single route back to private diagnostics.
+    if (!rawOpen || !open || !activeContextId || signInRequired) return
     let cancelled = false
     setRawLoading(true)
-    setRawError(null)
-    fetch(
+    // `apiGet`, not bare `fetch` (#1868): this is the one diagnostics surface
+    // that had no Authorization header, no client-source attribution and no
+    // error classification — so on a bearer deployment it 401'd for a reason
+    // unrelated to what it was diagnosing, and a 429 rendered as a bare
+    // `HTTP 429` with no retry guidance and no global auth event.
+    apiGet<RawContextPayload>(
       `/chat/raw-context/?agent=${encodeURIComponent(agentId)}&conversation_id=${encodeURIComponent(activeContextId)}`,
     )
-      .then(async (resp) => {
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`)
-        return (await resp.json()) as RawContextPayload
-      })
       .then((data) => {
         if (cancelled) return
         // #1354: never trust the shape of an error-intercepted response —
@@ -166,7 +177,12 @@ export function GenerationsPanel({
         })
       })
       .catch((err: unknown) => {
-        if (!cancelled) setRawError(err instanceof Error ? err.message : String(err))
+        if (cancelled) return
+        if (isAuthError(err) && err.status === 401) {
+          setRawAuthRejected(true)
+          return
+        }
+        setRawError(err instanceof Error ? err.message : String(err))
       })
       .finally(() => {
         if (!cancelled) setRawLoading(false)
@@ -174,7 +190,9 @@ export function GenerationsPanel({
     return () => {
       cancelled = true
     }
-  }, [agentId, activeContextId, open, rawOpen])
+  }, [agentId, activeContextId, open, rawOpen, signInRequired])
+
+  const rawRequiresSignIn = signInRequired || rawAuthRejected
 
   const expandAll = useCallback(() => {
     setExpandedIds(new Set(toolCalls.map((tool) => tool.id)))
@@ -203,12 +221,12 @@ export function GenerationsPanel({
   }, [rawData])
 
   const copyRaw = useCallback(() => {
-    if (!rawText) return
+    if (rawRequiresSignIn || !rawText) return
     void navigator.clipboard?.writeText(rawText).then(() => {
       setCopied(true)
       window.setTimeout(() => setCopied(false), 1500)
     })
-  }, [rawText])
+  }, [rawRequiresSignIn, rawText])
 
   if (!open) return null
 
@@ -352,6 +370,7 @@ export function GenerationsPanel({
               className="btn btn-ghost btn-xs gap-1"
               data-testid="generations-raw-copy"
               onClick={copyRaw}
+              disabled={rawRequiresSignIn || !rawText}
             >
               {copied ? (
                 <Check className="h-3 w-3" aria-hidden="true" />
@@ -361,17 +380,22 @@ export function GenerationsPanel({
               {copied ? 'Copied' : 'Copy'}
             </button>
           </div>
-          {rawLoading ? (
+          {rawRequiresSignIn ? (
+            <p className="text-xs text-base-content/60" data-testid="generations-raw-sign-in">
+              Sign in to view raw model context.
+            </p>
+          ) : null}
+          {!rawRequiresSignIn && rawLoading ? (
             <p className="text-xs text-base-content/60" data-testid="generations-raw-loading">
               Loading…
             </p>
           ) : null}
-          {rawError ? (
+          {!rawRequiresSignIn && rawError ? (
             <p className="text-xs text-error" data-testid="generations-raw-error" role="alert">
               Raw context unavailable: {rawError}
             </p>
           ) : null}
-          {rawData ? (
+          {!rawRequiresSignIn && rawData ? (
             rawData.context.length === 0 ? (
               // #1354: honest empty state — an empty pre is not "no data yet".
               <p

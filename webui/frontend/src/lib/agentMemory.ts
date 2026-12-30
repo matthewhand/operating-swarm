@@ -6,7 +6,7 @@
  * conventions (profile, log) travel in a template; episode and note
  * stay local.
  */
-import { apiDelete, apiGet, apiPost } from './api'
+import { apiGet, checkApiResponse, fetchAsOwner, postAsOwner } from './api/client'
 import { agentIdFromBlueprint } from './agentChat'
 
 export const MEMORY_KIND_PROFILE = 'profile'
@@ -238,7 +238,7 @@ export async function fetchAgentMemories(
   if (opts?.kind) params.set('kind', opts.kind)
   if (opts?.tier) params.set('tier', opts.tier)
   const suffix = params.toString() ? `?${params.toString()}` : ''
-  const data = await apiGet<AgentMemoryList>(`${memoriesPath(agentId)}${suffix}`)
+  const data = await apiGet<AgentMemoryList>(`${memoriesPath(agentId)}${suffix}`, { credential: 'session' })
   return parseMemories(data, agentIdFromBlueprint(agentId))
 }
 
@@ -246,7 +246,7 @@ export async function createAgentMemory(
   agentId: string,
   body: AgentMemoryWrite,
 ): Promise<AgentMemory> {
-  const created = await apiPost<AgentMemory>(memoriesPath(agentId), {
+  const created = await postAsOwner<AgentMemory>(memoriesPath(agentId), {
     kind: body.kind,
     title: body.title ?? '',
     body: body.body ?? '',
@@ -259,9 +259,10 @@ export async function createAgentMemory(
 }
 
 export async function deleteAgentMemory(agentId: string, memoryId: string): Promise<void> {
-  await apiDelete(memoryPath(agentId, memoryId))
+  const path = memoryPath(agentId, memoryId)
+  await checkApiResponse(path, await fetchAsOwner(path, { method: 'DELETE' }))
 }
 
 export async function fetchMemoryPack(agentId: string): Promise<AgentMemoryPackFragment> {
-  return apiGet<AgentMemoryPackFragment>(memoryPackPath(agentId))
+  return apiGet<AgentMemoryPackFragment>(memoryPackPath(agentId), { credential: 'session' })
 }

@@ -30,6 +30,36 @@ Covered:
 - the remote seat (#424): `params: {remote, target}` alone routes to the
   remote_harness blueprint, and a remote that was never configured is answered
   with a sentence rather than a JSON dump (issue #129 / REQ-890)
+
+Marker policy
+-------------
+Twelve of this file's async tests carry ``django_db(transaction=True)`` and two
+carry no marker at all. The two groups are not "writes" and "no writes" -- that
+split is wrong, and it was wrong here until a whole-tree run said so.
+
+* Nine tests reach the database through ``make_authenticated_headers``, which
+  mints a ``User`` **and** a session row that the very handshake under test has
+  to read back. Those need their writes visible, and on an ``async def`` a
+  *plain* marker commits for real instead of rolling back, so they leak.
+* Three more -- the anonymous, disallowed-origin and LAN handshakes -- read and
+  write nothing themselves, and they still need the marker. ``disconnect()``
+  runs the application to completion, and channels closes old connections on
+  every consumer dispatch; ``close_old_connections()`` opens the connection, so
+  an unmarked test is refused with "Database access not allowed". This is the
+  tier a source scan cannot see and a single-file run cannot reproduce: with no
+  earlier socket in the session the dispatch never happens and the test passes
+  unmarked. It is ``transaction=True`` rather than plain because neither version
+  writes today, and plain is the marker that leaks the moment one of them does.
+* Two carry no marker: a cookie-less HTTP GET, and a websocket path that
+  ``URLRouter`` refuses before any consumer exists. Neither reaches a consumer,
+  so neither reaches channels' connection housekeeping, and both execute zero
+  SQL -- measured, by ``tests/core/test_async_django_db_deletions_execute_no_sql.py``.
+
+The nine usernames minted here are asserted absent by
+``test_no_user_minted_by_this_file_survived`` at the foot of this file, because a
+converted test is green whether or not its leak is fixed. The per-test
+classification is regenerable with
+``python scripts/audit_async_django_db.py --verbose``.
 """
 
 import html
@@ -118,7 +148,10 @@ class TestAsgiWiring:
         # daphne must precede contrib apps for its runserver override
         assert settings.INSTALLED_APPS.index("daphne") == 0
 
-    @pytest.mark.django_db
+    # Unmarked on purpose: a cookie-less GET of /login/ renders a template and
+    # never authenticates anyone, so there is no row to grant. An unmarked test
+    # is *refused* database access, which is the assertion here rather than the
+    # absence of one -- see the module docstring.
     @pytest.mark.asyncio
     async def test_http_requests_still_served(self):
         """The http branch of the router serves normal Django views."""
@@ -135,7 +168,15 @@ class TestAsgiWiring:
 
 
 class TestWebsocketGating:
-    @pytest.mark.django_db
+    # Marked, and the marker is load-bearing even though this test reads and
+    # writes nothing itself. `communicator.disconnect()` runs the application to
+    # completion, and channels closes old connections on every consumer
+    # dispatch -- `close_old_connections()` opens the connection, so an
+    # unmarked test is refused with "Database access not allowed" here. That is
+    # a whole-tree-only failure: with no earlier socket in the session, the
+    # dispatch never happens and the test passes unmarked, which is exactly how a
+    # wrong classification survives review.
+    @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
     async def test_anonymous_connection_rejected(self):
         """No session cookie -> accept then close with WS_AUTH_REQUIRED_CODE."""
@@ -152,7 +193,10 @@ class TestWebsocketGating:
         assert close_event["code"] == WS_AUTH_REQUIRED_CODE
         await communicator.disconnect()
 
-    @pytest.mark.django_db
+    # Marked for the reason given on test_anonymous_connection_rejected: the
+    # origin validator answers from the scope headers, but the socket is still
+    # disconnected afterwards and that dispatch touches the connection.
+    @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
     async def test_disallowed_origin_rejected(self):
         """Cross-site Origin is denied even when debug ALLOWED_HOSTS has ``*``."""
@@ -165,7 +209,11 @@ class TestWebsocketGating:
         assert not connected
         await communicator.disconnect()
 
-    @pytest.mark.django_db
+    # Marked for the reason given on test_anonymous_connection_rejected: the
+    # handshake is granted on the origin headers and the consumer's
+    # authenticated branch is never entered, but the disconnect that follows
+    # still reaches channels' connection housekeeping.
+    @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
     async def test_lan_same_origin_connects(self):
         """Phone on http://10.x.x.x:port is same-origin; handshake is not denied."""
@@ -181,7 +229,8 @@ class TestWebsocketGating:
         assert connected
         await communicator.disconnect()
 
-    @pytest.mark.django_db
+    # Unmarked on purpose: URLRouter raises from the path table, which is
+    # routing state and not a row.
     @pytest.mark.asyncio
     async def test_unknown_ws_path_does_not_route(self):
         communicator = WebsocketCommunicator(
@@ -195,7 +244,7 @@ class TestWebsocketGating:
             await communicator.wait()
         assert not connected
 
-    @pytest.mark.django_db
+    @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
     async def test_authenticated_session_connects(self):
         _, headers = await make_authenticated_headers("asgi-ws-connect")
@@ -211,7 +260,7 @@ class TestWebsocketGating:
 
 
 class TestWebsocketRoundTrip:
-    @pytest.mark.django_db
+    @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
     async def test_send_message_receives_streamed_reply(self, monkeypatch):
         """connect -> send user message -> receive user echo, placeholder,
@@ -343,7 +392,7 @@ async def _drain_reply(communicator, prompt):
 
 
 class TestWebsocketBlueprintSelection:
-    @pytest.mark.django_db
+    @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
     async def test_blueprint_field_selects_that_blueprints_reply(
         self, swarm_test_mode
@@ -368,7 +417,7 @@ class TestWebsocketBlueprintSelection:
 
         await communicator.disconnect()
 
-    @pytest.mark.django_db
+    @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
     async def test_blueprint_query_param_sets_connection_default(
         self, swarm_test_mode
@@ -387,7 +436,7 @@ class TestWebsocketBlueprintSelection:
 
         await communicator.disconnect()
 
-    @pytest.mark.django_db
+    @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
     async def test_unknown_blueprint_returns_error_partial(self, swarm_test_mode):
         """An unknown blueprint id yields an error partial, not a crash, and
@@ -414,7 +463,7 @@ class TestWebsocketBlueprintSelection:
 
         await communicator.disconnect()
 
-    @pytest.mark.django_db
+    @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
     async def test_no_blueprint_still_uses_default_model(self, monkeypatch):
         """Backward compat: frames without a blueprint keep the legacy
@@ -525,7 +574,7 @@ async def _drain_turn(communicator, prompt):
 
 
 class TestWebsocketCliKind:
-    @pytest.mark.django_db
+    @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
     async def test_params_cli_reaches_the_cli_seat_and_replies(self, monkeypatch):
         """The CLI frame shape answers, and the socket stays usable.
@@ -568,7 +617,7 @@ class TestWebsocketCliKind:
 
 
 class TestWebsocketRemoteKind:
-    @pytest.mark.django_db
+    @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
     async def test_params_remote_selects_the_remote_harness(self, monkeypatch):
         """`params: {remote, target}` is enough — no blueprint field needed.
@@ -612,7 +661,7 @@ class TestWebsocketRemoteKind:
         from swarm.core import remotes as remotes_core
 
         def _not_configured(*_args, **_kwargs):
-            raise remotes_core.RemoteError("Remote 'hermes' is not configured")
+            raise remotes_core.RemoteError("Remote 'trueforge' is not configured")
 
         # Deterministic: do not depend on the developer's own remotes config.
         monkeypatch.setattr(remotes_core, "load_remote", _not_configured)
@@ -627,11 +676,11 @@ class TestWebsocketRemoteKind:
 
         _, _, frames, _ = await _drain_turn(
             communicator,
-            {"message": "hello", "params": {"remote": "hermes", "target": "w1:p1"}},
+            {"message": "hello", "params": {"remote": "trueforge"}},
         )
         reply = html.unescape(frames[-1])
         # A sentence that names the remote and what is wrong with it.
-        assert "hermes" in reply
+        assert "trueforge" in reply
         assert "not configured" in reply
         # Not a dump: no upstream JSON body and no raw gap identifier.
         assert "{" not in reply
@@ -639,13 +688,13 @@ class TestWebsocketRemoteKind:
 
         # The socket survived: a second turn still gets an answer.
         _, _, frames, _ = await _drain_turn(
-            communicator, {"message": "and now?", "params": {"remote": "hermes"}}
+            communicator, {"message": "and now?", "params": {"remote": "trueforge"}}
         )
-        assert "hermes" in html.unescape(frames[-1])
+        assert "trueforge" in html.unescape(frames[-1])
 
         await communicator.disconnect()
 
-    @pytest.mark.django_db
+    @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
     async def test_server_managed_context_remote_submits_only_latest_turn(self, monkeypatch):
         """#851: Server-managed context remotes receive only the latest user turn."""
@@ -687,4 +736,25 @@ class TestWebsocketRemoteKind:
             assert captured_messages[-1][0]["content"] == "turn 2"
 
         await communicator.disconnect()
+
+
+# =============================================================================
+# The leak guard -- last in the file on purpose, see tests/dbleak_guard.py
+# =============================================================================
+
+
+@pytest.mark.django_db
+def test_no_user_minted_by_this_file_survived():
+    """The nine users these tests mint are gone once they have run.
+
+    Every test above that mints a user does so through
+    ``make_authenticated_headers``, one call away, so nothing in their own text
+    reveals it. This is the only assertion that can tell a converted test from a
+    reverted one, and it has to sit in this module: as a separate file it was
+    collected at position 836 while this file was at 1436, so it ran first, saw a
+    clean database and passed.
+    """
+    from dbleak_guard import assert_no_minted_user_survived
+
+    assert_no_minted_user_survived("tests/test_asgi_routing.py")
 

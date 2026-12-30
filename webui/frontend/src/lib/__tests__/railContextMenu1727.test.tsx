@@ -107,20 +107,25 @@ describe('#1727 the spec carries the grey and the reason', () => {
     }
   })
 
-  it('greys New session when a caller asks for it on a kind that has none', () => {
+  it('greys the new-chat action when a caller asks for it on a kind that has none', () => {
     // The rail currently omits the item for these kinds, so this is the
     // contract for any caller that DOES offer it: grey with the reason, never
-    // a click that quietly does nothing.
-    const items = menuFor('remote', { hasNewSession: true, hasSelectSession: true })
+    // a click that quietly does nothing. The label is still the SEAT's — a
+    // refused action is named for what it would have done.
+    const items = menuFor('remote', {
+      seatName: 'Alpha',
+      hasNewSession: true,
+      hasSelectSession: true,
+    })
     expect(specFor(items, 'new-session')).toMatchObject({
-      label: 'New session',
+      label: 'Alpha chat',
       disabled: true,
       reason: RAIL_MENU_REASONS.noSwarmSessions,
     })
     expect(specFor(items, 'select-session')).toMatchObject({ disabled: true })
   })
 
-  it('does not grey New session for the kinds that own swarm-side sessions', () => {
+  it('does not grey the new-chat action for the kinds that own swarm-side sessions', () => {
     for (const kind of ['api', 'blueprint'] as const) {
       expect(specFor(menuFor(kind, { hasNewSession: true }), 'new-session')).toMatchObject({
         disabled: undefined,

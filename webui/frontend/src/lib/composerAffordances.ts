@@ -16,6 +16,11 @@
  *    auxiliary LLM inference per use, so it must be a deliberate opt-in.
  *    A single boolean (not tiered): the cost concern is tier-independent.
  *
+ * 3. **Composer submit button**: whether the `↑` send button is painted, per
+ *    viewport tier. Touch tiers ship visible, desktop ships hidden (Enter sends
+ *    there); see {@link DEFAULT_SEND_BUTTON_TIERS} for why the axis runs
+ *    opposite to the provider picker above.
+ *
  * Storage + CustomEvent pattern mirrors `composerShowProvider.ts` so
  * ChatPage reacts without a reload.
  */
@@ -27,6 +32,8 @@ import {
 
 export const COMPOSER_SHOW_PROVIDER_TIERS_KEY = 'swarm_composer_show_provider_tiers'
 export const COMPOSER_SHOW_PROVIDER_TIERS_EVENT = 'swarm:set-composer-show-provider-tiers'
+export const COMPOSER_SEND_BUTTON_TIERS_KEY = 'os.composerSendButtonTiers'
+export const COMPOSER_SEND_BUTTON_TIERS_EVENT = 'swarm:set-composer-send-button-tiers'
 export const COMPOSER_REWRITE_ENABLED_KEY = 'swarm_composer_rewrite_enabled'
 export const COMPOSER_REWRITE_ENABLED_EVENT = 'swarm:set-composer-rewrite-enabled'
 
@@ -108,4 +115,65 @@ export function saveRewriteEnabled(enabled: boolean): boolean {
     /* persistence is best-effort */
   }
   return enabled
+}
+
+/**
+ * Whether the composer's submit button is PAINTED, per viewport tier.
+ *
+ * Ships VISIBLE on the two touch tiers and HIDDEN on desktop, which is the
+ * product default rather than a mechanism detail:
+ *
+ *  - Touch tiers keep it. There is no hover, no keyboard and no muscle memory
+ *    to fall back on; on a phone the button is often the only way to send that
+ *    anybody will discover.
+ *  - Desktop hides it. A keyboard user presses Enter, which the composer's
+ *    keydown handler sends regardless of this pref, so the 2.25rem slot beside
+ *    the input is pure chrome on the widest layout. `Escape` is untouched by
+ *    hiding anything, so cancelling is unaffected too.
+ *
+ * Hiding is a paint decision only. The form keeps a named (screen-reader
+ * addressed) submit control on every tier, so no tier trades the affordance for
+ * the capability, and Settings → Aesthetics flips any tier either way without a
+ * reload.
+ *
+ * Note the axis runs the OPPOSITE way to the provider picker a few lines up:
+ * that one defaults hidden on mobile and visible on tablet/desktop, because on
+ * a phone it eats the composer. This one is about reclaiming desktop width. Two
+ * tables in the same pane with opposite intuitions is worth knowing about
+ * before editing either.
+ */
+export const DEFAULT_SEND_BUTTON_TIERS: ResponsivePref<boolean> = {
+  mobile: true,
+  tablet: true,
+  desktop: false,
+}
+
+/** Per-tier `??` default, corrupt value → the whole default. */
+export function loadSendButtonTiers(): ResponsivePref<boolean> {
+  let stored: Partial<ResponsivePref<boolean>> | null = null
+  try {
+    stored = readBooleanList(localStorage.getItem(COMPOSER_SEND_BUTTON_TIERS_KEY))
+  } catch {
+    /* storage unavailable */
+  }
+  return {
+    mobile: stored?.mobile ?? DEFAULT_SEND_BUTTON_TIERS.mobile,
+    tablet: stored?.tablet ?? DEFAULT_SEND_BUTTON_TIERS.tablet,
+    desktop: stored?.desktop ?? DEFAULT_SEND_BUTTON_TIERS.desktop,
+  }
+}
+
+/** The resolved visibility for the tier the user is actually in right now. */
+export function currentSendButtonResolved(tier?: ViewportTier): boolean {
+  return loadSendButtonTiers()[tier ?? currentViewportTier()]
+}
+
+export function saveSendButtonTiers(pref: ResponsivePref<boolean>): ResponsivePref<boolean> {
+  try {
+    localStorage.setItem(COMPOSER_SEND_BUTTON_TIERS_KEY, JSON.stringify(pref))
+    window.dispatchEvent(new CustomEvent(COMPOSER_SEND_BUTTON_TIERS_EVENT))
+  } catch {
+    /* persistence is best-effort */
+  }
+  return { ...pref }
 }

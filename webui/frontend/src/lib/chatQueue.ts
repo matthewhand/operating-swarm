@@ -6,7 +6,9 @@
  * and skips a row whose editor is focused or dirty.
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ALL_MEMBERS_TARGET, singleAddressedMember, splitMemberTarget, teamThreadId, type TeamRoster } from './teamRosters'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { trimOutboundChatText } from './voiceNotes'
 
 export const QUEUED_SENDS_KEY = 'swarm_queued_sends'
 export const SUGGESTION_CHIP_EVENT = 'swarm:suggestion-chip'
@@ -14,10 +16,45 @@ export const SUGGESTION_CHIP_EVENT = 'swarm:suggestion-chip'
 export const QUEUED_PANE_MAX_HEIGHT_CLASS = 'max-h-[33%]'
 export const QUEUED_PANE_MAX_HEIGHT_STYLE = '33.333%'
 
+export interface QueuedSendAttachment {
+  id: string
+  name: string
+}
+
+export interface RemoteModelSnapshot {
+  scope: string
+  id: string
+}
+
+import type { ReplyRequest } from './replyLinks'
+
 export interface QueuedSendRow {
+  replyTo?: ReplyRequest
+  /** A refused first send stays on this device until explicitly promoted. */
+  manualOnly?: boolean
+  remoteModel?: RemoteModelSnapshot
+  apiRoute?: string
+  cliRoute?: string
   id: string
   text: string
   createdAt: number
+  /** Team members share a conversation, but a queued send belongs to one selection. */
+  teamTarget?: string
+  attachments?: QueuedSendAttachment[]
+}
+
+// A missing roster, a stale deep link or an uninitialised picker must never
+// turn a targeted message into a broadcast.
+export function teamQueueTargetReady(
+  team: TeamRoster | null,
+  picker: string,
+  route: string | undefined,
+): boolean {
+  if (!team?.members.length || picker !== route) return false
+  if (picker === ALL_MEMBERS_TARGET) return true
+  const ids = splitMemberTarget(picker)
+  return ids.length > 0 && ids.join(',') === picker &&
+    ids.every((id) => team.members.some((member) => member.id === id))
 }
 
 export type QueuedSendMap = Record<string, QueuedSendRow[]>
@@ -50,7 +87,24 @@ export function loadQueuedSendsMap(): QueuedSendMap {
     const out: QueuedSendMap = {}
     for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
       if (!key || !Array.isArray(value)) continue
-      const rows = value.filter(isQueuedSendRow)
+      const rows = value.filter(isQueuedSendRow).map((row) => {
+        const attachments = Array.isArray(row.attachments) ? row.attachments.filter(
+          (attachment) => Boolean(attachment) &&
+            typeof attachment.id === 'string' && attachment.id.length > 0 &&
+            typeof attachment.name === 'string',
+        ) : []
+        return { id: row.id, text: row.text, createdAt: row.createdAt,
+          ...(row.replyTo !== undefined ? { replyTo: row.replyTo || { conversation: '', parent: '', version: '' } } : {}),
+          ...(row.manualOnly === true ? { manualOnly: true } : {}),
+          ...(typeof row.teamTarget === 'string' && row.teamTarget ? { teamTarget: row.teamTarget } : {}),
+          // A corrupted selection stays held instead of becoming a default send.
+          ...(row.apiRoute !== undefined ? { apiRoute: typeof row.apiRoute === 'string' ? row.apiRoute : '' } : {}),
+          ...(typeof row.cliRoute === 'string' ? { cliRoute: row.cliRoute } : {}),
+          ...(row.remoteModel !== undefined ? { remoteModel:
+            typeof row.remoteModel?.scope === 'string' && typeof row.remoteModel?.id === 'string'
+              ? row.remoteModel : { scope: '', id: '' } } : {}),
+          ...(attachments.length ? { attachments } : {}) }
+      })
       if (rows.length) out[key] = rows
     }
     return out
@@ -68,18 +122,60 @@ export function saveQueuedSendsMap(map: QueuedSendMap): void {
 }
 
 export function loadQueuedSends(conversationId: string): QueuedSendRow[] {
-  // #885: reads are canonicalized (and legacy session-keyed rows merge in)
-  // so a remote seat's base↔session transition never orphans its queue.
-  const id = resolveRemoteQueueId(conversationId)
+  const id = conversationId.trim()
+  if (!id) return []
+  return loadQueuedSendsMap()[id] ?? []
+}
+
+export function remoteQueueId(remoteId: string, sessionId: string): string {
+  return `remote-queue:${JSON.stringify([remoteId.trim(), sessionId.trim()])}`
+}
+
+// Match the sender's team-first precedence even when an old deep link
+// still names a remote. A local session id is otherwise opaque and may
+// literally equal a reserved team or remote storage key.
+export function queueStorageId(conversation: string, team: string, remote: string, session: string): string {
+  if (team) return teamThreadId(team)
+  if (remote) return remoteQueueId(remote, session)
+  return /^(team-|remote-|local-queue:)/.test(conversation.trim())
+    ? `local-queue:${JSON.stringify(conversation)}`
+    : conversation
+}
+
+/** A shared team bookend cannot distinguish a subset from a broadcast.
+ * Only a member lock identifies exactly which recipient can be stopped. */
+export function canInterruptQueueTurn(team: string, target: string, agent: string): boolean {
+  if (!team) return true
+  const member = singleAddressedMember(target)
+  // The server joins the blueprint and member with '#'. A second
+  // separator makes the lock ambiguous (ops#alpha must not match alpha).
+  const separator = agent.indexOf('#')
+  return Boolean(member && !member.includes('#') && separator >= 0 && agent.slice(separator + 1) === member)
+}
+
+export interface SavedRemoteQueueEntry {
+  sourceKey: string
+  destinationConfirmed: false
+  rows: QueuedSendRow[]
+}
+
+export function savedRemoteQueueEntries(
+  remoteId: string,
+  sessionId: string,
+): SavedRemoteQueueEntry[] {
+  const id = remoteId.trim()
   if (!id) return []
   const map = loadQueuedSendsMap()
-  const merged = new Map<string, QueuedSendRow>()
-  for (const row of map[id] ?? []) merged.set(row.id, row)
+  const visibleUnboundKey = remoteQueueId(id, '')
+  const entries: SavedRemoteQueueEntry[] = []
   for (const [key, rows] of Object.entries(map)) {
-    if (key === id || resolveRemoteQueueId(key) !== id) continue
-    for (const row of rows) if (!merged.has(row.id)) merged.set(row.id, row)
+    const isUnbound = key === visibleUnboundKey
+    const isLegacy = key.startsWith('remote-') && !key.startsWith('remote-queue:')
+    if (!rows.length || (!isUnbound && !isLegacy)) continue
+    if (isUnbound && !sessionId.trim()) continue
+    entries.push({ sourceKey: key, destinationConfirmed: false, rows })
   }
-  return [...merged.values()]
+  return entries
 }
 
 export function clearAllQueuedSends(): void {
@@ -91,8 +187,7 @@ export function clearAllQueuedSends(): void {
 }
 
 export function saveQueuedSends(conversationId: string, rows: QueuedSendRow[]): void {
-  // #885: writes always land under the canonical key so the queue has one home.
-  const id = resolveRemoteQueueId(conversationId)
+  const id = conversationId.trim()
   if (!id) return
   const all = loadQueuedSendsMap()
   if (rows.length === 0) delete all[id]
@@ -114,8 +209,14 @@ export function enqueueQueuedSend(
   rows: QueuedSendRow[],
   text: string,
   now = Date.now(),
+  attachments?: QueuedSendAttachment[],
+  teamTarget?: string,
+  remoteModel?: RemoteModelSnapshot,
+  replyTo?: ReplyRequest,
+  apiRoute?: string,
+  cliRoute?: string,
 ): QueuedSendRow[] {
-  const trimmed = text.trim()
+  const trimmed = trimOutboundChatText(text)
   if (!trimmed) return rows
   return [
     ...rows,
@@ -123,6 +224,12 @@ export function enqueueQueuedSend(
       id: newQueuedSendId(),
       text: trimmed,
       createdAt: now,
+      ...(teamTarget ? { teamTarget } : {}),
+      ...(replyTo ? { replyTo } : {}),
+      ...(apiRoute ? { apiRoute } : {}),
+      ...(cliRoute ? { cliRoute } : {}),
+      ...(remoteModel ? { remoteModel } : {}),
+      ...(attachments?.length ? { attachments } : {}),
     },
   ]
 }
@@ -151,7 +258,7 @@ export function nextDrainableQueuedSend(
 ): QueuedSendRow | null {
   const held = holdIds instanceof Set ? holdIds : new Set(holdIds)
   for (const row of rows) {
-    if (held.has(row.id)) continue
+    if (row.manualOnly || held.has(row.id)) continue
     if (!row.text.trim()) continue
     return row
   }
@@ -163,22 +270,6 @@ export function generationIsInFlight(
   awaitingAssistant: boolean,
 ): boolean {
   return awaitingAssistant || messages.some((row) => row.streaming === true)
-}
-
-/**
- * #885: canonical localStorage key for a remote seat's queue. Remote seats
- * transition between `remote-<kind>` and `remote-<kind>-<session>` when a
- * session is chosen or auto-selected; the queue must survive that transition
- * instead of orphaning rows under the previous key. Both shapes resolve to
- * the bare `remote-<kind>`; every other id passes through unchanged.
- *
- * Limitation: multi-hyphen remote kinds (`remote-a-b`) resolve to their first
- * segment — no such kind exists today.
- */
-export function resolveRemoteQueueId(conversationId: string, _sessionId?: string): string {
-  const id = conversationId.trim()
-  const match = /^remote-([^-]+?)(?:-.+)?$/.exec(id)
-  return match ? `remote-${match[1]}` : id
 }
 
 /**
@@ -223,7 +314,7 @@ export function suggestionChipText(event: Event): string {
 
 export function useQueuedSends(conversationId: string): {
   rows: QueuedSendRow[]
-  enqueue: (text: string) => void
+  enqueue: (text: string, attachments?: QueuedSendAttachment[], teamTarget?: string, remoteModel?: RemoteModelSnapshot, replyTo?: ReplyRequest, apiRoute?: string, cliRoute?: string) => void
   update: (id: string, text: string) => void
   remove: (id: string) => void
   /** #223: drop every queued row for this conversation. */
@@ -231,26 +322,25 @@ export function useQueuedSends(conversationId: string): {
   restore: (row: QueuedSendRow) => void
   /** #1232: pull a row to the top of the queue so the drain sends it next. */
   moveToTop: (id: string) => void
+  holdForManualRetry: () => void
 } {
-  // #885: the key is canonicalized so a remote seat's base↔session id
-  // transition reads and writes the same queue instead of orphaning rows.
-  const queueId = resolveRemoteQueueId(conversationId)
+  const queueId = conversationId.trim()
   const [rows, setRows] = useState<QueuedSendRow[]>(() => loadQueuedSends(queueId))
-  const idRef = useRef(queueId)
+  const [loadedQueueId, setLoadedQueueId] = useState(queueId)
 
-  useEffect(() => {
-    if (idRef.current === queueId) return
-    idRef.current = queueId
+  // Switch rows in the same render as their owner. A post-render load would
+  // briefly expose the previous conversation's rows to persistence and drain.
+  if (loadedQueueId !== queueId) {
+    setLoadedQueueId(queueId)
     setRows(loadQueuedSends(queueId))
-  }, [queueId])
+  }
 
   useEffect(() => {
-    if (idRef.current !== queueId) return
     saveQueuedSends(queueId, rows)
   }, [queueId, rows])
 
-  const enqueue = useCallback((text: string) => {
-    setRows((prev) => enqueueQueuedSend(prev, text))
+  const enqueue = useCallback((text: string, attachments?: QueuedSendAttachment[], teamTarget?: string, remoteModel?: RemoteModelSnapshot, replyTo?: ReplyRequest, apiRoute?: string, cliRoute?: string) => {
+    setRows((prev) => enqueueQueuedSend(prev, text, Date.now(), attachments, teamTarget, remoteModel, replyTo, apiRoute, cliRoute))
   }, [])
 
   const update = useCallback((id: string, text: string) => {
@@ -281,8 +371,14 @@ export function useQueuedSends(conversationId: string): {
     })
   }, [])
 
+  const holdForManualRetry = useCallback(() => {
+    setRows((previous) => previous.some((row) => !row.manualOnly)
+      ? previous.map((row) => row.manualOnly ? row : { ...row, manualOnly: true })
+      : previous)
+  }, [])
+
   return useMemo(
-    () => ({ rows, enqueue, update, remove, clearAll, restore, moveToTop }),
-    [rows, enqueue, update, remove, clearAll, restore, moveToTop],
+    () => ({ rows, enqueue, update, remove, clearAll, restore, moveToTop, holdForManualRetry }),
+    [rows, enqueue, update, remove, clearAll, restore, moveToTop, holdForManualRetry],
   )
 }

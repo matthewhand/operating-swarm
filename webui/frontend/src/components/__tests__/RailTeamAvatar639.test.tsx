@@ -11,7 +11,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import AgentSidebar from '../AgentSidebar'
-import { RAIL_WIDTH_STORAGE_KEY } from '../../lib/railResize'
+import { AVATAR_ONLY_THRESHOLD, RAIL_WIDTH_STORAGE_KEY } from '../../lib/railResize'
 
 const blueprints = [
   {
@@ -101,6 +101,7 @@ function renderRail(railWidth: number) {
 describe('rail team avatar stack (#639 / REQ-909)', () => {
   beforeEach(() => {
     localStorage.clear()
+    localStorage.setItem('swarm_experimental_group_chats_in_rail', 'on')
     stubFetch()
   })
 
@@ -110,7 +111,11 @@ describe('rail team avatar stack (#639 / REQ-909)', () => {
   })
 
   it('collapsed rail renders the group avatar with the +N sticker (#1362)', async () => {
-    renderRail(72) // <= AVATAR_ONLY_THRESHOLD (88, #1350)
+    // Derived from the constant: 72 meant "inside the avatar-only band" when
+    // the tier was 88px, and the tier is 70px now. A hand-written width here
+    // is a fixture that stops meaning what its comment says the moment the tier
+    // moves — the exact drift the rail ladder keeps hitting.
+    renderRail(AVATAR_ONLY_THRESHOLD)
     const list = await screen.findByRole('navigation', { name: 'Agent list' })
     const row = await within(list).findByRole('link', { name: /Demo/ })
     await waitFor(() => {

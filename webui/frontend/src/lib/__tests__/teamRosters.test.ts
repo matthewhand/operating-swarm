@@ -7,8 +7,15 @@ import {
   applyTeamMemberSessionParam,
   fetchTeamRosters,
   isAllMembersChoice,
+  formatMemberSelectionCount,
+  isWholeRosterTarget,
   memberOptionLabel,
+  memberSelectionCount,
   memberTargetLabel,
+  rosterMemberIds,
+  singleAddressedMember,
+  soloMemberTarget,
+  toggleTeamMemberTarget,
   parseTeamRosters,
   teamHideId,
   teamThreadId,
@@ -105,6 +112,56 @@ describe('labels and ids', () => {
     }
     expect(memberTargetLabel('all', team)).toBe('All members')
     expect(memberTargetLabel('codey', team)).toBe('Codey (agent/coder)')
+    expect(
+      memberTargetLabel('codey,reviewer', {
+        id: 'demo-team',
+        name: 'Demo Team',
+        description: '',
+        members: [
+          { id: 'codey', name: 'Codey', kind: 'agent', role: 'coder' },
+          { id: 'reviewer', name: 'Reviewer', kind: 'agent', role: 'reviewer' },
+        ],
+      }),
+    ).toBe('Codey, Reviewer')
+    expect(memberTargetLabel('codey, missing', team)).toBe('Codey, missing')
+    expect(singleAddressedMember('codey')).toBe('codey')
+    expect(singleAddressedMember('codey,reviewer')).toBe('')
+    expect(singleAddressedMember('all')).toBe('')
+    expect(singleAddressedMember('*')).toBe('')
+  })
+
+  it('counts a whole-roster target as every member and a subset as N/M', () => {
+    const ids = ['codey', 'stewie', 'brian', 'all']
+    expect(rosterMemberIds(ids)).toEqual(['codey', 'stewie', 'brian'])
+    expect(memberSelectionCount('all', ids)).toEqual({ selected: 3, total: 3 })
+    expect(memberSelectionCount('', ids)).toEqual({ selected: 3, total: 3 })
+    expect(memberSelectionCount('*', ids)).toEqual({ selected: 3, total: 3 })
+    expect(memberSelectionCount('codey,stewie', ids)).toEqual({ selected: 2, total: 3 })
+    expect(memberSelectionCount('codey,missing', ids)).toEqual({ selected: 1, total: 3 })
+    expect(memberSelectionCount('codey,stewie,brian', ids)).toEqual({ selected: 3, total: 3 })
+    expect(isWholeRosterTarget('all')).toBe(true)
+    expect(isWholeRosterTarget('codey,stewie,brian')).toBe(false)
+    expect(formatMemberSelectionCount({ selected: 2, total: 4 })).toBe('2/4 selected')
+    expect(formatMemberSelectionCount(memberSelectionCount('all', []))).toBe('0/0 selected')
+  })
+
+  it('solos the highlighted member, otherwise the one already addressed', () => {
+    const ids = ['codey', 'stewie', 'brian']
+    expect(soloMemberTarget('all', 'stewie', ids)).toBe('stewie')
+    expect(soloMemberTarget('all', 'all', ids)).toBe('codey')
+    expect(soloMemberTarget('brian', undefined, ids)).toBe('brian')
+    expect(soloMemberTarget('codey,stewie', 'missing', ids)).toBe('codey')
+    expect(soloMemberTarget('codey', 'brian', ids)).toBe('brian')
+    expect(soloMemberTarget('all', 'codey', [])).toBe('all')
+  })
+
+  it('toggles a subset without broadcasting when the last member is unchecked', () => {
+    expect(toggleTeamMemberTarget('all', 'codey')).toBe('codey')
+    expect(toggleTeamMemberTarget('codey', 'codey')).toBe('codey')
+    expect(toggleTeamMemberTarget('codey', 'stewie')).toBe('codey,stewie')
+    expect(toggleTeamMemberTarget('codey,stewie', 'codey')).toBe('stewie')
+    expect(toggleTeamMemberTarget('codey,stewie', 'all')).toBe('all')
+    expect(toggleTeamMemberTarget(' codey , stewie ', 'stewie')).toBe('codey')
   })
 
   it('formats name + kind/role for the unlabeled dropdown', () => {

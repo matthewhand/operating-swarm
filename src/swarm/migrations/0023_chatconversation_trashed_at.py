@@ -1,4 +1,4 @@
-"""#1440: trash lives on the canonical ChatConversation row.
+"""trash lives on the canonical ChatConversation row.
 
 Depends on ``0022_chatmessage_timestamp_explicit``, which already joins
 the three 0021 leaves. A second 0022 would fork the graph again.

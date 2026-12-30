@@ -1,4 +1,4 @@
-# Merge #1315 Company (0020_company) with #1440 chat extra (0020_chatmessage_extra).
+# Merge Company (0020_company) with chat extra (0020_chatmessage_extra).
 
 from django.db import migrations
 

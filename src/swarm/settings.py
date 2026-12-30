@@ -7,11 +7,28 @@ import os
 import sys
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent.parent # Points to src/
-
 from swarm.core.database_config import django_databases
+from swarm.core.paths import get_user_data_dir_for_swarm
 from swarm.utils.env_utils import *
 from swarm.utils.dotenv_load import load_swarm_dotenv
+
+# The canonical DRF rate strings. Dependency-free (no Django/DRF import), so
+# it is safe to import while this module is still executing -- importing
+# swarm.throttling here instead would recurse into DRF's api_settings.
+from swarm.throttle_defaults import (
+    ANON_HEALTH_RATE,
+    ANON_RATE,
+    ANON_READ_RATE,
+    USER_HEALTH_RATE,
+    USER_RATE,
+    USER_READ_RATE,
+)
+
+# Resolve from this installation, independent of the launch directory.
+BASE_DIR = Path(__file__).resolve().parent.parent
+BRAND_ROOT = BASE_DIR / "swarm" / "brand"
+if not BRAND_ROOT.is_dir():
+    BRAND_ROOT = BASE_DIR.parent / "assets" / "brand"
 
 # --- Load .env: user-config .env (primary) + project .env (fallback) ---
 load_swarm_dotenv(project_root=BASE_DIR.parent)
@@ -49,6 +66,11 @@ if ENABLE_API_AUTH:
     # Add assertion to satisfy type checkers within this block
     assert SWARM_API_KEY is not None, "SWARM_API_KEY cannot be None when ENABLE_API_AUTH is True"
     assert SWARM_API_KEYS, "SWARM_API_KEYS cannot be empty when ENABLE_API_AUTH is True"
+
+# Operator-owned grants for Django-local memory. Empty denies every principal.
+# A binding is not inferred from a section layout or a client-supplied seat id.
+# Shape: {principal: {"seat": "api_agent", "global": bool, "projects": [absolute paths]}}
+LOCAL_MEMORY_BINDINGS: dict = {}
 
 SWARM_CONFIG_PATH = get_swarm_config_path()
 BLUEPRINT_DIRECTORY = get_blueprint_directory()
@@ -153,19 +175,20 @@ GITHUB_MARKETPLACE_ORG_ALLOWLIST = _csv_env('GITHUB_MARKETPLACE_ORG_ALLOWLIST', 
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
-    # #423: serve /static/ in production, not only under DEBUG. WhiteNoise reads
+    # serve /static/ in production, not only under DEBUG. WhiteNoise reads
     # STATIC_ROOT (what collectstatic fills) and, with WHITENOISE_USE_FINDERS,
     # the checked-in app static dirs too — so a deploy that has not run
     # collectstatic still gets styled pages. Django's own static view is
     # DEBUG-only and not meant to face a network, so it is not used.
     'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
+    'swarm.middleware.ApiErrorResponseMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     # Add custom middleware to handle async user loading after standard auth
     'swarm.middleware.AsyncAuthMiddleware',
-    # #800: observe request cadence into the 429 burst-forensics window.
+    # observe request cadence into the 429 burst-forensics window.
     'swarm.middleware.RequestTelemetryMiddleware',
     'swarm.middleware.AllowAnonymousPreviewMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
@@ -291,7 +314,7 @@ if SOCIAL_AUTH_AVAILABLE:
 #
 # Deployments that bind directly (docker-compose.yml, systemd units,
 # `manage.py runserver`) leave it unset -- that is now the correct default.
-# See env_utils.behind_tls_proxy() and issue #1345.
+# See env_utils.behind_tls_proxy().
 SECURE_PROXY_SSL_HEADER = (
     ("HTTP_X_FORWARDED_PROTO", "https") if behind_tls_proxy() else None
 )
@@ -317,7 +340,7 @@ TEMPLATES = [
 WSGI_APPLICATION = 'swarm.wsgi.application'
 ASGI_APPLICATION = 'swarm.asgi.application'
 
-# Database — REQ-123 / #508. DATABASE_URL (or POSTGRES_HOST + POSTGRES_*)
+# Database — REQ-123. DATABASE_URL (or POSTGRES_HOST + POSTGRES_*)
 # selects Postgres. Otherwise SQLite under the user data dir (XDG) for desktop
 # / tiny native demos. Pytest uses an isolated temp file (not XDG, not
 # /tmp/db.sqlite3). Compose wires local Postgres; no Neon hostname is a default.
@@ -340,12 +363,12 @@ STATIC_URL = 'static/'
 STATIC_ROOT = BASE_DIR.parent / 'staticfiles'
 STATICFILES_DIRS = [
     BASE_DIR / "swarm" / "static",
-    ("brand", BASE_DIR.parent / "assets" / "brand"),
+    ("brand", BRAND_ROOT),
 ]
 if (BASE_DIR.parent / "staticfiles" / "webui").exists():
     STATICFILES_DIRS.append(BASE_DIR.parent / "staticfiles" / "webui")
 
-# #423: uvicorn serves the ASGI app directly, so nothing upstream would answer
+# uvicorn serves the ASGI app directly, so nothing upstream would answer
 # /static/*.css unless we do. Serving from the finders as well as STATIC_ROOT
 # keeps the docker/LAN deployment (which has no collectstatic step) styled;
 # collectstatic into STATIC_ROOT remains the cheaper production path, since
@@ -355,6 +378,18 @@ if (BASE_DIR.parent / "staticfiles" / "webui").exists():
 WHITENOISE_USE_FINDERS = True
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
+
+
+def _throttle_rate(env_name: str, default: str) -> str:
+    """Resolve one ``DEFAULT_THROTTLE_RATES`` value from the environment.
+
+    DRF splits a rate on ``/`` and parses both halves, so a *blank* override
+    (an operator emptying a line in .env, or an unset-but-exported variable)
+    would raise ``ValueError`` on the first request instead of falling back to
+    the default. An unset or whitespace-only value means "use the default".
+    """
+    return (os.getenv(env_name) or '').strip() or default
+
 
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': [
@@ -370,22 +405,52 @@ REST_FRAMEWORK = {
     # Application-level rate limits (override via SWARM_THROTTLE_* env vars).
     # Disabled under pytest so the suite is not 429'd by its own volume.
     # Token-auth requests are treated as "user" (authenticated via request.auth).
+    #
+    # Safe methods (GET/HEAD/OPTIONS) get their OWN budgets. The plain DRF
+    # throttles charged every SPA read against the write budget, so a cold
+    # mount -- dozens of /v1/* reads fired in one tick -- ran the write bucket
+    # dry and the last request of first paint 429'd. The ReadBurst* classes
+    # route safe methods to ``anon_read`` / ``user_read`` and leave ``anon`` /
+    # ``user`` on writes, which keep exactly the budgets they had before.
+    #
+    # The seat-health poll needs a THIRD scope, on a different axis. It is a
+    # POST -- it names the seats to probe in a body, because the rail batches a
+    # whole tick into one request -- so the method-keyed split above cannot
+    # reach it, and it was being charged to ``anon``: the same 60/min bucket as
+    # /v1/responses and the operator's own actions. A poll's rate is a function
+    # of fleet size, not of user activity, so a large fleet throttled the user
+    # for traffic they did not generate.
+    #
+    # The HealthProbe* classes are deliberately NOT listed here. A throttle in
+    # DEFAULT_THROTTLE_CLASSES applies to every endpoint, so registering them
+    # globally would hand the health budget to every POST in the application --
+    # the mirror image of the bug being fixed. They are attached per-view with
+    # ``throttle_classes`` on the health views instead, which is also the only
+    # place the scope can be justified: this is a budget for one endpoint's
+    # traffic shape, not a new default for writes.
+    #
+    # Rate strings come from swarm.throttle_defaults (the single source of
+    # truth, also read by the 429 telemetry window) -- never re-typed here.
     **(
         {}
         if TESTING
         else {
             'DEFAULT_THROTTLE_CLASSES': [
-                'rest_framework.throttling.AnonRateThrottle',
-                'rest_framework.throttling.UserRateThrottle',
+                'swarm.throttling.ReadBurstAnonRateThrottle',
+                'swarm.throttling.ReadBurstUserRateThrottle',
             ],
             'DEFAULT_THROTTLE_RATES': {
-                'anon': os.getenv('SWARM_THROTTLE_ANON', '60/min'),
-                'user': os.getenv('SWARM_THROTTLE_USER', '120/min'),
+                'anon': _throttle_rate('SWARM_THROTTLE_ANON', ANON_RATE),
+                'user': _throttle_rate('SWARM_THROTTLE_USER', USER_RATE),
+                'anon_read': _throttle_rate('SWARM_THROTTLE_ANON_READ', ANON_READ_RATE),
+                'user_read': _throttle_rate('SWARM_THROTTLE_USER_READ', USER_READ_RATE),
+                'anon_health': _throttle_rate('SWARM_THROTTLE_ANON_HEALTH', ANON_HEALTH_RATE),
+                'user_health': _throttle_rate('SWARM_THROTTLE_USER_HEALTH', USER_HEALTH_RATE),
             },
         }
     ),
     'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
-    # #800: log forensic burst telemetry when a client trips a 429.
+    # log forensic burst telemetry when a client trips a 429.
     'EXCEPTION_HANDLER': 'swarm.views.exception_handlers.swarm_exception_handler',
 }
 
@@ -459,7 +524,7 @@ _SWARM_CSP_POLICY = (
 )
 CONTENT_SECURITY_POLICY = None  # set below when DEBUG=False (unless SWARM_CSP=false)
 
-# #766: Django 4+ emits ``Cross-Origin-Opener-Policy: same-origin`` via
+# Django 4+ emits ``Cross-Origin-Opener-Policy: same-origin`` via
 # SecurityMiddleware *regardless of DEBUG*. On plain-HTTP LAN origins the
 # browser discards it with a console warning (untrustworthy origin) — pure
 # noise for a deployment that cannot be HTTPS. Default the header off; opt
@@ -467,7 +532,7 @@ CONTENT_SECURITY_POLICY = None  # set below when DEBUG=False (unless SWARM_CSP=f
 # is HTTPS/localhost. Unconditional: the middleware ignores DEBUG, so the
 # opt-out cannot live in the production block below.
 #
-# Does NOT delegate to env_flag (#1344): the value itself is consumed as a
+# Does NOT delegate to env_flag : the value itself is consumed as a
 # CSP policy string, not interpreted as a boolean. Only its *negative* set
 # overlaps env_flag's, and env_flag's FALSY is a strict superset of the
 # ("false", "0", "no", "n", "off") used here -- adopting it would mean
@@ -489,7 +554,7 @@ if not DEBUG:
     X_FRAME_OPTIONS = os.getenv("DJANGO_X_FRAME_OPTIONS", "DENY")
     # Secure cookies default on in production; opt out with SWARM_SECURE_COOKIES=false.
     #
-    # Does NOT delegate to env_flag (#1344), and the reason is the fail-open
+    # Does NOT delegate to env_flag , and the reason is the fail-open
     # direction: this flag is default-TRUE (unset means secure cookies), so a
     # negated env_flag would have to be `not env_flag(..., default=True)`.
     # With env_flag's rule "unrecognised -> False", that turns
@@ -522,8 +587,19 @@ COMFYUI_HISTORY_ENDPOINT = f"{COMFYUI_HOST}/history"
 
 # Avatar generation settings
 AVATAR_GENERATION_ENABLED = COMFYUI_ENABLED
-AVATAR_STORAGE_PATH = BASE_DIR.parent / 'avatars'
+# Writers create the directory lazily. An existing source installation
+# keeps its avatars, while a fresh install can run on a read-only image.
+_avatar_override = os.getenv("SWARM_AVATAR_STORAGE", "").strip()
+_legacy_avatars = BASE_DIR.parent / "avatars"
+if _avatar_override:
+    AVATAR_STORAGE_PATH = Path(_avatar_override)
+elif BASE_DIR.name == "src" and _legacy_avatars.is_dir():
+    AVATAR_STORAGE_PATH = _legacy_avatars
+else:
+    AVATAR_STORAGE_PATH = get_user_data_dir_for_swarm() / "avatars"
 AVATAR_URL_PREFIX = '/avatars/'
 
-# Ensure avatar storage directory exists
-AVATAR_STORAGE_PATH.mkdir(exist_ok=True)
+# --- Zep Memory Service Configuration (REQ-2592) ---
+# Environment variables only, no hardcoded defaults or topology.
+GETZEP_API_URL = os.getenv("GETZEP_API_URL", "").strip().rstrip("/")
+GETZEP_API_KEY = os.getenv("GETZEP_API_KEY", "").strip()

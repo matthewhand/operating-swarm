@@ -24,20 +24,59 @@ const HERDR_SUMMARY_HEADER_RE =
 const TABLE_SEPARATOR_RE = /^\s*\|[-:\s|]+\|\s*$/
 
 const TUI_GAUGE_RE = /[▀▄▌▐░▒▓█╹▁▂▃▅▆▇]+/
+/**
+ * Shared `/g` gauge regexp, built once instead of per line.
+ *
+ * `lastIndex` is the hazard here, so this is only safe with
+ * `String.prototype.replace`, which sets `lastIndex` to 0 before and after the
+ * substitution. A `.test()` or `.exec()` against this instance would carry
+ * `lastIndex` into the next call and match every other line instead of every
+ * line. The canary for that is the two-gauge-line case in
+ * `__tests__/messageArtifacts.behaviour.test.ts`.
+ */
+const TUI_GAUGE_GLOBAL_RE = new RegExp(TUI_GAUGE_RE, 'g')
 const BOX_DRAWING_CHARS = '─━│┃┄┅┆┇┈┉├┝┞┟┠┯┰┱┲┴┵┶┷┸┼╀╁╂╃╄╅╆╇╈╉╊╋'
+const BOX_DRAWING_SET = new Set(BOX_DRAWING_CHARS)
 const BOX_ONLY_RE = new RegExp(`^[${BOX_DRAWING_CHARS}\\s]+$`)
 const STATUS_MARKERS_RE =
   /(ctrl\+[a-z]|commands\s*$|tokens?\s|\(\d+(?:\.\d+)?%\)|\d+(?:\.\d+)?%\s*$|^\s*⎇\s|\bv\d+(?:\.\d+)+\b|ctrl\+c\s+to\s+exit)/i
 
+/**
+ * True when the line contains any character of the box-drawing alphabet.
+ *
+ * One pass over the line with a set lookup, which is the same answer as asking
+ * whether the line contains any single character of a 40-character alphabet —
+ * `for…of` yields whole code points and `Set.has` compares code points, so a
+ * multi-code-unit glyph cannot be split across a match.
+ */
+function hasBoxDrawing(line: string): boolean {
+  for (const ch of line) {
+    if (BOX_DRAWING_SET.has(ch)) return true
+  }
+  return false
+}
+
+/** True once the line has two pipes — the only thing the row test needs the count for. */
+function hasTwoPipes(line: string): boolean {
+  let pipes = 0
+  for (let i = 0; i < line.length; i += 1) {
+    if (line.charCodeAt(i) === 0x7c) {
+      pipes += 1
+      if (pipes >= 2) return true
+    }
+  }
+  return false
+}
+
 function isMarkdownTableRow(line: string): boolean {
   const stripped = line.trim()
-  if (!(stripped.startsWith('|') && stripped.endsWith('|') && (stripped.match(/\|/g) || []).length >= 2)) {
+  if (!(stripped.startsWith('|') && stripped.endsWith('|') && hasTwoPipes(stripped))) {
     return false
   }
   if (/^\s*\|\s*\|\s*(?:summary|conversation)/i.test(stripped)) {
     return false
   }
-  if ([...BOX_DRAWING_CHARS].some((c) => stripped.includes(c)) || TUI_GAUGE_RE.test(stripped)) {
+  if (hasBoxDrawing(stripped) || TUI_GAUGE_RE.test(stripped)) {
     return false
   }
   return true
@@ -49,12 +88,12 @@ function isTuiChrome(line: string): boolean {
   if (isMarkdownTableRow(line)) return false
   if (BOX_ONLY_RE.test(stripped)) return true
 
-  const hasBox = [...BOX_DRAWING_CHARS].some((c) => stripped.includes(c))
+  const hasBox = hasBoxDrawing(stripped)
   const hasGauge = TUI_GAUGE_RE.test(stripped)
   const hasStatus = STATUS_MARKERS_RE.test(stripped)
 
   if ((hasBox || hasGauge) && hasStatus) return true
-  const withoutGauge = stripped.replace(new RegExp(TUI_GAUGE_RE, 'g'), '')
+  const withoutGauge = stripped.replace(TUI_GAUGE_GLOBAL_RE, '')
   if (hasGauge && withoutGauge.trim().length <= 40) return true
   if (hasStatus && (hasBox || hasGauge || stripped.toLowerCase().includes('ctrl+'))) return true
   if (

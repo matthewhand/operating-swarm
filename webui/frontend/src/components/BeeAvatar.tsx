@@ -38,9 +38,9 @@ export default function BeeAvatar({
   // honoured by both the JS scheduler here and the CSS blocks in index.css.
   const [blinking, setBlinking] = useState(false)
   const delays = useMemo(() => seededMotionDelays(agentId, 'bee'), [agentId])
-  // #1244: the shared preference also covers the explicit opt-in, so a host
-  // that broadcasts reduced motion can still animate avatars when the operator
-  // asks for it (CSS loops read the same `data-avatar-motion` gate).
+  // The shared preference defaults to always, and an explicit system choice is
+  // what honours a host that broadcasts reduced motion. CSS loops read the
+  // same `data-avatar-motion` gate.
   const motionEnabled = useAvatarMotionEnabled()
   useEffect(() => {
     if (!motionEnabled) return

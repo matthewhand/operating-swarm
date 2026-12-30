@@ -1,4 +1,4 @@
-"""#1729 — replicate Herdr agent status into Operating Swarm affordances.
+"""replicate Herdr agent status into Operating Swarm affordances.
 
 Herdr already publishes a four-value lifecycle per pane (``idle`` / ``working``
 / ``blocked`` / ``done``, see :mod:`swarm.herdr.status`). This module watches
@@ -128,7 +128,7 @@ def transition_event(
 def should_mark_unread(current: HerdrSeatStatus, *, seat_is_open: bool) -> bool:
     """Unread on finish — but never on the seat the operator is looking at.
 
-    Marking the open chat unread is the exact noise #1729 exists to remove, and
+    Marking the open chat unread is the exact noise exists to remove, and
     it is why this is a decision function rather than a `status ==` check at
     the call site.
     """

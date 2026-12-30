@@ -159,6 +159,64 @@ string.
 | `resume_argv` | list[str] \| null | Extra argv inserted when a stored CLI session id exists. Use `{session_id}`. `null` uses the catalog policy for this name; `[]` means this CLI cannot resume. |
 | `resume_insert` | int \| null | Index in argv at which `resume_argv` is inserted (catalog default `1`; `codex` uses `2` so it becomes `codex exec resume <id>`). |
 | `session_id_paths` | list[str] \| null | JSON dotted paths to capture a session id from stdout (e.g. `.session_id`). |
+| `session_workspace_scoped` | bool \| null | **null (default):** take the catalog's answer for this name. `true` means the CLI keys its sessions by the directory they ran in, so a stored id whose workspace has since been deleted is dropped and a fresh session starts instead of replaying a doomed one. `false` means the sessions outlive their directory and are always resumed. Only `grok`, `qwen`, `omp` (cwd is in the store path) and `agy` (flat, id-keyed store) are declared in the catalog; every other name — including one Operating Swarm has no verified store layout for — leaves the guard **off**, because skipping a resume that would have worked costs the session, every turn. Set this only with the same evidence the catalog entries carry. A seat running against a remote endpoint is never guarded: its workspace lives on another filesystem. |
+| `acp_mode` | `"auto"` \| `"acp"` \| `"raw"` | How this seat talks to the CLI. **`auto` (default)** uses ACP when the host has acpx and the CLI passed an `initialize` handshake, otherwise raw print mode (`CliAdapter`). **`acp`** forces ACP. **`raw`** always uses one-shot print mode. |
+
+### Raw print mode vs ACP
+
+`CliAdapter` is unchanged: each turn is a fresh one-shot process (`-p` / `exec` /
+`run`) with MCP only via `--mcp-config` where the CLI documents it.
+
+`AcpAdapter` sits beside it. The **live session path is `AcpStdioClient`**
+(JSON-RPC over stdio), not an `acpx` subprocess. Swarm sends `initialize`,
+`session/new` (with `mcpServers`), streams `session/update`, answers
+`session/request_permission`, and `session/cancel`. One session is reused
+across turns of a conversation and closed when the conversation ends or it
+sits idle (default 300s). An empty `conversation_id` is a one-off session
+closed after the turn.
+
+`build_acpx_argv` / `acpx_permission_flags` are the policy for **acpx argv
+builders** (moa / acpx tools). They are not how the seat session is spawned.
+
+| Want | Set |
+|---|---|
+| Prefer ACP, fall back to print mode | omit `acp_mode` or set `"auto"` |
+| Force ACP | `"acp_mode": "acp"` |
+| Force one-shot print mode | `"acp_mode": "raw"` |
+
+Capability is an ACP `initialize` handshake (cached), not a `--help` grep.
+grok's ACP entry is `grok agent stdio`, which top-level `--help` does not show.
+
+**Install acpx** (pinned `0.20.0` — also baked into the Docker image):
+
+```bash
+npm install -g acpx@0.20.0
+```
+
+Point acpx at **local** binaries, not npx defaults:
+
+| CLI | ACP launch | Notes |
+|---|---|---|
+| grok | `grok agent stdio` | native |
+| gemini | `gemini --acp` | native |
+| qwen | `qwen --acp` | native |
+| opencode | `opencode acp` | no SSE MCP on 2.0.22 |
+| omp | `omp acp` | custom acpx entry |
+| goose | `goose acp` | no `loadSession` / MCP; fresh session per conversation |
+| claude | `claude-agent-acp` | adapter package |
+| codex | `codex-acp` | adapter package |
+| pi | `pi-acp` | adapter; if missing, Settings warns that pi needs pi-acp |
+| agy, kilocode, ocr | — | raw-only |
+
+Permissions: the stdio client answers `session/request_permission` with the
+same rule `acpx_permission_flags` encodes — approve reads by default; writes
+only when the seat is configured for always-approve (`approve_all` /
+`acp_approve`, or the catalog always-approve flag on the seat cmd). Unknown
+agent→client methods get JSON-RPC `-32601`. `fs/read_text_file` is confined
+to the session workdir.
+
+Settings → CLI agents shows the probe per CLI (`ACP` / `raw` / `adapter missing`)
+and the session-mode picker.
 
 > ⚠️ **Exact flags and JSON shapes vary by CLI version.** The snippets below are
 > starting points — run the CLI's `--help` and confirm its non-interactive flag,
@@ -210,8 +268,26 @@ started a new session — never a fake “restored”.
 `antigravity` is not in the catalog. Agy is the catalog name; headless resume is
 `agy -p --conversation <id>` (JSON often includes `conversation_id`).
 
-Per-adapter config can override `resume_argv`, `resume_insert`, and
-`session_id_paths`. An empty `resume_argv` means the CLI cannot resume.
+Per-adapter config can override `resume_argv`, `resume_insert`,
+`session_id_paths`, and `session_workspace_scoped`. An empty `resume_argv`
+means the CLI cannot resume.
+
+### A stored session whose workspace is gone
+
+A CLI seat that mints a per-run workspace gets that workspace removed when the
+run ends, so the session id stored next to it stops being resumable on the next
+turn. Swarm records the directory the id was minted in and checks it before
+replaying anything: when it is gone, the id is dropped, a fresh session starts,
+and the turn says so — instead of handing back an `ENOENT`-shaped error that the
+operator has to decode, or retrying a dead path.
+
+Whether that check applies is **the provider's answer, not a guess**. A CLI
+whose sessions live outside its workspace (`agy`, and anything unverified) is
+resumed as before, because dropping a resumable session costs the operator the
+session, on every subsequent turn. When a harness rejects the replay in words
+instead, one retry with the id cleared runs first, and that backstop is
+structural rather than per-harness: it also fires when a harness reports the loss
+with wording nobody anticipated, or without naming the path at all.
 
 ### CLI Select session (REQ-104 / #795)
 
@@ -617,7 +693,7 @@ curl ... -d '{"model":"cli_agent","messages":[...],
 A blueprint declares it once in metadata (`inference_profile = {...}`).
 Precedence: explicit `cli` param > `profile` > `default_cli` > first available.
 Live routing: deep-reasoning → claude, fast&cheap → gemini (see
-[docs/examples/inference-profile-routing.md](examples/inference-profile-routing.md)).
+internal reference omitted from source export).
 
 ## Failover & graceful degradation
 
@@ -695,4 +771,4 @@ untrusted, side-effecting processes:
 ## Full example
 
 A complete, copy-pasteable config lives at
-[`docs/examples/cli_fusion.swarm_config.json`](examples/cli_fusion.swarm_config.json).
+internal reference omitted from source export.

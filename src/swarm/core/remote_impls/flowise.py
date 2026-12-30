@@ -1,4 +1,4 @@
-"""#812 slice 5 — Flowise impl bodies, moved verbatim out of
+"""slice 5 — Flowise impl bodies, moved verbatim out of
 ``swarm.core.remotes``. References to other moved names go
 through ``R`` (the remotes module object) so monkeypatching on
 ``remotes`` still lands: behaviorally this is the same code.
@@ -107,7 +107,7 @@ def _flowise_session_row(
 def _flowise_fetch_messages(spec: RemoteSpec, flow_id: str, timeout: float) -> list[Any]:
     result = R.http_json(
         "GET",
-        f"{spec.base_url}/api/v1/chatmessage/{flow_id}",
+        f"{spec.base_url}/api/v1/chatmessage/{quote(flow_id, safe='')}",
         headers=R._auth_headers(spec),
         timeout=min(float(timeout or R._DEFAULT_TIMEOUT_S), 4.0),
     )
@@ -190,7 +190,7 @@ def _flowise_list(spec: RemoteSpec, timeout: float, query: str = "") -> OperateR
     data: dict[str, Any] = {"sessions": normalized, "source": "flowise"}
     if result.status in R._UP:
         return R.OperateResult(
-            remote="flowise",
+            remote=spec.id,
             op="list",
             ok=True,
             detail=f"listed {len(normalized)} Flowise flow/session(s) across {len(flows)} flow(s)",
@@ -199,7 +199,7 @@ def _flowise_list(spec: RemoteSpec, timeout: float, query: str = "") -> OperateR
         )
     if result.status in R._AUTH:
         return R.OperateResult(
-            remote="flowise",
+            remote=spec.id,
             op="list",
             ok=False,
             detail=(
@@ -210,7 +210,7 @@ def _flowise_list(spec: RemoteSpec, timeout: float, query: str = "") -> OperateR
             data=data,
         )
     return R.OperateResult(
-        remote="flowise",
+        remote=spec.id,
         op="list",
         ok=False,
         detail=result.error or f"Flowise list failed (http {result.status})",
@@ -363,7 +363,7 @@ def iter_flowise_chat(
         yield ("", True, "prompt is required")
         return
     chat_timeout = timeout if timeout >= 30 else R._FLOWISE_SEND_TIMEOUT_S
-    url = f"{spec.base_url}/api/v1/prediction/{flow_id}"
+    url = f"{spec.base_url}/api/v1/prediction/{quote(flow_id, safe='')}"
     body = {
         "question": prompt,
         "chatId": chat_id or flow_id,
@@ -426,8 +426,9 @@ def iter_flowise_chat(
                 yield (delta, False, None)
     if done:
         return
-    if assembled and not error:
-        yield ("", True, None)
+    if assembled:
+        # Never re-send a prompt after partial SSE output was already produced.
+        yield ("", True, error if error else None)
         return
     sync_body = dict(body)
     sync_body["streaming"] = False
@@ -476,7 +477,7 @@ def _flowise_send(
     flow_id, chat_id = _flowise_split_session(sid)
     if not flow_id:
         return R.OperateResult(
-            remote="flowise",
+            remote=spec.id,
             op="send",
             ok=False,
             detail=(
@@ -487,7 +488,7 @@ def _flowise_send(
             gap="flowise_session_required",
         )
     if not prompt.strip():
-        return R.OperateResult(remote="flowise", op="send", ok=False, detail="prompt is required")
+        return R.OperateResult(remote=spec.id, op="send", ok=False, detail="prompt is required")
     assembled = ""
     error = None
     for delta, done, err in iter_flowise_chat(spec, prompt, session_id=sid, timeout=timeout):
@@ -501,7 +502,7 @@ def _flowise_send(
     label = chat_id or flow_id
     if assembled and not error:
         return R.OperateResult(
-            remote="flowise",
+            remote=spec.id,
             op="send",
             ok=True,
             detail=f"Flowise replied in {label}",
@@ -510,7 +511,7 @@ def _flowise_send(
         )
     if error and "API key" in error:
         return R.OperateResult(
-            remote="flowise",
+            remote=spec.id,
             op="send",
             ok=False,
             detail=error,
@@ -518,24 +519,24 @@ def _flowise_send(
         )
     if error and error.startswith("Flowise upstream error:"):
         return R.OperateResult(
-            remote="flowise",
+            remote=spec.id,
             op="send",
             ok=False,
             detail=error,
             data={"error": error},
         )
     if error and error == "prompt is required":
-        return R.OperateResult(remote="flowise", op="send", ok=False, detail=error)
+        return R.OperateResult(remote=spec.id, op="send", ok=False, detail=error)
     if error and "does not mint" in error:
         return R.OperateResult(
-            remote="flowise",
+            remote=spec.id,
             op="send",
             ok=False,
             detail=error,
             gap="flowise_session_required",
         )
     return R.OperateResult(
-        remote="flowise",
+        remote=spec.id,
         op="send",
         ok=False,
         detail=error or "Flowise send failed",

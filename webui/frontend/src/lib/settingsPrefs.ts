@@ -171,3 +171,24 @@ export function saveNotificationsAutoExpire(enabled: boolean): boolean {
   return enabled
 }
 
+
+/** Presentation preference, local to this browser like the other rail layout knobs. */
+export type SettingsLayout = 'list' | 'grid'
+export const SETTINGS_LAYOUT_KEY = 'swarm_settings_layout'
+
+export function loadSettingsLayout(): SettingsLayout {
+  try {
+    return localStorage.getItem(SETTINGS_LAYOUT_KEY) === 'list' ? 'list' : 'grid'
+  } catch {
+    return 'grid'
+  }
+}
+
+export function saveSettingsLayout(layout: SettingsLayout): boolean {
+  try {
+    localStorage.setItem(SETTINGS_LAYOUT_KEY, layout)
+    return true
+  } catch {
+    return false
+  }
+}

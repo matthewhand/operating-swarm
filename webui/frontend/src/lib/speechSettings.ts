@@ -9,6 +9,7 @@ import {
   EMPTY_SPEECH_ENDPOINT,
   type SpeechEndpointSettings,
   type SpeechSettings,
+  type SpeechServices,
   type SpeechSource,
 } from './api'
 
@@ -57,6 +58,20 @@ export function parseSpeechEndpoint(raw: unknown, kind: 'stt' | 'tts'): SpeechEn
   }
 }
 
+/** Read only the inventory state this UI understands; never infer health from a URL. */
+export function parseSpeechServices(raw: unknown): SpeechServices | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const realtime = (raw as Record<string, unknown>).realtime
+  if (!realtime || typeof realtime !== 'object' || Array.isArray(realtime)) return undefined
+  const row = realtime as Record<string, unknown>
+  if (row.provider !== 'pipecat' || typeof row.configured !== 'boolean') return undefined
+  const status = row.status
+  if (status !== 'off' && status !== 'unknown' && status !== 'invalid') return undefined
+  // Contradictory payloads are unavailable metadata, not evidence of readiness.
+  if (status === 'off' ? row.configured : !row.configured) return undefined
+  return { realtime: { provider: 'pipecat', configured: row.configured, status } }
+}
+
 export function parseSpeechSettings(raw: unknown): SpeechSettings {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return {
@@ -68,6 +83,7 @@ export function parseSpeechSettings(raw: unknown): SpeechSettings {
   const row = raw as Record<string, unknown>
   return {
     object: 'speech',
+    services: parseSpeechServices(row.services),
     stt: parseSpeechEndpoint(row.stt, 'stt'),
     tts: parseSpeechEndpoint(row.tts, 'tts'),
   }

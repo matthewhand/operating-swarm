@@ -1,4 +1,4 @@
-"""#812 — adapter registry: kind → adapter class, with duplicate guard."""
+"""adapter registry: kind → adapter class, with duplicate guard."""
 
 from __future__ import annotations
 
@@ -57,7 +57,10 @@ from swarm.remotes import (  # noqa: E402,F401  (registration)
     octop,
     omb,
     openmuse,
+    openrig,
     openwebui,
+    orca,
+    paperclip,
     rakazo,
     swarm,
     trueforge,

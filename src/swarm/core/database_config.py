@@ -1,4 +1,4 @@
-"""Django database target resolution and Postgres fail-fast (REQ-123 / #508).
+"""Django database target resolution and Postgres fail-fast (REQ-123).
 
 Happy path for durable deploys is **local Postgres in docker compose**.
 Cloud operators override with ``DATABASE_URL`` (or ``POSTGRES_*``) pointing

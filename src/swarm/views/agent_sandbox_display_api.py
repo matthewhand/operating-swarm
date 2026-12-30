@@ -1,4 +1,4 @@
-"""#720 — GET /v1/agents/<id>/sandbox-display/ (computer-pane display).
+"""GET /v1/agents/<id>/sandbox-display/ (computer-pane display).
 
 A thin shell over :mod:`swarm.core.sandbox.display`: resolves the agent's
 effective sandbox and returns the honest display payload (empty states are

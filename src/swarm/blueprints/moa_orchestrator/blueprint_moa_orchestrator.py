@@ -111,6 +111,14 @@ class MoAOrchestratorBlueprint(TeamKindBase):
 
         settings = self._moa_settings()
         backend = str(settings.get("backend") or "fake")
+        if backend.lower() == "grok" and str(self._params.get("backend") or "").lower() != "grok":
+            yield unavailable.cannot_answer_chunk(
+                self.blueprint_id,
+                why="saved Grok panel is not an explicit request for this turn",
+                remedy="Choose a different MoA backend or explicitly select one.",
+                backends=["grok"],
+            )
+            return
         participants = settings.get("participants") or ["analyst", "critic"]
         if isinstance(participants, str):
             participants = [p.strip() for p in participants.split(",") if p.strip()]

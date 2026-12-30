@@ -37,6 +37,11 @@ const REMOTE_IMPL_IDS = new Set([
   'tencent-octop',
   'tencentoctop',
   'tencent_octop',
+  // Paperclip — a peer control plane reached as one remote seat (tasks, not
+  // sessions). Not an extra user-facing kind, same as every entry above.
+  'paperclip',
+  'paper-clip',
+  'paperclipai',
 ])
 
 export function isRemoteImplId(raw: string | null | undefined): boolean {

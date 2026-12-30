@@ -15,6 +15,17 @@ import { agentIdFromBlueprint } from './agentChat'
 export const AGENT_PROFILE_CHANGED_EVENT = 'swarm:agent-profile-changed'
 export const AGENT_PROFILES_STORAGE_KEY = 'swarm_agent_profiles'
 
+/** Default display name; the role badge independently says Primary. */
+export const PRIMARY_SEAT_NAME = 'OS Bot'
+
+/** Upgrade only the old default on a current Primary role, preserving custom names. */
+export function primarySeatDisplayName(name: string, role: unknown): string {
+  const key = String(role ?? '').trim().toLowerCase().replace(/[-\s]+/g, '_')
+  return ['primary', 'os_bot', 'osbot'].includes(key) && name.trim().toLowerCase() === 'support'
+    ? PRIMARY_SEAT_NAME
+    : name
+}
+
 export const AVATAR_SHAPES = ['circle', 'rounded', 'square', 'hexagon'] as const
 export type AvatarShape = (typeof AVATAR_SHAPES)[number]
 export const DEFAULT_AVATAR_SHAPE: AvatarShape = 'circle'
@@ -68,6 +79,7 @@ export const PROFILE_FIELD_KEYS = [
   'role',
   'avatar_shape',
   'avatar_color',
+  'avatar_body_shape',
   'avatar_path',
 ] as const
 
@@ -80,6 +92,7 @@ export interface AgentProfile {
   role: string
   avatar_shape: AvatarShape
   avatar_color: string
+  avatar_body_shape: string
   avatar_path: string | null
 }
 
@@ -106,6 +119,7 @@ export const DEFAULT_PROFILE: AgentProfile = {
   role: '',
   avatar_shape: DEFAULT_AVATAR_SHAPE,
   avatar_color: '',
+  avatar_body_shape: '',
   avatar_path: null,
 }
 
@@ -140,6 +154,17 @@ export function normalizeAvatarColor(value: unknown): string {
     throw new Error('avatar_color must be a hex color (#RGB or #RRGGBB), or empty.')
   }
   return normalizeHexColor(text)
+}
+
+export function normalizeAvatarBodyShape(value: unknown): string {
+  if (value == null) return ''
+  const text = String(value).trim().toLowerCase()
+  if (!text) return ''
+  const allowed = ['sphere', 'blob', 'cube', 'capsule', 'star'] as const
+  if (!(allowed as readonly string[]).includes(text)) {
+    throw new Error(`avatar_body_shape must be one of ${allowed.join(', ')}.`)
+  }
+  return text
 }
 
 export function normalizeAvatarShape(value: unknown): AvatarShape {
@@ -209,6 +234,9 @@ export function normalizeProfile(raw: unknown = null): AgentProfile {
   if ('role' in incoming) merged.role = clipText(incoming.role, MAX_ROLE).toLowerCase()
   if ('avatar_shape' in incoming) merged.avatar_shape = normalizeAvatarShape(incoming.avatar_shape)
   if ('avatar_color' in incoming) merged.avatar_color = normalizeAvatarColor(incoming.avatar_color)
+  if ('avatar_body_shape' in incoming) {
+    merged.avatar_body_shape = normalizeAvatarBodyShape(incoming.avatar_body_shape)
+  }
   if ('avatar_path' in incoming) merged.avatar_path = normalizeAvatarPath(incoming.avatar_path)
   return merged
 }
@@ -231,6 +259,7 @@ export function publicProfile(raw: unknown = null): AgentProfile {
       /* keep default */
     }
   }
+  merged.display_name = primarySeatDisplayName(merged.display_name, merged.role)
   return merged
 }
 

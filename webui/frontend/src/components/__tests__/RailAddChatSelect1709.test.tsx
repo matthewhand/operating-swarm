@@ -1,14 +1,21 @@
 /**
  * #1709 — adding a chat with an EXISTING agent must reveal + select it.
  *
- * The rail carries one row per seat (`lib/scaleOutSessions.ts`), so the "new
- * chat row" the reporter expects is that seat's row lighting up as the active
- * item. Three things had to be true for the user to see the switch happen:
+ * Three things have to be true for the user to see the switch happen:
  *
  *  1. the section holding the seat was expanded (a collapsed section renders
  *     no rows at all, so the active highlight was invisible),
  *  2. the row was scrolled into view inside the rail scroller,
  *  3. the rail knew the seat had a new session at all.
+ *
+ * The row that lights up CHANGED, and this is the second premise to move.
+ * #1709 was written when the rail carried one row per seat
+ * (`lib/scaleOutSessions.ts`), so "the new chat row the reporter expects" was
+ * that seat's own row. A chat is now a row of its own (`lib/railChatRows.ts`),
+ * and selection is mutually exclusive by operator decision — so the row the
+ * URL names as a SESSION is the current page and the seat stands down. The
+ * property this test protects did not change: the highlight moves, and exactly
+ * one row in the rail is current when it lands.
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, waitFor, within, fireEvent } from '@testing-library/react'
@@ -176,7 +183,7 @@ describe('#1709 add-chat with an existing agent reveals and selects the new chat
     localStorage.clear()
   })
 
-  it('expands the section holding the agent and marks its row active', async () => {
+  it('expands the section holding the agent and marks exactly one row current', async () => {
     const state: RailFetchState = { sessionPosts: [], sessionGets: [] }
     vi.stubGlobal('fetch', mockRailFetch(state))
     collapseSectionFor('stewie', 'sec_work')
@@ -193,15 +200,35 @@ describe('#1709 add-chat with an existing agent reveals and selects the new chat
 
     await waitFor(() => expect(rail.href()).toBe('/chat?blueprint=stewie&session=fresh-stewie'))
     await waitFor(() => expect(sectionEl('sec_work')?.dataset.collapsed).toBe('false'))
-    const row = rowEl('stewie')
-    expect(row).not.toBeNull()
-    expect(row?.className).toContain('os-agent-row--active')
-    expect(row).toHaveAttribute('aria-current', 'page')
+
+    // The row that becomes current is the one the URL names as a SESSION —
+    // the chat row. It used to be the seat row, because this rail had no chat
+    // rows; since they landed, `?blueprint=<seat>&session=<session>` names
+    // BOTH and the operator ruled that selection is mutually exclusive: a chat
+    // is treated as an agent in terms of UI, so selecting one must not also
+    // select the other.
+    const chat = rowEl('chat:stewie:fresh-stewie')
+    expect(chat).not.toBeNull()
+    expect(chat?.className).toContain('os-agent-row--active')
+    expect(chat).toHaveAttribute('aria-current', 'page')
+
+    // The seat is still THERE and still navigable — it stands down as the
+    // current page, it does not vanish and it is not repointed. Its href still
+    // names the seat, and the seat's own current session rides along because
+    // that is what a seat row has always linked to.
+    const seat = rowEl('stewie')
+    expect(seat).not.toBeNull()
+    expect(seat?.className).not.toContain('os-agent-row--active')
+    expect(seat).not.toHaveAttribute('aria-current', 'page')
+    expect(seat?.getAttribute('href')).toContain('blueprint=stewie')
 
     // The highlight MOVED. A row that is lit while the previous seat is still
     // lit too is exactly the "selection unclear" the report called out.
     expect(rowEl('codey')?.className).not.toContain('os-agent-row--active')
     expect(rowEl('codey')).not.toHaveAttribute('aria-current', 'page')
+    // And it moved ONCE, not onto a third row: exactly one row in the rail is
+    // the current page.
+    expect(document.querySelectorAll('.os-agent-row[aria-current="page"]')).toHaveLength(1)
   })
 
   it('adds the new chat to the seat, so a second one stacks on its row', async () => {

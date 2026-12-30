@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { Search } from 'lucide-react'
 import { agentMarkIndex } from '../lib/hiddenAgents'
 import {
@@ -7,8 +8,18 @@ import {
 } from '../lib/scaleOutSessions'
 import type { MemberSession } from '../lib/sessionPicker'
 import { filterSessionsByProvider } from '../lib/sessionPicker'
-import { sessionRelativeLabel } from '../lib/agentSessions'
+import {
+  osSessionPickerStatus,
+  sessionRelativeLabel,
+  type OsSessionListState,
+} from '../lib/agentSessions'
+import { newChatLabel } from '../lib/railChatRows'
 import { OverlayFocusTrap } from './OverlayFocusTrap'
+
+export type NativeSessionPickerSession = Omit<MemberSession, "status"> & {
+  status: "running" | "finished" | "idle" | "blocked" | "unknown"
+  nativeStateLabel: string
+}
 
 export type SessionPickerSession = (AgentSession | MemberSession) & {
   agentId?: string
@@ -21,7 +32,7 @@ export interface SessionPickerProps {
   open: boolean
   title?: string
   agentName?: string
-  sessions: readonly (AgentSession | MemberSession)[]
+  sessions: readonly (AgentSession | MemberSession | NativeSessionPickerSession)[]
   /**
    * #1353 — scope the list to the selected agent's provider. Omitted/empty
    * keeps every row; when set, only sessions declaring that provider are
@@ -32,10 +43,20 @@ export interface SessionPickerProps {
   onSelect: (session: any) => void
   /** REQ-105: empty list still offers New session. #468 can reuse this chrome. */
   onNewSession?: () => void
+  /**
+   * Why the list is what it is — resolved by `osSessionListState` from the
+   * owning query module. Required, not optional with an inferred fallback: the
+   * inference this replaces is what rendered a failed
+   * `/v1/agents/<id>/sessions/` request as "no sessions yet".
+   */
+  listState: OsSessionListState
+  /** Conversation already open for this seat. Omitted when none is stored. */
+  currentSessionId?: string
 }
 
 
 function sessionCompare(a: any, b: any): number {
+  if(typeof a.workspaceGroupOrder==='number' && typeof b.workspaceGroupOrder==='number')return a.workspaceGroupOrder-b.workspaceGroupOrder
   if (typeof compareSessions === 'function' && 'startedAt' in a && 'startedAt' in b) {
     const aRunning = a.status === 'running'
     const bRunning = b.status === 'running'
@@ -62,6 +83,7 @@ function sessionFilter(sessions: readonly any[], query: string): any[] {
  * sessions. Not a new SPA page — overlay only; chat stays mounted.
  */
 function sessionWhen(row: any): string {
+  if(typeof row.nativeStateLabel==='string')return row.nativeStateLabel
   const relative = sessionRelativeLabel({
     updatedAt: row.updatedAt ?? row.updated_at_ms,
     startedAt: row.startedAt ?? row.started_at_ms,
@@ -79,7 +101,10 @@ export default function SessionPicker({
   onClose,
   onSelect,
   onNewSession,
+  listState,
+  currentSessionId,
 }: SessionPickerProps) {
+  const currentId = (currentSessionId || '').trim()
   const displayName = title || agentName || ''
   const [query, setQuery] = useState('')
   const [activeIdx, setActiveIdx] = useState(0)
@@ -161,13 +186,40 @@ export default function SessionPicker({
   if (!open) return null
 
   const label = `${displayName} sessions`
+  // At most one status row, and it is LAST: a statement about the list is not an
+  // item in it. `role="status"` so it is announced when a list lands while the
+  // palette is open; `data-status` is the property under test, because
+  // loading / request-error / empty / no-match are four different bugs.
+  const status = osSessionPickerStatus(listState, visible.length, query)
 
-  return (
-    <OverlayFocusTrap onClose={onClose} initialFocus={() => inputRef.current}>
+  // Portalled to <body>, like the navbar agent picker and the composer palette.
+  // `.os-search-overlay` is `position: fixed; inset: 0`, and a `position: fixed`
+  // box is laid out against its nearest *containing block* — which is any
+  // ancestor with a transform, filter, backdrop-filter, perspective or
+  // `contain`. Both places this palette opens are full of such ancestors: the
+  // navbar band is `position: relative; z-index: 30` over a `backdrop-filter`
+  // (so a stacking context AND a containing block — see the #1701 note in
+  // index.css), and the rail sits in a container-query / drawer subtree.
+  // Rendered in place, the overlay's `inset: 0` resolved against that ancestor,
+  // so the palette was centred inside the navbar band instead of the viewport
+  // and clipped by it.
+  //
+  // Portalling fixes the containing block without touching a single CSS rule,
+  // and reuses the treatment that already works: `.os-search-overlay` for the
+  // centred backdrop, `.os-search-palette` for the viewport-bounded frame
+  // (`width: min(48rem, calc(100vw - 2rem))`, `height: min(38rem,
+  // calc(var(--os-viewport-h) - 4rem))`), `.os-search-palette__list` as the one
+  // scroll region, and `OverlayFocusTrap` for the tab cycle, Escape and the
+  // focus return.
+  // The explicit Escape handler above owns dismissal. Focus-trap cleanup
+  // during a suspended render must not close an open history picker.
+  return createPortal(
+    <OverlayFocusTrap initialFocus={() => inputRef.current}>
     <div
       className="os-search-overlay"
       data-testid="os-session-picker"
       data-session-picker="true"
+      data-portal="body"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose()
       }}
@@ -206,15 +258,31 @@ export default function SessionPicker({
           className="os-search-palette__list"
         >
           {visible.length === 0 ? (
-            <li className="os-search-empty">no sessions yet</li>
+            status ? (
+              <li
+                role="status"
+                aria-live="polite"
+                data-testid="os-session-list-status"
+                data-status={status.status}
+                className="os-search-empty"
+              >
+                {status.label}
+              </li>
+            ) : null
           ) : (
-            visible.map((row, idx) => (
+            visible.map((row, idx) => {
+              const isCurrent = currentId !== '' && (row.id === currentId || row.memberId === currentId)
+              return (
+              <Fragment key={row.id}>
+              {row.workspaceGroup && row.workspaceGroupId!==visible[idx-1]?.workspaceGroupId && <li role="presentation" className="px-3 py-2 text-xs text-base-content/60">{row.workspaceGroup}</li>}
               <li
                 key={row.id}
                 id={`os-session-row-${row.id}`}
                 role="option"
                 aria-selected={idx === activeIdx}
+                aria-current={isCurrent ? 'true' : undefined}
                 data-session-id={row.id}
+                data-current={isCurrent ? 'true' : undefined}
                 data-status={row.status}
                 className={
                   idx === activeIdx ? 'os-search-row os-search-row--active' : 'os-search-row'
@@ -229,16 +297,31 @@ export default function SessionPicker({
                   aria-hidden="true"
                 />
                 <span className="min-w-0 flex-1">
-                  <span className="os-search-row__name">{row.title}</span>
+                  <span className="os-search-row__name">
+                    <span>{row.title}</span>
+                    {isCurrent ? <span className="os-search-row__current ms-2">Current</span> : null}
+                  </span>
                   <span className="os-search-row__desc">
                     {sessionWhen(row)}
                     {row.snippet ? ` · ${row.snippet}` : ''}
                   </span>
                 </span>
-                
-              </li>
-            ))
+
+              </li></Fragment>
+              )
+            })
           )}
+          {visible.length > 0 && status ? (
+            <li
+              role="status"
+              aria-live="polite"
+              data-testid="os-session-list-status"
+              data-status={status.status}
+              className="os-search-empty"
+            >
+              {status.label}
+            </li>
+          ) : null}
         </ul>
         {(teamSession || onNewSession) && (
           <div className="flex items-center justify-between gap-2 border-t border-base-300 px-3 py-2">
@@ -252,7 +335,7 @@ export default function SessionPicker({
                   onClose()
                 }}
               >
-                New session
+                {newChatLabel(displayName)}
               </button>
             ) : (
               <span />
@@ -270,6 +353,7 @@ export default function SessionPicker({
         )}
       </div>
     </div>
-    </OverlayFocusTrap>
+    </OverlayFocusTrap>,
+    document.body,
   )
 }

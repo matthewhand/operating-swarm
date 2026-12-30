@@ -11,6 +11,7 @@ import ChatPage from '../ChatPage'
 describe('REQ-176: Blob eyes wander while agent is working/streaming', () => {
   beforeEach(() => {
     localStorage.clear()
+    localStorage.setItem('os.animatedAvatars', 'off')
     localStorage.setItem('swarm:avatar-theme', 'blobs')
     Element.prototype.scrollIntoView = vi.fn()
   })

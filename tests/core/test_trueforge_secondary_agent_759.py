@@ -175,15 +175,10 @@ def test_create_session_keeps_plain_names_untouched(tf_server, monkeypatch):
 
 
 def test_end_to_end_send_to_secondary_agent_by_ulid(tf_server, monkeypatch):
-    """#759 acceptance: send to a listed secondary agent (ULID resume key)
-    creates the session via its display name and completes the turn."""
+    """An explicitly selected secondary agent creates a session via its display name."""
     host, port, router = tf_server
     monkeypatch.delenv("TRUEFORGE_BASE_URL", raising=False)
     router.routes = {
-        ("POST", f"/api/v1/sessions/{ULID}/turns"): (
-            404,
-            {"error": "Session not found"},
-        ),
         ("GET", "/api/v1/agents"): (
             200,
             {"data": [{"id": ULID, "name": "Garruk"}]},
@@ -205,7 +200,7 @@ def test_end_to_end_send_to_secondary_agent_by_ulid(tf_server, monkeypatch):
     cfg = {"remotes": {"trueforge": {"base_url": f"http://{host}:{port}"}}}
 
     sent = remotes_core.operate(
-        "trueforge", "send", prompt="hi", session_id=ULID, config=cfg
+        "trueforge", "send", prompt="hi", target=ULID, config=cfg
     )
 
     assert sent.ok is True, sent.detail
@@ -213,3 +208,6 @@ def test_end_to_end_send_to_secondary_agent_by_ulid(tf_server, monkeypatch):
     assert sent.data["session_id"] == "sess-garruk-2"
     sess_req = next(b for m, p, b in router.received_bodies if p == "/api/v1/sessions")
     assert sess_req["agent"]["name"] == "Garruk"
+    assert [path for method, path, _ in router.received_bodies if method == "POST"] == [
+        "/api/v1/sessions", "/api/v1/sessions/sess-garruk-2/turns",
+    ]

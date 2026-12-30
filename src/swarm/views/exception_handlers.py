@@ -1,4 +1,4 @@
-"""#800 — DRF exception handler with 429 burst forensics.
+"""DRF exception handler with 429 burst forensics.
 
 On a ``Throttled`` exception the client's telemetry window is logged as a
 structured warning: who flooded, which endpoint, at what cadence, and (when

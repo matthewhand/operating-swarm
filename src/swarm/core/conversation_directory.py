@@ -1,4 +1,4 @@
-"""Conversation directory: list + handoff by conversation id (Issue #1681).
+"""Conversation directory: list + handoff by conversation id.
 
 OpenRig can hand off between *known* teammate/room ids (``SendToAgent``). There
 was no way to enumerate conversations or to post into an arbitrary id the user
@@ -107,13 +107,24 @@ def conversation_summary(row, *, rooms: dict[str, list[str]] | None = None) -> d
     if agent and agent not in members:
         members.insert(0, agent)
     kind = TYPE_ROOM if len(members) > 1 else TYPE_DM
+    # A DB-backed multi-agent room is independent of roster-seat conventions.
+    # Keep the old roster/dm projection exactly as it was for legacy threads.
+    room = getattr(row, "room", None)
+    if room is not None:
+        # Iterate the prefetched membership cache: .filter()/.order_by() on
+        # the relation would bypass prefetch and issue two queries per room.
+        members = [m.agent_id for m in sorted(
+            room.participants.all(), key=lambda m: (m.joined_at, str(m.pk))
+        ) if m.kind == "agent" and m.left_at is None]
+        kind = TYPE_ROOM
     annotated = getattr(row, "message_count", None)
     if annotated is None:
         annotated = row.chat_messages.count() if hasattr(row, "chat_messages") else 0
     return {
+        **({"room_id": str(room.pk)} if room is not None else {}),
         "id": getattr(row, "conversation_id", "") or "",
         "conversation_id": getattr(row, "conversation_id", "") or "",
-        "title": getattr(row, "title", "") or "",
+        "title": (room.title if room is not None else getattr(row, "title", "")) or "",
         "snippet": getattr(row, "snippet", "") or "",
         "type": kind,
         "agent_id": agent,
@@ -131,7 +142,7 @@ def list_conversations(
 ) -> list[dict[str, Any]]:
     """Conversations the caller may see, newest activity first.
 
-    Purged rows are excluded: they are ``empty_trash`` tombstones (#1721), not
+    Purged rows are excluded: they are ``empty_trash`` tombstones, not
     conversations. Soft-deleted threads are excluded too — a trashed thread is
     not something to hand work into.
     """
@@ -144,7 +155,9 @@ def list_conversations(
     qs = _owned(user).filter(purged_at__isnull=True, trashed_at__isnull=True)
     if agent_id:
         qs = qs.filter(agent_id=normalize_agent_id(agent_id))
-    qs = qs.annotate(message_count=Count("chat_messages")).order_by("-updated_at", "-created_at")
+    qs = (qs.select_related("room").prefetch_related("room__participants")
+          .annotate(message_count=Count("chat_messages"))
+          .order_by("-updated_at", "-created_at"))
     # Slice last: Django refuses to reorder a query that has been sliced.
     bound = DEFAULT_LIMIT if limit is None else max(0, int(limit))
     if bound:
@@ -169,6 +182,10 @@ def resolve_conversation(user, conversation_id: str):
     row = _owned(user).filter(conversation_id=cid).first()
     if row is None or is_retired(row):
         raise ConversationNotFound(cid)
+    from swarm.core.room_routing import conversation_has_room
+    if conversation_has_room(cid):
+        # Legacy handoff writes do not carry explicit room membership/seat.
+        raise ConversationNotFound(cid)
     return row
 
 
@@ -184,7 +201,7 @@ def post_to_conversation(
 
     The write is :func:`chat_repository.append_message` — one
     ``ChatMessage`` row, then the derived JSON cache. Nothing here re-derives
-    the transcript from disk, which is the class of bug #1721 / #1722 were
+    the transcript from disk, which is the class of were
     about, and nothing here can resurrect or truncate a thread.
     """
     from swarm.core.chat_repository import append_message

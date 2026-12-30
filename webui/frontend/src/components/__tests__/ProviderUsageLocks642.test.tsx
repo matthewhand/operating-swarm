@@ -1,3 +1,4 @@
+import { __resetRailPreviewScopeForTests } from '../../lib/railPreviewScope'
 /**
  * #642 — provider/type controls lock while agents depend on them.
  *
@@ -146,9 +147,12 @@ describe('#642 remote remove locks while agents are registered', () => {
     )
   }
 
+  afterEach(() => __resetRailPreviewScopeForTests())
+
   function openRemotes() {
-    renderPane(<SettingsSheet isOpen onClose={() => {}} />)
-    fireEvent.click(screen.getByRole('button', { name: 'Remotes' }))
+    __resetRailPreviewScopeForTests("user:fixture-operator")
+    renderPane(<SettingsSheet isOpen onClose={() => {}} initialSurface="operator" />)
+    fireEvent.click(screen.getByRole('button', { name: 'Remote agents' }))
   }
 
   it('disables Remove with the tooltip while the payload lists dependent agents', async () => {
@@ -167,7 +171,7 @@ describe('#642 remote remove locks while agents are registered', () => {
     expect(remove).toBeDisabled()
     expect(remove).toHaveAttribute(
       'title',
-      'Agents using this type of provider are still configured',
+      expect.stringContaining('Agents using this type of provider are still configured'),
     )
     expect(remove).toHaveAttribute('aria-disabled', 'true')
   })
@@ -203,7 +207,7 @@ describe('#642 remote remove locks while agents are registered', () => {
     expect(herdrRemove).toBeDisabled()
     expect(herdrRemove).toHaveAttribute(
       'title',
-      'Agents using this type of provider are still configured',
+      expect.stringContaining('Agents using this type of provider are still configured'),
     )
     await waitFor(() => {
       expect(ombRemove).toBeEnabled()

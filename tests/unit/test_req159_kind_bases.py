@@ -21,7 +21,8 @@ def test_adr005_has_today_vs_target_and_diagram():
 
 
 def test_developer_doc_openai_agents_section_links_kind_bases():
-    text = (repo_root() / "docs" / "DEVELOPER.md").read_text(encoding="utf-8")
+    # Kind-base cross-link moved with the developer guide. The assertions are unchanged.
+    text = (repo_root() / "docs" / "developer" / "README.md").read_text(encoding="utf-8")
     assert "005-kind-bases.md" in text
     assert "ApiKindBase" in text
     assert "#570" in text or "REQ-159" in text

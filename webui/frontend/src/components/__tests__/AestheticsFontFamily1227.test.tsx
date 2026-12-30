@@ -50,6 +50,7 @@ describe('#1227: Aesthetics font-family selector', () => {
     renderPane()
     const select = screen.getByRole('combobox', { name: 'Font family' }) as HTMLSelectElement
     expect(Array.from(select.options).map((o) => o.value)).toEqual([
+      'inter',
       'omarchy',
       'hack',
       'monospace',
@@ -57,7 +58,7 @@ describe('#1227: Aesthetics font-family selector', () => {
       'serif',
       'custom',
     ])
-    expect(select).toHaveValue('omarchy')
+    expect(select).toHaveValue('inter')
   })
 
   it('persists the choice and sets the root variable + attribute', () => {

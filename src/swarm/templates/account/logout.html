@@ -18,6 +18,9 @@
         <form method="post" action="{% url 'logout' %}">
             {% csrf_token %}
             <input type="hidden" name="next" value="{{ request.GET.next }}">
+            {% if remember_owner_available %}
+                <label><input type="checkbox" name="forget_owner" value="1"> Forget this trusted browser</label>
+            {% endif %}
             <button type="submit">Sign out</button>
         </form>
         <p class="brand-sub"><a href="/">Cancel</a></p>

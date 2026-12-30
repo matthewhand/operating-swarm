@@ -189,5 +189,67 @@ describe('RolesSettingsPane', () => {
       expect(screen.queryByTestId('detach-role-gate-agent-codex')).not.toBeInTheDocument()
     })
   })
+// #1762 — a retired role stays listed and detachable, and offers no way to be
+  // given to a new seat: the durable write refuses that assignment, so an
+  // attach control here could only ever produce an error. The row is NOT hidden,
+  // because an install that still carries Support must be able to see it.
+  it('marks a retired role and offers no attach control for it', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(async (input: RequestInfo) => {
+        const url = String(input)
+        if (url.includes('/v1/roles')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              object: 'list',
+              data: [
+                { name: 'support', label: 'Support', mechanism: 'none' },
+                { name: 'gate', label: 'Gate', mechanism: 'intercept' },
+              ],
+            }),
+          } as Response
+        }
+        if (url.includes('/v1/blueprints')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              object: 'list',
+              data: [{ id: 'legacy-support-seat', name: 'Legacy Support' }],
+            }),
+          } as Response
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ object: 'list', data: [] }),
+        } as Response
+      }),
+    )
+    // The state a browser is in after it assigned Support before the role was
+    // retired: a seat edit this pane still has to be able to detach.
+    localStorage.setItem(
+      'swarm_agent_edits',
+      JSON.stringify({ 'legacy-support-seat': { role: 'support', roleOverridden: true } }),
+    )
+    renderPane()
+
+    // The retired row still renders…
+    expect(await screen.findByTestId('role-row-support')).toBeInTheDocument()
+    // …is marked retired…
+    expect(screen.getByTestId('role-retired-support')).toBeInTheDocument()
+    // …offers no attach affordance at all…
+    expect(screen.queryByTestId('role-attach-btn-support')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('role-attach-picker-support')).not.toBeInTheDocument()
+    // …while an assignable role in the same pane is untouched.
+    expect(screen.getByTestId('role-attach-btn-gate')).toBeInTheDocument()
+    expect(screen.queryByTestId('role-retired-gate')).not.toBeInTheDocument()
+    // Detach stays reachable for the legacy seat: retiring it must not require
+    // the assign path that is now refused.
+    const detach = await screen.findByTestId('detach-role-support-legacy-support-seat')
+    expect(detach).toBeInTheDocument()
+  })
 })
 

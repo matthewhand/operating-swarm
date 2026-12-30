@@ -306,7 +306,7 @@ def test_health_reports_instance_id():
 
 def test_named_title_becomes_label():
     """The live #503 case: title is configured, label must follow."""
-    # Sanitised host label (tests/test_tracked_files_sanitization.py) — the
+    # Sanitised host label (tests/contracts/repository/test_tracked_files_sanitization.py) — the
     # shape under test is "provider (host)" from a configured title.
     cfg = _cfg(
         **{

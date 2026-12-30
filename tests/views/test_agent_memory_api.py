@@ -194,3 +194,25 @@ def test_corrupt_store_is_not_replaced(api_client, tmp_path):
     )
     assert created.status_code == 500
     assert path.read_text(encoding="utf-8") == "{"
+
+
+@pytest.mark.django_db
+def test_conventions_and_templates_are_account_and_agent_scoped(settings, django_user_model):
+    settings.ENABLE_API_AUTH = True
+    a, b = APIClient(), APIClient()
+    owner = django_user_model.objects.create_user(username="convention-a")
+    other = django_user_model.objects.create_user(username="convention-b")
+    a.force_authenticate(user=owner)
+    b.force_authenticate(user=other)
+    store.create_memory("codey", {"kind": "profile", "body": "Legacy host convention"})
+    endpoint = "/v1/agents/codey/memories/"
+    created = a.post(endpoint, {"kind": "profile", "body": "Account convention"}, format="json")
+    assert created.status_code == 201
+    assert [row["body"] for row in a.get(endpoint).json()["memories"]] == ["Account convention"]
+    assert b.get(endpoint).json()["memories"] == []
+    assert a.get("/v1/agents/other/memories/").json()["memories"] == []
+    assert b.get(endpoint + "pack/").json()["memories"] == []
+    assert b.get("/v1/agents/codey/template/").json()["memories"] == []
+    assert a.get("/v1/agents/codey/template/").json()["memories"][0]["body"] == "Account convention"
+    assert b.delete(endpoint + created.json()["id"] + "/").status_code == 404
+    assert store.list_memories("codey")[0]["body"] == "Legacy host convention"

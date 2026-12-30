@@ -13,6 +13,17 @@ a real HTTP GET through the real ASGI stack to hold that down.
 ``build_application()`` builds a fresh stack per call, which is what lets a test
 observe the app under a ``DEBUG`` / ``STATIC_ROOT`` combination the single
 module-level ``application`` cannot take on.
+
+**No ``django_db`` marker, and that is a classification rather than an
+omission.** These four tests carried a plain ``@pytest.mark.django_db`` on an
+``async def``, which is the shape that commits for real: the writes never reach
+the connection pytest-django's atomic block wraps, so nothing rolls them back and
+the rows outlive the test. Here there is nothing to write -- a static-file GET
+reads the filesystem and nothing else -- so the marker's cost was paid for no
+purpose. It is gone because removing it is sound, and sound because an unmarked
+test is *refused* database access with a ``RuntimeError``; see
+``tests/core/test_async_django_db_isolation.py`` for that refusal asserted. A
+test that passes without the marker is therefore a test that never asked.
 """
 
 from __future__ import annotations
@@ -69,7 +80,6 @@ def test_the_http_branch_carries_no_debug_only_static_handler():
     assert "whitenoise.middleware.WhiteNoiseMiddleware" in settings.MIDDLEWARE
 
 
-@pytest.mark.django_db
 @pytest.mark.asyncio
 async def test_debug_false_serves_the_asset():
     """The shipped configuration: DEBUG off, no proxy, asset still 200 text/css."""
@@ -84,7 +94,6 @@ async def test_debug_false_serves_the_asset():
     assert b"{" in body
 
 
-@pytest.mark.django_db
 @pytest.mark.asyncio
 async def test_debug_false_serves_from_static_root_after_collectstatic(tmp_path):
     """The documented collectstatic path: STATIC_ROOT alone is enough.
@@ -108,7 +117,6 @@ async def test_debug_false_serves_from_static_root_after_collectstatic(tmp_path)
     assert b"text/css" in headers[b"content-type"]
 
 
-@pytest.mark.django_db
 @pytest.mark.asyncio
 async def test_nothing_else_serves_static_when_whitenoise_cannot(tmp_path):
     """Control: no STATIC_ROOT contents and no finders means a 404.
@@ -127,7 +135,6 @@ async def test_nothing_else_serves_static_when_whitenoise_cannot(tmp_path):
     assert status == 404
 
 
-@pytest.mark.django_db
 @pytest.mark.asyncio
 async def test_debug_true_still_serves_the_asset():
     """The dev path #420 established keeps working through the same mechanism."""

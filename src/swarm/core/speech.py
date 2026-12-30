@@ -1,10 +1,16 @@
-"""Mic STT + read-aloud TTS (REQ-77 / #422).
+"""Mic STT + read-aloud TTS (REQ-77).
 
 Default is the OS/browser implementation. Settings can opt each of STT and
 TTS into a custom OpenAI-compatible endpoint (Whisper-style
 ``/v1/audio/transcriptions`` and ``/v1/audio/speech``). Persist stores the
 api-key **env name** only. Empty custom URL never guesses a host (no OpenAI,
 LiteLLM, LAN, or ``:8001`` default).
+
+When more than one TTS endpoint is configured, which one gets the text is
+decided by :mod:`swarm.core.speech_endpoints` — an ordered, closed list of
+endpoints the operator named, probed at selection time. This module stays the
+transport: it posts to the endpoint resolution picked and raises when
+resolution picked nothing.
 """
 
 from __future__ import annotations
@@ -35,6 +41,10 @@ _DEFAULT_TIMEOUT_S = 3.0
 _TRANSCRIBE_TIMEOUT_S = 30.0
 _SPEAK_TIMEOUT_S = 30.0
 MAX_AUDIO_BYTES = 25 * 1024 * 1024
+#: How much of a refusal an endpoint sent is worth quoting back. Long enough for
+#: a sentence of diagnosis, short enough that a whole HTML error page does not
+#: become the user-facing message.
+_ERROR_DETAIL_CHARS = 240
 
 
 class SpeechError(Exception):
@@ -83,7 +93,7 @@ class SpeechSettings:
 
 @dataclass(frozen=True)
 class AgentSpeechBind:
-    """Resolved per-agent speech overlay (#116). Unset bind == global."""
+    """Resolved per-agent speech overlay. Unset bind == global."""
 
     settings: SpeechSettings
     mode: str = "inherit"
@@ -452,28 +462,54 @@ def speech_url(base_url: str) -> str:
     return _join_audio_url(base_url, "audio", "speech")
 
 
-def _probe_one(endpoint: SpeechEndpoint, *, kind: str, url_fn, opener=None) -> dict[str, Any]:
-    pub = endpoint.public_dict(kind)
+def _classify_without_a_host(
+    endpoint: SpeechEndpoint,
+    *,
+    kind: str,
+    pub: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """The two verdicts that call nothing: system source, or no base URL.
+
+    Split out of :func:`_probe_one` so a caller holding an already-resolved
+    endpoint chain can reuse these verdicts instead of dialling a host to learn
+    there was nothing to dial.
+    """
+    row = pub if pub is not None else endpoint.public_dict(kind)
     if endpoint.source != SOURCE_CUSTOM:
-        pub["status"] = "system"
-        pub["detail"] = (
+        row["status"] = "system"
+        row["detail"] = (
             "Using the browser/OS implementation. Custom endpoint is stored but not used "
             "until you switch the source to custom."
             if endpoint.custom_configured()
             else "Using the browser/OS implementation. No custom host is called."
         )
-        return pub
+        return row
     if not endpoint.custom_configured():
-        pub["status"] = "off"
-        pub["detail"] = (
+        row["status"] = "off"
+        row["detail"] = (
             f"Custom {kind.upper()} is off. No host is used until you set a base URL."
         )
-        return pub
+        return row
+    return None
+
+
+def _probe_one(
+    endpoint: SpeechEndpoint,
+    *,
+    kind: str,
+    url_fn,
+    opener=None,
+    timeout: float = _DEFAULT_TIMEOUT_S,
+) -> dict[str, Any]:
+    pub = endpoint.public_dict(kind)
+    classified = _classify_without_a_host(endpoint, kind=kind, pub=pub)
+    if classified is not None:
+        return classified
     url = url_fn(endpoint.base_url)
     call = opener or _default_urlopen
     try:
         req = _request(url, method="GET")
-        with call(req, timeout=_DEFAULT_TIMEOUT_S) as resp:
+        with call(req, timeout=timeout) as resp:
             code = int(getattr(resp, "status", 200) or 200)
         pub["status"] = "ok"
         pub["detail"] = f"Custom {kind.upper()} endpoint answered HTTP {code}."
@@ -492,13 +528,63 @@ def _probe_one(endpoint: SpeechEndpoint, *, kind: str, url_fn, opener=None) -> d
         return pub
 
 
+def _tts_probe_row(spec: SpeechSettings, resolution) -> dict[str, Any]:
+    """The TTS half of the probe payload, from the resolved endpoint chain.
+
+    Reads its verdict off the resolution rather than probing ``spec.tts`` a
+    second time: the chain is what will actually receive the text, so the chain
+    is what the status line has to describe — including ``configured``, which
+    says whether *an* endpoint is set up, not whether ``speech.tts.base_url``
+    happens to be. Always carries ``problems``: an operator looking at
+    "status: down" needs to know which name was refused and why, and "nothing
+    configured" must not be able to impersonate it.
+    """
+    if not resolution.candidates:
+        row = _classify_without_a_host(spec.tts, kind="tts") or spec.tts.public_dict("tts")
+        row.setdefault("http_status", None)
+        row.setdefault("local", False)
+        if resolution.problems:
+            row["status"] = "off"
+            row["detail"] = resolution.failure_message()
+        row["problems"] = list(resolution.problems)
+        row["tts_resolution"] = resolution.public_dict()
+        return row
+    chosen = resolution.selected
+    candidate = chosen if chosen is not None else resolution.candidates[0]
+    row = spec.tts.public_dict("tts")
+    row.update(
+        {
+            "source": SOURCE_CUSTOM,
+            "configured": True,
+            "base_url": candidate.base_url,
+            "model": candidate.model,
+            "local": candidate.local,
+            "http_status": None,
+            "status": "ok" if chosen is not None else "down",
+            "detail": (
+                f"Custom TTS is answering on the {chosen.role} endpoint."
+                if chosen is not None
+                else resolution.failure_message()
+            ),
+        }
+    )
+    row["problems"] = list(resolution.problems)
+    row["tts_resolution"] = resolution.public_dict()
+    return row
+
+
 def probe_status(settings: SpeechSettings | None = None, *, opener=None) -> dict[str, Any]:
     """Honest reachability. System / empty custom URL never call a host."""
+    from swarm.core import speech_endpoints
+
     spec = settings if settings is not None else load_settings()
     return {
         "object": "speech",
         "stt": _probe_one(spec.stt, kind="stt", url_fn=transcriptions_url, opener=opener),
-        "tts": _probe_one(spec.tts, kind="tts", url_fn=speech_url, opener=opener),
+        "tts": _tts_probe_row(
+            spec,
+            speech_endpoints.select_tts_endpoint(settings=spec, opener=opener),
+        ),
     }
 
 
@@ -520,6 +606,55 @@ def _http_error_code(exc: Exception) -> int | None:
     if isinstance(exc, urllib.error.HTTPError):
         return int(exc.code)
     return None
+
+
+def _http_error_detail(exc: Exception) -> str:
+    """What a refusing endpoint said about it, in the fewest possible words.
+
+    Every endpoint in scope is OpenAI-shaped, so the diagnosis is already in a
+    known place: ``{"error": {"message": ..., "type": ...}}``. Quoting that
+    envelope verbatim is the wrong turn in two ways -- it puts a brace in front
+    of the operator, and it makes the useful sentence indistinguishable from the
+    JSON punctuation around it. A self-hosted voice model with no weights on
+    disk refuses with a 5xx whose entire content is "the weights are missing",
+    and a message carrying only ``HTTP 503`` has thrown that away.
+
+    Falls back to the raw body when the response is not that shape, because a
+    proxy in front of the endpoint may well answer something else entirely and
+    its words are still better than none.
+    """
+    raw = ""
+    fp = getattr(exc, "fp", None)
+    if fp is not None:
+        try:
+            raw = fp.read().decode("utf-8", errors="replace")
+        except Exception:
+            raw = ""
+    text = raw.strip()
+    if not text:
+        return ""
+    try:
+        parsed = json.loads(text)
+    except (ValueError, TypeError):
+        return text[:_ERROR_DETAIL_CHARS].strip()
+    if isinstance(parsed, dict):
+        envelope = parsed.get("error")
+        if isinstance(envelope, dict):
+            message = str(envelope.get("message") or "").strip()
+            kind = str(envelope.get("type") or "").strip()
+            if message and kind:
+                return f"{message} ({kind})"
+            if message:
+                return message
+        detail = str(parsed.get("detail") or parsed.get("message") or "").strip()
+        if detail:
+            return detail
+    return text[:_ERROR_DETAIL_CHARS].strip()
+
+
+def _role_where(role: str) -> str:
+    """How to refer to a role in a message, without inventing a third word."""
+    return "endpoint" if role == "primary" else role
 
 
 def _auth_headers(endpoint: SpeechEndpoint) -> dict[str, str]:
@@ -596,16 +731,10 @@ def transcribe_audio(
             raw = resp.read()
     except Exception as exc:
         http_error = _http_error_code(exc)
-        detail = ""
         if http_error is not None:
-            fp = getattr(exc, "fp", None)
-            if fp is not None:
-                try:
-                    detail = fp.read().decode("utf-8", errors="replace")[:240]
-                except Exception:
-                    detail = ""
             raise SpeechError(
-                f"Custom STT endpoint returned HTTP {http_error}. {detail}".strip()
+                f"Custom STT endpoint returned HTTP {http_error}. "
+                f"{_http_error_detail(exc)}".strip()
             ) from exc
         raise SpeechError(f"Custom STT endpoint is DOWN: {exc}") from exc
     try:
@@ -628,23 +757,50 @@ def synthesize_speech(
     voice: str = "",
     instruction: str = "",
     settings: SpeechSettings | None = None,
+    agent_id: str = "",
     opener=None,
-    timeout: float = _SPEAK_TIMEOUT_S,
+    timeout: float | None = None,
+    report: dict[str, Any] | None = None,
 ) -> tuple[bytes, str]:
-    """POST ``/v1/audio/speech``. Empty URL does not call any host."""
-    spec = settings if settings is not None else load_settings()
-    url = speech_url(spec.tts.base_url)
-    if not url:
-        raise SpeechError(
-            "Custom TTS is not configured. Set a base URL in Settings → Speech, "
-            "or use the browser/OS read-aloud."
-        )
+    """POST ``/v1/audio/speech``. Empty URL does not call any host.
+
+    Which endpoint that is comes from :mod:`swarm.core.speech_endpoints`: the
+    configured primary, then the configured fallback, probed at selection time
+    because an endpoint that answered an hour ago is not evidence that it
+    answers now.
+
+    An exhausted chain raises. It does not widen to a provider nobody named and
+    it does not return to the browser/OS voice -- that switch would reverse the
+    operator's decision precisely when they are not watching, and configuring
+    local TTS is how that decision gets made.
+
+    The API key travels with the candidate that was chosen, not with the
+    settings as a whole: a fallback is a different host, and a credential issued
+    for the primary is not issued to it.
+
+    ``report``, when given a dict, is filled with which role answered and what
+    was skipped, so a fallback is labelled rather than silent. It is a dict
+    rather than a third return value because callers unpacking
+    ``(audio, content_type)`` would break.
+    """
+    from swarm.core import speech_endpoints
+
     spoken = (text or "").strip()
     if not spoken:
         raise SpeechError("Provide text to read aloud.")
+    spec = settings if settings is not None else load_settings()
+    resolution = speech_endpoints.select_tts_endpoint(
+        settings=spec, agent_id=agent_id, opener=opener
+    )
+    chosen = resolution.selected
+    if report is not None:
+        report.update(speech_endpoints.report_for(resolution))
+    if chosen is None:
+        raise SpeechError(resolution.failure_message())
+    url = speech_url(chosen.base_url)
     payload: dict[str, Any] = {"input": spoken}
-    if spec.tts.model.strip():
-        payload["model"] = spec.tts.model.strip()
+    if chosen.model.strip():
+        payload["model"] = chosen.model.strip()
     if (voice or "").strip():
         payload["voice"] = voice.strip()
     if (instruction or "").strip():
@@ -653,12 +809,20 @@ def synthesize_speech(
     headers = {
         "Content-Type": "application/json",
         "Accept": "audio/mpeg, audio/*, application/json",
-        **_auth_headers(spec.tts),
+        **_auth_headers(
+            SpeechEndpoint(
+                source=SOURCE_CUSTOM,
+                base_url=chosen.base_url,
+                model=chosen.model,
+                api_key=chosen.api_key,
+            )
+        ),
     }
     req = _request(url, method="POST", data=body, headers=headers)
     call = opener or _default_urlopen
+    call_timeout = timeout if timeout is not None else speech_endpoints.synthesis_timeout()
     try:
-        with call(req, timeout=timeout) as resp:
+        with call(req, timeout=call_timeout) as resp:
             raw = resp.read()
             ctype = ""
             try:
@@ -668,17 +832,20 @@ def synthesize_speech(
     except Exception as exc:
         http_error = _http_error_code(exc)
         if http_error is not None:
-            detail = ""
-            fp = getattr(exc, "fp", None)
-            if fp is not None:
-                try:
-                    detail = fp.read().decode("utf-8", errors="replace")[:240]
-                except Exception:
-                    detail = ""
+            # Name the role here for the same reason the transport failure below
+            # does: two endpoints can be configured, and which one refused is the
+            # only question that tells the operator where to look.
             raise SpeechError(
-                f"Custom TTS endpoint returned HTTP {http_error}. {detail}".strip()
+                f"Custom TTS {_role_where(chosen.role)} returned HTTP "
+                f"{http_error}. {_http_error_detail(exc)}".strip()
             ) from exc
-        raise SpeechError(f"Custom TTS endpoint is DOWN: {exc}") from exc
+        where = _role_where(chosen.role)
+        raise SpeechError(f"Custom TTS {where} is DOWN: {exc}") from exc
     if not raw:
         raise SpeechError("Custom TTS response had no audio.")
+    logger.info(
+        "TTS served by the %s endpoint (%s)",
+        chosen.role,
+        "on-host" if chosen.local else "off-host",
+    )
     return raw, (ctype.split(";")[0].strip() or "audio/mpeg")

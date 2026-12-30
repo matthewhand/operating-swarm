@@ -1,5 +1,14 @@
 # Skills (SKILL.md)
 
+## Contents
+
+- [Discovery path](#discovery-path)
+- [Per-agent CRUD and pack](#per-agent-crud--pack-1392)
+- [SPA editor and export picker](#spa-editor--export-picker-1393)
+- [Attach one or more](#attach-one-or-more)
+- [Kinds](#kinds-652--adr-006)
+- [Chat chips and popup](#chat-chips--popup)
+
 Reusable, named capabilities. Format follows Anthropic's
 [Agent Skills](https://platform.claude.com/docs/en/agents-and-tools/agent-skills/overview)
 open standard: a directory containing `SKILL.md` (YAML frontmatter `name` +
@@ -73,7 +82,7 @@ Pack JSON::
 
 ## SPA editor + export picker (#1393)
 
-Agent editor (Model & inference) consumes the #1392 APIs:
+Agent editor (Connectors → Skills & Packs) consumes the #1392 APIs:
 
 - List / create / edit / delete prose skills. The description field is labeled
   **When to use**.

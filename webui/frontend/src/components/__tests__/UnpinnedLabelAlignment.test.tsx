@@ -3,6 +3,7 @@ import { render, screen, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import AgentSidebar from '../AgentSidebar'
+import { setExperimentalFeatureLocal } from '../../lib/experimentalFeatures'
 
 describe('REQ-217: Unpinned agent labels — shared left vertical alignment', () => {
   let queryClient: QueryClient
@@ -99,6 +100,7 @@ describe('REQ-217: Unpinned agent labels — shared left vertical alignment', ()
   })
 
   it('renders all unpinned rows with shared os-agent-row__avatar-slot and os-agent-row__label-col', async () => {
+    setExperimentalFeatureLocal('group_chats_in_rail', true)
     render(
       <QueryClientProvider client={queryClient}>
         <MemoryRouter>

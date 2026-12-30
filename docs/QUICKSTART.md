@@ -1,279 +1,92 @@
-# Operating Swarm Quickstart
+# Operating Swarm quickstart
 
-This guide will help you get started with Operating Swarm, install and configure blueprints (like Codey), and run your first LLM-powered agent.
+Compatibility page. The full CLI reference is the
+[user guide](guides/user-guide.md). Configuration schema is the
+[configuration reference](reference/configuration.md). Container install is
+[DEPLOYMENT.md](DEPLOYMENT.md). Auth is [AUTH.md](AUTH.md).
 
-**UI / auth honesty:** day-to-day **operator UI** is Django trailing-slash
-routes (`/teams/launch/`, `/blueprint-library/`, `/settings/`, … —
-[ADR-001](./ADR-001-primary-ui.md)). The React SPA keeps `/` + `/chat` only.
-REST `/v1/*` uses Bearer (or session); websocket chat needs a Django **session**
-cookie — Bearer does not auth WS (close **4401**). Full map:
-[AUTH.md](./AUTH.md). Deploy runbook: [DEPLOYMENT.md](./DEPLOYMENT.md).
+In-product Support quotes the four sections below by heading
+(`src/swarm/core/support_context.py`). Keep those headings. Do not grow a
+second guide here.
 
----
+Day-to-day operator UI is Django trailing-slash routes
+(`/teams/launch/`, `/blueprint-library/`, `/settings/`). The React SPA keeps
+`/` and `/chat`. REST `/v1/*` uses Bearer or a session. Websocket chat needs
+a Django session cookie. Bearer does not authenticate websockets (close
+**4401**).
 
-## 1. Install Operating Swarm
+Requirements: Python >= 3.12. Node >= 24 only when building the frontend.
+In this checkout, `uv sync --all-extras` in **this** worktree. Do not reuse
+another worktree's `.venv`. Console scripts are `oswarm` (preferred), `os-cli` and `os` (legacy compatibility aliases), and `os-api`.
+There is no `swarm-cli` script.
 
-Install the Operating Swarm framework and CLI globally:
+Blueprints are **CLI/API only**. They do not ship a webpage.
+
+## 2. Install a Blueprint
+
+`compile` builds a local executable with PyInstaller. `install` and
+`install-executable` are the same command.
+
 ```bash
-pip install --user open-swarm
-```
-- This provides the `swarm-cli` tool and core libraries.
-- Make sure `~/.local/bin` is in your `$PATH` so CLI tools are discoverable.
-
----
-
-## 2. Install a Blueprint (e.g., Codey)
-
-Blueprints are modular agents or tools. To install Codey (a coding assistant):
-```bash
-swarm-cli install codey
-```
-- This **compiles** the Codey blueprint with PyInstaller into a local binary
-  (it does not download a package from the network).
-- The `codey` command is installed to your user bin directory
-  (`~/.local/bin` / XDG data).
-
-To list available blueprints:
-```bash
-swarm-cli list
+oswarm list
+oswarm compile codey
 ```
 
----
+The executable is placed in `~/.local/share/swarm/bin/`. Add that directory
+to `PATH` to run it by name. With `SWARM_TEST_MODE=1`, `compile` writes a
+shell shim instead of a PyInstaller binary.
 
 ## 2b. Create Your Own Team (Wizard)
 
-Use the built-in wizard to scaffold a new team blueprint and optionally install a CLI shortcut.
+`oswarm wizard` scaffolds an `ApiKindBase` blueprint file. It does not create
+a `/v1/teams` profile alias and it does not create a `TeamKindBase` seat.
 
-- Interactive:
 ```bash
-swarm-cli wizard
-```
-
-- Non-interactive example:
-```bash
-swarm-cli wizard --non-interactive \
-  -n "Demo Team" \
-  -r "Coordinator:lead" \
-  -r "Engineer:code" \
+oswarm wizard
+oswarm wizard --non-interactive \
+  --name my_team \
+  --role "planner:Break work into steps" \
+  --role "implementer:Apply changes" \
   --output-dir ./my_blueprints
 ```
 
-Flags (see `swarm-cli wizard --help`):
-- `--name/-n`: Team name
-- `--role/-r`: Role:description pairs (repeatable)
-- `--no-shortcut`: Skip creating the CLI shortcut
-- `--output-dir`: Where to write the blueprint
+Flags (`oswarm wizard --help`): `--name` / `-n`, `--role` / `-r` (repeatable),
+`--no-shortcut`, `--output-dir`, `--non-interactive`.
 
-Outputs:
-- Python file at `<output-dir>/<slug>/blueprint_<slug>.py`
-- Optional CLI shortcut at `<bin-dir>/<abbreviation>`
-
-Tip: If you are new or don’t have keys yet, the CLI can hint `swarm-cli wizard` at startup.
-
----
-
-## 3. Deploy swarm-api via Docker (Optional)
-
-If you want to expose blueprints over an OpenAI-compatible REST API:
-
-1) Prepare environment
-```bash
-cp .env.example .env
-# Compose defaults DJANGO_DEBUG=false — production boot requires:
-#   DJANGO_SECRET_KEY, DJANGO_ALLOWED_HOSTS, and API_AUTH_TOKEN (or SWARM_API_KEY)
-# Optional for LLM-backed blueprints: OPENAI_API_KEY (or wire CLI agents — see §6).
-# ENABLE_API_AUTH is derived from whether a token is set (not a separate switch).
-# See .env.example and AUTH.md.
-```
-
-2) Start the API
-```bash
-docker compose up -d
-# wait for the healthcheck to pass (or tail the logs)
-# docker compose logs -f swarm
-```
-
-3) Smoke-check the API (Bearer required whenever `API_AUTH_TOKEN` is set)
-```bash
-# Models
-curl -sf http://localhost:8000/v1/models \
-  -H "Authorization: Bearer ${API_AUTH_TOKEN}" | jq .
-
-# Chat (non-streaming) — use a bundled model id from /v1/models
-curl -sf http://localhost:8000/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -H "Authorization: Bearer ${API_AUTH_TOKEN}" \
-  -d '{
-    "model": "suggestion",
-    "messages": [{"role":"user","content":"ping"}]
-  }' | jq .
-```
-
-Notes:
-- docker-compose healthcheck probes `/health` (service name: `swarm`)
-- **PORT / LAN honesty:** greenfield compose and `swarm-api` default to **`:8000`** for Operating Swarm ASGI + WebUI. On some LAN hosts (dev-worker-max) **`:8000` is LiteLLM**, Operating Swarm uvicorn is typically **`:8002`**, and tip **vite** preview may be on **`:8001`** (often absent / stale). Curl Django / CSRF / chat at the **swarm** port — not LiteLLM.
-- SPA `/` + `/chat` is baked into the Docker image; source checkouts need
-  `make frontend` once (gitignored `dist/`) — [ADR-001](./ADR-001-primary-ui.md)
-- Auth is **not** “on by default”: it is on only when a token is configured.
-  With compose’s `DJANGO_DEBUG=false`, a missing token refuses boot unless you
-  set `SWARM_ALLOW_NO_AUTH=true` (local/demo / external-gateway opt-out only).
-  Local `DJANGO_DEBUG=true` with no token leaves the API open (warns).
-- Browser Chat / Session Explorer: sign in at `/login/` (session cookie).
-  Bearer does **not** authenticate websockets ([AUTH.md](./AUTH.md)).
-- **`GET /v1/agents/` hang:** Agent Router’s list-all can hang (herdr / `load_designed_agents` race). Designed agents may sit in `router_designs.json` but stay missing from the Grok sidebar until a full rail rehydrate/reload. Prefer design POST + send / UI chat WS over list-all for proves. Prefer `/v1/herdr-agents/`, `/v1/cli-agents/`, `/v1/blueprints/`, `/v1/remotes/` for catalogs.
-- **Remotes:** tip defaults stay empty until Settings **+Add**. A populated live host may already list remotes — that is host config, not tip defaults.
-- **Tip vs dirty live tree:** a bare uvicorn on `:8002` may be serving a dirty checkout, not clean `origin/main`. Tip proves need a tip worktree + `PYTHONPATH=<tip>/src` (or equivalent). See [DEPLOYMENT.md](./DEPLOYMENT.md#tip-vs-dirty-live-tree).
-
----
+Output: `<output-dir>/<slug>/blueprint_<slug>.py`, and a CLI shortcut unless
+`--no-shortcut` is set.
 
 ## 4. Configure Your LLM Provider
 
-Before using LLM-powered agents, you must provide credentials.
-
-### a. Add an OpenAI API Key (simplest case)
-
-```bash
-export OPENAI_API_KEY=sk-...
-# or put OPENAI_API_KEY in .env / ~/.config/swarm/.env
-```
-
-Register an LLM profile with the real CLI (`config`, not `llm add`):
+Set credentials in the environment or a gitignored `.env`. Do not commit
+keys or vendor model ids.
 
 ```bash
-swarm-cli config add --section llm --name default --json \
-  '{"provider":"openai","model":"gpt-4o-mini","api_key":"${OPENAI_API_KEY}"}'
+oswarm config init
+oswarm config list --section llm
+oswarm config add --section llm --name default --json \
+  '{"provider":"openai","model":"${LLM_MODEL}","api_key":"${OPENAI_API_KEY}","base_url":"${LLM_BASE_URL}"}'
 ```
 
-### b. Use a Custom Endpoint or Model
+`config init` refuses to overwrite an existing file unless `--force` is set.
+Profile **names** are keys in `swarm_config.json`. The provider's model id
+belongs in `model`. Copy [`swarm_config.example.json`](../swarm_config.example.json)
+or edit the JSON by hand.
+
+In the SPA, Settings → LLM profiles is `/chat?settings=llm-profiles`.
+Full schema and environment variables:
+[configuration reference](reference/configuration.md).
+
+## 5. Run a Blueprint
 
 ```bash
-swarm-cli config add --section llm --name local --json \
-  '{"provider":"openai","model":"gpt-4o","base_url":"https://api.your-endpoint.com/v1","api_key":"${OPENAI_API_KEY}"}'
+oswarm launch codey --message "Say hello"
 ```
 
-For a local OpenAI-compatible gateway that advertises role model slugs
-(`orchestration` / `delegation` / `auxiliary`) — for example
-`http://127.0.0.1:8000/v1` on many LAN hosts (stock LiteLLM docs often show `:4000` — adjust host/port) — put the host and a placeholder
-key in the environment, then register one profile per slug. Full JSON example,
-trait tags for `inference_profile` routing, and the `hybrid_team` role vs
-gateway-slug distinction live in
-[USERGUIDE.md — Local OpenAI-compatible gateway](../USERGUIDE.md#local-openai-compatible-gateway-role-model-slugs):
+`launch` runs the compiled executable when one exists, otherwise the user
+source, otherwise the bundled source. `SWARM_TEST_MODE=1` makes blueprint
+output deterministic without a provider key.
 
-```bash
-export LITELLM_BASE_URL=http://127.0.0.1:8000/v1   # LAN LiteLLM; stock docs often use :4000
-export LITELLM_API_KEY=sk-<token>   # any non-empty value if keyless
-# Do not set LITELLM_MODEL — that overrides every profile's model.
-
-swarm-cli config add --section llm --name orchestration --json \
-  '{"provider":"openai","model":"orchestration","base_url":"${LITELLM_BASE_URL}","api_key":"${LITELLM_API_KEY}","intelligence":0.95}'
-swarm-cli config add --section llm --name delegation --json \
-  '{"provider":"openai","model":"delegation","base_url":"${LITELLM_BASE_URL}","api_key":"${LITELLM_API_KEY}","intelligence":0.7,"cost":0.4}'
-swarm-cli config add --section llm --name auxiliary --json \
-  '{"provider":"openai","model":"auxiliary","base_url":"${LITELLM_BASE_URL}","api_key":"${LITELLM_API_KEY}","speed":0.9,"cost":0.9}'
-
-export DEFAULT_LLM=orchestration
-```
-
-### c. Check or Edit LLM Config
-
-```bash
-swarm-cli config list --section llm
-# or edit the JSON file:
-# nano ~/.config/swarm/swarm_config.json
-```
-
----
-
-## 5. Run a Blueprint (e.g., Codey)
-
-To start Codey interactively (installed executable):
-```bash
-codey
-```
-- If you see "command not found", try:
-  - `~/.local/bin/codey`
-  - Or add `~/.local/bin` to your `$PATH`.
-
-To run a one-off instruction (non-interactive) via installed executable:
-```bash
-codey --message "Write a Python function to add two numbers"
-```
-
-To launch without installing the executable:
-```bash
-swarm-cli launch codey --message "Write a Python function to add two numbers"
-```
-
-**MoA (optional):** multi-seat consensus, or consensus then a scripted team:
-
-```bash
-swarm-cli moa "Ship rate limiting?" --backend fake --team \
-  --workdir /tmp/moa-team \
-  --team-tasks 'implementer:Apply|tester:Verify|docs:ADR'
-```
-
-See [MOA.md](./MOA.md).
-
----
-
-## 6. Managing Blueprints
-
-- **List known and installed blueprints:**
-  ```bash
-  swarm-cli list
-  ```
-- **Install a blueprint executable:**
-  ```bash
-  swarm-cli install codey
-  ```
-- **Launch an installed blueprint executable:**
-  ```bash
-  swarm-cli launch codey --message "Hello from Codey"
-  ```
-
----
-
-## 7. Advanced: Configure swarm_config.json
-
-- The main config file is at `~/.config/swarm/swarm_config.json` (XDG compliant).
-  A checkout-local `swarm_config.json` is gitignored; start from
-  [`swarm_config.example.json`](../swarm_config.example.json) or `swarm-cli config init`.
-- Secrets are stored in `~/.config/swarm/.env` and referenced as `${ENV_VAR}` in JSON.
-- Edit it directly (it's plain JSON), then add an `llm` profile like:
-  ```jsonc
-  {"llm": {"openai_default": {"provider": "openai", "model": "gpt-4o",
-    "base_url": "https://api.openai.com/v1", "api_key": "${OPENAI_API_KEY}"}}}
-  ```
-- Role-slug gateway example (`orchestration` / `delegation` / `auxiliary` on
-  `LITELLM_BASE_URL`): see [§4b](#b-use-a-custom-endpoint-or-model) and
-  [USERGUIDE.md](../USERGUIDE.md#local-openai-compatible-gateway-role-model-slugs).
-- For the agentic CLIs, generate the `cli_agents` block from what's installed:
-  `swarm-cli cli-agents --init --write`.
-- See [docs/SWARM_CONFIG.md](./SWARM_CONFIG.md) and [CONFIGURATION.md](../CONFIGURATION.md) for the full schema.
-
----
-
-## 8. Troubleshooting
-
-- **Blueprint/command not found:** Ensure `~/.local/bin` is in your `$PATH`.
-- **API errors:** Check your API key and network connectivity.
-- **401/403 on `/v1/*`:** missing/wrong `Authorization: Bearer $API_AUTH_TOKEN`
-  ([AUTH.md](./AUTH.md)).
-- **SPA chat Unavailable / WS 4401:** sign in at `/login/` — Bearer does not
-  auth websockets.
-- **Config issues:** The config is plain JSON — check it parses (`python -m json.tool ~/.config/swarm/swarm_config.json`); for CLI auth, run `swarm-cli cli-agents --check-auth`.
-- **Logs:** process/console output from `swarm-api` / compose; rotating files
-  under `./logs/` (cwd) or Django `LOGS_DIR` when configured — not `~/.swarm/swarm.log`.
-
----
-
-## 9. Next Steps & Resources
-
-- Run `swarm-cli --help` and `codey --help` for usage info.
-- Explore more blueprints: `swarm-cli list`
-- Read the [Developer Guide](./DEVELOPER_GUIDE.md) for advanced usage, customization, and contribution tips.
-- See [docs/SWARM_CONFIG.md](./SWARM_CONFIG.md) and [docs/BLUEPRINT_SPLASH.md](./BLUEPRINT_SPLASH.md) for in-depth config and blueprint info.
-
----
-
-**Happy hacking with Operating Swarm!**
+Choose a profile with `DEFAULT_LLM` (default profile name `default`).
+See the [user guide](guides/user-guide.md) for hooks, the TUI (`oswarm` with no
+subcommand), skills, and Mixture of Agents.

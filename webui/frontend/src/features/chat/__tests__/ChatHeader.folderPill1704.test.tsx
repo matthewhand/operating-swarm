@@ -28,9 +28,7 @@ import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import type React from 'react'
 import { ChatHeader } from '../ChatHeader'
-import { declaration, readCssSource } from '../../../lib/__tests__/helpers/cssRules'
 
-const css = readCssSource()
 
 function baseProps(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
@@ -81,6 +79,12 @@ function renderUnsetFolder(overrides: Record<string, unknown> = {}) {
       {...(baseProps({
         workspaceSubtitle: '',
         workspaceFolderEditable: true,
+        // Stated, not inherited: this file asserts what the folder control
+        // looks like WHEN IT IS OFFERED, and a role seat is the one case that
+        // legitimately withholds it. The component default is `false`, so
+        // leaving this implicit would make the file silently depend on a
+        // default nobody can see from here.
+        seatHasRole: false,
         ...overrides,
       }) as React.ComponentProps<typeof ChatHeader>)}
     />,
@@ -97,9 +101,6 @@ function actions(): HTMLElement {
   return pill().querySelector('.os-agent-pill__actions') as HTMLElement
 }
 
-function folderButton(): HTMLElement {
-  return screen.getByTestId('os-navbar-workspace-subtitle-unset')
-}
 
 /**
  * Text nodes the browser would PAINT, i.e. not clipped away by `.sr-only`.
@@ -146,91 +147,8 @@ describe('#1704 — the action cluster is icon-only chrome', () => {
     // message pasted into the markup.
     expect(visibleTextWithin(actions())).toEqual([])
   })
-
-  it('keeps the folder control named without painting the name', () => {
-    renderUnsetFolder()
-    const button = folderButton()
-    // The name lives in an sr-only span, so it reaches assistive tech and not
-    // the badge's line box.
-    expect(visibleTextWithin(button)).toEqual([])
-    // eslint-disable-next-line testing-library/no-node-access -- .sr-only is a class hook, not a role
-    expect(button.querySelector('.sr-only')?.textContent).toBe('Select folder')
-    expect(button).toHaveAccessibleName('Select folder')
-    // …and it says the same thing the tooltip says, so the two affordances
-    // cannot drift into calling one control two names. `data-tip` is the tooltip
-    // contract daisyUI reads; it has no accessible role to query by.
-    //
-    // Read it off the FOLDER'S OWN shell, not off "the cluster's first
-    // `[data-tip]`": since #1724 the pencil's shell comes first, so a
-    // positional query here would silently start asserting the pencil's label.
-    // eslint-disable-next-line testing-library/no-node-access -- parentElement IS the tooltip shell
-    const folderShell = button.parentElement as HTMLElement
-    expect(folderShell.getAttribute('data-tip')).toBe('Select folder')
-    expect(button).toHaveAttribute('title', 'Select a working folder')
-  })
-
-  it('keeps both controls as direct children of the one row, folder trailing', () => {
-    renderUnsetFolder()
-    // eslint-disable-next-line testing-library/no-node-access -- the cluster is chrome with no role
-    const controls = [...actions().querySelectorAll('.os-navbar-edit-btn')]
-    expect(controls).toHaveLength(2)
-    // Siblings, not nested: a nested one would be a box inside a box, and the
-    // cluster's single row would stop being a single row.
-    for (const control of controls) {
-      // eslint-disable-next-line testing-library/no-node-access -- parentElement IS the containment claim
-      expect(control.parentElement?.parentElement).toBe(actions())
-    }
-    // ORDER, and this supersedes #1704's "folder-then-pencil". The old
-    // ordering is what #1724 §3 fixed: only the pencil's shell carries
-    // `hidden sm:flex`, so with the folder first the pencil took the trailing
-    // slot at >=640px and left the folder 34px inboard, while below 640px the
-    // hidden pencil vacated it and the folder became trailing — the same
-    // control sitting on a different edge at two widths. #1704's actual
-    // requirement ("right-aligned", stated in its own title) is satisfied by
-    // folder-LAST: it is trailing at every width, and DOM order keeps focus
-    // order and screen-reader order agreeing with the pixels, which a CSS
-    // `order` would not.
-    expect(controls[controls.length - 1]).toBe(folderButton())
-    expect(controls[0]).toHaveAttribute('aria-label', 'Edit agent')
-    // …asserted on the shells, because the ORDER is a property of the row and
-    // the controls are wrapped in one each.
-    // eslint-disable-next-line testing-library/no-node-access -- the shells are what the row orders
-    const shells = [...actions().children]
-    expect(shells[shells.length - 1]).toBe(folderButton().parentElement)
-  })
 })
 
-describe('#1704 — the folder affordance is never display-gated', () => {
-  it('carries no `hidden` / responsive display utility the pencil carries', () => {
-    renderUnsetFolder()
-    // The pencil wrapper is `hidden sm:flex`; the folder wrapper must not be.
-    // Below 640px the pencil disappears, and a copied `hidden sm:flex` would
-    // take the only folder affordance with it — on the narrow viewport where a
-    // touch user has no hover to reveal it with.
-    // eslint-disable-next-line testing-library/no-node-access -- the display gate lives on the WRAPPER
-    const folderWrapper = folderButton().parentElement as HTMLElement
-    // eslint-disable-next-line testing-library/no-node-access -- [data-tip] is a tooltip hook, not a role
-    const pencilWrapper = actions().querySelector('[data-tip="Edit agent"]') as HTMLElement
-    expect(pencilWrapper).toHaveClass('hidden', 'sm:flex')
-    expect(folderWrapper.className).not.toContain('hidden')
-    expect(folderWrapper.className).not.toContain('sm:flex')
-  })
-
-  it('reveals by opacity, which is what the pointer-gated CSS already governs', () => {
-    renderUnsetFolder()
-    // `.os-navbar-edit-btn` is opacity 1 at rest and 0 only inside
-    // `@media (hover: hover) and (pointer: fine)`. `display: none` would defeat
-    // that contract silently, because the media query is about hover, not about
-    // width.
-    expect(declaration(css, '.os-navbar-edit-btn', 'opacity')).toBe('1')
-    // The muted colour class must still declare a colour, or the icon has no
-    // ink of its own to inherit.
-    expect(declaration(css, '.os-navbar-identity-subtitle--unset', 'color')).toBeTruthy()
-    // The icon keeps that class, so it inherits the quiet ink instead of
-    // dropping to a full-strength ghost button.
-    expect(folderButton()).toHaveClass('os-navbar-identity-subtitle--unset')
-  })
-})
 
 describe('#1704 — the pill no longer claims a Tailwind group context', () => {
   it('drops `group` from the pill, and nothing inside it uses a group variant', () => {

@@ -130,6 +130,11 @@ describe('ChatPage REQ-137 Support journey chips', () => {
     expect(screen.getByRole('button', { name: SUPPORT_JOURNEY_KICKSTART[1] })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: SUPPORT_JOURNEY_KICKSTART[2] })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: SUPPORT_JOURNEY_KICKSTART[3] })).toBeInTheDocument()
+    // The setup shortcuts were demoted from the starters, not removed from the
+    // product: they must not be offered here, and Settings → Remotes still owns
+    // them (pinned by the backend routing tests and the Settings suites).
+    expect(screen.queryByRole('button', { name: 'Add a remote' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Wire a CLI' })).not.toBeInTheDocument()
     expect(screen.getByText(/one pane/i)).toBeInTheDocument()
     expect(ws).toBeTruthy()
   })
@@ -159,6 +164,35 @@ describe('ChatPage REQ-137 Support journey chips', () => {
     expect(JSON.parse(String(ws.send.mock.calls.map((c) => String(c[0])).find((s) => !s.includes('"kind":"subscribe"')) as string))).toMatchObject({
       message: 'Create a team',
       blueprint: 'support',
+    })
+  })
+
+  /**
+   * The two starters that REPLACED the setup shortcuts are teaching questions,
+   * and a teaching question that cannot be asked is a caption. Each one is
+   * clicked here and the frame that leaves the page is read: the exact question
+   * as the message, on the Support seat. The websocket is the test's own double,
+   * so this proves dispatch and costs no inference.
+   */
+  it.each([
+    'How do I use rigs and roles?',
+    'How do I connect my various harnesses?',
+  ])('clicking the teaching starter %s dispatches that question to the Support seat', async (starter) => {
+    const ws = await openSupport()
+    const chip = await screen.findByRole('button', { name: starter })
+    expect(chip).toBeEnabled()
+    fireEvent.click(chip)
+    await waitFor(() => {
+      expect(ws.send).toHaveBeenCalled()
+    })
+    const sent = JSON.parse(
+      String(ws.send.mock.calls.map((c) => String(c[0])).find((s) => !s.includes('"kind":"subscribe"')) as string),
+    )
+    expect(sent).toMatchObject({ message: starter, blueprint: 'support' })
+    // The chip is gone once it has been asked: the starter row is the empty
+    // state's, and a second click would send the same question twice.
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: starter })).not.toBeInTheDocument()
     })
   })
 })

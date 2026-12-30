@@ -47,7 +47,18 @@ export interface HiddenRailRow {
   tab?: 'Agents' | 'Teams'
 }
 
+export const OPEN_BOT_PICKER_EVENT = 'swarm:open-bot-picker'
+export const VERIFIED_REMOTE_CONVERSATION_EVENT = 'swarm:verified-remote-conversation'
+
+export interface BotPickerRow {
+  id: string
+  name: string
+  avatarPath?: string | null
+  href?: string
+}
+
 export interface SearchPaletteOptions {
+  botRows?: readonly BotPickerRow[]
   filterHidden?: boolean
   tab?: SearchPaletteTab
   query?: string

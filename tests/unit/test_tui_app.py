@@ -244,8 +244,12 @@ async def test_hydrate_session_gated_error_is_named():
     async with TuiApp(_seats(), getter=getter).run_test() as pilot:
         body = await _pump_until(pilot, pilot.app, "login-gated")
         assert "session cookie" in body
-        assert "no cookie jar" in body
-        assert "Wave 3b skipped" in body
+        # Replaces "no cookie jar" / "Wave 3b skipped": the client can carry a
+        # session now, so the refusal names what was offered and how to supply
+        # one instead of quoting a roadmap state that no longer holds.
+        assert "no session cookie was configured" in body
+        assert "SWARM_SESSION_FILE" in body
+        assert "no cookie jar" not in body
         assert "lands in Wave 3b" not in body
 
 

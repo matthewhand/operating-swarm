@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import TeamComposer from '../TeamComposer'
 
 /**
- * #1362 — the "Create team" affordance is now "Create group chat", and a group
+ * #1362 — the "Create team" affordance is now "Create group", and a group
  * chat is a chat you add agents to. These tests pin the user-visible copy, the
  * add/remove member flow, and the live group avatar in the composer.
  */
@@ -59,7 +59,7 @@ async function addAgentNamed(name: string) {
   fireEvent.click(within(row).getByRole('button', { name: 'Add' }))
 }
 
-describe('#1362 group chat affordance', () => {
+describe('#1362 group affordance', () => {
   beforeEach(() => {
     stubFetch()
   })
@@ -67,16 +67,16 @@ describe('#1362 group chat affordance', () => {
     vi.unstubAllGlobals()
   })
 
-  it('names the create affordance "Create group chat" and the manager "Group chats"', async () => {
+  it('names the create affordance "Create group" and the manager "Groups"', async () => {
     renderComposer()
 
-    expect(await screen.findByRole('heading', { name: 'Group chats' })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Create group chat' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Groups' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Create group' })).toBeInTheDocument()
     expect(screen.getByText('Add agents')).toBeInTheDocument()
-    expect(screen.getByRole('textbox', { name: 'Group chat name' })).toBeInTheDocument()
+    expect(screen.getByRole('textbox', { name: 'Group name' })).toBeInTheDocument()
   })
 
-  it('adds agents to the group chat and removes them again', async () => {
+  it('adds agents to the group and removes them again', async () => {
     renderComposer()
 
     // Add the first agent (Jeeves) from the available list.

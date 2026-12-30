@@ -1,3 +1,5 @@
+import { agentRole } from '../lib/agentRoles'
+import { useRoleAvatarPolicy, resolveRoleAvatarTheme, roleTheme } from '../lib/roleAvatarDefaults'
 import {
   Children,
   cloneElement,
@@ -10,30 +12,49 @@ import {
   type MouseEvent,
   type ReactNode,
 } from 'react'
+import AnimatedAvatar from './AnimatedAvatar'
+import SpriteAvatar from './SpriteAvatar'
+import { isSpriteAvatarTheme } from '../lib/spriteAvatar'
+import { SPRITE_AVATAR_PACKS } from '../lib/spriteAvatarPacks'
+import { roverState } from '../lib/roverAvatar'
+import { useAvatarAwaitingUser } from '../lib/animatedAvatar/attention'
+import { useAvatarBodyShape } from '../lib/animatedAvatar/bodyLook'
+import { shouldRenderAnimatedSphere } from '../lib/animatedAvatar/eligibility'
+import { resolveBodyColour } from '../lib/animatedAvatar/palette'
+import { useAnimatedAvatarMode } from '../lib/animatedAvatar/preference'
+import { mapAvatarMotionState } from '../lib/animatedAvatar/states'
+import { useActiveToolForAgent, useAgentTurnActive } from '../lib/agentTurns'
 import { useGeneratedAvatar } from '../lib/agentAvatars'
-// #1692: the seat identity size tier + WebGL decision are declared once.
+// The seat identity size tier + WebGL decision are declared once.
 import { SEAT_AVATAR_SIZE } from '../lib/seatAvatar'
 import { avatarShapeClass, useAgentProfile } from '../lib/agentProfile'
+import { beeSpecForAgent } from '../lib/beeAvatar'
 import { hashAgentId } from '../lib/blobAvatar'
 import { isGeneratedStillSrc } from '../lib/imageGenSettings'
 import { auraPaletteForColor } from '../lib/auraPalette'
 import { useAgentStore } from '../lib/agent-store'
 import {
   isRobotPackTheme,
-  resolveAvatarTheme,
+  resolveEyeAnimationStyle,
+  type EyeAnimationStyle,
 } from '../lib/avatarTheme'
 import { useAvatarTheme, useEnabledAvatarThemes } from '../lib/useAvatarTheme'
 import type { AgentStatus, AvatarEyes, AvatarTheme } from '../types/agent'
 import BlobAvatar from './BlobAvatar'
+import { AgentAvatarEyes } from './AgentAvatarEyes'
 import BeeAvatar from './BeeAvatar'
 import { Robot3DAvatar } from './Robot3DAvatar'
-import { remoteThemeFace } from './RemoteThemeFace'
 import { RobotAvatar } from './AgentSidebar/RobotAvatar'
 import AgentThemePreviewDialog from './AgentThemePreviewDialog'
 import { chooseThemeLabel } from './AgentThemeChooser'
+import PersonaAvatarAccessories from './PersonaAvatarAccessories'
+import {
+  normalizePersonaAccessories,
+  type PersonaAccessories,
+} from '../lib/personaAvatars'
 
 /**
- * Bland circular fallback — not the Bert-like default owned by REQ-6 (#309).
+ * Bland circular fallback — not the Bert-like default the seat theme owns.
  * Custom `src` wins; a broken image falls back here instead of a broken-icon.
  */
 export const DEFAULT_AGENT_AVATAR_SRC =
@@ -63,8 +84,11 @@ export interface AgentAvatarProps {
   size?: AgentAvatarSize
   className?: string
   agentId?: string | null
+  role?: string | null
   active?: boolean
-  /** Agent working/listen/error state — drives the 3D robot clips (REQ-194 Phase 3). */
+  /** When provided, only this conversation can animate the worker. */
+  scopedActivity?: boolean
+  /** Agent working/listen/error state — drives the 3D robot clips. */
   status?: AgentStatus
   /** ADR-008 §2: enable the WebGL pose-player (chat header only — one GL context). */
   gl?: boolean
@@ -73,8 +97,23 @@ export interface AgentAvatarProps {
   theme?: AvatarTheme
   /** Opt-in click-to-choose. Rail/pins stay false so left-click selects chat. */
   interactive?: boolean
-  /** #747: remote kind — when no custom face exists, render the platform-themed face (Slack, AnythingLLM, …) instead of the generic default. */
-  remoteKind?: string | null
+  /**
+   * Pin the working/waiting eye animation instead of deriving it from the
+   * agent id. Omit it and the style is a pure function of `agentId`, so the
+   * rail row and the header pill agree and a reload does not reshuffle the
+   * fleet. A caller that rolls a value here would re-roll on every render,
+   * which is the churn-under-state-update defect, not a look.
+   */
+  eyeAnimation?: EyeAnimationStyle | null
+  /**
+   * Persona avatar accessories (top hat, baseball cap, sunhat, glasses, monocle).
+   * Scoped to internal API personas; preserves the base seat face identity.
+   */
+  accessories?: PersonaAccessories | null
+  /**
+   * Persona identity name when rendered for a blueprint internal persona.
+   */
+  persona?: string | null
 }
 
 export function resolveAgentAvatarSrc(src?: string | null): string {
@@ -88,29 +127,33 @@ export function agentAvatarKind(src?: string | null): 'custom' | 'default' {
 
 /**
  * Shared agent face for the rail tile, favourites large tiles, and the chat header.
- * Header may opt into click-to-choose (REQ-840). Rail and pins use the right-click
+ * Header may opt into click-to-choose. Rail and pins use the right-click
  * Choose theme item so left-click still selects and chats.
  * Unset or broken avatars resolve per-agent theme, then the sole enabled
- * theme, then the global default (REQ-828). Uploaded custom faces always win.
- * Generated stills (REQ-83) apply on Bland/Default and stay unused while
+ * theme, then the global default. Uploaded custom faces always win.
+ * Generated stills apply on Bland/Default and stay unused while
  * Blobs or Bee is selected.
  */
 export default function AgentAvatar({
   src,
   alt = '',
-  // #1692: the default size tier is the shared seat contract, not a local
+  // The default size tier is the shared seat contract, not a local
   // guess, so a call site that forgets `size` still renders the same face the
   // rail row does.
   size = SEAT_AVATAR_SIZE,
   className = '',
   agentId,
+  role,
   active = false,
   status = 'idle',
   gl = false,
   style,
   theme: forcedTheme,
   interactive,
-  remoteKind,
+  scopedActivity,
+  eyeAnimation,
+  accessories,
+  persona,
 }: AgentAvatarProps) {
   const [broken, setBroken] = useState(false)
   const [open, setOpen] = useState(false)
@@ -126,14 +169,36 @@ export default function AgentAvatar({
   const packEyes = useAgentStore(
     (s) => (agentId && s.avatarEyesByAgent[agentId]) || s.avatarEyes,
   )
-  const theme = forcedTheme ?? resolveAvatarTheme(perAgentTheme, enabled, globalTheme)
+  const policy = useRoleAvatarPolicy()
+  const seat = useAgentStore(s=>s.agents.find(agent=>agent.agent_id===agentId))
+  const mappedRole = role ?? agentRole({id:agentId,name:seat?.name,role:seat?.role})
+  const theme = forcedTheme ?? resolveRoleAvatarTheme(agentId,mappedRole,perAgentTheme,enabled,globalTheme,policy)
   const generatedSrc = useGeneratedAvatar(agentId)
+  const animatedMode = useAnimatedAvatarMode()
+  const globalAttention = useAvatarAwaitingUser(agentId)
+  const globalTool = useActiveToolForAgent(agentId)
+  const globalTurn = useAgentTurnActive(agentId)
+  const awaitingUser = scopedActivity === undefined && globalAttention
+  const hasActiveTool = scopedActivity === undefined && Boolean(globalTool)
+  const turnActive = scopedActivity ?? globalTurn
   const storefront = useAgentProfile(agentId)
   const avatarShape = storefront.avatar_shape
   const avatarColor = storefront.avatar_color
+  const bodyShape = useAvatarBodyShape(agentId)
+  const bodyColor = avatarColor
+    ? resolveBodyColour(agentId || alt || 'agent', avatarColor)
+    : theme === 'bee'
+      ? beeSpecForAgent(agentId || alt || 'agent').accent
+      : resolveBodyColour(agentId || alt || 'agent', '')
   const choosable = Boolean(agentId) && interactive === true
   const chooseLabel = chooseThemeLabel(alt || agentId)
   const motionHash = hashAgentId(agentId || alt || 'agent')
+  const normAccessories = useMemo(() => normalizePersonaAccessories(accessories), [accessories])
+  /* One seed for both the per-agent CSS custom properties below and the eye
+     animation style, so the rail row and the header pill cannot disagree about
+     which face this agent has. Derived, never rolled: see the resolver. */
+  const eyeSeed = agentId || alt || 'agent'
+  const eyeStyle = resolveEyeAnimationStyle(eyeAnimation, eyeSeed)
   const motionStyle: CSSProperties = {
     ['--ew' as string]: `${((motionHash % 23) / 10).toFixed(2)}s`,
     ['--ed' as string]: `${(6 + (motionHash % 50) / 10).toFixed(2)}s`,
@@ -154,10 +219,19 @@ export default function AgentAvatar({
     (customSrc && isGeneratedStillSrc(customSrc) ? customSrc : '') ||
     generatedSrc
   const showGeneratedStill = Boolean(
-    stillSrc && !uploadedSrc && theme !== 'blobs' && theme !== 'bee',
+    stillSrc && !uploadedSrc && theme !== 'blobs' && theme !== 'bee' && !isSpriteAvatarTheme(theme),
   )
   const showUploaded = Boolean(uploadedSrc && !broken)
   const isCustom = showUploaded || (showGeneratedStill && !broken)
+  // Honor the selected Organic identity even when the global sphere engine
+  // is on (its default). BlobAvatar already animates idle/working/waiting via
+  // CSS + eye state; forcing the generic sphere masks the approved design.
+  const roleLook = role != null && Boolean(forcedTheme) || policy.enabled && Boolean(agentId) && !policy.protectedIds.includes(agentId!) && roleTheme(mappedRole,policy) === theme
+  const showAnimated = !(roleLook && theme !== 'animated') && shouldRenderAnimatedSphere({
+    mode: animatedMode,
+    custom: isCustom,
+    theme,
+  })
 
   const effectiveStatus: AgentStatus =
     status && status !== 'idle' ? status : active ? 'working' : 'idle'
@@ -165,6 +239,12 @@ export default function AgentAvatar({
     active || effectiveStatus === 'working' || effectiveStatus === 'waiting'
       ? 'active'
       : 'idle'
+  const motionState = mapAvatarMotionState({
+    status: effectiveStatus,
+    hasActiveTool,
+    turnActive,
+    active: eyeState === 'active',
+  })
 
   const shell = (attrs: Record<string, unknown>, ...children: ReactNode[]) => (
     <>
@@ -173,12 +253,19 @@ export default function AgentAvatar({
         chooseLabel={chooseLabel}
         open={open}
         onOpen={() => setOpen(true)}
-        className={`avatar ${eyeState === 'active' ? 'os-avatar--active' : ''} ${avatarShapeClass(avatarShape)} ${className}`.trim()}
+        className={`avatar ${!isSpriteAvatarTheme(theme) && eyeState === 'active' ? 'os-avatar--active' : ''} ${avatarShapeClass(avatarShape)} ${className}`.trim()}
         style={{ ...motionStyle, ...style }}
         aria-hidden={choosable || alt ? undefined : true}
-        data-avatar-active={eyeState === 'active' ? 'true' : undefined}
+        data-avatar-active={isSpriteAvatarTheme(theme)
+          ? ['working', 'thinking', 'waiting'].includes(roverState({ status, turnActive, awaitingUser })) ? 'true' : undefined
+          : eyeState === 'active' ? 'true' : undefined}
         data-avatar-shape={avatarShape}
         data-avatar-color={avatarColor || undefined}
+        data-avatar-persona={persona || undefined}
+        data-avatar-accessories={normAccessories ? 'true' : undefined}
+        data-accessory-hat={normAccessories?.hat || undefined}
+        data-accessory-glasses={normAccessories?.glasses ? 'true' : undefined}
+        data-accessory-monocle={normAccessories?.monocle ? 'true' : undefined}
         {...attrs}
       >
         {/* D5: `shell` receives its children as a rest-array, so React treats
@@ -187,10 +274,17 @@ export default function AgentAvatar({
         {Children.map(children, (child, index) =>
           isValidElement(child) ? cloneElement(child, { key: child.key ?? index }) : child,
         )}
+        {normAccessories ? (
+          <PersonaAvatarAccessories
+            accessories={normAccessories}
+            personaName={persona || alt || agentId}
+          />
+        ) : null}
       </AvatarRoot>
       {choosable && open && agentId ? (
         <AgentThemePreviewDialog
           agentId={agentId}
+          role={mappedRole}
           isOpen={open}
           onClose={() => setOpen(false)}
         />
@@ -206,7 +300,7 @@ export default function AgentAvatar({
         'data-avatar-size': size,
         'data-avatar-still': showGeneratedStill ? 'generated' : undefined,
         'data-eye-state': eyeState,
-        // #1244: bundled/custom image faces breathe while idle and pulse while
+        // Bundled/custom image faces breathe while idle and pulse while
         // working — a static <img> must still read as a live seat.
         'data-avatar-motion': eyeState,
       },
@@ -230,6 +324,62 @@ export default function AgentAvatar({
     )
   }
 
+  if (isSpriteAvatarTheme(theme)) {
+    return shell(
+      {
+        'data-agent-avatar': 'default',
+        'data-avatar-theme': theme,
+        'data-avatar-size': size,
+      },
+      <SpriteAvatar
+        pack={SPRITE_AVATAR_PACKS[theme]}
+        state={roverState({ status, turnActive, awaitingUser })}
+        size={AVATAR_SIZE_PX[size]}
+        alt={alt}
+      />,
+    )
+  }
+
+  if (showAnimated) {
+    return shell(
+      {
+        'data-agent-avatar': 'default',
+        'data-avatar-theme': theme === 'default' ? 'bland' : theme,
+        'data-avatar-size': size,
+        'data-eye-state': eyeState,
+      },
+      <AnimatedAvatar
+        frozen={scopedActivity === false}
+        agentId={agentId || alt || 'agent'}
+        color={bodyColor}
+        shape={bodyShape}
+        size={size}
+        state={motionState}
+        alt={alt}
+        theme={theme === 'default' ? 'bland' : theme}
+        awaitingUser={awaitingUser}
+      />,
+    )
+  }
+
+  /*
+   * Seat faces are blob-theme, and nothing else decides that.
+   *
+   * This used to be a branch that matched a remote's *kind* against a registry
+   * of platform marks and painted the agent's seat with the winner: a
+   * document-and-spark glyph for AnythingLLM, a smiley for Open WebUI, a
+   * monogram for anything unregistered. Naming an agent after the thing it
+   * talks to is not a request for that thing's brand art, and a rail where
+   * some rows are blobs and some rows are third-party logos reads as broken
+   * rather than themed. Provider and brand marks belong to the composer
+   * provider control — the one surface whose subject genuinely is the
+   * provider — so the seat face below has no registry to consult and no
+   * `remoteKind`-shaped prop to be handed one through.
+   *
+   * What decides a face, in order: a custom upload the user set, the robot
+   * packs, then 3D robot / bee / blobs, then the bland aura.
+   * `components/AgentAvatar.providerGlyphGate.test.tsx` holds the gate.
+   */
   if (isRobotPackTheme(theme)) {
     return shell(
       {
@@ -251,46 +401,6 @@ export default function AgentAvatar({
     )
   }
 
-  // #747: remotes with no custom face get their platform-themed face —
-  // across rail, pinned tiles, and chat header — instead of the generic
-  // default. This outranks the avatar *theme* (custom uploads still win via
-  // isCustom below). Waiting swaps the glyph for the bouncing dots.
-  if (remoteKind && !isCustom) {
-    const face = remoteThemeFace(remoteKind)
-    if (face) {
-      return shell(
-        {
-          'data-agent-avatar': 'remote-themed',
-          'data-avatar-theme': 'remote',
-          'data-avatar-size': size,
-          'data-eye-state': eyeState,
-          // #1244: remote glyphs breathe while idle and pulse while working;
-          // the class is the test-visitable motion contract (jsdom can't run
-          // keyframes).
-          'data-avatar-motion': eyeState,
-          'data-remote-kind': remoteKind.toLowerCase(),
-          'data-remote-face': face.label,
-          // attrs.style replaces the outer merge, so re-include motion vars.
-          style: { ...motionStyle, ...style, ['--remote-accent' as string]: face.accent },
-        },
-        <span
-          className={`os-remote-face os-remote-face--${size} ${eyeState === 'active' ? 'os-remote-face--active' : 'os-remote-face--idle'}`}
-          style={{ color: face.accent }}
-          aria-hidden="true"
-        >
-          {face.render()}
-        </span>,
-        eyeState === 'active' ? (
-          <span className="os-waiting-dots" data-testid="avatar-waiting-dots" aria-hidden="true">
-            <span />
-            <span />
-            <span />
-          </span>
-        ) : null,
-      )
-    }
-  }
-
   if (theme === 'robot3d') {
     return shell(
       {
@@ -305,6 +415,26 @@ export default function AgentAvatar({
         size={size}
         gl={gl}
         active={eyeState === 'active'}
+      />,
+    )
+  }
+
+  if (theme === 'animated') {
+    return shell(
+      {
+        'data-agent-avatar': 'default',
+        'data-avatar-theme': 'animated',
+        'data-avatar-size': size,
+        'data-eye-state': eyeState,
+      },
+      <AnimatedAvatar
+        frozen={scopedActivity === false}
+        agentId={agentId}
+        color={bodyColor}
+        shape={bodyShape}
+        size={size}
+        state={motionState}
+        alt={alt}
       />,
     )
   }
@@ -338,6 +468,7 @@ export default function AgentAvatar({
         agentId={agentId || 'agent'}
         active={eyeState === 'active'}
         waiting={effectiveStatus === 'waiting' || effectiveStatus === 'working'}
+        eyeAnimation={eyeStyle}
         size={size}
         className=""
       />,
@@ -352,13 +483,10 @@ export default function AgentAvatar({
       'data-eye-state': eyeState,
     },
     <BlandAvatar size={size} active={eyeState === 'active'} alt={alt} agentId={agentId} />,
-    // #791: while waiting on a response the eyes swap for bouncing dots.
+    // While waiting on a response the eyes swap for the animated three-dot
+    // indicator, in whichever style this agent wears.
     eyeState === 'active' ? (
-      <span className="os-waiting-dots" data-testid="avatar-waiting-dots" aria-hidden="true">
-        <span />
-        <span />
-        <span />
-      </span>
+      <AgentAvatarEyes style={eyeStyle} agentId={agentId} />
     ) : null,
   )
 }
@@ -429,7 +557,7 @@ function BlandAvatar({
   alt: string
   agentId?: string | null
 }) {
-  // #823: the static gray bust becomes a fluid color aura — layered radial
+  // The static gray bust becomes a fluid color aura — layered radial
   // hotspots with coprime periods (6.4/9.2/13.5s) for endless organic swirl.
   // The .os-bland-eyes two-dot group is retained (tests + a11y affordance);
   // CSS fades it into the aura's luminance.

@@ -1,31 +1,20 @@
-/**
- * #689 — pinned team (multi-agent) seats render **exactly one avatar plus
- * the +N counter**. The graduated two-face stack (#523's recency-ordered
- * graduation) is superseded: at pin size the second face reads as a second
- * agent, not a depth cue. #689 is the authority on the final spec.
- */
+/** Pinned channels share the one capped GroupAvatar, not a second stack implementation. */
 import { describe, it, expect } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
-describe('#689 pinned team tile: single face + +N', () => {
-  const tsx =
-    readFileSync(join(process.cwd(), 'src/components/AgentSidebar.tsx'), 'utf8') +
-    readFileSync(join(process.cwd(), 'src/components/sidebar/RailSections.tsx'), 'utf8') // #856 slice I: fav-grid + section markup moved verbatim into sidebar/RailSections.tsx
+describe('pinned channel composite', () => {
+  const tsx = readFileSync(join(process.cwd(), 'src/components/sidebar/RailSections.tsx'), 'utf8')
 
-  it('no longer renders the graduated multi-face stack branch', () => {
+  it('uses the shared group avatar with the full member list and the channel marker', () => {
+    expect(tsx).toContain('GroupAvatar members={pinTeamPlan.faces}')
+    expect(tsx).toContain('memberTotal - GROUP_AVATAR_MAX_FACES')
+    expect(tsx).toContain('os-team-face__channel-hash')
+  })
+
+  it('does not reintroduce the old graduated or duplicate remainder implementation', () => {
     expect(tsx).not.toContain('pin-team-avatar-stack')
-    // The recency graduation is gone from the pin render — only the single
-    // face and the remainder chip remain.
+    expect(tsx).not.toContain('pin-team-remainder')
     expect(tsx).not.toMatch(/pinTeamStackFaces\.map/)
-  })
-
-  it('keeps the single face and the +N remainder chip', () => {
-    expect(tsx).toContain('data-testid="pin-team-face"')
-    expect(tsx).toContain('data-testid="pin-team-remainder"')
-  })
-
-  it('#689 supersedes #523/#57/#398 multi-face pin stacks (doc note present)', () => {
-    expect(tsx).toMatch(/#689[^\n]*supersedes|#689:\s*one face/i)
   })
 })

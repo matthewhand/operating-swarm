@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from io import StringIO
 from pathlib import Path
 
@@ -45,9 +46,15 @@ def test_compose_postgres_is_default_happy_path():
     assert pg.get("healthcheck", {}).get("test")
     assert "neon" not in pg["image"].lower()
     env = swarm["environment"]
-    url = env["DATABASE_URL"]
-    assert "postgres@postgres:5432" in url or "@postgres:5432" in url
-    assert "neon.tech" not in url.lower()
+    # Compose substitutes a default only when the environment is empty.
+    # Exercise the actual database resolver, including customized credentials.
+    defaults = {key: value.split(":-", 1)[1][:-1] for key, value in env.items()
+                if key == "DATABASE_URL" or key.startswith("POSTGRES_")}
+    assert env["DATABASE_URL"] == "${DATABASE_URL:-}"
+    assert resolve_database_url(defaults) == "postgres://swarm:swarm@postgres:5432/swarm"
+    custom = {**defaults, "POSTGRES_USER": "operator", "POSTGRES_PASSWORD": "p/ss", "POSTGRES_DB": "private"}
+    assert resolve_database_url(custom) == "postgres://operator:p%2Fss@postgres:5432/private"
+    assert "neon.tech" not in env["DATABASE_URL"].lower()
     assert env["POSTGRES_HOST"] == "${POSTGRES_HOST:-postgres}"
     assert swarm["depends_on"]["postgres"]["condition"] == "service_healthy"
     assert "swarm_pgdata" in data["volumes"]
@@ -171,7 +178,8 @@ def test_django_databases_sqlite_and_postgres(tmp_path, monkeypatch):
     expected = get_user_data_dir_for_swarm() / "db.sqlite3"
     assert sqlite["default"]["NAME"] == str(expected)
     assert expected.parent.is_dir()
-    assert (expected.parent.stat().st_mode & 0o777) == 0o700
+    if os.name != "nt":
+        assert (expected.parent.stat().st_mode & 0o777) == 0o700
     named = django_databases({"DJANGO_DB_NAME": "/var/data/app.sqlite3"})
     assert named["default"]["NAME"] == "/var/data/app.sqlite3"
     assert sqlite_name({"SQLITE_DB_PATH": "/tmp/alt.sqlite3"}) == "/tmp/alt.sqlite3"
@@ -244,7 +252,7 @@ def test_fail_fast_quota_message():
         raise RuntimeError("compute time quota exceeded")
 
     check_database_or_exit(
-        {"DATABASE_URL": "postgres://n:pw@ep-foo.us-east-2.aws.neon.tech/neondb"},
+        {"DATABASE_URL": "postgres://n:pw@fixture-domain-1.test/neondb"},
         connect=boom,
         stream=buf,
         exit_fn=codes.append,

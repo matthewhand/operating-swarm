@@ -1,7 +1,6 @@
 /**
- * #565: a reply is *only* markdown — there is no `replyTo`/`quotedMessage`
- * metadata on a message anywhere in the model (verified: zero matches). The
- * outbound text is built as a leading blockquote followed by the new message:
+ * Legacy replies without a stable identity remain markdown. Their
+ * outbound text starts with a blockquote followed by the new message:
  *
  *   > **Support**: the whole original message, every line prefixed
  *   >
@@ -63,9 +62,11 @@ export const QUOTE_CLAMP_LINES = 4
  * Quotes every line with `> `, prefixing the first line with `> **speaker**: ` if present.
  */
 export function buildOutboundReplyText(
-  target: { speaker?: string; text: string },
+  target: { speaker?: string; text: string; origin?: unknown },
   input: string,
 ): string {
+  // Linked replies carry the source separately, never a stale copy in history.
+  if (target.origin) return input
   const quotePrefix = target.speaker ? `> **${target.speaker}**: ` : '> '
   const quoted = target.text.replace(/\r\n/g, '\n').split('\n').join('\n> ')
   return `${quotePrefix}${quoted}\n\n${input}`

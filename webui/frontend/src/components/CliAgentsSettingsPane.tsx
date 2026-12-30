@@ -19,15 +19,11 @@ import {
   type CompactCliRow,
   type CompactCliStatus,
 } from '../lib/cliAgents'
-import {
-  DEFAULT_HOP_MODE,
-  DEFAULT_HOP_TOKEN_BUDGET,
-  loadHopPrefs,
-  saveHopPrefs,
-  type HopMode,
-} from '../lib/sessionHopPrefs'
+import type { AcpProbeStatus, AcpSeatMode } from '../lib/api'
 import ProviderRateLimitFields from './ProviderRateLimitFields'
 import { providerDependents, providerUsageLabel } from '../lib/providerUsage'
+import { ConfirmDialog, type ConfirmOutcome } from './settings/ConfirmDialog'
+import { useSettingsUnsavedDraft } from './settings/unsavedEdits'
 
 function statusLabel(status: CompactCliStatus): string {
   return status === 'not-detected' ? 'not detected' : status
@@ -36,6 +32,19 @@ function statusLabel(status: CompactCliStatus): string {
 function statusBadgeType(status: CompactCliStatus): 'success' | 'info' | 'ghost' {
   if (status === 'configured') return 'success'
   if (status === 'detected') return 'info'
+  return 'ghost'
+}
+
+function acpStatusLabel(status?: AcpProbeStatus): string {
+  if (status === 'acp') return 'ACP'
+  if (status === 'adapter_missing') return 'adapter missing'
+  if (status === 'raw') return 'raw'
+  return ''
+}
+
+function acpBadgeType(status?: AcpProbeStatus): 'success' | 'warning' | 'ghost' {
+  if (status === 'acp') return 'success'
+  if (status === 'adapter_missing') return 'warning'
   return 'ghost'
 }
 
@@ -48,6 +57,7 @@ function CliRowSettings({
   onAdd,
   onRemove,
   onUpdateCmd,
+  onUpdateMode,
   addPending,
   removePending,
 }: {
@@ -59,6 +69,7 @@ function CliRowSettings({
   onAdd: (name: string, cmd: string[]) => void
   onRemove: (name: string) => void
   onUpdateCmd: (name: string, cmd: string[]) => void
+  onUpdateMode: (name: string, mode: AcpSeatMode) => void
   addPending: boolean
   removePending: boolean
 }) {
@@ -89,9 +100,12 @@ function CliRowSettings({
   const handleTest = async () => {
     const target = manual.trim() || selectedCandidate
     if (!target) return
+    // HTTP /v1/cli-agents/test only accepts a single catalog/configured binary
+    // token (no extra flags), so strip arguments before probing.
+    const binaryToken = splitCliString(target)[0] || target
     setProbing(true)
     try {
-      const result = await testCliBinary(target)
+      const result = await testCliBinary(binaryToken)
       setProbe(result)
     } catch (err) {
       setProbe({ ok: false, message: err instanceof Error ? err.message : 'Probe failed' })
@@ -248,6 +262,33 @@ function CliRowSettings({
             ) : null}
           </div>
 
+          <div className="space-y-1">
+            <label className="text-[11px] text-base-content/60" htmlFor={`acp-mode-${row.name}`}>
+              Session mode
+            </label>
+            <select
+              id={`acp-mode-${row.name}`}
+              className="select select-bordered select-xs w-full"
+              aria-label={`Session mode for ${row.name}`}
+              value={row.acpMode || 'auto'}
+              onChange={(event) => onUpdateMode(row.name, event.target.value as AcpSeatMode)}
+            >
+              <option value="auto">auto — ACP when capable, else raw</option>
+              <option value="acp">acp — force Agent Client Protocol</option>
+              <option value="raw">raw — one-shot print mode</option>
+            </select>
+            {row.acpWarning ? (
+              <p role="status" className="text-xs text-warning">
+                {row.acpWarning}
+              </p>
+            ) : (
+              <p className="text-[11px] text-base-content/50">
+                Probe: {acpStatusLabel(row.acpStatus) || 'unknown'}. Default permissions are
+                approve-reads unless this seat is configured for always-approve.
+              </p>
+            )}
+          </div>
+
           <ProviderRateLimitFields
             providerKey={`cli:${row.name}`}
             autoFocus={focusProviderId === `cli:${row.name}`}
@@ -302,6 +343,25 @@ export default function CliAgentsSettingsPane({
 }: {
   focusProviderId?: string | null
   prefillCliName?: string | null
+  /**
+   * #1882 / **A-132** — the `surface` prop this pane used to take is **gone**, and
+   * that is the move rather than a cleanup.
+   *
+   * It existed for exactly one control group: `hop-context`, the hop reading
+   * preference, filed `every-user` inside a section filed `operator`. The gate it
+   * drove was therefore a no-op in both surfaces, and no amount of gating could make
+   * the control reachable — what a simple surface filters is the **section**. The
+   * disclosure now renders in `RailPane.tsx`, declared in `RAIL_CONTROL_AUDIENCE`,
+   * where `rail` is filed `every-user` and *is* one of the four rows the simple
+   * surface offers.
+   *
+   * Every other control in this pane is seat wiring or provider credentials, i.e. the
+   * question `cli-agents`' section row is filed on, so the pane declares no
+   * per-control rows and has nothing left for a surface to decide. A prop that can
+   * no longer select anything is dead metadata, and `noUnusedLocals` would refuse it
+   * anyway; the one caller that passed it (`SettingsSheet.tsx`) drops it with this
+   * commit.
+   */
 } = {}) {
   const { success, error: toastError } = useToast()
   const queryClient = useQueryClient()
@@ -318,17 +378,29 @@ export default function CliAgentsSettingsPane({
   const [adding, setAdding] = useState(false)
   const [name, setName] = useState('')
   const [cmdText, setCmdText] = useState('')
-  const [hopPrefs, setHopPrefs] = useState(() => loadHopPrefs())
   const [showUnavailable, setShowUnavailable] = useState(false)
   const focusName = focusedCliName(focusProviderId)
   const [openCli, setOpenCli] = useState<string | null>(focusName)
   const openRef = useRef<HTMLDivElement | null>(null)
 
+  // #2194 — the add form is this pane's own local state and reaches the server
+  // only on submit, so a section switch used to discard a typed CLI name or a
+  // half-written command line without a word. Nothing else in this pane is a
+  // per-person preference any more: the hop-context disclosure moved to `RailPane`
+  // in **A-132**, which is also why this pane has no draft but the add form's own
+  // two fields. Submit already clears both, so a saved form un-registers on its own.
+  useSettingsUnsavedDraft(
+    'cli-agents',
+    adding && (name.trim() || cmdText.trim())
+      ? 'A CLI agent you added here has not been saved.'
+      : null,
+  )
+
   useEffect(() => {
     if (focusName) setOpenCli(focusName)
   }, [focusName])
 
-  // #1703: the host-CLI tip's "Add provider" hands the detected name, so the
+  // The host-CLI tip's "Add provider" hands the detected name, so the
   // add form opens already filled from the same PATH-seeded catalog entry the
   // tip read. Ref-guarded so a re-render never stomps what the operator typed,
   // and gated on the catalog so the command is never guessed before it lands.
@@ -364,7 +436,10 @@ export default function CliAgentsSettingsPane({
     }
   }, [openCli])
 
-  const data = (configQuery.data?.data || {}) as Record<string, { cmd?: string[] }>
+  const data = (configQuery.data?.data || {}) as Record<
+    string,
+    { cmd?: string[]; acp_mode?: AcpSeatMode }
+  >
   const names = Object.keys(data)
   const configuredFromCatalog = configuredCliNames(catalogQuery.data)
   const configured = names.length > 0 ? names : configuredFromCatalog
@@ -379,8 +454,18 @@ export default function CliAgentsSettingsPane({
   }
 
   const addMutation = useMutation({
-    mutationFn: (entry: { name: string; cmd: string[] }) =>
-      patchConfigSection('cli_agents', { upsert: { [entry.name]: { cmd: entry.cmd } } }),
+    mutationFn: (entry: { name: string; cmd: string[]; acp_mode?: AcpSeatMode }) => {
+      const current = data[entry.name] || {}
+      return patchConfigSection('cli_agents', {
+        upsert: {
+          [entry.name]: {
+            ...current,
+            cmd: entry.cmd,
+            ...(entry.acp_mode ? { acp_mode: entry.acp_mode } : {}),
+          },
+        },
+      })
+    },
     onSuccess: (_void, entry) => {
       invalidate()
       setAdding(false)
@@ -404,6 +489,20 @@ export default function CliAgentsSettingsPane({
       toastError('Could not remove CLI agent', err.message)
     },
   })
+
+  // #1830 — both remove routes (the row control and the row's own settings
+  // panel) go through this one state, so the second route cannot skip the
+  // consent gate the first one has.
+  const [pendingCliRemove, setPendingCliRemove] = useState<string | null>(null)
+
+  const confirmCliRemove = async (cliName: string): Promise<ConfirmOutcome | void> => {
+    try {
+      await removeMutation.mutateAsync(cliName)
+      setPendingCliRemove(null)
+    } catch (err) {
+      return { error: err instanceof Error ? err.message : 'Request failed.' }
+    }
+  }
 
   const handleAdd = (event: FormEvent) => {
     event.preventDefault()
@@ -474,6 +573,17 @@ export default function CliAgentsSettingsPane({
                       <Badge size="xs" type={statusBadgeType(row.status)} outline>
                         {statusLabel(row.status)}
                       </Badge>
+                      {row.acpStatus ? (
+                        <span data-testid={`cli-acp-${row.name}`}>
+                          <Badge
+                            size="xs"
+                            type={acpBadgeType(row.acpStatus)}
+                            outline
+                          >
+                            {acpStatusLabel(row.acpStatus)}
+                          </Badge>
+                        </span>
+                      ) : null}
                     </div>
                     <p className="truncate text-xs text-base-content/60">
                       {(row.cmd || []).join(' ') || '—'}
@@ -501,7 +611,9 @@ export default function CliAgentsSettingsPane({
                             size="xs"
                             data-testid={`cli-remove-${row.name}`}
                             onClick={() => {
-                              if (!usage.locked) removeMutation.mutate(row.name)
+                              // Consent first; the usage lock below is the
+                              // separate correctness guard.
+                              if (!usage.locked) setPendingCliRemove(row.name)
                             }}
                             disabled={removeMutation.isPending || usage.locked}
                             aria-disabled={usage.locked ? 'true' : undefined}
@@ -520,8 +632,15 @@ export default function CliAgentsSettingsPane({
                         focusProviderId={focusProviderId}
                         panelRef={openRef}
                         onAdd={handleSuggestAdd}
-                        onRemove={(cliName) => removeMutation.mutate(cliName)}
+                        onRemove={(cliName) => setPendingCliRemove(cliName)}
                         onUpdateCmd={(cliName, cmd) => addMutation.mutate({ name: cliName, cmd })}
+                        onUpdateMode={(cliName, mode) =>
+                          addMutation.mutate({
+                            name: cliName,
+                            cmd: data[cliName]?.cmd || row.cmd,
+                            acp_mode: mode,
+                          })
+                        }
                         addPending={addMutation.isPending}
                         removePending={removeMutation.isPending}
                       />
@@ -627,43 +746,35 @@ export default function CliAgentsSettingsPane({
         </p>
       </div>
 
-      <details className="os-cli-hop-prefs collapse collapse-arrow rounded-box border border-base-300">
-        <summary className="collapse-title text-sm font-semibold">When switching CLI</summary>
-        <div className="collapse-content space-y-2">
-          <p className="text-sm text-base-content/70">
-            Quota hop starts a <strong>new</strong> session on the target CLI and seeds it with
-            prior swarm context. Switching back is also a new session. Secrets and tool noise are
-            omitted. Manual switch only — no automatic failover.
-          </p>
-          <div className="flex flex-wrap gap-3" role="radiogroup" aria-label="Hop context mode">
-            {(['summary', 'full'] as HopMode[]).map((mode) => (
-              <label key={mode} className="flex items-center gap-2 text-sm">
-                <input
-                  type="radio"
-                  name="session-hop-mode"
-                  className="radio radio-sm"
-                  checked={hopPrefs.mode === mode}
-                  onChange={() => setHopPrefs(saveHopPrefs({ mode }))}
-                />
-                {mode === DEFAULT_HOP_MODE ? 'Summary (default)' : 'Full'}
-              </label>
-            ))}
-          </div>
-          <label className="form-control w-full max-w-xs">
-            <span className="label-text text-sm">Token budget for injected context</span>
-            <Input
-              name="hop-token-budget"
-              type="number"
-              min={64}
-              max={128000}
-              value={String(hopPrefs.tokenBudget || DEFAULT_HOP_TOKEN_BUDGET)}
-              onChange={(event) =>
-                setHopPrefs(saveHopPrefs({ tokenBudget: Number(event.target.value) }))
-              }
-            />
-          </label>
-        </div>
-      </details>
+      {/* #1830 — the CLI entry goes; the binary on this machine does not. That
+          distinction is why the dialog is worth opening: an operator who reads
+          "Remove" as "uninstall" is guessing. */}
+      <ConfirmDialog
+        isOpen={pendingCliRemove !== null}
+        testId="cli-remove-confirm"
+        title={pendingCliRemove ? `Remove CLI agent "${pendingCliRemove}"?` : ''}
+        confirmLabel="Remove CLI agent"
+        onCancel={() => setPendingCliRemove(null)}
+        onConfirm={() =>
+          pendingCliRemove ? confirmCliRemove(pendingCliRemove) : undefined
+        }
+        consequence={
+          pendingCliRemove ? (
+            <>
+              <p>
+                Drops <strong>{pendingCliRemove}</strong> from swarm_config.json, so
+                it leaves the CLI dropdown and any seat pointed at it stops
+                resolving. This cannot be undone from Settings without typing the
+                command again.
+              </p>
+              <p>
+                The binary itself is <strong>not</strong> uninstalled and its login
+                is untouched — this only forgets how swarm was told to call it.
+              </p>
+            </>
+          ) : null
+        }
+      />
     </div>
   )
 }

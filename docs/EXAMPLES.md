@@ -13,7 +13,7 @@ Base URL in examples: `http://localhost:8000/v1` (swap for your host). Add
 > [`/agent-creator/`](../FEATURE_STATUS.md) (the SPA Builder route is unmounted).
 > Architecture + diagrams: [ORCHESTRATION_PATTERNS.md](./ORCHESTRATION_PATTERNS.md).
 Forced / circular openai-agents graphs and the three harness types:
-[openai-agents-handoff-graphs](./examples/openai-agents-handoff-graphs/README.md)
+internal reference omitted from source export
 (REQ-156).
 
 ---
@@ -134,7 +134,7 @@ Or auto-escalate: `"max_wait_seconds": 20` returns inline if fast, else a handle
 ## Part 2 — CLI + REST config
 
 Config lives at `~/.config/swarm/swarm_config.json` (XDG). Secrets are `${ENV}`
-refs — never inline. Full reference: [CONFIGURATION.md](../CONFIGURATION.md).
+refs — never inline. Full reference: [CONFIGURATION.md](reference/configuration.md).
 
 ### A. CLI agents (`cli_agents`)
 Wrap installed agentic CLIs. Each is an argv with a `{prompt}` token and a parse
@@ -211,10 +211,10 @@ See [CLI_FUSION.md](./CLI_FUSION.md#inference-profiles--say-what-you-want-not-wh
 | `SWARM_RESPONSES_SYNC_TIMEOUT` | Default seconds a `/v1/responses` call waits inline before returning a queued handle. |
 | `SWARM_RESPONSES_DIR` | Where async task state persists (mount a volume in Docker). |
 
-Full env table: [CONFIGURATION.md → Environment Variables](../CONFIGURATION.md#environment-variables).
+Full env table: [CONFIGURATION.md → Environment Variables](reference/configuration.md#environment-variables).
 
 ---
 
 See also: [VISION.md](./VISION.md) · [ORCHESTRATION_PATTERNS.md](./ORCHESTRATION_PATTERNS.md) ·
 [CLI_FUSION.md](./CLI_FUSION.md) · [ASYNC_RESPONSES.md](./ASYNC_RESPONSES.md) ·
-[ORACLE_DEPLOY.md](./ORACLE_DEPLOY.md).
+ORACLE_DEPLOY.md.

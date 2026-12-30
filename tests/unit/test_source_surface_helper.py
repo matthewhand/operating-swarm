@@ -65,6 +65,19 @@ def test_api_surface_covers_package():
         assert first_line in content, f"{p.name} missing from api_surface"
 
 
+def test_computer_surface_covers_the_pane_session_and_guest_worker():
+    ok, msg = pin_source(
+        "computer",
+        contains=[
+            "function ComputerControlStub",
+            "function BrowserComputerPane",
+            "function startBrowserComputer",
+            "unkernel/web",
+        ],
+    )
+    assert ok, msg
+
+
 def test_surface_is_deterministic():
     assert chat_surface() == chat_surface()
     assert sidebar_surface() == sidebar_surface()
@@ -81,10 +94,9 @@ def test_surface_helper_handles_missing_package():
 def test_meta_new_extraction_packages_are_pinned():
     """Any *new* package dir under features/ must be claimed by a known surface
     — otherwise pins will silently drift again."""
-    known = {
-        FRONTEND_SRC / "features" / "chat",
-        FRONTEND_SRC / "features" / "sidebar",
-    }
+    from helpers.source_surface import _PACKAGES
+
+    known = {path for directories in _PACKAGES.values() for path in directories}
     unclaimed = []
     base = FRONTEND_SRC / "features"
     if base.is_dir():

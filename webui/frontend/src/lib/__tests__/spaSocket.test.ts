@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   activeSpaConversations,
   onSpaStatus,
+  reconnectSpaSocket,
   resetSpaSocketForTests,
   sendSpaChat,
   spaStatus,
@@ -86,6 +87,31 @@ describe('spaSocket singleton', () => {
     expect(activeSpaConversations().sort()).toEqual(['conv-A', 'conv-B'])
   })
 
+  it('keeps a structured lifecycle object even when it also has data.text', () => {
+    const got: Array<{ kind: string; event?: { phase?: string; names?: string[] } }> = []
+    subscribeSpa('conv-A', (event) =>
+      got.push(event as { kind: string; event?: { phase?: string; names?: string[] } }),
+    )
+    const ws = lastSocket()
+    ws.open()
+    ws.deliver({
+      kind: 'spa.frame',
+      conversationId: 'conv-A',
+      data: {
+        type: 'subagent_lifecycle',
+        phase: 'started',
+        names: ['Research', 'Critique', 'Summary'],
+        ids: ['a', 'b', 'c'],
+        text: 'Research, Critique and Summary started working',
+        parent_id: 'support',
+      },
+    })
+    expect(got).toHaveLength(1)
+    expect(got[0].kind).toBe('subagent_lifecycle')
+    expect(got[0].event?.phase).toBe('started')
+    expect(got[0].event?.names).toEqual(['Research', 'Critique', 'Summary'])
+  })
+
   it('unwraps HTML frames delivered inside data.text object from SPA multiplexer (#1285)', () => {
     const gotA: Array<{ kind: string; id?: string; text?: string }> = []
     subscribeSpa('conv-A', (event) => gotA.push(event as { kind: string; id?: string; text?: string }))
@@ -156,23 +182,58 @@ describe('spaSocket singleton', () => {
   })
 
   it('reconnect replays subscribe for every live conversation', () => {
-    subscribeSpa('conv-A', () => {}, 'bp-a')
-    subscribeSpa('conv-B', () => {})
+    vi.useFakeTimers()
+    try {
+      subscribeSpa('conv-A', () => {}, 'bp-a')
+      subscribeSpa('conv-B', () => {})
+      const first = lastSocket()
+      first.open()
+      first.sent.length = 0
+
+      first.onclose?.()
+      // Legacy parity: a drop after a successful open is 'closed' (disconnect
+      // toast); 'failed' is reserved for never-opened sockets.
+      expect(spaStatus()).toBe('closed')
+      expect(FakeWebSocket.instances.length).toBe(1)
+
+      vi.advanceTimersByTime(1500)
+      expect(FakeWebSocket.instances.length).toBe(2)
+
+      const second = lastSocket()
+      expect(second).not.toBe(first)
+      second.open()
+      expect(second.sent).toEqual([
+        JSON.stringify({ kind: 'subscribe', conversationId: 'conv-A', blueprint: 'bp-a' }),
+        JSON.stringify({ kind: 'subscribe', conversationId: 'conv-B', blueprint: undefined }),
+      ])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('ignores stale socket close/message events after replacement', () => {
+    const received: string[] = []
+    subscribeSpa('conv-stale', (ev) => {
+      if (ev.kind === 'status') received.push(ev.text)
+    })
     const first = lastSocket()
     first.open()
-    first.sent.length = 0
-
-    first.onclose?.()
-    // Legacy parity: a drop after a successful open is 'closed' (disconnect
-    // toast); 'failed' is reserved for never-opened sockets.
-    expect(spaStatus()).toBe('closed')
-
+    reconnectSpaSocket()
     const second = lastSocket()
+    expect(second).not.toBe(first)
     second.open()
-    expect(second.sent).toEqual([
-      JSON.stringify({ kind: 'subscribe', conversationId: 'conv-A', blueprint: 'bp-a' }),
-      JSON.stringify({ kind: 'subscribe', conversationId: 'conv-B', blueprint: undefined }),
-    ])
+
+    // Old socket closing/messaging must not tear down or pollute the new socket.
+    first.onclose?.()
+    expect(spaStatus()).toBe('open')
+    first.onmessage?.({
+      data: JSON.stringify({
+        kind: 'spa.frame',
+        conversationId: 'conv-stale',
+        data: { type: 'status', text: 'stale' },
+      }),
+    } as MessageEvent)
+    expect(received).toEqual([])
   })
 
   it('sendSpaChat wraps the legacy frame in chat.send', () => {

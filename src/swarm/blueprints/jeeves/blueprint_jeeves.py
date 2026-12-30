@@ -174,23 +174,20 @@ class JeevesBlueprint(BlueprintBase):
 
     """Blueprint for private web search and home automation using a team of digital butlers (Jeeves, Mycroft, Gutenberg)."""
     metadata: ClassVar[dict[str, Any]] = {
-            "name": "jeeves",
+            "name": "JeevesBlueprint",
             "title": "Jeeves",
-            "category": "automation",
             "description": "Provides private web search (DuckDuckGo) and home automation (Home Assistant) via specialized agents (Jeeves, Mycroft, Gutenberg).",
             "version": "1.1.0", # Version updated
             "author": "Operating Swarm Team (Refactored)",
             "tags": ["web search", "home automation", "duckduckgo", "home assistant", "multi-agent", "delegation"],
             "required_mcp_servers": ["duckduckgo-search", "home-assistant"],
+            "tool_requirements": {"browser": "mandatory", "web_search": "optional"},
         }
 
     _openai_client_cache: dict[str, AsyncOpenAI] = {}
-    _model_instance_cache: dict[str, Model] = {}
+    _model_instance_cache: dict[tuple[str, str, str], Model] = {}
 
     def _get_model_instance(self, profile_name: str) -> Model:
-        if profile_name in self._model_instance_cache:
-            logger.debug(f"Using cached Model instance for profile '{profile_name}'.")
-            return self._model_instance_cache[profile_name]
         logger.debug(f"Creating new Model instance for profile '{profile_name}'.")
         profile_data = self.get_llm_profile(profile_name)
         if not profile_data:
@@ -198,19 +195,41 @@ class JeevesBlueprint(BlueprintBase):
              raise ValueError(f"Missing LLM profile configuration for '{profile_name}' or 'default'.")
         provider = profile_data.get("provider", "openai").lower()
         model_name = profile_data.get("model")
-        if not model_name:
+        if not isinstance(model_name, str) or not model_name.strip() or "${" in model_name:
              logger.critical(f"LLM profile '{profile_name}' missing 'model' key.")
              raise ValueError(f"Missing 'model' key in LLM profile '{profile_name}'.")
-        from swarm.core.llm_provider import is_openai_chat_provider
+        from swarm.core.llm_provider import is_openai_chat_provider, is_privategpt_provider
+        if is_privategpt_provider(provider):
+            from swarm.core.privategpt_client import cached_privategpt_model
+
+            if not hasattr(self, "_model_instance_cache"):
+                self._model_instance_cache = {}
+            return cached_privategpt_model(
+                self._model_instance_cache, profile_name, profile_data
+            )
         if not is_openai_chat_provider(provider):
             logger.error(f"Unsupported LLM provider '{provider}' in profile '{profile_name}'.")
             raise ValueError(f"Unsupported LLM provider: {provider}")
-        client_cache_key = f"{provider}_{profile_data.get('base_url')}"
+        # The credential is part of a client cache key. Keyed on provider and
+        # base URL alone, two profiles fronting one gateway — the normal shape
+        # for a single LiteLLM or router — collided on one cache entry, and the
+        # second profile's turn went out under the first profile's api_key.
+        # Nothing raised; it billed the wrong account or 401'd against the right
+        # one. client_identity digests the key so the two are distinguished
+        # without a secret sitting in a dict that outlives the turn.
+        from swarm.core.llm_provider import profile_client_kwargs
+
+        filtered_client_kwargs = profile_client_kwargs(profile_data)
+        from swarm.core.client_identity import client_identity
+        client_cache_key = client_identity(
+            provider, profile_data.get('base_url'), 'chat', profile_data.get('api_key')
+        )
+        # Profile names are mutable configuration, not model identities.
+        model_cache_key = (profile_name, model_name, client_cache_key)
+        if model_cache_key in self._model_instance_cache:
+            return self._model_instance_cache[model_cache_key]
         if client_cache_key not in self._openai_client_cache:
-             client_kwargs = { "api_key": profile_data.get("api_key"), "base_url": profile_data.get("base_url") }
-             filtered_client_kwargs = {k: v for k, v in client_kwargs.items() if v is not None}
-             log_client_kwargs = {k:v for k,v in filtered_client_kwargs.items() if k != 'api_key'}
-             logger.debug(f"Creating new AsyncOpenAI client for profile '{profile_name}' with config: {log_client_kwargs}")
+             logger.debug("Creating %s SDK client for profile %r", provider, profile_name)
              try:
                  self._openai_client_cache[client_cache_key] = AsyncOpenAI(**filtered_client_kwargs)
              except Exception as e:
@@ -220,7 +239,7 @@ class JeevesBlueprint(BlueprintBase):
         logger.debug(f"Instantiating OpenAIChatCompletionsModel(model='{model_name}') for profile '{profile_name}'.")
         try:
             model_instance = OpenAIChatCompletionsModel(model=model_name, openai_client=openai_client_instance)
-            self._model_instance_cache[profile_name] = model_instance
+            self._model_instance_cache[model_cache_key] = model_instance
             return model_instance
         except Exception as e:
              logger.error(f"Failed to instantiate OpenAIChatCompletionsModel for profile '{profile_name}': {e}", exc_info=True)

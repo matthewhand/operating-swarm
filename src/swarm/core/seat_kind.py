@@ -1,4 +1,4 @@
-"""Canonical seat identity across backend routing (#815 / REQ-170).
+"""Canonical seat identity across backend routing (REQ-170).
 
 A **seat** is one executable address a chat turn can land on:
 
@@ -13,17 +13,38 @@ A **seat** is one executable address a chat turn can land on:
 onto ``api``; ``herdr`` collapses onto ``remote``. ``design`` is an authoring
 tag and is never a seat. ``team:`` rosters are the ``team`` seat; the SPA
 still addresses them with ``?team=``.
+
+The four values are not spelled out here. They come from
+:mod:`swarm.core.kind_bases`, which owns one ``KIND_*`` constant per
+first-class harness, so a fifth kind base is a change to that module and this
+one follows it instead of drifting into a second, disagreeing enumeration.
+``SeatKind`` stays a ``Literal`` for the type checker;
+``tests/core/test_seat_kind_single_source.py`` asserts the two agree in both
+directions.
 """
 
 from __future__ import annotations
 
 from typing import Literal, TypedDict, Any
 
+from swarm.core.kind_bases import KIND_API, KIND_CLI, KIND_REMOTE, KIND_TEAM
+
 SeatKind = Literal["api", "cli", "remote", "team"]
 
-SEAT_KINDS: tuple[SeatKind, ...] = ("api", "cli", "remote", "team")
+SEAT_KINDS: tuple[SeatKind, ...] = (KIND_API, KIND_CLI, KIND_REMOTE, KIND_TEAM)
 
 _VALID = frozenset(SEAT_KINDS)
+
+#: The SPA search param each seat kind is addressed by. Keyed on the whole
+#: vocabulary on purpose: a ``dict.get`` with a default would let a new kind
+#: resolve to a param nobody reads, which is a routing bug that still
+#: type-checks.
+SEAT_KIND_PARAM: dict[SeatKind, str] = {
+    KIND_API: "blueprint",
+    KIND_CLI: "cli",
+    KIND_REMOTE: "remote",
+    KIND_TEAM: "team",
+}
 
 # Stored / authoring labels that are not themselves seats. ``design`` is
 # intentionally absent — normalize_seat_kind rejects it, and this map must
@@ -71,7 +92,7 @@ def seat_kind_from_stored(raw: str | None) -> SeatKind | None:
 
 
 def dispatch_seat_kind(explicit: str | None, agent_id: str | None = None) -> SeatKind:
-    """The routing seat an execution engine must honour (#1437).
+    """The routing seat an execution engine must honour.
 
     A request can carry both an agent kind and a ``blueprint`` param. The
     param selects an API recipe; it must not reclassify a CLI or remote
@@ -91,7 +112,7 @@ def dispatch_seat_kind(explicit: str | None, agent_id: str | None = None) -> Sea
 def peel_blueprint_prefix(agent_id: str | None) -> str:
     """Drop a leading ``blueprint:`` taxonomy tag so the seat id can classify.
 
-    ``blueprint`` is a persistence tag, not a SeatKind (#1436). A remote or
+    ``blueprint`` is a persistence tag, not a SeatKind. A remote or
     CLI id stored as ``blueprint:omb`` / ``blueprint:remote:herdr`` must still
     resolve as that seat, not as an API blueprint.
     """
@@ -134,7 +155,7 @@ def seat_kind_for_agent(agent_id: str | None, *, explicit: str | None = None) ->
     if cli_from_rail_id(text):
         return "cli"
     # Recipe ids the SPA sends for a seat's payload kind. They are seats,
-    # not API blueprints (#534 / #1437).
+    # not API blueprints.
     if text == "remote_harness":
         return "remote"
     if text == "cli_agent":
@@ -143,7 +164,7 @@ def seat_kind_for_agent(agent_id: str | None, *, explicit: str | None = None) ->
 
 
 def resolve_hop_kind(requested: str | None, destination_id: str | None = None) -> str:
-    """Hop destination kind (#1436 / #1437).
+    """Hop destination kind.
 
     A hardcoded ``api``, or the persistence tags ``blueprint`` and ``team``,
     follow a CLI or remote destination. Explicit ``cli`` and ``remote`` are
@@ -168,13 +189,13 @@ def resolve_hop_kind(requested: str | None, destination_id: str | None = None) -
 
 
 def seat_param_for_kind(kind: SeatKind) -> str:
-    """The SPA search param a seat kind is addressed by (#804 vocabulary)."""
-    return {
-        "api": "blueprint",
-        "cli": "cli",
-        "remote": "remote",
-        "team": "team",
-    }[kind]
+    """The SPA search param a seat kind is addressed by.
+
+    Raises ``KeyError`` for anything else rather than guessing a param, so an
+    unknown kind surfaces where it was passed in instead of becoming a URL no
+    reader resolves.
+    """
+    return SEAT_KIND_PARAM[kind]
 
 
 def seat_descriptor(

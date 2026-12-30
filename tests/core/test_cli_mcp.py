@@ -94,9 +94,14 @@ def test_empty_servers_or_unknown_cli_is_noop():
 
 
 def test_write_mcp_config_file_mode():
+    import os
+    from swarm.tui.session_auth import is_private_to_owner
+
     path = write_mcp_config_file(normalize_mcp_servers(SERVERS))
     try:
-        mode = Path(path).stat().st_mode & 0o777
-        assert mode == 0o600
+        assert is_private_to_owner(Path(path))
+        if os.name != "nt":
+            mode = Path(path).stat().st_mode & 0o777
+            assert mode == 0o600
     finally:
         cleanup_mcp_config_file(path)

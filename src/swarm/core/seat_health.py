@@ -1,4 +1,4 @@
-"""Seat health across all three seat kinds (#1658 follow-up).
+"""Seat health across all three seat kinds (follow-up).
 
 The operator needs one honest answer to "is this seat usable?", and it has to be
 the same answer for every kind. This module is that answer, and it deliberately
@@ -25,13 +25,39 @@ is for.
 
 from __future__ import annotations
 
-
+import os
 import shutil
 import subprocess
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
+
+from swarm.utils.cli_path import host_cli_path
+
+
+def resolve_cli_executable(name: str) -> str | None:
+    """Where the OS itself would run this CLI from, or ``None``.
+
+    ``shutil.which`` on the bare ``PATH`` answers a question the product never
+    asks. The product launches CLI seats with ``PATH`` widened by
+    :func:`swarm.utils.cli_path.host_cli_path` (``SWARM_CLI_PATH_DIRS``, the
+    nvm version bins, a container image's own bins), so a binary the OS can
+    actually run was reported ``not installed`` whenever the *caller's* PATH
+    was narrower -- which is every ``manage.py`` invocation, every cron entry and
+    every fresh shell. That produced a ``not_installed`` verdict, with an install
+    command as its remediation, for a CLI that was running.
+
+    Asking the product's own resolver keeps the probe honest in both directions:
+    a genuinely absent binary is still absent, and one the OS can run is never
+    called missing.
+    """
+    from swarm.core import cli_catalog
+
+    found = cli_catalog.which_cli(name)
+    if found:
+        return found
+    return shutil.which(name, path=host_cli_path())
 
 STATE_UNKNOWN = "unknown"
 STATE_OK = "ok"
@@ -65,16 +91,24 @@ class SeatVerdict:
     reason: str = ""
     latency_ms: int = 0
     checked_at: float = field(default_factory=time.time)
-    #: #1783: the machine-readable "nothing was probed" code from the remote
+    #: the machine-readable "nothing was probed" code from the remote
     #: probe (`remote_not_added`, `remote_base_url_placeholder`). `state` alone
     #: cannot tell "not configured" from "our probe crashed", and the client
     #: renders those differently (unconfigured vs. no verdict at all), so the
     #: code travels with the row instead of being re-derived from `reason`
     #: prose on the other side of the wire.
     gap: str = ""
+    #: the harness KIND the remote probe resolved for this instance. Only
+    #: meaningful for `kind == "remote"`; empty everywhere else. The client
+    #: cannot derive it — a remote id routinely does not name its kind
+    #: (`nemohermes` is a `hermes`, `trueforge-2` is a `trueforge`) — and the
+    #: surfaces that hold only a kind (an agent row, a pinned agent tile) have
+    #: no other way to find the seat they are talking about.
+    remote_kind: str = ""
+    inventory: dict[str, Any] | None = None
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "seat_id": self.seat_id,
             "kind": self.kind,
             "state": self.state,
@@ -83,7 +117,11 @@ class SeatVerdict:
             "checked_at": int(self.checked_at * 1000),
             "broken": self.state == STATE_BROKEN,
             "gap": self.gap,
+            "remote_kind": self.remote_kind,
         }
+        if self.inventory is not None:
+            payload["inventory"] = self.inventory
+        return payload
 
 
 _cache: dict[tuple[str, str], SeatVerdict] = {}
@@ -116,6 +154,35 @@ def is_skippable(seat_id: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _normalized_seat_inventory(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    complete = raw.get("complete")
+    if type(complete) is not bool:
+        return None
+    counts: dict[str, int | None] = {}
+    for key in ("total", "active", "idle", "attention"):
+        val = raw.get(key)
+        if val is None:
+            if complete:
+                return None
+            counts[key] = None
+        elif type(val) is int and val >= 0:
+            counts[key] = val
+        else:
+            return None
+    if not complete:
+        counts = {key: None for key in ("total", "active", "idle", "attention")}
+    scope = str(raw.get("scope") or "").strip()[:64]
+    reason = str(raw.get("reason") or "").strip()[:128]
+    out: dict[str, Any] = {**counts, "complete": complete}
+    if scope:
+        out["scope"] = scope
+    if reason:
+        out["reason"] = reason
+    return out
+
+
 def _probe_remote(seat_id: str, **_: Any) -> SeatVerdict:
     from swarm.core import remotes as remotes_core
 
@@ -140,8 +207,14 @@ def _probe_remote(seat_id: str, **_: Any) -> SeatVerdict:
     # is the fail-closed mistake this module already made twice for api and cli
     # seats, and it would relabel every not-yet-configured remote as broken.
     gap = str(getattr(result, "gap", "") or "").strip()
+    # The harness kind `check_health` resolved. Read off the verdict rather than
+    # re-resolved here: `check_health` already paid for `load_remote`, and a
+    # second resolution could disagree with the one the verdict came from.
+    remote_kind = str(getattr(result, "remote_kind", "") or "").strip()
+    inventory: dict[str, Any] | None = None
     if ok:
         verdict_state, reason = STATE_OK, ""
+        inventory = _normalized_seat_inventory(getattr(result, "inventory", None))
     elif gap or state.upper() == "UNKNOWN":
         verdict_state = STATE_UNKNOWN
         reason = detail or (f"never probed (gap={gap})" if gap else "remote did not report a health state")
@@ -159,6 +232,8 @@ def _probe_remote(seat_id: str, **_: Any) -> SeatVerdict:
         latency_ms=int(getattr(result, "latency_ms", 0) or 0)
         or int((time.monotonic() - started) * 1000),
         gap=gap,
+        remote_kind=remote_kind,
+        inventory=inventory,
     )
 
 
@@ -169,16 +244,18 @@ def _probe_cli(seat_id: str, *, cli: str | None = None, **_: Any) -> SeatVerdict
     or model are wrong still answers its version. A real turn failing is what
     promotes it to ``broken`` (see :func:`note_turn_failure`).
     """
-    name = (cli or seat_id or "").strip()
+    raw_cli = cli if isinstance(cli, str) else ""
+    raw_seat = seat_id if isinstance(seat_id, str) else ""
+    name = (raw_cli or raw_seat or "").strip()
     started = time.monotonic()
-    if not name:
-        # No information -> unknown. Never `broken` on a guess.
+    if not name or "/" in name or "\\" in name or (os.altsep and os.altsep in name) or ".." in name or name.startswith("-"):
+        # No information (or unsafe path-bearing / flag-like token) -> unknown. Never `broken` on a guess.
         return SeatVerdict(
-            seat_id=seat_id, kind="cli", state=STATE_UNKNOWN, reason="no CLI name"
+            seat_id=seat_id, kind="cli", state=STATE_UNKNOWN, reason="no safe bare CLI name"
         )
-    path = shutil.which(name)
+    path = resolve_cli_executable(name)
     if not path and not cli:
-        # #1658 regression guard: the caller did not tell us which binary this
+        # regression guard: the caller did not tell us which binary this
         # seat runs, and the seat id is not itself a binary. That is what a
         # mirror/alias seat looks like ("hass-eng", "openswarm-agy"), and those
         # seats work. "Not on PATH" here is missing information, not a fault, so
@@ -235,6 +312,49 @@ def _probe_cli(seat_id: str, *, cli: str | None = None, **_: Any) -> SeatVerdict
     return SeatVerdict(seat_id=seat_id, kind="cli", state=STATE_OK, latency_ms=latency)
 
 
+def _stored_api_connection(seat_id: str) -> dict[str, str] | None:
+    """Resolve an ``api`` seat id that names a stored LLM profile.
+
+    An API *seat* inherits its profile server-side, which is why this returns
+    nothing for one. A *provider connection* is the profile record itself, and the
+    record holds exactly what the probe needs: the base URL, the credential
+    reference (a variable **name**, resolved here and never returned) and the
+    upstream model id.
+
+    This is the reuse the connection surface needs and nothing more: the probe is
+    still :func:`swarm.core.llm_profile_probe.probe_llm_profile`, the verdict is
+    still this module's, and there is no second health engine and no second
+    verdict vocabulary. What was missing was that a profile connection could not
+    be asked about at all — it reported ``unknown`` forever, which reads as "we
+    have no idea" and is the one answer that is certainly wrong here, because the
+    record is sitting right there.
+
+    ``None`` for an id that is not a stored profile, and for one that is switched
+    off: a disabled connection is not probed, because "this endpoint is off" is
+    the answer and spending a round trip to learn it from the network would be
+    both slower and less accurate.
+    """
+    from swarm.core import llm_connection_policy as policy
+    from swarm.core import llm_profile_credentials as credentials
+    from swarm.core import llm_task_routing as routing
+
+    profile = routing.get_profile_dict(seat_id, routing.load_swarm_config())
+    if not isinstance(profile, dict) or not policy.connection_enabled(profile):
+        return None
+    base_url = profile.get("base_url")
+    if not isinstance(base_url, str) or not base_url.strip():
+        return None
+    presence = credentials.credential_presence(profile)
+    return {
+        "base_url": base_url.strip(),
+        "api_key_env": str(presence.get("api_key_env") or ""),
+        # The stored reference, so a caller that supplies only a seat id still
+        # reads the credential the record names rather than probing unauthenticated.
+        "api_key_ref": str(profile.get(credentials.CREDENTIAL_KEY) or ""),
+        "model": policy.upstream_model(profile),
+    }
+
+
 def _probe_api(
     seat_id: str,
     *,
@@ -247,9 +367,25 @@ def _probe_api(
     """A real, tiny chat call against the seat's own provider/model."""
     from swarm.core.llm_profile_probe import probe_llm_profile
 
+    base_url = base_url if isinstance(base_url, str) else None
+    api_key_env = api_key_env if isinstance(api_key_env, str) else None
+    api_key_ref = api_key_ref if isinstance(api_key_ref, str) else None
+    model = model if isinstance(model, str) else None
     started = time.monotonic()
     if not (base_url or "").strip() and not (model or "").strip():
-        # #1658 regression guard: the caller supplied neither a provider nor a
+        # A seat id that names a stored connection *is* the answer: the record
+        # holds the endpoint, the credential reference and the model. Only
+        # consulted when the caller supplied neither, so an explicit
+        # base_url/model from a caller that already resolved them (the doctor,
+        # for one) is never overridden by a record it may not have meant.
+        stored = _stored_api_connection(seat_id)
+        if stored is not None:
+            base_url = stored["base_url"]
+            model = stored["model"] or None
+            api_key_env = api_key_env or stored["api_key_env"]
+            api_key_ref = api_key_ref or stored["api_key_ref"]
+    if not (base_url or "").strip() and not (model or "").strip():
+        # regression guard: the caller supplied neither a provider nor a
         # model, so there is nothing to probe. That is missing information, not
         # a broken seat — most API seats inherit their profile server-side and
         # never send one. Reporting `broken` here labelled every API seat in the
@@ -320,6 +456,14 @@ def probe_seat(kind: str, seat_id: str, *, force: bool = False, **kwargs: Any) -
         hit = _cached(seat_id, kind)
         if hit is not None:
             return hit
+        if kind == "api":
+            # API health is a real chat request, not a cheap reachability check.
+            # Passive UI polling must never spend tokens or execute provider tools.
+            # Only an explicitly requested test (force=True) may call the model.
+            return SeatVerdict(
+                seat_id=seat_id, kind="api", state=STATE_UNKNOWN,
+                reason="API health requires an explicit operator test; no automatic model probe.",
+            )
     return _store(_PROBES[kind](seat_id, **kwargs))
 
 
@@ -337,13 +481,19 @@ def probe_seats(seats: list[dict[str, Any]] | None, *, force: bool = False) -> l
     for raw in (seats or [])[:MAX_BATCH]:
         if not isinstance(raw, dict):
             continue
-        kind = str(raw.get("kind") or "")
-        seat_id = str(raw.get("seat_id") or raw.get("id") or "")
+        kind = str(raw.get("kind") or "").strip().lower()
+        seat_id = str(raw.get("seat_id") or raw.get("id") or "").strip()
         extra = {
             k: v
             for k, v in raw.items()
             if k in {"cli", "base_url", "api_key_env", "api_key_ref", "model"}
+            and isinstance(v, str)
         }
+        if not force and kind in VALID_KINDS and seat_id and not is_skippable(seat_id):
+            hit = _cached(seat_id, kind)
+            if hit is not None:
+                out.append(hit.as_dict())
+                continue
         if kind == "cli":
             binary = str(extra.get("cli") or seat_id or "").strip()
             if binary and binary not in probed_clis and len(probed_clis) >= CLI_PROBES_PER_BATCH:
@@ -399,6 +549,7 @@ def note_turn_success(kind: str, seat_id: str) -> None:
     with _lock:
         hit = _cache.get(key)
         if hit is not None and hit.state == STATE_OK:
+            hit.checked_at = time.time()
             return
     _store(
         SeatVerdict(

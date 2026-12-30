@@ -1,19 +1,38 @@
 /**
- * #1249 — brand-accurate provider / CLI marks.
+ * #1249 — the provider / CLI mark components, and **one** slug → brand resolver.
  *
- * These are deliberately compact, `currentColor`-driven geometric takes on
- * each provider's public mark (a flower for OpenAI, an asterisk for Anthropic,
- * a four-point spark for Gemini, …). They stay license-safe: no trademark
- * artwork is copied verbatim, only the recognisable silhouette is evoked so
- * the routing pill and provider palette read as the concrete provider rather
- * than a generic Lucide glyph.
+ * These are deliberately compact, `currentColor`-driven geometric takes on each
+ * provider's public mark (a flower for OpenAI, an asterisk for Anthropic, a
+ * four-point spark for Gemini, …). They stay license-safe: no trademark artwork
+ * is copied verbatim, only the recognisable silhouette is evoked so the routing
+ * pill and provider palette read as the concrete provider rather than a generic
+ * Lucide glyph.
  *
- * `providerIconFor(id)` is the slug-keyed resolver used by provider surfaces
- * that carry a bare provider/CLI id (e.g. `provider/openai`, `opencode-go`,
- * `cli:claude`). It always returns a component — unknown ids fall back to a
- * neutral gateway mark, never a crash.
+ * #1827 — this file used to carry a *second* slug table, `PROVIDER_BRANDS`,
+ * alongside `lib/providerIcons.tsx`'s `PROVIDER_KEYS`. The two disagreed and
+ * nothing noticed: 13 slugs resolved, 6 resolved here only, 18 only there, and
+ * no test asserted they agreed. There is now one table — the backend catalogue
+ * (`GET /v1/providers/catalog/`), reached through `providerVendors.ts` — plus
+ * the remote-harness kind table in `providerIcons.tsx`, which is a different
+ * vocabulary (a remote *harness*, not an inference vendor) and stays local.
+ *
+ * Icon ownership, from #1813: provider marks are legal on **provider chrome
+ * only** — the composer routing pill, the composer picker's provider rows,
+ * provider rows in Settings, the provider nav section. They must never be
+ * auto-derived for an agent avatar; avatars are blob-theme only. Anything
+ * reaching for a brand from an agent's model string is crossing that line.
+ *
+ * `providerIconFor` always returns a component. An undeclared slug renders the
+ * neutral gateway mark, so a missing icon is a real icon and never a broken
+ * image or an empty box.
  */
 import type { ComponentType, ReactNode, SVGProps } from 'react'
+
+import {
+  EMPTY_VENDOR_CATALOG,
+  vendorIconKey,
+  type ProviderVendorCatalog,
+} from '../../lib/providerVendors'
 
 export type ProviderIconProps = SVGProps<SVGSVGElement>
 
@@ -150,7 +169,9 @@ export function LiteLLMIcon(props: ProviderIconProps) {
   )
 }
 
-/** Groq — bolt in a rounded tile. */
+/** Groq — bolt in a rounded tile. Also stands in for the GPU gateways that
+ *  share its silhouette (Together, Fireworks, vLLM): a distinct mark each would
+ *  be three more glyphs for three rows nobody can tell apart at pill size. */
 export function GroqIcon(props: ProviderIconProps) {
   return (
     <BrandSvg {...props}>
@@ -170,7 +191,9 @@ export function OpenRouterIcon(props: ProviderIconProps) {
   )
 }
 
-/** Neutral fallback — a gateway cube for unknown providers. */
+/** Neutral fallback — a gateway cube for unknown providers and for the vendors
+ *  the catalogue marks `icon_key: "api"` (LocalAI, Bedrock, System1). This is the
+ *  *stated* fallback, and it is a real mark: no vendor ever renders nothing. */
 export function GenericProviderIcon(props: ProviderIconProps) {
   return (
     <BrandSvg {...props}>
@@ -181,69 +204,16 @@ export function GenericProviderIcon(props: ProviderIconProps) {
   )
 }
 
-export type ProviderBrand =
-  | 'openai'
-  | 'anthropic'
-  | 'google'
-  | 'xai'
-  | 'opencode'
-  | 'deepseek'
-  | 'mistral'
-  | 'meta'
-  | 'ollama'
-  | 'litellm'
-  | 'groq'
-  | 'openrouter'
-  | 'generic'
-
-const PROVIDER_BRANDS: Record<string, ProviderBrand> = {
-  openai: 'openai',
-  'open-ai': 'openai',
-  gpt: 'openai',
-  chatgpt: 'openai',
-  anthropic: 'anthropic',
-  claude: 'anthropic',
-  google: 'google',
-  gemini: 'google',
-  vertex: 'google',
-  'vertex-ai': 'google',
-  xai: 'xai',
-  grok: 'xai',
-  opencode: 'opencode',
-  'opencode-go': 'opencode',
-  deepseek: 'deepseek',
-  mistral: 'mistral',
-  mixtral: 'mistral',
-  codestral: 'mistral',
-  meta: 'meta',
-  llama: 'meta',
-  'meta-llama': 'meta',
-  ollama: 'ollama',
-  litellm: 'litellm',
-  'lite-llm': 'litellm',
-  groq: 'groq',
-  openrouter: 'openrouter',
-}
-
 /**
- * Resolve a provider/CLI slug to a brand. Strips a `provider/` prefix and a
- * seat-kind prefix (`cli:`, `remote:`, `team:`, `blueprint:`, `api:`), then
- * falls back to the leading slug segment so versioned ids (`grok-4`,
- * `gemini-2.0`) still resolve.
+ * Every brand glyph, keyed by the `icon_key` the backend catalogue publishes.
+ *
+ * A catalogue row whose `icon_key` is missing here renders
+ * :data:`FALLBACK_BRAND` rather than crashing — the resolver's contract is
+ * "always a component", and this map is the half of it that does not need the
+ * network. `tests/.../providerIcons795.test.tsx` and the catalogue test pin that
+ * every published `icon_key` has an entry.
  */
-export function providerBrandFor(id?: string | null): ProviderBrand {
-  const raw = (id || '').trim().toLowerCase()
-  if (!raw) return 'generic'
-  if (PROVIDER_BRANDS[raw]) return PROVIDER_BRANDS[raw]
-  const slug = raw
-    .replace(/^provider\//, '')
-    .replace(/^(cli|remote|team|blueprint|api):/, '')
-  if (PROVIDER_BRANDS[slug]) return PROVIDER_BRANDS[slug]
-  const head = slug.split(/[\s/:_-]+/)[0]
-  return PROVIDER_BRANDS[head] ?? 'generic'
-}
-
-const BRAND_ICONS: Record<ProviderBrand, ComponentType<ProviderIconProps>> = {
+const BRAND_ICONS: Record<string, ComponentType<ProviderIconProps>> = {
   openai: OpenAIIcon,
   anthropic: AnthropicIcon,
   google: GoogleIcon,
@@ -256,10 +226,44 @@ const BRAND_ICONS: Record<ProviderBrand, ComponentType<ProviderIconProps>> = {
   litellm: LiteLLMIcon,
   groq: GroqIcon,
   openrouter: OpenRouterIcon,
-  generic: GenericProviderIcon,
 }
 
-/** Component for a provider slug; unknown ids get the neutral fallback. */
-export function providerIconFor(id?: string | null): ComponentType<ProviderIconProps> {
-  return BRAND_ICONS[providerBrandFor(id)]
+/** The brand an unresolvable slug gets. Mirrors the catalogue's `icon_fallback`. */
+export const FALLBACK_BRAND = 'api'
+
+/** The component for a brand key. Always a component, never `undefined`. */
+export function providerIconComponentFor(
+  iconKey: string | null | undefined,
+): ComponentType<ProviderIconProps> {
+  return BRAND_ICONS[(iconKey || '').trim()] ?? GenericProviderIcon
+}
+
+/**
+ * The brand *key* a surface's provider id resolves to, from the catalogue.
+ *
+ * A bare vendor id and no catalogue means "no brand to be had": the fallback,
+ * not a guess. The seat-aware resolver in `lib/providerIcons.tsx` layers remote
+ * harness kinds on top of this; this one is for surfaces that genuinely carry a
+ * vendor id and nothing else.
+ */
+export function providerBrandFor(
+  id: string | null | undefined,
+  catalog: ProviderVendorCatalog | null | undefined,
+): string {
+  return vendorIconKey(catalog ?? EMPTY_VENDOR_CATALOG, id || '')
+}
+
+/**
+ * The brand *mark* for a surface's provider id. Always a component.
+ *
+ * Accepts composite ids (`provider/openai`, `cli:claude`, `api:gpt-4o`) and
+ * versioned ones (`grok-4`), because `providerSlug` reduces them to the
+ * catalogue slug first. Anything undeclared — `acme-corp`, `remote:herdr`, `''` —
+ * gets the neutral gateway mark. It never throws and never returns nothing.
+ */
+export function providerIconFor(
+  id: string | null | undefined,
+  catalog: ProviderVendorCatalog | null | undefined,
+): ComponentType<ProviderIconProps> {
+  return providerIconComponentFor(providerBrandFor(id, catalog))
 }

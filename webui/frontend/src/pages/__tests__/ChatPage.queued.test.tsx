@@ -1,14 +1,18 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, waitFor, within, act, fireEvent } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { MemoryRouter } from 'react-router-dom'
+import { Link, MemoryRouter } from 'react-router-dom'
 import ChatPage from '../ChatPage'
 import { ToastProvider } from '../../components/DaisyUI'
 import { resetConversationThreads } from '../../lib/chatMeter'
+import { resetTurnRegistry } from '../../lib/agentTurns'
 import {
   QUEUED_PANE_MAX_HEIGHT_CLASS,
   SUGGESTION_CHIP_EVENT,
   clearAllQueuedSends,
+  saveQueuedSends,
+  loadQueuedSends,
+  remoteQueueId,
 } from '../../lib/chatQueue'
 
 type WsHandler = ((ev?: Event) => void) | null
@@ -41,7 +45,7 @@ class MockWebSocket {
   }
 }
 
-function renderChat(initialEntry = '/chat?blueprint=codey') {
+function renderChat(initialEntry = '/chat?blueprint=codey', navigation?: React.ReactNode) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -49,6 +53,7 @@ function renderChat(initialEntry = '/chat?blueprint=codey') {
     <QueryClientProvider client={client}>
       <ToastProvider>
         <MemoryRouter initialEntries={[initialEntry]}>
+          {navigation}
           <ChatPage />
         </MemoryRouter>
       </ToastProvider>
@@ -73,7 +78,19 @@ function finishStreaming(ws: MockWebSocket, id = 'message-response-abc123', repl
 }
 
 
+function turnBookend(ws: MockWebSocket, type: 'turn_started' | 'turn_finished', id = 'fixture-turn') {
+  ws.onmessage?.(new MessageEvent('message', {
+    data: JSON.stringify({ type, turn_id: id, agent_id: 'codey' }),
+  }))
+}
+
+function chatFrames(ws: MockWebSocket) {
+  return ws.send.mock.calls.map(([frame]) => JSON.parse(String(frame)))
+    .filter((frame) => frame.kind !== 'subscribe')
+}
+
 async function openSocket() {
+  await waitFor(() => expect(MockWebSocket.instances.length).toBeGreaterThan(0))
   await act(async () => {
     MockWebSocket.instances[0]?.open()
   })
@@ -99,6 +116,33 @@ describe('ChatPage queued sends (REQ-90 / #447)', () => {
             : input instanceof URL
               ? input.toString()
               : input.url
+        if (url.includes('/v1/remotes/openwebui/operate/')) {
+          return { ok: true, status: 200, json: async () => ({
+            ok: true, remote: 'openwebui', data: {
+              models: ['test-model', 'alternate'], scope: 'test-owner', sessions: [],
+            },
+          }) } as Response
+        }
+        if (url.includes('/v1/remotes/')) {
+          const remote = {
+            id: 'openwebui', kind: 'openwebui', source: 'config', title: 'Test chat',
+            capabilities: { agents: false, sessions: true, tasks: false },
+          }
+          return { ok: true, status: 200, json: async () => ({ configured: [remote], data: [remote] }) } as Response
+        }
+        if (url.includes('team_rosters') || url.includes('team-rosters')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              object: 'list',
+              data: [{
+                id: 'crew', object: 'team_roster', name: 'Fixture crew',
+                members: ['alpha', 'beta', 'ops#alpha'].map((id) => ({ id, name: id, kind: 'api', role: 'default' })),
+              }],
+            }),
+          } as Response
+        }
         if (url.includes('/v1/cli-agents/')) {
           return {
             ok: true,
@@ -130,6 +174,123 @@ describe('ChatPage queued sends (REQ-90 / #447)', () => {
     vi.unstubAllGlobals()
     clearAllQueuedSends()
     resetConversationThreads()
+    resetTurnRegistry()
+  })
+
+  it('holds a team message across reload until the original recipient is selected', async () => {
+    const first = renderChat('/chat?team=crew&session=alpha')
+    await screen.findByRole('heading', { name: 'Fixture crew' })
+    fireEvent.change(screen.getByRole('textbox', { name: 'Chat message' }), {
+      target: { value: 'alpha only' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: /^Send$/i }))
+    expect(await screen.findByTestId('queued-row')).toHaveTextContent('alpha only')
+    first.unmount()
+
+    const second = renderChat('/chat?team=crew&session=beta')
+    await screen.findByRole('heading', { name: 'Fixture crew' })
+    const beta = MockWebSocket.instances.at(-1)!
+    await act(async () => beta.open())
+    expect(chatFrames(beta).filter((frame) => frame.message)).toEqual([])
+    expect(screen.getByTestId('queued-row-send')).toBeDisabled()
+    expect(screen.getByTestId('queued-row')).toHaveTextContent('Held for alpha')
+    second.unmount()
+
+    renderChat('/chat?team=crew&session=alpha')
+    await screen.findByRole('heading', { name: 'Fixture crew' })
+    const alpha = MockWebSocket.instances.at(-1)!
+    await act(async () => alpha.open())
+    await waitFor(() => expect(chatFrames(alpha).filter((frame) => frame.message)).toEqual([
+      expect.objectContaining({ message: 'alpha only', params: expect.objectContaining({ team: 'crew', target: 'alpha' }) }),
+    ]))
+    expect(screen.queryByTestId('queued-row')).toBeNull()
+  })
+
+  it.each(['team#beta', 'team#ops#alpha'])('does not offer to interrupt another member (%s)', async (agent) => {
+    renderChat('/chat?team=crew&session=alpha')
+    await screen.findByRole('heading', { name: 'Fixture crew' })
+    fireEvent.change(screen.getByRole('textbox', { name: 'Chat message' }), {
+      target: { value: 'alpha only' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: /^Send$/i }))
+    const ws = MockWebSocket.instances[0]!
+    await act(async () => {
+      ws.open()
+      ws.onmessage?.(new MessageEvent('message', {
+        data: JSON.stringify({ type: 'turn_started', turn_id: 'other', agent_id: agent }),
+      }))
+      startStreaming(ws)
+    })
+    const send = screen.getByTestId('queued-row-send')
+    expect(send).toHaveAccessibleDescription('To alpha')
+    fireEvent.click(send)
+    expect(screen.queryByTestId('queued-send-review')).toBeNull()
+    expect(chatFrames(ws).filter((frame) => frame.message || frame.type === 'cancel_turn')).toEqual([])
+  })
+
+  it('drains a local team queue even when an obsolete remote is in the link', async () => {
+    saveQueuedSends('team-crew', [{ id: 'a', text: 'alpha only', createdAt: 1, teamTarget: 'alpha' }])
+    renderChat('/chat?team=crew&session=alpha&remote=prior')
+    await screen.findByRole('heading', { name: 'Fixture crew' })
+    const ws = await openSocket()
+    await waitFor(() => expect(chatFrames(ws).filter((frame) => frame.message)).toEqual([
+      expect.objectContaining({ message: 'alpha only', params: expect.objectContaining({ team: 'crew', target: 'alpha' }) }),
+    ]))
+  })
+
+  it('preserves a prioritized row for its exact team recipient across member changes', async () => {
+    saveQueuedSends('team-crew', [
+      { id: 'b', text: 'beta only', createdAt: 1, teamTarget: 'beta' },
+      { id: 'a', text: 'alpha only', createdAt: 2, teamTarget: 'alpha' },
+    ])
+    renderChat('/chat?team=crew&session=alpha', <>
+      <Link to="/chat?team=crew&session=beta">Visit beta</Link>
+      <Link to="/chat?team=crew&session=alpha">Visit alpha</Link>
+    </>)
+    await screen.findByRole('heading', { name: 'Fixture crew' })
+    const ws = MockWebSocket.instances.at(-1)!
+    const bookend = (type: 'turn_started' | 'turn_finished') => {
+      ws.onmessage?.(new MessageEvent('message', {
+        data: JSON.stringify({ type, turn_id: 'alpha-turn', agent_id: 'team#alpha' }),
+      }))
+    }
+    await act(async () => {
+      ws.open()
+      bookend('turn_started')
+      startStreaming(ws)
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Send now: alpha only' }))
+    expect(screen.getByRole('button', { name: 'Waiting for turn: alpha only' })).toBeDisabled()
+    const sent = () => MockWebSocket.instances.flatMap(chatFrames)
+      .filter((frame) => frame.message || frame.type === 'cancel_turn')
+    expect(sent()).toEqual([])
+    fireEvent.click(screen.getByRole('link', { name: 'Visit beta' }))
+    await screen.findByText('Held for alpha')
+    await act(async () => {
+      finishStreaming(ws)
+      bookend('turn_finished')
+    })
+    expect(sent()).toHaveLength(0)
+    expect(screen.getByRole('button', { name: 'Send now: beta only' })).toBeDisabled()
+    fireEvent.click(screen.getByRole('link', { name: 'Visit alpha' }))
+    await waitFor(() => expect(sent()).toEqual([
+      expect.objectContaining({ message: 'alpha only', params: expect.objectContaining({ team: 'crew', target: 'alpha' }) }),
+    ]))
+    expect(screen.getByTestId('queued-row')).toHaveTextContent('beta only')
+  })
+
+  it('keeps legacy and stale team recipients visible without guessing a destination', async () => {
+    saveQueuedSends('team-crew', [
+      { id: 'old', text: 'legacy draft', createdAt: 1 },
+      { id: 'gone', text: 'stale draft', createdAt: 2, teamTarget: 'retired' },
+    ])
+    renderChat('/chat?team=crew&session=retired')
+    await screen.findByRole('heading', { name: 'Fixture crew' })
+    const ws = await openSocket()
+    expect(screen.getAllByTestId('queued-row')).toHaveLength(2)
+    for (const send of screen.getAllByTestId('queued-row-send')) expect(send).toBeDisabled()
+    fireEvent.keyDown(screen.getByRole('textbox', { name: 'Chat message' }), { key: 'Enter' })
+    expect(chatFrames(ws).filter((frame) => frame.message || frame.type === 'cancel_turn')).toEqual([])
   })
 
   it('queues a second send before assistant_start so only one WS frame is in flight (REQ-171A-3 / #603)', async () => {
@@ -191,8 +352,140 @@ describe('ChatPage queued sends (REQ-90 / #447)', () => {
     expect(within(dock).getByTestId('queued-send-pane')).toBeTruthy()
   })
 
-  it('#885: queueing on a remote seat renders the pane (inside the dock) while the harness turn runs', async () => {
+  it('preserves the draft when a remote seat has no selected session', async () => {
     renderChat('/chat?remote=openwebui')
+    const ws = await openSocket()
+    await act(async () => { startStreaming(ws) })
+    const draft = screen.getByRole('textbox', { name: 'Chat message' })
+    fireEvent.change(draft, { target: { value: 'unbound draft' } })
+    fireEvent.click(screen.getByRole('button', { name: /^Send$/i }))
+    expect(draft).toHaveValue('unbound draft')
+    expect(screen.queryByTestId('queued-row')).toBeNull()
+  })
+
+  it('returns a late refusal only to the original held row after navigating away', async () => {
+    renderChat('/chat?remote=openwebui&session=existing', <>
+      <Link to="/chat?remote=openwebui&session=elsewhere">Another chat</Link>
+      <Link to="/chat?remote=openwebui&session=existing">Original chat</Link>
+    </>)
+    const ws = await openSocket()
+    if (!screen.queryByLabelText('Remote model') && !screen.queryByRole('button',{name:'Collapse agent panel'})) {
+    fireEvent.click(await screen.findByRole('button',{name:'Expand agent panel'}))
+    fireEvent.click(await screen.findByRole('button',{name:'Settings'}))
+    }
+    await waitFor(() => expect(screen.getByLabelText('Remote model')).toBeEnabled())
+    fireEvent.change(screen.getByLabelText('Remote model'), { target: { value: 'test-model' } })
+    fireEvent.change(screen.getByRole('textbox', { name: 'Chat message' }), { target: { value: 'saved draft' } })
+    fireEvent.click(screen.getByRole('button', { name: /^Send$/i }))
+    const attempts = () => chatFrames(ws).filter(frame => frame.message === 'saved draft')
+    async function receipt(frame: ReturnType<typeof attempts>[number], conversationId = frame.conversationId) {
+      await act(async () => { ws.onmessage?.(new MessageEvent('message', { data: JSON.stringify({
+        kind: 'spa.frame', conversationId, data: { type: 'remote_history_refused', client_send_id: frame.client_send_id },
+      }) })) })
+    }
+    await receipt(attempts()[0])
+    await act(async () => { startStreaming(ws); finishStreaming(ws) })
+    fireEvent.click(await screen.findByTestId('queued-row-send'))
+    await waitFor(() => expect(attempts()).toHaveLength(2))
+    const retry = attempts()[1]
+    fireEvent.click(screen.getByText('Another chat'))
+    if (!screen.queryByLabelText('Remote model') && !screen.queryByRole('button',{name:'Collapse agent panel'})) {
+    fireEvent.click(await screen.findByRole('button',{name:'Expand agent panel'}))
+    fireEvent.click(await screen.findByRole('button',{name:'Settings'}))
+    }
+    await waitFor(() => expect(screen.getByLabelText('Remote model')).toBeEnabled())
+    await receipt(retry, 'remote-openwebui-elsewhere')
+    expect(loadQueuedSends(remoteQueueId('openwebui', 'existing'))).toHaveLength(0)
+    await receipt(retry)
+    await receipt(retry)
+    expect(screen.queryByTestId('queued-row')).toBeNull()
+    fireEvent.click(screen.getByText('Original chat'))
+    await waitFor(() => expect(screen.getAllByTestId('queued-row')).toHaveLength(1))
+    expect(screen.getByTestId('queued-row')).toHaveTextContent('Retry manually')
+    expect(screen.getByTestId('queued-row')).toHaveTextContent('saved draft')
+    expect(attempts()).toHaveLength(2)
+    const retryButton = screen.getByTestId('queued-row-send')
+    await waitFor(() => expect(retryButton).toBeEnabled())
+    fireEvent.click(retryButton)
+    await waitFor(() => expect(attempts()).toHaveLength(3))
+    expect(attempts()[2].client_send_id).not.toBe(retry.client_send_id)
+    expect(attempts()[2].params).toEqual(retry.params)
+  })
+
+  it.each(['current', 'retired', 'different-owner'])('binds a queued remote to the original model, session and uploads (%s)', async mode => {
+    const id = remoteQueueId('openwebui', 'existing')
+    const scope = JSON.stringify([mode === 'different-owner' ? 'other-owner' : 'test-owner', 'openwebui', 'openwebui', 'existing'])
+    saveQueuedSends(id, [{
+      id: 'prior', text: 'original model', createdAt: 1,
+      remoteModel: { id: mode === 'retired' ? 'removed' : 'test-model', scope },
+      attachments: [{ id: 'upload-one', name: 'example.txt' }],
+    }])
+    renderChat('/chat?remote=openwebui&session=existing')
+    const ws = await openSocket()
+    if (!screen.queryByLabelText('Remote model') && !screen.queryByRole('button',{name:'Collapse agent panel'})) {
+    fireEvent.click(await screen.findByRole('button',{name:'Expand agent panel'}))
+    fireEvent.click(await screen.findByRole('button',{name:'Settings'}))
+    }
+    await waitFor(() => expect(screen.getByLabelText('Remote model')).toBeEnabled())
+    fireEvent.change(screen.getByLabelText('Remote model'), { target: { value: 'alternate' } })
+    await act(async () => { startStreaming(ws) })
+    await act(async () => { finishStreaming(ws) })
+    const frames = () => chatFrames(ws).filter(frame => frame.message === 'original model')
+    if (mode !== 'current') {
+      expect(frames()).toHaveLength(0)
+      expect(screen.getByTestId('queued-row')).toHaveTextContent('original model')
+      return
+    }
+    await waitFor(() => expect(frames()).toHaveLength(1))
+    expect(frames()[0]).toMatchObject({
+      conversationId: 'remote-openwebui-existing', attachments: ['upload-one'],
+      params: { remote: 'openwebui', target: 'existing', session_id: 'existing', remote_model: 'test-model' },
+    })
+  })
+
+  it('recovers one refused remote draft without draining it again', async () => {
+    renderChat('/chat?remote=openwebui&session=existing')
+    const ws = await openSocket()
+    if (!screen.queryByLabelText('Remote model') && !screen.queryByRole('button',{name:'Collapse agent panel'})) {
+    fireEvent.click(await screen.findByRole('button',{name:'Expand agent panel'}))
+    fireEvent.click(await screen.findByRole('button',{name:'Settings'}))
+    }
+    await waitFor(() => expect(screen.getByLabelText('Remote model')).toBeEnabled())
+    fireEvent.change(screen.getByRole('textbox', { name: 'Chat message' }), { target: { value: 'recover this' } })
+    fireEvent.click(screen.getByRole('button', { name: /^Send$/i }))
+    const attempts = () => ws.send.mock.calls.map(([data]) => JSON.parse(data)).filter(frame => frame.message === 'recover this')
+    expect(attempts()).toHaveLength(1)
+    const id = attempts()[0].client_send_id
+    expect(id).toBeTruthy()
+    async function refuse(key: string) {
+      await act(async () => {
+        ws.onmessage?.(new MessageEvent('message', { data: JSON.stringify({
+          type: 'remote_history_refused', client_send_id: key,
+        }) }))
+      })
+    }
+    await refuse('unrelated')
+    expect(screen.queryByTestId('queued-row')).toBeNull()
+    await refuse(id)
+    await refuse(id)
+    await act(async () => { startStreaming(ws); finishStreaming(ws) })
+    expect(screen.getByTestId('queued-row')).toHaveTextContent('recover this')
+    expect(screen.getByTestId('queued-row')).toHaveTextContent('Retry manually')
+    expect(attempts()).toHaveLength(1)
+    fireEvent.click(screen.getByTestId('queued-row-send'))
+    await waitFor(() => expect(attempts()).toHaveLength(2))
+    expect(attempts()[1].client_send_id).not.toBe(id)
+    expect(screen.queryByTestId('queued-row')).toBeNull()
+  })
+
+  it('#885: queueing on a remote seat renders the pane (inside the dock) while the harness turn runs', async () => {
+    renderChat('/chat?remote=openwebui&session=existing')
+    if (!screen.queryByLabelText('Remote model') && !screen.queryByRole('button',{name:'Collapse agent panel'})) {
+    fireEvent.click(await screen.findByRole('button',{name:'Expand agent panel'}))
+    fireEvent.click(await screen.findByRole('button',{name:'Settings'}))
+    }
+    await waitFor(() => expect(screen.getByLabelText('Remote model')).toBeEnabled())
+    fireEvent.change(screen.getByLabelText('Remote model'), { target: { value: 'test-model' } })
     const ws = await openSocket()
     await act(async () => {
       startStreaming(ws)
@@ -284,7 +577,7 @@ describe('ChatPage queued sends (REQ-90 / #447)', () => {
       target: { value: 'hold while editing' },
     })
     fireEvent.click(screen.getByRole('button', { name: /^Send$/i }))
-    fireEvent.click(screen.getByRole('button', { name: 'hold while editing' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Edit queued message: hold while editing' }))
     await waitFor(() => {
       expect(screen.getByRole('textbox', { name: 'Edit queued message' })).toHaveFocus()
     })
@@ -307,7 +600,7 @@ describe('ChatPage queued sends (REQ-90 / #447)', () => {
       target: { value: 'delete me' },
     })
     fireEvent.click(screen.getByRole('button', { name: /^Send$/i }))
-    fireEvent.click(screen.getByRole('button', { name: 'Remove queued message' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Delete queued message: delete me' }))
     expect(screen.queryByTestId('queued-row')).not.toBeInTheDocument()
 
     await act(async () => {
@@ -357,8 +650,8 @@ describe('ChatPage queued sends (REQ-90 / #447)', () => {
   })
 })
 
-// #198 — enter-to-interrupt on a queued send
-describe('ChatPage queued sends (#198 enter-to-interrupt)', () => {
+// Queue priority waits for the scoped turn boundary
+describe('ChatPage queued send priority', () => {
   beforeEach(() => {
     MockWebSocket.instances = []
     Element.prototype.scrollIntoView = vi.fn()
@@ -377,6 +670,12 @@ describe('ChatPage queued sends (#198 enter-to-interrupt)', () => {
             : input instanceof URL
               ? input.toString()
               : input.url
+        if (url.includes('/chat/thread/')) {
+          const params = new URL(url, 'http://localhost').searchParams
+          return { ok: true, status: 200, json: async () => ({
+            agent_id: params.get('agent') || 'codey', conversation_id: params.get('conversation_id'), messages: [],
+          }) } as Response
+        }
         if (url.includes('/v1/cli-agents/')) {
           return {
             ok: true,
@@ -399,62 +698,148 @@ describe('ChatPage queued sends (#198 enter-to-interrupt)', () => {
     vi.unstubAllGlobals()
     clearAllQueuedSends()
     resetConversationThreads()
+    resetTurnRegistry()
   })
 
-  it('shows the enter-to-interrupt hint while a send is queued mid-generation', async () => {
+  it('keeps the message queued when no exact turn is available', async () => {
     renderChat()
     const ws = await openSocket()
-    await act(async () => {
-      startStreaming(ws)
-    })
-    fireEvent.change(screen.getByRole('textbox', { name: 'Chat message' }), {
-      target: { value: 'queued item' },
-    })
+    await act(async () => startStreaming(ws))
+    const composer = screen.getByRole('textbox', { name: 'Chat message' })
+    fireEvent.change(composer, { target: { value: 'queued item' } })
     fireEvent.click(screen.getByRole('button', { name: /^Send$/i }))
-
-    expect(screen.getByTestId('queued-interrupt-hint')).toBeInTheDocument()
-    expect(screen.getByTestId('queued-interrupt-hint')).toHaveTextContent('interrupt')
+    fireEvent.click(screen.getByTestId('composer-send-now'))
+    expect(chatFrames(ws)).toHaveLength(0)
+    expect(screen.getByTestId('queued-row')).toHaveTextContent('queued item')
+    expect(screen.getByRole('button', { name: 'Waiting for turn: queued item' })).toBeDisabled()
   })
 
-  it('interrupts the running turn and promotes the queued send on Enter over an empty input', async () => {
-    renderChat()
+  it('holds queued sends after final HTML until this conversation finishes (#2706)', async () => {
+    renderChat('/chat?blueprint=codey&session=fixture-a')
+    const ws = await openSocket()
+    const deliver = async (
+      conversationId: string,
+      type: 'turn_started' | 'turn_finished',
+      turnId: string,
+    ) => act(async () => {
+      ws.onmessage?.(new MessageEvent('message', {
+        data: JSON.stringify({
+          kind: 'spa.frame', conversationId,
+          data: JSON.stringify({ type, turn_id: turnId, agent_id: 'codey' }),
+        }),
+      }))
+    })
+    await deliver('fixture-a', 'turn_started', 'fixture-turn')
+    await deliver('fixture-b', 'turn_started', 'other-turn')
+    await act(async () => startStreaming(ws))
+    const composer = screen.getByRole('textbox', { name: 'Chat message' })
+    for (const text of ['first queued follow-up', 'second queued follow-up']) {
+      fireEvent.change(composer, { target: { value: text } })
+      fireEvent.click(screen.getByRole('button', { name: /^Send$/i }))
+    }
+    fireEvent.change(composer, { target: { value: 'unsent draft text' } })
+    const expectRetainedQueue = () => {
+      expect(chatFrames(ws)).toHaveLength(0)
+      const rows = screen.getAllByTestId('queued-row')
+      expect(rows).toHaveLength(2)
+      expect(rows[0]).toHaveTextContent('first queued follow-up')
+      expect(rows[1]).toHaveTextContent('second queued follow-up')
+      expect(composer).toHaveValue('unsent draft text')
+    }
+    expectRetainedQueue()
+    await act(async () => finishStreaming(ws, 'message-response-abc123', 'Response complete'))
+    expectRetainedQueue()
+
+    fireEvent.click(within(screen.getAllByTestId('queued-row')[1]).getByRole('button', {
+      name: 'Send now: second queued follow-up',
+    }))
+    expect(screen.getByRole('button', { name: 'Waiting for turn: second queued follow-up' })).toBeDisabled()
+    expectRetainedQueue()
+
+    await deliver('fixture-b', 'turn_finished', 'other-turn')
+    expectRetainedQueue()
+    await deliver('fixture-b', 'turn_started', 'another-foreign-turn')
+    await deliver('fixture-a', 'turn_finished', 'fixture-turn')
+    await waitFor(() => expect(chatFrames(ws)).toEqual([
+      expect.objectContaining({ message: 'second queued follow-up', conversationId: 'fixture-a' }),
+    ]))
+    await deliver('fixture-a', 'turn_finished', 'fixture-turn')
+    expect(chatFrames(ws)).toHaveLength(1)
+    expect(screen.getAllByTestId('queued-row')).toHaveLength(1)
+    expect(screen.getByTestId('queued-row')).toHaveTextContent('first queued follow-up')
+    expect(composer).toHaveValue('unsent draft text')
+  })
+
+  it('waits without interrupting another agent in the same conversation', async () => {
+    renderChat('/chat?blueprint=codey&session=fixture-a')
     const ws = await openSocket()
     await act(async () => {
+      ws.onmessage?.(new MessageEvent('message', { data: JSON.stringify({
+        kind: 'spa.frame', conversationId: 'fixture-a',
+        data: JSON.stringify({ type: 'turn_started', turn_id: 'foreign-turn', agent_id: 'different-agent' }),
+      }) }))
       startStreaming(ws)
     })
-    fireEvent.change(screen.getByRole('textbox', { name: 'Chat message' }), {
-      target: { value: 'jump the queue' },
-    })
+    const composer = screen.getByRole('textbox', { name: 'Chat message' })
+    fireEvent.change(composer, { target: { value: 'keep this queued' } })
     fireEvent.click(screen.getByRole('button', { name: /^Send$/i }))
-    expect(ws.send.mock.calls.filter((c) => !String(c[0]).includes('\"kind\":\"subscribe\"'))).toHaveLength(0)
+    fireEvent.click(screen.getByTestId('composer-send-now'))
+    expect(screen.queryByRole('dialog', { name: 'Interrupt and send?' })).not.toBeInTheDocument()
+    expect(chatFrames(ws)).toHaveLength(0)
+    expect(screen.getByTestId('queued-row')).toHaveTextContent('keep this queued')
+  })
 
-    fireEvent.keyDown(screen.getByRole('textbox', { name: 'Chat message' }), {
-      key: 'Enter',
-      code: 'Enter',
-    })
-
-    // #1226: the interrupt is acknowledged locally — cancel_turn goes out AND
-    // the queued row promotes immediately, instead of the old
-    // remove→re-enqueue→remove bounce while the server's turn_finished was
-    // still in flight.
-    await waitFor(() => {
-      expect(
-        ws.send.mock.calls.filter((c) => !String(c[0]).includes('"kind":"subscribe"')),
-      ).toHaveLength(2)
-    })
-    const chatFrames = ws.send.mock.calls
-      .map((c) => String(c[0]))
-      .filter((s) => !s.includes('"kind":"subscribe"'))
-    expect(JSON.parse(chatFrames[0])).toMatchObject({ type: 'cancel_turn' })
-    expect(JSON.parse(chatFrames[1])).toMatchObject({ message: 'jump the queue' })
-
-    // The interrupted turn still closes server-side; no further sends.
+  it('holds API priority through a live tool result until the owning turn finishes', async () => {
+    saveQueuedSends('fixture-a', [{ id: 'tool-followup', text: 'After the tool', createdAt: 1 }])
+    renderChat('/chat?blueprint=api_agent&session=fixture-a')
+    await waitFor(() => expect(MockWebSocket.instances.length).toBeGreaterThan(0))
+    const ws = MockWebSocket.instances[0]!
+    const sendEvent = (data: Record<string, unknown>) => {
+      ws.onmessage?.(new MessageEvent('message', {
+        data: JSON.stringify({ kind: 'spa.frame', conversationId: 'fixture-a', data }),
+      }))
+    }
     await act(async () => {
-      finishStreaming(ws, 'message-response-abc123', 'Interrupted.')
+      ws.open()
+      sendEvent({ type: 'turn_started', turn_id: 'api-tool-turn', agent_id: 'api_agent' })
+      startStreaming(ws)
+      sendEvent({ type: 'tool_status', id: 'tool-1', name: 'time', status: 'running', agent_id: 'api_agent' })
     })
-    expect(
-      ws.send.mock.calls.filter((c) => !String(c[0]).includes('"kind":"subscribe"')),
-    ).toHaveLength(2)
+    fireEvent.click(await screen.findByRole('button', { name: 'Send now: After the tool' }))
+    expect(screen.getByRole('button', { name: 'Waiting for tool: After the tool' })).toBeDisabled()
+    expect(chatFrames(ws)).toEqual([])
+    await act(async () => {
+      sendEvent({ type: 'tool_status', id: 'tool-1', name: 'time', status: 'done', agent_id: 'api_agent' })
+      finishStreaming(ws)
+    })
+    expect(screen.getByRole('button', { name: 'Waiting for turn: After the tool' })).toBeDisabled()
+    expect(chatFrames(ws)).toEqual([])
+    await act(async () => {
+      sendEvent({ type: 'turn_finished', turn_id: 'api-tool-turn', agent_id: 'api_agent' })
+    })
+    expect(chatFrames(ws)).toEqual([expect.objectContaining({ message: 'After the tool', conversationId: 'fixture-a' })])
+  })
+
+  it('prioritizes once from Enter after the native turn finishes and never interrupts', async () => {
+    renderChat('/chat?blueprint=codey&session=fixture-a')
+    const ws = await openSocket()
+    await act(async () => {
+      turnBookend(ws, 'turn_started')
+      startStreaming(ws)
+    })
+    const composer = screen.getByRole('textbox', { name: 'Chat message' })
+    fireEvent.change(composer, { target: { value: 'Prioritize this message' } })
+    fireEvent.click(screen.getByRole('button', { name: /^Send$/i }))
+    fireEvent.keyDown(composer, { key: 'Enter', code: 'Enter' })
+    expect(screen.getByTestId('queued-row')).toHaveTextContent('Waiting for turn')
+    expect(chatFrames(ws)).toHaveLength(0)
+    await act(async () => finishStreaming(ws, 'message-response-abc123', 'Completed normally.'))
+    expect(chatFrames(ws)).toHaveLength(0)
+    await act(async () => turnBookend(ws, 'turn_finished'))
+    await act(async () => turnBookend(ws, 'turn_finished'))
+    expect(chatFrames(ws)).toEqual([
+      expect.objectContaining({ message: 'Prioritize this message', conversationId: 'fixture-a' }),
+    ])
   })
 })
 
@@ -504,6 +889,7 @@ describe('#1276 queue FIFO + optimistic promotion rendering', () => {
     vi.unstubAllGlobals()
     clearAllQueuedSends()
     resetConversationThreads()
+    resetTurnRegistry()
   })
 
   it('a composer send joins the queue while ANY queued row exists (FIFO, no bypass)', async () => {
@@ -546,7 +932,7 @@ describe('#1276 queue FIFO + optimistic promotion rendering', () => {
     expect(row).toHaveTextContent('second queued')
   })
 
-  it('interrupt-promotion renders the promoted message optimistically before any server frame', async () => {
+  it('queue drain renders the promoted message before its first server frame', async () => {
     renderChat()
     const ws = await openSocket()
     await act(async () => {
@@ -558,14 +944,9 @@ describe('#1276 queue FIFO + optimistic promotion rendering', () => {
     fireEvent.click(screen.getByRole('button', { name: /^Send$/i }))
     expect(screen.getByTestId('queued-row')).toHaveTextContent('jump the queue')
 
-    // Enter over an empty composer: cancel + promote.
-    fireEvent.keyDown(screen.getByRole('textbox', { name: 'Chat message' }), {
-      key: 'Enter',
-      code: 'Enter',
-    })
+    await act(async () => finishStreaming(ws))
 
-    // Defect 2: the promoted send must appear in the transcript IMMEDIATELY
-    // (optimistic pending row), before the server's user_echo arrives.
+    // The next turn has not received a server echo yet.
     const transcript = document.querySelector('[data-testid="chat-messages-container"]')
     expect(transcript).not.toBeNull()
     expect(transcript!.textContent).toContain('jump the queue')
@@ -624,6 +1005,7 @@ describe('ChatPage stop button (#223)', () => {
     vi.unstubAllGlobals()
     clearAllQueuedSends()
     resetConversationThreads()
+    resetTurnRegistry()
   })
 
   // #1096: the stop affordance moved from the composer to the generating
@@ -743,8 +1125,10 @@ describe('ChatPage stop button (#223)', () => {
     fireEvent.click(screen.getByRole('button', { name: /^Send$/i }))
 
     expect(screen.queryByTestId('composer-send-hint')).not.toBeInTheDocument()
-    // The Esc hint appears only for a typed draft.
-    expect(screen.queryByTestId('composer-clear-hint')).not.toBeInTheDocument()
+    // No shortcut chip for a typed draft either. The in-input Esc hint is gone
+    // from the composer; the Esc BINDING remains and is what actually clears
+    // the draft (see `useComposerControls`).
+    expect(screen.queryByTestId('composer-clear-hint')).toBeNull()
   })
 
   it('keeps no send hint across the queue lifecycle (#1093)', async () => {
@@ -768,7 +1152,7 @@ describe('ChatPage stop button (#223)', () => {
     })
   })
 
-  it('a fresh draft over a queued send shows only the Esc hint (#1072 superseded)', async () => {
+  it('a fresh draft over a queued send shows no in-input hint', async () => {
     renderChat()
     const ws = await openSocket()
     await act(async () => {
@@ -783,7 +1167,7 @@ describe('ChatPage stop button (#223)', () => {
     })
 
     expect(screen.queryByTestId('composer-send-hint')).not.toBeInTheDocument()
-    expect(screen.getByTestId('composer-clear-hint')).toBeInTheDocument()
+    expect(screen.queryByTestId('composer-clear-hint')).toBeNull()
   })
 
   // #561 ask 3: queueing mid-generation is a non-API affordance. API seats
@@ -841,7 +1225,7 @@ describe('ChatPage stop button (#223)', () => {
     })
 
     it('renders queued sends directly above the reply strip when both exist', async () => {
-      renderChat()
+      renderChat('/chat?blueprint=api_agent')
       const ws = await openSocket()
       await act(async () => {
         startStreaming(ws, 'message-response-1')
@@ -850,11 +1234,9 @@ describe('ChatPage stop button (#223)', () => {
         finishStreaming(ws, 'message-response-1', 'Hello there')
       })
 
-      await act(async () => {
-        startStreaming(ws, 'message-response-2')
-      })
-
-      // Queue a message while turn 2 is in flight
+      // API seats queue on transport loss, while a reply can still be
+      // addressed to an already visible message as the socket recovers.
+      await act(async () => { ws.close() })
       fireEvent.change(screen.getByRole('textbox', { name: 'Chat message' }), {
         target: { value: 'queued message' },
       })
@@ -878,6 +1260,4 @@ describe('ChatPage stop button (#223)', () => {
     })
   })
 })
-
-
 

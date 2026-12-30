@@ -280,10 +280,20 @@ export const ToastContainer = ({
     {} as Record<string, Toast[]>,
   );
 
+  // Nothing to show means nothing in the DOM. An empty overlay box would still
+  // be a box, and `ToastContainer` rendering nothing when idle is a contract
+  // other suites read — `ChatMessageActions` asserts the provider contributes no
+  // node at all when no toast has fired.
+  if (Object.keys(groupedToasts).length === 0) return null;
+
   return (
-    <>
+    <div className="os-toast-region" data-toast-region="">
       {Object.entries(groupedToasts).map(([position, positionToasts]) => (
-        <div key={position} className={`fixed ${getPositionClasses(position)} z-50 space-y-2`}>
+        <div
+          key={position}
+          className={`os-toast-stack fixed ${getPositionClasses(position)} z-50 space-y-2`}
+          data-toast-anchor={position}
+        >
           {positionToasts.map(toast => (
             <ToastItem
               key={toast.id}
@@ -294,12 +304,17 @@ export const ToastContainer = ({
           ))}
         </div>
       ))}
-    </>
-  );
+    </div>
+  )
 };
 
 /**
  * Get position classes for toast container
+ *
+ * These are the DESKTOP anchors. The mobile tier re-places the whole toast
+ * column in `index.css` under `.os-toast-region`, because a bottom-docked
+ * overlay and a bottom composer are in direct conflict in a phone's viewport
+ * — see the "no overlay may cover a primary control" note on that rule.
  */
 const getPositionClasses = (position: string) => {
   switch (position) {
@@ -415,9 +430,17 @@ export const ToastItem = ({
 
   const live = toast.type === 'error' || toast.type === 'warning' ? 'assertive' : 'polite';
 
+  /*
+   * The alert below is an INTERACTIVE surface: it carries the dismiss button and
+   * may carry inline links in its message (`Sign in`, `Reconnect`). So the
+   * click-through that keeps the toast column from blocking the composer is
+   * applied to the empty band AROUND a toast, never to the alert itself —
+   * `pointer-events: none` here would silently break dismissal.
+   */
+
   return (
     <div
-      className={`alert ${bgColor} ${textColor} shadow-lg max-w-sm w-full`}
+      className={`os-toast alert ${bgColor} ${textColor} shadow-lg w-full`}
       role="status"
       aria-live={live}
       aria-atomic="true"

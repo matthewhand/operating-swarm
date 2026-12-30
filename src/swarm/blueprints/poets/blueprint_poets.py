@@ -282,9 +282,8 @@ class PoetsBlueprint(TeamKindBase):
 
     """A literary blueprint defining a swarm of poet agents using SQLite instructions and agent-as-tool handoffs."""
     metadata: ClassVar[dict[str, Any]] = {
-        "name": "poets",
+        "name": "PoetsBlueprint",
         "title": "Poets: A Swarm of Literary Geniuses (SQLite)",
-        "category": "creative",
         "description": (
             "A swarm of agents embodying legendary poets, using SQLite for instructions, "
             "agent-as-tool for collaboration, and MCPs for creative augmentation."
@@ -307,7 +306,7 @@ class PoetsBlueprint(TeamKindBase):
 
     # Caches
     _openai_client_cache: dict[str, AsyncOpenAI] = {}
-    _model_instance_cache: dict[str, Model] = {}
+    _model_instance_cache: dict[tuple[str, str, str], Model] = {}
     _db_initialized = False
 
     def _init_db_and_load_data(self) -> None:
@@ -378,26 +377,45 @@ class PoetsBlueprint(TeamKindBase):
         """Retrieves or creates an LLM Model instance."""
         print(f"[DEBUG] Using LLM profile: {profile_name}")
         # ... (Implementation is the same as previous refactors) ...
-        if profile_name in self._model_instance_cache:
-            logger.debug(f"Using cached Model instance for profile '{profile_name}'.")
-            return self._model_instance_cache[profile_name]
         logger.debug(f"Creating new Model instance for profile '{profile_name}'.")
         profile_data = self.get_llm_profile(profile_name)
         if not profile_data:
             raise ValueError(f"Missing LLM profile '{profile_name}'.")
         provider = profile_data.get("provider", "openai").lower()
         model_name = profile_data.get("model")
-        if not model_name:
+        if not isinstance(model_name, str) or not model_name.strip() or "${" in model_name:
             raise ValueError(f"Missing 'model' in profile '{profile_name}'.")
-        from swarm.core.llm_provider import is_openai_chat_provider
+        from swarm.core.llm_provider import is_openai_chat_provider, is_privategpt_provider
+        if is_privategpt_provider(provider):
+            from swarm.core.privategpt_client import cached_privategpt_model
+
+            if not hasattr(self, "_model_instance_cache"):
+                self._model_instance_cache = {}
+            return cached_privategpt_model(
+                self._model_instance_cache, profile_name, profile_data
+            )
         if not is_openai_chat_provider(provider):
             raise ValueError(f"Unsupported provider: {provider}")
-        client_cache_key = f"{provider}_{profile_data.get('base_url')}"
+        # The credential is part of a client cache key. Keyed on provider and
+        # base URL alone, two profiles fronting one gateway — the normal shape
+        # for a single LiteLLM or router — collided on one cache entry, and the
+        # second profile's turn went out under the first profile's api_key.
+        # Nothing raised; it billed the wrong account or 401'd against the right
+        # one. client_identity digests the key so the two are distinguished
+        # without a secret sitting in a dict that outlives the turn.
+        from swarm.core.llm_provider import profile_client_kwargs
+
+        filtered_kwargs = profile_client_kwargs(profile_data)
+        from swarm.core.client_identity import client_identity
+        client_cache_key = client_identity(
+            provider, profile_data.get('base_url'), 'chat', profile_data.get('api_key')
+        )
+        # Profile names are mutable configuration, not model identities.
+        model_cache_key = (profile_name, model_name, client_cache_key)
+        if model_cache_key in self._model_instance_cache:
+            return self._model_instance_cache[model_cache_key]
         if client_cache_key not in self._openai_client_cache:
-             client_kwargs = { "api_key": profile_data.get("api_key"), "base_url": profile_data.get("base_url") }
-             filtered_kwargs = {k: v for k, v in client_kwargs.items() if v is not None}
-             log_kwargs = {k:v for k,v in filtered_kwargs.items() if k != 'api_key'}
-             logger.debug(f"Creating new AsyncOpenAI client for '{profile_name}': {log_kwargs}")
+             logger.debug("Creating %s SDK client for profile %r", provider, profile_name)
              try:
                  self._openai_client_cache[client_cache_key] = AsyncOpenAI(**filtered_kwargs)
              except Exception as e:
@@ -406,7 +424,7 @@ class PoetsBlueprint(TeamKindBase):
         logger.debug(f"Instantiating OpenAIChatCompletionsModel(model='{model_name}') for '{profile_name}'.")
         try:
             model_instance = OpenAIChatCompletionsModel(model=model_name, openai_client=client)
-            self._model_instance_cache[profile_name] = model_instance
+            self._model_instance_cache[model_cache_key] = model_instance
             return model_instance
         except Exception as e:
             raise ValueError(f"Failed to init LLM: {e}") from e

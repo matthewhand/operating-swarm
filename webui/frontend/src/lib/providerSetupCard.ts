@@ -12,7 +12,17 @@
  * {@link ../components/ProviderSetupCard} in its place. Malformed JSON, a
  * missing type, or a foreign `type` never yields a card — the fence then
  * renders as plain text rather than a broken form.
+ *
+ * #1827 — the preset **rows** are derived from the backend vendor catalogue, so
+ * this module no longer holds a vendor list. A preset is a catalogue row's
+ * presentation, not a claim about which model its configured endpoint serves.
  */
+import {
+  canonicalVendorKey,
+  enabledVendors,
+  vendorEnvHint,
+  type ProviderVendorCatalog,
+} from './providerVendors'
 
 export const PROVIDER_SETUP_FENCE = 'swarm-provider-setup'
 
@@ -33,23 +43,46 @@ export interface ProviderPreset {
   needsKey: boolean
 }
 
-/** Popular presets per #894 — cloud APIs and local/self-hosted gateways. */
-export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
-  { id: 'openai', label: 'OpenAI', group: 'cloud', baseUrl: 'https://api.openai.com/v1', defaultModel: 'gpt-4o', apiKeyEnv: 'OPENAI_API_KEY', needsKey: true },
-  { id: 'anthropic', label: 'Anthropic', group: 'cloud', baseUrl: 'https://api.anthropic.com/v1', defaultModel: 'claude-3-5-sonnet', apiKeyEnv: 'ANTHROPIC_API_KEY', needsKey: true },
-  { id: 'groq', label: 'Groq', group: 'cloud', baseUrl: 'https://api.groq.com/openai/v1', defaultModel: 'llama-3.3-70b-versatile', apiKeyEnv: 'GROQ_API_KEY', needsKey: true },
-  { id: 'openrouter', label: 'OpenRouter', group: 'cloud', baseUrl: 'https://openrouter.ai/api/v1', defaultModel: 'openai/gpt-4o', apiKeyEnv: 'OPENROUTER_API_KEY', needsKey: true },
-  { id: 'mistral', label: 'Mistral', group: 'cloud', baseUrl: 'https://api.mistral.ai/v1', defaultModel: 'mistral-large-latest', apiKeyEnv: 'MISTRAL_API_KEY', needsKey: true },
-  { id: 'ollama', label: 'Ollama', group: 'local', baseUrl: 'http://localhost:11434/v1', defaultModel: 'llama3.1:8b', apiKeyEnv: 'OLLAMA_API_KEY', needsKey: false },
-  { id: 'lmstudio', label: 'LM Studio', group: 'local', baseUrl: 'http://localhost:1234/v1', defaultModel: 'local-model', apiKeyEnv: 'LMSTUDIO_API_KEY', needsKey: false },
-  { id: 'vllm', label: 'vLLM', group: 'local', baseUrl: 'http://localhost:8000/v1', defaultModel: 'deepseek-r1', apiKeyEnv: 'VLLM_API_KEY', needsKey: false },
-  { id: 'openwebui', label: 'OpenWebUI', group: 'local', baseUrl: 'http://localhost:3000/api/v1', defaultModel: 'local-model', apiKeyEnv: 'OPENWEBUI_API_KEY', needsKey: false },
-  { id: 'localai', label: 'LocalAI', group: 'local', baseUrl: 'http://localhost:8080/v1', defaultModel: 'gpt-4o', apiKeyEnv: 'LOCALAI_API_KEY', needsKey: false },
-]
+/**
+ * No model is defaulted merely by selecting a vendor. An operator must choose
+ * a model from the live endpoint or enter a known exact model ID.
+ */
+export function presetDefaultModel(_vendorKey: string): string {
+  return ''
+}
 
-export function providerPresetById(id: string): ProviderPreset | null {
-  const needle = id.trim().toLowerCase()
-  return PROVIDER_PRESETS.find((preset) => preset.id === needle) ?? null
+/**
+ * Preset pills, derived from the backend catalogue.
+ *
+ * #1827: this replaces a hand-kept ten-row array that had drifted from the
+ * backend's vendor list (it listed `lmstudio`, which the backend did not know,
+ * and omitted vendors the backend did). The order is the catalogue's, so the
+ * two halves of the card cannot disagree about which vendors exist.
+ */
+export function providerPresets(
+  catalog: ProviderVendorCatalog | null | undefined,
+): ProviderPreset[] {
+  return enabledVendors(catalog)
+    // A gate is not a provider you onboard a chat bot against; System1 owns its
+    // own credential path and has no model for this form to pre-fill.
+    .filter((vendor) => !vendor.model_types.includes('categorizer'))
+    .map((vendor) => ({
+      id: vendor.key,
+      label: vendor.label,
+      group: vendor.group,
+      baseUrl: vendor.default_base_url,
+      defaultModel: presetDefaultModel(vendor.key),
+      apiKeyEnv: vendorEnvHint(catalog, vendor.key),
+      needsKey: vendor.needs_key,
+    }))
+}
+
+export function providerPresetById(
+  id: string,
+  catalog: ProviderVendorCatalog | null | undefined,
+): ProviderPreset | null {
+  const needle = canonicalVendorKey(catalog, id)
+  return providerPresets(catalog).find((preset) => preset.id === needle) ?? null
 }
 
 export function parseProviderSetupFence(text: string): {

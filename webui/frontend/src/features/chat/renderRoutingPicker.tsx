@@ -1,158 +1,74 @@
-/**
- * #856 slice K — the per-seat-kind routing picker factory, moved verbatim
- * from ChatPage (#836 unified footer, #755 team routing, REQ-904/#502 remote
- * decision point all preserved). ChatPage passes the closure names as props
- * and renders `renderRoutingPickerImpl(...)`.
- */
 import type * as React from 'react'
-import { selectWebGpuClientModel } from '../../lib/webgpuClientSeat'
-import { applySeatParamPatch, seatParamsForPick } from '../../lib/seatRouting'
+import { RemoteModelPicker } from './RemoteModelPicker'
+import { ModelSelect } from './ModelSelect'
+import { ApiExactModelPicker } from './ApiExactModelPicker'
+import { isOpaqueLabel } from '../../lib/selectedSessionLabel'
+import {
+  ALL_MEMBERS_TARGET as WHOLE_ROSTER_TARGET,
+  formatMemberSelectionCount,
+  isWholeRosterTarget,
+  memberSelectionCount,
+  memberTargetLabel,
+  soloMemberTarget,
+  splitMemberTarget,
+  toggleTeamMemberTarget,
+} from '../../lib/teamRosters'
 
 type Props = Record<string, any>
 
 export function renderRoutingPickerImpl(props: Props): React.ReactNode {
   const {
-    ADD_REMOTE_VALUE,
-    ALL_MEMBERS_TARGET,
-    MANAGE_CLI_VALUE,
-    MANAGE_TEAMS_HREF,
-    MANAGE_TEAMS_VALUE,
-    NavbarRoutingPicker,
-    allPaletteAgents,
-    apiModelOptionsFromProfiles,
-    applyApiRoutingChange,
-    applyCliRoutingChange,
-    applyRemoteRoutingChange,
-    capabilityCatalog,
-    warnBeforeEngineSwitch,
-    applyTeamMemberSessionParam,
-    availableCliModels,
-    bindingAgentId,
-    cliModelWarning,
-    cliModelsQuery,
-    composerOptionsForProvider,
-    composerProviders,
-    composerShowProvider,
-    composerSources,
-    companyRouteSource,
-    configuredRemoteRows,
-    currentCli,
-    currentCliModel,
-    discoveredClis,
-    foreignModelIds,
-    isApiAgent,
-    isCliAgent,
-    isRemoteAction,
-    llmProfilesQuery,
-    memberOptionLabel,
-    memberTarget,
-    navigateToPaletteAgent,
-    ombSelectedBotId,
-    openSettingsSheet,
-    persistAgentDropdownChoice,
-    persistedDropdown,
-    reconfigureProviderForSeat,
-    recordDropdownChange,
-    remoteAgentWarning,
-    remoteAgentsQuery,
-    remoteFromUrl,
-    remoteKinds,
-    remoteNavbarAgents,
-    remoteOptionLabel,
-    remoteSelectPlaceholder,
-    remotesCatalog,
-    resumeComposerSession,
-    saveAgentRemoteBinding,
-    selectedModelId,
-    selectedRemoteId,
-    selectedTeam,
-    sessionFromUrl,
-    setComposerSessionsOpen,
-    setMemberTarget,
-    setSearchParams,
-    setSelectedRemoteId,
-    showEmptyRemoteChrome,
-    showRemotesControl,
-    teamFromUrl,
+    ALL_MEMBERS_TARGET, MANAGE_TEAMS_HREF, MANAGE_TEAMS_VALUE, NavbarRoutingPicker,
+    apiChoices, applyApiRoutingChange, applyCliRoutingChange,
+    applyTeamMemberSessionParam, availableCliModels, capabilityCatalog,
+    composerShowProvider, currentCli, currentCliModel, isApiAgent, isCliAgent,
+    llmProfilesQuery, memberOptionLabel, memberTarget, recordDropdownChange,
+    selectedModelId, selectedTeam, setMemberTarget, setSearchParams,
+    showRemotesControl, teamFromUrl, warnBeforeEngineSwitch,
   } = props
-
-
-
   if (!composerShowProvider) return null
-  if (showRemotesControl && !showEmptyRemoteChrome) {
+  const renderTeamToControl = () => {
+    if (!teamFromUrl) return null
+    const members = selectedTeam?.members ?? []
+    const currentTarget = memberTarget || ALL_MEMBERS_TARGET
+    const applyTarget = (nextTarget: string) => {
+      setMemberTarget(nextTarget)
+      setSearchParams(
+        (prevParams: URLSearchParams) =>
+          applyTeamMemberSessionParam(prevParams, teamFromUrl, nextTarget),
+        { replace: true },
+      )
+      if (nextTarget !== currentTarget) {
+        recordDropdownChange(
+          'team',
+          memberTargetLabel(currentTarget, selectedTeam),
+          memberTargetLabel(nextTarget, selectedTeam),
+        )
+      }
+    }
     return (
-      <NavbarRoutingPicker
-        seatKind="remote"
-        aria-label="Remote"
-        placeholder={remoteSelectPlaceholder(configuredRemoteRows.length, selectedRemoteId)}
-        agents={configuredRemoteRows.map((remote: any) => ({
-          id: remote.id,
-          label: remoteOptionLabel(remote, remoteKinds(remotesCatalog)),
-          kind: 'remote' as const,
-        }))}
-        allAgents={allPaletteAgents}
-        onNavigateAgent={navigateToPaletteAgent}
-        onProviderReconfigure={reconfigureProviderForSeat}
-        selectedAgent={selectedRemoteId}
-        models={remoteNavbarAgents.map((row: any) => row.id)}
-        modelOptions={remoteNavbarAgents}
-        twoStage={{
-          providers: composerProviders,
-          getProviderOptions: (provider: string) =>
-            composerOptionsForProvider(composerSources, provider),
-          onSelectClientProvider: selectWebGpuClientModel,
-        }}
-        selectedModel={ombSelectedBotId || sessionFromUrl}
-        capabilityCatalog={capabilityCatalog}
-        onEngineSwitchWarning={warnBeforeEngineSwitch}
-        modelWarning={remoteAgentWarning}
-        modelWarningAction={
-          remoteAgentsQuery.isSuccess && remoteAgentsQuery.data?.ok === false
-            ? isRemoteAction(remoteAgentsQuery.data.action)
-              ? remoteAgentsQuery.data.action
-              : null
-            : null
-        }
-        footerAction={{
-          id: ADD_REMOTE_VALUE,
-          // #836: the picker is a cross-provider omnibus — the footer always
-          // names the unified Providers hub, not the active seat's section.
-          label: 'Manage providers',
-          onSelect: () => openSettingsSheet({ section: 'providers' }),
-        }}
-        onChange={(next: any) => {
-          const nextId = next.agent
-          setSelectedRemoteId(nextId)
-          // REQ-904 / #502: one decision point for both axes. A provider
-          // pick on a named agent is inert on the route; only an identity
-          // pick (viewing a remote seat) may navigate or reset the session.
-          const decision = applyRemoteRoutingChange({
-            next,
-            bindingAgentId,
-            remoteFromUrl,
-            configured: configuredRemoteRows,
-          })
-          if (decision.binding !== undefined) {
-            saveAgentRemoteBinding(bindingAgentId, decision.binding)
-            persistAgentDropdownChoice(bindingAgentId, {
-              remote: decision.binding?.id ?? '',
-            })
-          }
-          setSearchParams((prev: URLSearchParams) => {
-            let params = new URLSearchParams(prev)
-            if (decision.setRemote) {
-              params = applySeatParamPatch(
-                params,
-                seatParamsForPick('remote', decision.setRemote),
-              )
-            }
-            if (decision.setSession) params.set('session', decision.setSession)
-            else if (decision.deleteSession) params.delete('session')
-            return params
-          })
-        }}
-      />
+      <label className="inline-flex min-w-0 items-center gap-1.5 text-xs" data-testid="composer-team-to">
+        <span className="shrink-0 opacity-70">To:</span>
+        <select
+          aria-label="Team recipient"
+          className="select select-ghost select-xs max-w-40 rounded bg-transparent px-1 font-medium"
+          value={currentTarget}
+          onChange={(e) => applyTarget(e.target.value)}
+        >
+          <option value={ALL_MEMBERS_TARGET}>All members</option>
+          {members.map((member: any) => (
+            <option key={member.id} value={member.id}>{memberOptionLabel(member)}</option>
+          ))}
+        </select>
+      </label>
     )
+  }
+
+  if ((showRemotesControl && !props.showEmptyRemoteChrome) || (props.remoteFromUrl && !teamFromUrl)) {
+    return <>
+      {renderTeamToControl()}
+      {props.remoteModel?.enabled && <RemoteModelPicker state={props.remoteModel} variant="composer" />}
+    </>
   }
   if (teamFromUrl) {
     // #755: team member routing is the same composer picker every other
@@ -162,10 +78,29 @@ export function renderRoutingPickerImpl(props: Props): React.ReactNode {
     // #1445: reached only when remotes chrome is off — leftover AnythingLLM
     // kind no longer keeps showRemotesControl true on a regular team.
     const members = selectedTeam?.members ?? []
+    const memberIds = members.map((member: { id?: string }) => String(member?.id || ''))
+    const currentTarget = memberTarget || ALL_MEMBERS_TARGET
+    const addressedIds = splitMemberTarget(currentTarget)
+    const selection = memberSelectionCount(currentTarget, memberIds)
+    const applyMemberTarget = (nextTarget: string) => {
+      setMemberTarget(nextTarget)
+      setSearchParams(
+        (prevParams: URLSearchParams) =>
+          applyTeamMemberSessionParam(prevParams, teamFromUrl, nextTarget),
+        { replace: true },
+      )
+      if (nextTarget !== currentTarget) {
+        recordDropdownChange(
+          'team',
+          memberTargetLabel(currentTarget, selectedTeam),
+          memberTargetLabel(nextTarget, selectedTeam),
+        )
+      }
+    }
     return (
       <NavbarRoutingPicker
         seatKind="team"
-        aria-label="Team members"
+        aria-label="Team recipient"
         agents={[
           { id: ALL_MEMBERS_TARGET, label: 'All members', kind: 'team' as const },
           ...members.map((member: any) => ({
@@ -174,9 +109,27 @@ export function renderRoutingPickerImpl(props: Props): React.ReactNode {
             kind: 'team' as const,
           })),
         ]}
-        selectedAgent={memberTarget || ALL_MEMBERS_TARGET}
+        selectedAgent={currentTarget}
+        multiSelect={true}
+        selectedIds={addressedIds.length > 0 ? addressedIds : [ALL_MEMBERS_TARGET]}
+        memberRoster={{
+          selected: selection.selected,
+          total: selection.total,
+          selectAllDisabled: isWholeRosterTarget(currentTarget),
+          soloDisabled: selection.total === 0,
+          countLabel: formatMemberSelectionCount(selection),
+          onSelectAll: () => applyMemberTarget(WHOLE_ROSTER_TARGET),
+          onSolo: (highlightedId: string | undefined) =>
+            applyMemberTarget(soloMemberTarget(currentTarget, highlightedId, memberIds)),
+        }}
+        onToggleSelect={(option: { id?: string }) => {
+          applyMemberTarget(toggleTeamMemberTarget(currentTarget, String(option?.id || '')))
+        }}
         models={[]}
         selectedModel=""
+        // #1812: a team seat's provider is the roster; the closed chip names it
+        // beside the icon and shows the bound member as its agent.
+        providerLabel={String(selectedTeam?.name || teamFromUrl || '')}
         capabilityCatalog={capabilityCatalog}
         onEngineSwitchWarning={warnBeforeEngineSwitch}
         placeholder="Team"
@@ -208,81 +161,39 @@ export function renderRoutingPickerImpl(props: Props): React.ReactNode {
       />
     )
   }
-  if (isCliAgent) {
-    return (
-      <NavbarRoutingPicker
-        seatKind="cli"
-        aria-label="CLI"
-        agents={discoveredClis.map((cli: any) => ({ id: cli, label: cli, kind: 'cli' as const }))}
-        selectedAgent={currentCli}
-        models={availableCliModels}
-        foreignModelIds={foreignModelIds}
-        selectedModel={currentCliModel}
-        modelWarning={cliModelWarning}
-        preferredEffort={persistedDropdown.effort}
-        allAgents={allPaletteAgents}
-        onNavigateAgent={navigateToPaletteAgent}
-        onProviderReconfigure={reconfigureProviderForSeat}
-        capabilityCatalog={capabilityCatalog}
-        onEngineSwitchWarning={warnBeforeEngineSwitch}
-        loading={isCliAgent && (cliModelsQuery.isFetching || cliModelsQuery.isLoading)}
-        onTwoStageOpen={() => setComposerSessionsOpen(true)}
-        twoStage={{
-          providers: composerProviders,
-          getProviderOptions: (provider: any) =>
-            composerOptionsForProvider(composerSources, provider),
-          onResumeSession: resumeComposerSession,
-          onSelectClientProvider: selectWebGpuClientModel,
-        }}
-        footerAction={{
-          id: MANAGE_CLI_VALUE,
-          // #836: unified cross-provider footer (see remote branch above).
-          label: 'Manage providers',
-          onSelect: () => openSettingsSheet({ section: 'providers' }),
-        }}
-        onChange={applyCliRoutingChange}
-      />
-    )
-  }
-  if (isApiAgent) {
-    /* #108, #584: API seats route through LLM profiles, not host CLIs. */
-    return (
-      <NavbarRoutingPicker
-        seatKind="api"
-        aria-label="API"
-        agents={apiModelOptionsFromProfiles(
-          llmProfilesQuery.data?.profiles,
-          llmProfilesQuery.data?.default_llm_profile
-            ? [llmProfilesQuery.data.default_llm_profile]
-            : [],
-        ).map((opt: any) => ({ id: opt.id, label: opt.label, kind: 'api' as const }))}
-        allAgents={allPaletteAgents}
-        onNavigateAgent={navigateToPaletteAgent}
-        capabilityCatalog={capabilityCatalog}
-        onEngineSwitchWarning={warnBeforeEngineSwitch}
-        selectedAgent={
-          selectedModelId || llmProfilesQuery.data?.default_llm_profile || ''
+  const fallback = llmProfilesQuery?.data?.default_llm_profile
+  const choices: {id: string; label: string}[] = isCliAgent
+    ? (availableCliModels ?? []).map((id: string) => ({ id, label: id }))
+    : isApiAgent ? apiChoices ?? [] : []
+  const models = choices.filter(row => row.id && row.label && !isOpaqueLabel(row.label))
+  if (isApiAgent && !isCliAgent && props.customApiBase) return (
+    <ApiExactModelPicker key={props.customApiBase} models={models} profile={props.customApiBase}
+      custom={props.customApiModel || ''}
+      onProfile={id => applyApiRoutingChange({ profileId: id, previousId: props.customApiBase })}
+      onCustom={props.applyCustomApiModel} />
+  )
+  const piNativeDefault = isCliAgent && currentCli === 'pi'
+  if (!models.length && !piNativeDefault) return isCliAgent && props.cliModelWarning
+    ? <span role="status" data-testid="routing-model-warning" className="text-xs text-warning">{props.cliModelWarning}</span> : null
+  const current = isCliAgent ? currentCliModel : props.boundApiProfile ?? (selectedModelId || fallback)
+  const selected = piNativeDefault ? current || '' : models.some(row => row.id === current) ? current : ''
+  if (isCliAgent && !selected && !piNativeDefault) return null
+  return (
+    <ModelSelect className="select select-ghost" aria-label="Model"
+      label={models.find(row => row.id === selected)?.label || (piNativeDefault ? selected || "Provider default" : "Choose model")}
+      value={selected} onChange={event => {
+        const model = event.target.value
+        if (!models.some(row => row.id === model) && !(piNativeDefault && (model === '' || model === selected))) return
+        if (isCliAgent) {
+          applyCliRoutingChange({ changed: 'model', agent: currentCli, model, modelBase: model,
+            previous: { agent: currentCli, model: currentCliModel } })
+        } else {
+          applyApiRoutingChange({ profileId: model, previousId: current || '' })
         }
-        models={[]}
-        selectedModel=""
-        companyRouteSource={companyRouteSource || ''}
-        defaultAgent={llmProfilesQuery.data?.default_llm_profile || ''}
-        twoStage={{
-          providers: composerProviders,
-          getProviderOptions: (provider: any) =>
-            composerOptionsForProvider(composerSources, provider),
-          onSelectClientProvider: selectWebGpuClientModel,
-        }}
-        footerAction={{
-          id: '__manage_api__',
-          // #836: unified cross-provider footer (see remote branch above).
-          label: 'Manage providers',
-          onSelect: () => openSettingsSheet({ section: 'providers' }),
-        }}
-        onChange={applyApiRoutingChange}
-      />
-    )
-  }
-  return null
-
+      }}>
+      {piNativeDefault ? <option value="">Provider default</option> : !selected && <option value="" disabled>Choose model</option>}
+      {piNativeDefault && selected && !models.some(row => row.id === selected) && <option value={selected}>{selected}</option>}
+      {models.map(row => <option key={row.id} value={row.id}>{row.label}</option>)}
+    </ModelSelect>
+  )
 }

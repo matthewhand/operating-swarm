@@ -77,7 +77,7 @@ def test_action_error_degrades_honestly():
 
 
 def test_manager_exposes_browser_tools_only_when_capable():
-    capable = SandboxManager(config=SandboxConfig(backend_type="daytona"), backend=FakeBackend())
+    capable = SandboxManager(config=SandboxConfig(backend_type="mock"), backend=FakeBackend())
     names = set(capable.get_raw_tools())
     assert set(BROWSER_TOOL_NAMES) <= names
 
@@ -97,20 +97,25 @@ def test_ensure_script_still_installs_playwright_when_probe_fails(tmp_path):
     import subprocess
 
     from swarm.core.sandbox.browser import _ensure_script
+    from tests.helpers.swarm_subprocess import find_git_bash, to_posix_path
 
+    bash = find_git_bash() or "bash"
     marker = tmp_path / "pip-ran"
     wrapper = (
         "python() {\n"
         '  case "$1" in -m) cat >/dev/null; return 0;; esac\n'
         "  cat >/dev/null; return 3\n"
         "}\n"
-        f"pip() {{ touch {marker}; return 0; }}\n"
+        f'pip() {{ touch "{to_posix_path(marker)}"; return 0; }}\n'
         "curl() { return 0; }\n"
+        "mkdir() { return 0; }\n"
     )
     result = subprocess.run(
-        ["bash", "-c", wrapper + _ensure_script()],
+        [bash, "-c", wrapper + _ensure_script()],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     assert result.returncode == 0, result.stderr
     assert marker.is_file(), "lazy Playwright installer did not run"

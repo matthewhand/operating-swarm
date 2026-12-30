@@ -7,9 +7,9 @@ draft an ``ApiKindBase`` card. Persist happens when the user clicks
 Under the hood the seat is still an ``ApiKindBase`` Python class (ADR-005).
 Code stays hidden unless they ask to view / edit it.
 
-Deviation vs #562 / REQ-154: this is Support-only **blueprint/team create**
+Deviation vs REQ-154: this is Support-only **blueprint/team create**
 via the existing custom-library + rail seat path. Full Support/CoS
-create/archive (soft-delete, ~30d purge) stays on #562.
+create/archive (soft-delete, ~30d purge) is unchanged.
 """
 
 from __future__ import annotations
@@ -27,6 +27,8 @@ logger = logging.getLogger(__name__)
 
 SUPPORT_NL_FIXTURE = "SUPPORT_NL_BLUEPRINT_NO_USER_PYTHON"
 SUPPORT_NL_SOURCE = "support-nl"
+NAMED_TEAM_SOURCE = "support-nl-named-team"
+NAMED_TEAM_TEMPLATE = "named_pipeline"
 SUPPORT_NL_FENCE = "swarm-nl-blueprint"
 TEAM_PURPOSE_QUESTION_ID = "team-purpose"
 ADD_AS_AGENT_LABEL = "Add as agent"
@@ -88,7 +90,7 @@ class CreatedNlBlueprint:
             "graphLabel": self.spec.graph_label,
             "edges": [list(edge) for edge in self.spec.edges],
             "template": self.spec.template,
-            "source": SUPPORT_NL_SOURCE,
+            "source": NAMED_TEAM_SOURCE if self.spec.template == NAMED_TEAM_TEMPLATE else SUPPORT_NL_SOURCE,
             "fixture": SUPPORT_NL_FIXTURE,
             "userWrotePython": False,
             "description": self.spec.description,
@@ -123,7 +125,7 @@ class CreatedNlBlueprint:
             "Code stays hidden unless you choose **View code**.",
             "",
             f"```{SUPPORT_NL_FENCE}",
-            json.dumps(self.card_payload(), indent=2),
+            json.dumps(self.card_payload(), indent=2).replace("`", r"\u0060"),
             "```",
         ]
         if include_code_fence:
@@ -305,7 +307,7 @@ def persist_custom_item(item: dict[str, Any], *, disk: bool | None = None) -> di
         logger.warning("NL blueprint registry persist failed for %s", stamped.get("id"), exc_info=True)
 
     # Invalidate blueprint discovery cache so get_available_blueprints sees the
-    # new seat immediately (#723 shared helper).
+    # new seat immediately (shared helper).
     try:
         from swarm.views.utils import invalidate_blueprint_meta_cache
 
@@ -316,12 +318,106 @@ def persist_custom_item(item: dict[str, Any], *, disk: bool | None = None) -> di
     return stamped
 
 
+_NAMED_TEAM = re.compile(
+    r"(?:please +)?(?:create|build|make|set up) +(?:a +)?team +(?:named|called)\b",
+    re.IGNORECASE,
+)
+_NAMED_PIPELINE = re.compile(
+    r"""\s+["']?(?P<title>[A-Za-z][A-Za-z0-9 _-]{0,78}?)["']?"""
+    r" +with +(?P<count>[2-8]|two|three|four|five|six|seven|eight) +members\s*:"
+    r"\s*(?P<members>[A-Za-z][A-Za-z ,_-]{1,240}?)\.\s*"
+    r"use +(?:a +)?(?:defined +)?sequential +handoffs?\s*:"
+    r"\s*(?P<duties>[^.\n]{1,750}?)\."
+    r"(?:\s*create the team configuration only[;.])?"
+    r"(?:\s*do not launch a project or execute work(?: yet)?\.)?",
+    re.IGNORECASE,
+)
+_LIST_SEPARATOR = re.compile(r",\s*(?:and\s+)?|\s+and\s+", re.IGNORECASE)
+
+
+def _explicit_sequential_steps(
+    match: re.Match[str],
+) -> tuple[tuple[str, str], ...]:
+    labels = [part.strip().title() for part in _LIST_SEPARATOR.split(match["members"])]
+    count = match["count"].lower()
+    expected = int(count) if count.isdigit() else _NUMBER_WORDS[count]
+    if len(labels) != expected or len(set(labels)) != expected or not all(labels):
+        return ()
+
+    assignments = [part.strip() for part in match["duties"].split(",")]
+    if len(assignments) != expected:
+        return ()
+    steps = []
+    for label, assignment in zip(labels, assignments):
+        aliases = (label, "BA") if label == "Business Analyst" else (label,)
+        role = "|".join(re.escape(alias) for alias in aliases)
+        duty = re.fullmatch(rf"(?:and +)?(?:{role}) +(.+)", assignment, re.IGNORECASE)
+        if not duty:
+            return ()
+        steps.append((label, duty[1].strip()))
+    return tuple(steps)
+
+def draft_explicit_team_request(
+    user_text: str,
+    messages: list[dict[str, Any]] | None = None,
+) -> str | None:
+    """Handle bounded team creation from the latest user turn, without inference."""
+    text = (user_text or "").strip()
+    if text.casefold().rstrip(".!?") == "create a team":
+        return socratic_team_design_question()
+
+    prefix = _NAMED_TEAM.match(text)
+    if not prefix:
+        if _assistant_asked_team_purpose(messages) and map_team_purpose_answer(text):
+            return nl_create_or_socratic(text, messages)
+        return None
+    match = _NAMED_PIPELINE.fullmatch(text, prefix.end()) if len(text) <= 1024 else None
+    steps = _explicit_sequential_steps(match) if match else ()
+    if not match or not steps:
+        return format_decision_question(
+            ask="What are the team members and their handoff order?",
+            choices=list(TEAM_PURPOSE_CHOICES),
+            other="Give the team name, list its members in order, and state each member’s duty",
+            question_id=TEAM_PURPOSE_QUESTION_ID,
+        )
+
+    title = match["title"].strip()
+    ident = slugify_blueprint_id(title)
+    names = tuple(name for name, _ in steps)
+    next_roles = (*names[1:], None)
+    roster = tuple(
+        (
+            name,
+            f"{name} {duty}. "
+            + (f"When ready, hand off to {following}." if following else "Finish and report the result."),
+        )
+        for (name, duty), following in zip(steps, next_roles)
+    )
+    spec = NlBlueprintSpec(
+        template=NAMED_TEAM_TEMPLATE,
+        blueprint_id=ident,
+        title=title,
+        description="Sequential team configuration",
+        graph_label=" → ".join(names),
+        edges=tuple(zip(names, names[1:])),
+        class_name=class_name_for_id(ident),
+        roster=roster,
+    )
+    return CreatedNlBlueprint(
+        spec=spec,
+        code=render_spec_python(spec),
+        usable=False,
+        chat_href=f"/chat?blueprint={ident}",
+        persisted=False,
+    ).user_reply()
+
+
 def create_nl_blueprint(prompt: str, *, persist: bool = False) -> CreatedNlBlueprint:
     """Draft (default) or persist a team/workflow from NL. No user-written Python."""
     template = interpret_nl(prompt)
     draft = _spec_for_template(template)
     blueprint_id = unique_blueprint_id(draft.blueprint_id)
-    # #750: creative asks ("3 philosophers, each reinterpreting the previous")
+    # creative asks ("3 philosophers, each reinterpreting the previous")
     # derive a roster spec instead of collapsing onto the canned First Team.
     derived = derive_spec_from_prompt(prompt)
     if derived is not None and template == TEMPLATE_TEAM:
@@ -377,7 +473,7 @@ def wants_nl_create(user_text: str) -> bool:
         )
     ):
         return False
-    # #750: creative team asks — "3 philosophers, each reinterpreting the
+    # creative team asks — "3 philosophers, each reinterpreting the
     # previous", "council of 4 critics", "squad of two poets". A create/build
     # verb near a buildable noun is an ask; docs questions are not.
     if _CREATE_TEAM_RE.search(lowered):
@@ -423,7 +519,7 @@ def nl_design_is_specified(user_text: str) -> bool:
     text = (user_text or "").strip().lower()
     if not text:
         return False
-    # #750: a parseable count+role ask ("3 philosophers") is specified —
+    # a parseable count+role ask ("3 philosophers") is specified —
     # derive the roster rather than interrogating the user further.
     if derive_spec_from_prompt(text) is not None:
         return True
@@ -517,12 +613,12 @@ from swarm.core.kind_bases import ApiKindBase
 
 
 class {class_name}(ApiKindBase):
-    """{title}. Built by Support from the discussion (#750)."""
+    """Team configuration generated by Support."""
 
     metadata: ClassVar[dict[str, Any]] = {{
         "name": "{blueprint_id}",
-        "title": "{title}",
-        "description": "{description}",
+        "title": {title!r},
+        "description": {description!r},
         "version": "0.1.0",
         "tags": ["support-nl", "team", "derived"],
         "rail": True,
@@ -625,7 +721,7 @@ def _parse_count_role(lowered: str) -> tuple[int, str] | None:
 
 
 def derive_spec_from_prompt(prompt: str) -> NlBlueprintSpec | None:
-    """Heuristic NL → roster+edges spec (#750 deterministic fallback).
+    """Heuristic NL → roster+edges spec (deterministic fallback).
 
     Parses "N <role>s" (digits or words) plus topology cues: "each
     reinterprets the previous" → reinterpretation chain; "in a loop" →
@@ -724,7 +820,7 @@ def render_spec_python(spec: NlBlueprintSpec) -> str:
 def spec_from_roster_payload(
     payload: dict[str, Any],
 ) -> tuple[NlBlueprintSpec, list[str]]:
-    """Validate an inference-tool roster payload into a spec (#750).
+    """Validate an inference-tool roster payload into a spec.
 
     Returns ``(spec, errors)`` — errors non-empty means the payload was
     rejected (bad edges, empty roster, oversize roster).
@@ -800,7 +896,7 @@ def synthesize_from_roster_payload(payload: dict[str, Any]) -> str:
     """The ``create_blueprint`` tool handler: inference designs, this executes.
 
     Validates the model-provided roster/edges, generates the ApiKindBase
-    class, persists the seat (usable immediately — #723 invalidation), and
+    class, persists the seat (usable immediately — invalidation), and
     returns the transcript card. Errors come back as text for the model to
     relay or retry.
     """

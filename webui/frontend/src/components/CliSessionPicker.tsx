@@ -1,13 +1,19 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { History, Plus, Search } from 'lucide-react'
 import { openSettingsSheet } from './settings/kernel'
 import {
+  cliSessionPickerStatus,
   filterCliSessions,
   formatActivityAge,
   looksLikeSessionId,
   sanitizeCliSessionId,
+  workspaceGroup,
+  workspaceGroupLabels,
   type CliProviderSession,
+  type CliSessionListState,
 } from '../lib/cliSessions'
+import { sessionDisplay, sessionPath } from '../lib/sessionDisplay'
 import { OverlayFocusTrap } from './OverlayFocusTrap'
 
 export interface CliSessionPickerProps {
@@ -15,15 +21,23 @@ export interface CliSessionPickerProps {
   agentName: string
   cli: string
   sessions: readonly CliProviderSession[]
-  canList: boolean
-  emptyReason?: string | null
-  loading?: boolean
+  workspaceFolder?: string
+  selectedFolder?: string
   continueTargets?: readonly string[]
   onClose: () => void
   onSelect: (session: CliProviderSession) => void
   onStartNew: () => void
   onContinueOn?: (session: CliProviderSession, targetCli: string) => void
   onManageSession?: () => void
+  /**
+   * Why the list is what it is — resolved by `cliSessionListState` from the
+   * owning query module, so the header switcher and the rail cannot disagree
+   * about the same response. It replaces this component's former
+   * `canList` / `emptyReason` / `loading` triple: that inference answered "the
+   * request failed" with the catalog's `paste-only` sentence, and treated the
+   * first frame of every open as a finished empty list.
+   */
+  listState: CliSessionListState
 }
 
 /**
@@ -36,18 +50,19 @@ export default function CliSessionPicker({
   agentName,
   cli,
   sessions,
-  canList,
-  emptyReason,
-  loading = false,
+  workspaceFolder,
+  selectedFolder,
   continueTargets = [],
   onClose,
   onSelect,
   onStartNew,
   onContinueOn,
   onManageSession,
+  listState,
 }: CliSessionPickerProps) {
   const [query, setQuery] = useState('')
   const [activeIdx, setActiveIdx] = useState(0)
+  const [pageSize, setPageSize] = useState(50)
   const inputRef = useRef<HTMLInputElement | null>(null)
 
   const pasted = useMemo(() => sanitizeCliSessionId(query), [query])
@@ -55,13 +70,16 @@ export default function CliSessionPicker({
   // Paste-id is for an arbitrary id that is not already in the list. If the
   // query matches existing title/snippet/id rows, treat it as a filter only.
   const showPaste =
+    workspaceFolder === undefined &&
     Boolean(pasted) &&
     looksLikeSessionId(query) &&
     !sessions.some((row) => row.id === pasted) &&
     visible.length === 0
 
+  const groupFolder = workspaceFolder ?? (selectedFolder && sessions.some(sessionPath) ? selectedFolder : undefined)
   const rows = useMemo(() => {
     const list = [...visible]
+    if (groupFolder !== undefined) list.sort((a, b) => workspaceGroup(a, groupFolder) - workspaceGroup(b, groupFolder))
     if (showPaste && pasted) {
       list.unshift({
         id: pasted,
@@ -72,10 +90,11 @@ export default function CliSessionPicker({
       })
     }
     return list
-  }, [pasted, showPaste, visible])
+  }, [pasted, showPaste, visible, groupFolder])
 
   useEffect(() => {
     setActiveIdx(0)
+    setPageSize(50)
   }, [query, open, sessions])
 
   useEffect(() => {
@@ -110,7 +129,7 @@ export default function CliSessionPicker({
   const activeIdxRef = useRef(activeIdx)
   activeIdxRef.current = activeIdx
   const rowsRef = useRef(rows)
-  rowsRef.current = rows
+  rowsRef.current = rows.slice(0, pageSize)
 
   useEffect(() => {
     if (!open) return
@@ -121,6 +140,10 @@ export default function CliSessionPicker({
         onClose()
         return
       }
+      // Only the search combobox owns list navigation. Native Enter on the
+      // footer buttons/select must activate that control, never a highlighted
+      // session (and IME composition must not prematurely select a session).
+      if (event.target !== inputRef.current || event.isComposing) return
       if (event.key === 'ArrowDown') {
         event.preventDefault()
         setActiveIdx((i) => Math.min(i + 1, Math.max(0, items.length - 1)))
@@ -156,17 +179,20 @@ export default function CliSessionPicker({
   if (!open) return null
 
   const label = `${agentName} sessions`
-  const emptyCopy =
-    loading
-      ? 'Loading sessions…'
-      : emptyReason || (canList ? 'No sessions found' : "This CLI can't list sessions")
+  // `visible.length`, not `rows.length`: the paste-id row is an ACTION the
+  // operator typed, not a session the store returned, so it must not turn a
+  // "your filter matched nothing" into "this CLI has one session".
+  const status = cliSessionPickerStatus(listState, visible.length, query)
 
-  return (
-    <OverlayFocusTrap onClose={onClose} initialFocus={() => inputRef.current}>
+  // The explicit Escape handler above owns dismissal. Focus-trap cleanup
+  // during a suspended render must not close an open history picker.
+  return createPortal(
+    <OverlayFocusTrap initialFocus={() => inputRef.current}>
     <div
       className="os-search-overlay"
       data-testid="os-cli-session-picker"
       data-session-picker="true"
+      data-portal="body"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) onClose()
       }}
@@ -180,7 +206,7 @@ export default function CliSessionPicker({
             type="search"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="Search or paste a session id"
+            placeholder={workspaceFolder === undefined ? "Search or paste a session id" : "Search sessions"}
             aria-label={`Filter ${agentName} sessions`}
             aria-controls="os-cli-session-results"
             aria-activedescendant={
@@ -201,18 +227,32 @@ export default function CliSessionPicker({
           className="os-search-palette__list"
         >
           {rows.length === 0 ? (
-            <li className="os-search-empty" data-testid="cli-session-empty">
-              {emptyCopy}
-            </li>
+            status ? (
+              <li
+                role="status"
+                aria-live="polite"
+                data-testid="os-cli-session-list-status"
+                data-status={status.status}
+                className="os-search-empty"
+              >
+                {status.label}
+              </li>
+            ) : null
           ) : (
-            rows.map((row, idx) => {
+            rows.slice(0, pageSize).map((row, idx) => {
               const age = formatActivityAge(row.updated_at)
+              const display = sessionDisplay(row)
+              const group = groupFolder === undefined || showPaste ? undefined : workspaceGroup(row, groupFolder)
+              const previousGroup = groupFolder === undefined || idx === 0 ? undefined : workspaceGroup(rows[idx - 1], groupFolder)
               return (
+                <Fragment key={row.id}>
+                {group !== undefined && group !== previousGroup &&
+                  <li role="presentation" className="px-3 py-1 text-xs opacity-70">{workspaceGroupLabels[group]}</li>}
                 <li
-                  key={row.id}
                   id={`os-cli-session-row-${row.id}`}
                   role="option"
                   aria-selected={idx === activeIdx}
+                  style={{ paddingBlock: '0.3rem', minHeight: 44 }}
                   data-session-id={row.id}
                   data-source={row.source}
                   className={
@@ -224,17 +264,34 @@ export default function CliSessionPicker({
                 >
                   <History className="h-4 w-4 shrink-0 opacity-60" aria-hidden="true" />
                   <span className="min-w-0 flex-1">
-                    <span className="os-search-row__name">{row.title}</span>
-                    <span className="os-search-row__desc">
-                      {age ? `${age}` : row.source === 'provider' ? 'Provider' : 'Swarm'}
-                      {row.snippet ? ` · ${row.snippet}` : ''}
+                    <span className="os-search-row__name truncate">{showPaste ? row.title : display.title}</span>
+                    <span className="os-search-row__desc" title={display.path || undefined}>
+                      {[age || (row.source === 'provider' ? 'Provider' : 'Swarm'), display.path,
+                        showPaste ? row.snippet : display.snippet].filter(Boolean).join(' · ')}
                     </span>
                   </span>
                 </li>
+                </Fragment>
               )
             })
           )}
+          {rows.length > 0 && status ? (
+            <li
+              role="status"
+              aria-live="polite"
+              data-testid="os-cli-session-list-status"
+              data-status={status.status}
+              className="os-search-empty"
+            >
+              {status.label}
+            </li>
+          ) : null}
         </ul>
+        {rows.length > pageSize && (
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setPageSize(n => n + 50)}>
+            Show more sessions ({pageSize} of {rows.length})
+          </button>
+        )}
         <div
           role="separator"
           className="border-t border-base-300"
@@ -243,7 +300,7 @@ export default function CliSessionPicker({
         <div className="flex flex-wrap items-center gap-2 px-3 py-2">
           <button
             type="button"
-            className="btn btn-ghost btn-xs gap-1 text-xs"
+            className="btn btn-ghost btn-xs min-h-[44px] min-w-[44px] gap-1 text-xs"
             data-testid="cli-session-start-new"
             onClick={startNew}
           >
@@ -281,7 +338,7 @@ export default function CliSessionPicker({
           ) : null}
           <button
             type="button"
-            className="btn btn-ghost btn-xs ms-auto text-xs"
+            className="btn btn-ghost btn-xs min-h-[44px] min-w-[44px] ms-auto text-xs"
             data-testid="cli-session-manage"
             onClick={manageSession}
           >
@@ -290,6 +347,7 @@ export default function CliSessionPicker({
         </div>
       </div>
     </div>
-    </OverlayFocusTrap>
+    </OverlayFocusTrap>,
+    document.body,
   )
 }

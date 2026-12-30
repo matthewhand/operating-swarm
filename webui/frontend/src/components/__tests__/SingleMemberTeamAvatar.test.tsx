@@ -9,6 +9,7 @@ describe('REQ-216: Remote/team stack — normal avatar if 1 member; mini stack o
 
   beforeEach(() => {
     localStorage.clear()
+    localStorage.setItem('swarm_experimental_group_chats_in_rail', 'on')
     queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     })
@@ -134,7 +135,7 @@ describe('REQ-216: Remote/team stack — normal avatar if 1 member; mini stack o
     expect(within(solo).queryByText(/^\+\d+$/)).not.toBeInTheDocument()
   })
 
-  it('#1362: a 2-member group chat row shows two circle faces, no remainder', async () => {
+  it('#1362: a 2-member group row shows two circle faces, no remainder', async () => {
     render(
       <QueryClientProvider client={queryClient}>
         <MemoryRouter>
@@ -194,7 +195,7 @@ describe('REQ-216: Remote/team stack — normal avatar if 1 member; mini stack o
     expect(within(duoRemote).getByTestId('team-remainder')).toHaveTextContent('+1')
   })
 
-  it('#1362: a 4-member group chat row is three circle faces + a remainder of 1', async () => {
+  it('#1362: a 4-member group row is three circle faces + a remainder of 1', async () => {
     render(
       <QueryClientProvider client={queryClient}>
         <MemoryRouter>

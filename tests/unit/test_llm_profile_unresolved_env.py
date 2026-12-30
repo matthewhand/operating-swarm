@@ -63,15 +63,20 @@ def _placeholder_config() -> dict:
 _OVERRIDE_ENV_VARS = (
     "LITELLM_BASE_URL",
     "LITELLM_API_KEY",
+    "LITELLM_MASTER_KEY",
     "LITELLM_MODEL",
     "DEFAULT_LLM",
     "OPENAI_BASE_URL",
     "OPENAI_API_KEY",
     "OPENAI_API_BASE",
+    "OPENAI_MODEL",
+    "OPENAI_COMPAT_MODEL",
+    "OPENAI_COMPAT_API_BASE",
+    "OPENAI_COMPAT_API_KEY",
 )
 
 
-@pytest.fixture
+@pytest.fixture(autouse=True)
 def unset_litellm_env(monkeypatch):
     """Hermetic: the placeholders under test resolve only if these are set.
 
@@ -176,7 +181,7 @@ def test_drop_unresolved_env_values_catches_a_placeholder_inside_a_url():
 
 def test_resolver_drops_placeholders_and_names_the_variables(unset_litellm_env, monkeypatch):
     # ``swarm.config`` has its own handler with propagate off, so capture the
-    # call rather than relying on caplog (same idiom as tests/blueprints).
+    # call rather than relying on caplog (same idiom as tests/unit/blueprints).
     warned: list[str] = []
     original = logging.Logger.warning
 
@@ -225,9 +230,8 @@ def test_resolver_leaves_literal_values_untouched(unset_litellm_env):
 def test_resolver_deliberately_keeps_a_placeholder_model(unset_litellm_env):
     """Documented scope: only api_key/base_url are dropped.
 
-    A bad ``model`` fails at request time with the model name quoted back, so it
-    already names the offending value — dropping it to ``None`` would replace a
-    clear error with a vaguer one.
+    Keep the unresolved model available for diagnostics. Model factories reject
+    it before constructing a client instead of guessing another model.
     """
     config = {
         "llm": {
@@ -241,15 +245,13 @@ def test_resolver_deliberately_keeps_a_placeholder_model(unset_litellm_env):
     assert get_resolved_llm_profile(config, "default")["model"] == "${DEFAULT_LLM}"
 
 
-def test_env_model_override_wins_on_the_resolved_copy_but_not_the_named_model(
+def test_explicit_model_wins_on_both_resolved_copy_and_named_model(
     unset_litellm_env, monkeypatch
 ):
-    """Pins the interplay the rest of this file deliberately clears away.
+    """The resolver and factory agree: an explicit model owns its routing.
 
-    ``_apply_litellm_overrides`` is env-first by design (see
-    ``tests/core/test_llm_provider.py``), so the resolved copy carries the env
-    model; ``named_profile_model`` is how a named profile recovers its own. The
-    unresolved-placeholder guard is independent of that override.
+    This replaces the old assertion that env could overwrite a resolved model
+    while a later helper recovered the original named value.
     """
     config = _placeholder_config()
     monkeypatch.setenv("LITELLM_MODEL", "auxiliary")
@@ -257,15 +259,18 @@ def test_env_model_override_wins_on_the_resolved_copy_but_not_the_named_model(
 
     resolved = get_resolved_llm_profile(config, "default")
 
-    assert resolved["model"] == "auxiliary"
+    assert resolved["model"] == config["llm"]["default"]["model"]
     assert named_profile_model(config, "default", resolved) == "gpt-4o-mini"
-    # The guard still fires: the env override does not resurrect a placeholder.
+    # Model defaults never resurrect unresolved endpoint/key references.
     assert "api_key" not in resolved
     assert "base_url" not in resolved
 
 
-def test_model_instance_never_hands_a_placeholder_to_the_client(unset_litellm_env, monkeypatch):
-    """The end that matters: these values must not become client kwargs."""
+@pytest.mark.parametrize("missing_field", ["base_url", "api_key"])
+def test_model_instance_rejects_unresolved_connection_before_client(
+    unset_litellm_env, monkeypatch, missing_field
+):
+    """Missing references cannot activate the SDK's ambient OpenAI fallback."""
     captured: dict[str, Any] = {}
 
     class _Client:
@@ -282,12 +287,37 @@ def test_model_instance_never_hands_a_placeholder_to_the_client(unset_litellm_en
     monkeypatch.setattr(
         "agents.models.openai_chatcompletions.OpenAIChatCompletionsModel", _Model
     )
+    monkeypatch.setenv("OPENAI_API_KEY", "other-provider-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://other.invalid/v1")
+    config = _placeholder_config()
+    profile = config["llm"]["default"]
+    profile["provider"] = "openai_compat"
+    profile["base_url"] = "https://configured.invalid/v1"
+    profile["api_key"] = "configured-key"
+    profile[missing_field] = "${UNSET_PROFILE_VALUE}"
+    monkeypatch.delenv("UNSET_PROFILE_VALUE", raising=False)
 
-    bp = _TinyBlueprint(blueprint_id="unresolved_env_stub", config=_placeholder_config())
-    bp._get_model_instance("default")
+    bp = _TinyBlueprint(blueprint_id="unresolved_env_stub", config=config)
+    with pytest.raises(ValueError, match=missing_field):
+        bp._get_model_instance("default")
 
-    # No bogus URL, and no placeholder masquerading as a key — omitting api_key
-    # also lets the SDK's own OPENAI_API_KEY lookup apply.
-    assert "base_url" not in captured["kwargs"]
-    assert "api_key" not in captured["kwargs"]
-    assert captured["model"] == "gpt-4o-mini"
+    assert captured == {}
+
+
+def test_model_instance_rejects_unresolved_model_before_client(monkeypatch):
+    import openai
+
+    def unexpected_client(**_kwargs):
+        pytest.fail("An unresolved model must fail before SDK construction")
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", unexpected_client)
+    monkeypatch.delenv("UNSET_PROFILE_MODEL", raising=False)
+    config = _placeholder_config()
+    config["llm"]["default"].update(
+        model="${UNSET_PROFILE_MODEL}",
+        base_url="https://configured.invalid/v1",
+        api_key="configured-key",
+    )
+    bp = _TinyBlueprint(blueprint_id="unresolved_env_stub", config=config)
+    with pytest.raises(ValueError, match="model"):
+        bp._get_model_instance("default")

@@ -19,9 +19,12 @@ def test_mcp_server_config_parsing():
         },
         "settings": {"active_mcp": "default"}
     }
-    with tempfile.NamedTemporaryFile(suffix='.json') as tmp:
-        Path(tmp.name).write_text(str(config).replace("'", '"'))
-        loaded = config_loader.load_config(Path(tmp.name))
+    tmp = tempfile.NamedTemporaryFile(mode='w', suffix='.json', encoding='utf-8', delete=False)
+    tmp_path = Path(tmp.name)
+    try:
+        tmp.write(str(config).replace("'", '"'))
+        tmp.close()
+        loaded = config_loader.load_config(tmp_path)
         # Should parse both servers
         assert "default" in loaded["mcp_servers"]
         assert loaded["mcp_servers"]["default"]["url"] == "https://mcp.example.com"
@@ -29,6 +32,8 @@ def test_mcp_server_config_parsing():
         # Should be able to select the active MCP server
         active = loaded["mcp_servers"][loaded["settings"]["active_mcp"]]
         assert active["api_key"].startswith("sk-")
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 def test_mcp_server_add_remove_and_edge_cases():
     config = {
@@ -38,9 +43,11 @@ def test_mcp_server_add_remove_and_edge_cases():
         },
         "settings": {"active_mcp": "default"}
     }
-    with tempfile.NamedTemporaryFile(suffix='.json') as tmp:
-        config_path = Path(tmp.name)
-        config_path.write_text(str(config).replace("'", '"'))
+    tmp = tempfile.NamedTemporaryFile(mode='w', suffix='.json', encoding='utf-8', delete=False)
+    config_path = Path(tmp.name)
+    try:
+        tmp.write(str(config).replace("'", '"'))
+        tmp.close()
         loaded = config_loader.load_config(config_path)
         # Add a new MCP server
         loaded["mcp_servers"]["new"] = {"url": "https://new.example.com", "api_key": "sk-new"}
@@ -48,6 +55,8 @@ def test_mcp_server_add_remove_and_edge_cases():
         assert loaded["mcp_servers"]["new"]["url"] == "https://new.example.com"
         # Remove an MCP server
         del loaded["mcp_servers"]["default"]
+    finally:
+        config_path.unlink(missing_ok=True)
         assert "default" not in loaded["mcp_servers"]
         # Edge: missing api_key
         loaded["mcp_servers"]["bad"] = {"url": "https://bad.example.com"}

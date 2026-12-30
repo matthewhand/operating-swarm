@@ -1,3 +1,4 @@
+import { Link } from 'react-router-dom'
 import { Badge, Button, Card } from './DaisyUI'
 import {
   resolveOpenInAction,
@@ -7,6 +8,7 @@ import {
 } from '../lib/teammateTask'
 
 export interface TeammateTaskCardProps {
+  groupHref?: string
   event: TeammateTaskEvent
   context: OpenInContext
 }
@@ -22,7 +24,7 @@ function statusBadgeType(status: string | undefined): 'info' | 'success' | 'neut
  * Thread chrome for a team task whose worker is a configured remote (REQ-84).
  * Open in {Kind} uses the remotes catalog — never a guessed host, never OMB.
  */
-export function TeammateTaskCard({ event, context }: TeammateTaskCardProps) {
+export function TeammateTaskCard({ event, context, groupHref }: TeammateTaskCardProps) {
   const action = resolveOpenInAction(event, context)
   const status = (event.status || '').trim()
 
@@ -48,6 +50,7 @@ export function TeammateTaskCard({ event, context }: TeammateTaskCardProps) {
         </p>
       ) : null}
       <div className="os-teammate-task-card__actions card-actions justify-end mt-2 flex flex-wrap gap-2">
+        {groupHref ? <Link className="btn btn-ghost min-h-11" to={groupHref}>Open group chat</Link> : null}
         {action?.kind === 'link' ? (
           <a
             className="btn btn-primary btn-sm"

@@ -8,7 +8,7 @@ Each skill lives under a namespace named after its upstream source.
 | Namespace | Upstream | License | Notes |
 |---|---|---|---|
 | `skills/ecc/` | [affaan-m/everything-claude-code](https://github.com/affaan-m/everything-claude-code) | ✅ MIT | see root [`LICENSE`](./LICENSE) |
-| `skills/mattpocock/` | [mattpocock/skills](https://github.com/mattpocock/skills) | ✅ MIT | see [`skills/mattpocock/LICENSE`](./skills/mattpocock/LICENSE) |
+| `skills/mattpocock/` | [mattpocock/skills](https://github.com/mattpocock/skills) | ✅ MIT | see `skills/mattpocock/LICENSE` |
 | `rules/common/` | [affaan-m/everything-claude-code](https://github.com/affaan-m/everything-claude-code) | ✅ MIT | |
 | `agents/` | [affaan-m/everything-claude-code](https://github.com/affaan-m/everything-claude-code) | ✅ MIT | |
 

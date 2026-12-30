@@ -35,6 +35,19 @@ function openAgentEditorTab(name: string | RegExp) {
   fireEvent.click(within(screen.getByTestId('agent-editor-tabs')).getByRole('tab', { name }))
 }
 
+/**
+ * #1819 — the editor's model control is the searchable catalog, not a native
+ * `<select>`, so its options are `role="option"` rows rather than `<option>`
+ * children. The claim each of the three tests below makes is about **which ids
+ * reach the control** and which namespace they came from; the element they are read
+ * off is not part of that claim, and asserting on `<select>` shape would have
+ * passed on a control offering everything.
+ */
+async function openModelCatalog(dialog: HTMLElement) {
+  fireEvent.click(within(dialog).getByTestId('agent-model-catalog-trigger'))
+  return within(await within(dialog).findByRole('listbox', { name: 'Models' }))
+}
+
 function renderEditor(agentId: string) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
   return render(
@@ -93,17 +106,15 @@ describe('AgentEditor — API seat never lists CLI model ids', () => {
 
     renderEditor('codey')
     const dialog = await screen.findByRole('dialog', { name: /Edit /i, hidden: true })
-    openAgentEditorTab(/Advanced/i)
+    openAgentEditorTab(/Model \/ Provider/i)
 
-    const modelSelect = await within(dialog).findByRole('combobox', { name: 'Model override' })
+    const modelList = await openModelCatalog(dialog)
     await waitFor(() => {
-      expect(
-        within(modelSelect).getByRole('option', { name: API_PROFILE_ID }),
-      ).toBeInTheDocument()
+      expect(modelList.getByTestId(`os-model-row-${API_PROFILE_ID}`)).toBeInTheDocument()
     })
     // A CLI model id is a different namespace and must never appear here.
     expect(
-      within(modelSelect).queryByRole('option', { name: CLI_MODEL_ID }),
+      modelList.queryByTestId(`os-model-row-${CLI_MODEL_ID}`),
     ).not.toBeInTheDocument()
   })
 })
@@ -145,22 +156,22 @@ describe('AgentEditor — switching CLI switches the model source (no stale carr
 
     renderEditor('cli_agent')
     const dialog = await screen.findByRole('dialog', { name: /Edit /i, hidden: true })
-    openAgentEditorTab(/Advanced/i)
+    openAgentEditorTab(/Model \/ Provider/i)
 
     const cliSelect = await within(dialog).findByRole('combobox', { name: 'CLI override' })
-    const modelSelect = await within(dialog).findByRole('combobox', { name: 'Model override' })
+    const modelList = await openModelCatalog(dialog)
 
     await waitFor(() => {
-      expect(within(modelSelect).getByRole('option', { name: 'codex-model-a' })).toBeInTheDocument()
+      expect(modelList.getByTestId('os-model-row-codex-model-a')).toBeInTheDocument()
     })
 
     fireEvent.change(cliSelect, { target: { value: 'grok' } })
     await waitFor(() => {
-      expect(within(modelSelect).getByRole('option', { name: 'grok-model-x' })).toBeInTheDocument()
+      expect(modelList.getByTestId('os-model-row-grok-model-x')).toBeInTheDocument()
     })
     // The previous CLI's model must not survive the switch.
     expect(
-      within(modelSelect).queryByRole('option', { name: 'codex-model-a' }),
+      modelList.queryByTestId('os-model-row-codex-model-a'),
     ).not.toBeInTheDocument()
   })
 })
@@ -187,7 +198,7 @@ describe('AgentConfigSidepane — API profile picker lists profiles only', () =>
       />,
     )
 
-    const select = await screen.findByTestId('agent-config-profile')
+    const select = await screen.findByTestId('agent-identity-inference')
     await waitFor(() => {
       expect(within(select).getByRole('option', { name: /Profile One/ })).toBeInTheDocument()
     })
@@ -233,8 +244,8 @@ describe('ComposerPickerDialog — switching provider switches the option source
     expect(screen.getByText('User chat / orchestration')).toBeTruthy()
     expect(screen.queryByText(CLI_MODEL_ID)).toBeNull()
 
-    fireEvent.click(screen.getByTestId('composer-picker-breadcrumb-back'))
-    fireEvent.click(screen.getByText('codex'))
+    fireEvent.keyDown(screen.getByTestId('composer-picker'), { key: 'Escape' })
+    fireEvent.click(screen.getByText('Codex CLI'))
     expect(screen.getByText(CLI_MODEL_ID)).toBeTruthy()
     // No stale API profile row survives the kind switch.
     expect(screen.queryByText('User chat / orchestration')).toBeNull()
@@ -258,12 +269,19 @@ describe('NavbarRoutingPicker — two-stage picker namespace isolation', () => {
     )
 
     fireEvent.click(screen.getByTestId('routing-pill-agent'))
-    fireEvent.click(await screen.findByText('API gateway'))
+    const dialog = await screen.findByTestId('composer-picker')
+    // The chip opens on this seat's models. Provider rows are one Escape back.
+    if (dialog.getAttribute('data-stage') === 'options') {
+      fireEvent.keyDown(dialog, { key: 'Escape' })
+    }
+    fireEvent.click(within(screen.getByTestId('composer-picker')).getByText('API gateway'))
     expect(screen.getByText('User chat / orchestration')).toBeTruthy()
     expect(screen.queryByText(CLI_MODEL_ID)).toBeNull()
 
-    fireEvent.click(screen.getByTestId('composer-picker-breadcrumb-back'))
-    fireEvent.click(screen.getByText('codex'))
+    fireEvent.keyDown(screen.getByTestId('composer-picker'), { key: 'Escape' })
+    // #1812: the closed chip names its provider, so provider rows are queried
+    // inside the dialog (main renamed the row label to "Codex CLI").
+    fireEvent.click(within(screen.getByTestId('composer-picker')).getByText('Codex CLI'))
     expect(screen.getByText(CLI_MODEL_ID)).toBeTruthy()
     expect(screen.queryByText('User chat / orchestration')).toBeNull()
   })
@@ -285,7 +303,7 @@ describe('renderRoutingPicker — per-kind option sources', () => {
         NavbarRoutingPicker: captureStub(sink),
         composerShowProvider: true,
         isApiAgent: true,
-        apiModelOptionsFromProfiles: () => [
+        apiChoices: [
           { id: API_PROFILE_ID, label: 'User chat / orchestration' },
         ],
         llmProfilesQuery: { data: { profiles: [], default_llm_profile: 'orchestration' } },
@@ -295,13 +313,11 @@ describe('renderRoutingPicker — per-kind option sources', () => {
         selectedModelId: '',
       }),
     )
-    const props = sink[0]
-    expect(props.seatKind).toBe('api')
-    expect(props.agents).toEqual([
-      { id: API_PROFILE_ID, label: 'User chat / orchestration', kind: 'api' },
-    ])
-    expect(props.models).toEqual([])
-    expect(JSON.stringify(props.agents)).not.toContain(CLI_MODEL_ID)
+    expect(sink).toHaveLength(0)
+    const model = screen.getByRole('combobox', {name:'Model'}) as HTMLSelectElement
+    const values = Array.from(model.options, option => option.value)
+    expect(values).toContain(API_PROFILE_ID)
+    expect(values).not.toContain(CLI_MODEL_ID)
   })
 
   it('the CLI branch draws models from the CLI list and never ships API profile ids', () => {
@@ -313,6 +329,7 @@ describe('renderRoutingPicker — per-kind option sources', () => {
         isCliAgent: true,
         discoveredClis: ['codex'],
         currentCli: 'codex',
+        currentCliModel: CLI_MODEL_ID,
         availableCliModels: [CLI_MODEL_ID],
         persistedDropdown: {},
         cliModelsQuery: { isFetching: false, isPending: false },
@@ -321,11 +338,11 @@ describe('renderRoutingPicker — per-kind option sources', () => {
         applyCliRoutingChange: () => {},
       }),
     )
-    const props = sink[0]
-    expect(props.seatKind).toBe('cli')
-    expect(props.agents).toEqual([{ id: 'codex', label: 'codex', kind: 'cli' }])
-    expect(props.models).toEqual([CLI_MODEL_ID])
-    expect(JSON.stringify(props.agents)).not.toContain(API_PROFILE_ID)
+    expect(sink).toHaveLength(0)
+    const model = screen.getByRole('combobox', {name:'Model'}) as HTMLSelectElement
+    const values = Array.from(model.options, option => option.value)
+    expect(values).toContain(CLI_MODEL_ID)
+    expect(values).not.toContain(API_PROFILE_ID)
   })
 })
 
@@ -430,12 +447,12 @@ describe('#1745 System1 categorizers never appear on a chat surface', () => {
 
     renderEditor('codey')
     const dialog = await screen.findByRole('dialog', { name: /Edit /i, hidden: true })
-    openAgentEditorTab(/Advanced/i)
+    openAgentEditorTab(/Model \/ Provider/i)
 
-    const modelSelect = await within(dialog).findByRole('combobox', { name: 'Model override' })
-    const options = Array.from(modelSelect.querySelectorAll('option')).map(
-      (row) => (row as HTMLOptionElement).value,
-    )
+    const modelList = await openModelCatalog(dialog)
+    const options = modelList
+      .getAllByRole('option')
+      .map((row) => row.getAttribute('data-model-id') ?? '')
     expect(options).toContain(API_PROFILE_ID)
     expect(options).not.toContain(CATEGORIZER_ID)
     expect(options).not.toContain(CATEGORIZER_MODEL)

@@ -1,4 +1,4 @@
-"""ChatConversation.purged_at — hard-delete tombstone (#1721).
+"""ChatConversation.purged_at — hard-delete tombstone.
 
 ``empty_trash`` used to ``DELETE`` the ``ChatConversation`` row. That made a
 permanently deleted thread indistinguishable from one that never existed, so

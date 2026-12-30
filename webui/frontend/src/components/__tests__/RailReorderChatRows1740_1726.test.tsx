@@ -16,7 +16,7 @@
  *          a polite live region announces every outcome, no-op included
  *          Space / Enter / Escape / Shift+F10 keep their #1705 behaviour
  *
- *   #1726  "New session" on a row and "+ Add bot" pick produce the SAME
+ *   #1726  the new-chat action on a row and "+ Add bot" pick produce the SAME
  *          visible result: a second sidepane row with a speech bubble on the
  *          avatar, and the main pane switched.
  */
@@ -414,8 +414,8 @@ describe('#1740 coexists with the existing row shortcuts', () => {
 /* #1726                                                                */
 /* ==================================================================== */
 
-describe('#1726 New session and + Add bot produce the SAME visible result', () => {
-  it('New session on a row adds a second sidepane row with a speech bubble', async () => {
+describe('#1726 the new-chat action and + Add bot produce the SAME visible result', () => {
+  it('the new-chat action on a row adds a second sidepane row with a speech bubble', async () => {
     const state: FetchState = { href: '/chat', sessionPosts: [] }
     vi.stubGlobal('fetch', mockFetch(state))
     renderRail()
@@ -427,7 +427,7 @@ describe('#1726 New session and + Add bot produce the SAME visible result', () =
     })
 
     fireEvent.contextMenu(seat)
-    fireEvent.click(await screen.findByRole('menuitem', { name: /^New session$/i }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^Alpha chat$/i }))
 
     // A SECOND row, with its own rail id naming the seat and the session.
     const chatRow = await waitFor(() => {
@@ -488,7 +488,7 @@ describe('#1726 New session and + Add bot produce the SAME visible result', () =
       return row as HTMLElement
     })
     fireEvent.contextMenu(seat)
-    fireEvent.click(await screen.findByRole('menuitem', { name: /^New session$/i }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^Alpha chat$/i }))
 
     const chatRow = await waitFor(() => {
       const row = list.querySelector<HTMLElement>('.os-agent-row[data-agent-id^="chat:alpha:"]')
@@ -520,7 +520,7 @@ describe('#1726 New session and + Add bot produce the SAME visible result', () =
       return row as HTMLElement
     })
     fireEvent.contextMenu(seat)
-    fireEvent.click(await screen.findByRole('menuitem', { name: /^New session$/i }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^Alpha chat$/i }))
 
     // Not left in limbo in Unassigned: it lands in the same section as its seat.
     await waitFor(() =>
@@ -539,11 +539,11 @@ describe('#1727 the session capability is answered by the seat, not by the catal
   // The regression this pins: reading the seat's capability by spreading the
   // catalog row over the menu let the row's RAW `kind` field answer instead
   // of the menu's already-resolved kind. A router-designed rail seat carries
-  // `kind: 'design'` (a rail grouping, not a seat kind), so "Select session" /
-  // "New session" silently vanished from a seat that can hold sessions.
-  // A substring assertion over the source could not have caught this — only
-  // the rendered menu can.
-  it('keeps Select session and New session on a designed rail seat', async () => {
+  // `kind: 'design'` (a rail grouping, not a seat kind), so the seat's session
+  // items silently vanished from a seat that can hold sessions. A substring
+  // assertion over the source could not have caught this — only the rendered
+  // menu can.
+  it('keeps Select session and the new-chat action on a designed rail seat', async () => {
     const state: FetchState = { href: '/chat', sessionPosts: [], designs: [designedAgent('hass-eng')] }
     vi.stubGlobal('fetch', mockFetch(state))
     renderRail()
@@ -552,7 +552,7 @@ describe('#1727 the session capability is answered by the seat, not by the catal
 
     fireEvent.contextMenu(seat)
     const select = await screen.findByRole('menuitem', { name: /Select session/i })
-    const fresh = screen.getByRole('menuitem', { name: /^New session$/i })
+    const fresh = screen.getByRole('menuitem', { name: /^hass-eng chat$/i })
     expect(select).not.toBeDisabled()
     expect(fresh).not.toBeDisabled()
   })
@@ -568,7 +568,7 @@ describe('#1727 the session capability is answered by the seat, not by the catal
       return row as HTMLElement
     })
     fireEvent.contextMenu(seat)
-    fireEvent.click(await screen.findByRole('menuitem', { name: /^New session$/i }))
+    fireEvent.click(await screen.findByRole('menuitem', { name: /^Alpha chat$/i }))
     const chatRow = await waitFor(() => {
       const row = list.querySelector<HTMLElement>('.os-agent-row[data-agent-id^="chat:alpha:"]')
       expect(row).not.toBeNull()
@@ -577,7 +577,7 @@ describe('#1727 the session capability is answered by the seat, not by the catal
 
     fireEvent.contextMenu(chatRow)
     // Alpha is an API seat, so its session items stay live on the twin…
-    expect(await screen.findByRole('menuitem', { name: /^New session$/i })).not.toBeDisabled()
+    expect(await screen.findByRole('menuitem', { name: /^Alpha chat$/i })).not.toBeDisabled()
     expect(screen.getByRole('menuitem', { name: /Select session/i })).not.toBeDisabled()
   })
 })

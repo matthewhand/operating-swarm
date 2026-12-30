@@ -48,13 +48,13 @@ describe('#1220 rewrite capability', () => {
     expect(composerMenuCapabilities({ isApi: true }).rewrite.enabled).toBe(false)
   })
 
-  it('a #551 declared capability outranks the operator preference', () => {
+  it('a #551 capability can deny but never opt in on behalf of the operator', () => {
     const menu = composerMenuCapabilities({
       isApi: true,
       rewriteEnabled: false,
       declaredCapabilities: { rewrite: { enabled: true, reason: '' } },
     })
-    expect(menu.rewrite.enabled).toBe(true)
+    expect(menu.rewrite.enabled).toBe(false)
     const off = composerMenuCapabilities({
       isApi: true,
       rewriteEnabled: true,

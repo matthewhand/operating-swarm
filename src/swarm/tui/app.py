@@ -18,15 +18,21 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Iterator
-from contextlib import suppress
+from contextlib import aclosing, suppress
 
+from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.reactive import reactive
 from textual.widgets import Input, ListItem, ListView, Static
 
-from swarm.tui.markdown_safe import render_markdown_safe
+from swarm.tui.acpx_seat import (
+    AcpxAcknowledgementUnknown,
+    AcpxSeat,
+    AcpxSeatError,
+    AcpxTranscript,
+)
 from swarm.tui.client import (
     GETTER,
     POSTER,
@@ -39,6 +45,7 @@ from swarm.tui.client import (
     sectioned_seats,
     sendable_model,
 )
+from swarm.tui.markdown_safe import render_markdown_safe
 
 EMPTY_RAIL = "No seats — API returned none (honest)."
 EMPTY_THREAD = " No messages yet for this seat — type below to send the first turn."
@@ -60,7 +67,9 @@ class _SeatItem(ListItem):
 
     def __init__(self, seat: RailSeat, *, selected: bool = False) -> None:
         marker = "\u25cf" if selected else " "
-        super().__init__(Static(f"  {marker} {seat.name}", classes="seat-name"))
+        super().__init__(
+            Static(f"  {marker} {seat.name}", classes="seat-name", markup=False)
+        )
         self.seat = seat
 
 
@@ -125,12 +134,21 @@ class TuiApp(App[None]):
     #chat-title { text-style: bold; background: $surface; color: $text; }
     #chat-body { height: 1fr; padding: 1 2; }
     #composer { dock: bottom; }
+    #acpx-history { height: 1fr; scrollbar-size-vertical: 1; }
+    #acpx-history #chat-body { height: auto; }
+    #acpx-identity { height: auto; min-height: 2; padding: 0 2; color: $text-muted; }
+    #acpx-status { height: 1; padding: 0 2; color: $accent; text-style: bold; }
+    #acpx-notice { height: auto; min-height: 1; padding: 0 2; color: $text-muted; }
+    .acpx #rail-box { width: 22; }
+    .acpx #chat-title { padding: 0 2; }
+    .acpx-narrow #rail-box { display: none; }
     #footer { height: 1; color: $text-muted; }
     .seat-name { padding: 0 1; }
     .section-name { padding: 0 1; color: $text-muted; text-style: bold; }
     """
 
     BINDINGS = [
+        Binding("ctrl+q", "quit_or_detach", "Quit", show=False, priority=True),
         Binding("q", "quit", "Quit"),
         Binding("j", "cursor_down", "Down", show=False),
         Binding("k", "cursor_up", "Up", show=False),
@@ -151,8 +169,13 @@ class TuiApp(App[None]):
         getter: GETTER | None = None,
         poster: POSTER | None = None,
         token: str | None = None,
+        acpx: AcpxSeat | None = None,
     ) -> None:
         super().__init__()
+        self._acpx = AcpxTranscript(acpx) if acpx else None
+        self._acpx_sending = False
+        self._acpx_unresolved: tuple[str, str] | None = None
+        self._acpx_dirty = False
         self._seats = list(seats)
         self._base_url = base_url
         self._display_seats = [
@@ -176,23 +199,146 @@ class TuiApp(App[None]):
 
     # -- composition ---------------------------------------------------------
     def compose(self) -> ComposeResult:
-        with Horizontal(id="chrome"):
+        with Horizontal(id="chrome", classes="acpx" if self._acpx else None):
             with Vertical(id="rail-box"):
                 yield Static(" AGENTS", id="rail-title")
                 yield Static("", id="rail-filter")
                 yield self._rail_list()
             with Vertical(id="chat-box"):
-                yield Static(self._chat_heading(), id="chat-title")
-                yield Static(HYDRATE_LOADING, id="chat-body")
-                initial = _seat_by_id(self._seats, self._selected_id)
-                initial_sendable = bool(initial and sendable_model(initial))
-                composer = Input(
-                    placeholder=COMPOSER_SENDABLE if initial_sendable else COMPOSER_UNSENDABLE,
-                    id="composer",
-                )
-                composer.disabled = not initial_sendable
-                yield composer
-        yield Static(FOOTER, id="footer")
+                if self._acpx:
+                    yield from self._compose_acpx()
+                else:
+                    yield Static(self._chat_heading(), id="chat-title")
+                    yield Static(HYDRATE_LOADING, id="chat-body")
+                    initial = _seat_by_id(self._seats, self._selected_id)
+                    initial_sendable = bool(initial and sendable_model(initial))
+                    composer = Input(
+                        placeholder=COMPOSER_SENDABLE
+                        if initial_sendable
+                        else COMPOSER_UNSENDABLE,
+                        id="composer",
+                    )
+                    composer.disabled = not initial_sendable
+                    yield composer
+        footer = " Ctrl+Q detach · Tab switch focus" if self._acpx else FOOTER
+        yield Static(footer, id="footer")
+
+    def _compose_acpx(self) -> ComposeResult:
+        assert self._acpx is not None
+        seat = self._acpx.seat
+        yield Static(seat.project, id="chat-title", markup=False)
+        yield Static(
+            f"{seat.agent}  ·  {seat.model}\nSession  {seat.name}  ·  {seat.record_id}",
+            id="acpx-identity",
+            markup=False,
+        )
+        yield Static("Watching", id="acpx-status", markup=False)
+        with VerticalScroll(id="acpx-history"):
+            yield Static("Waiting for ACPX events…", id="chat-body", markup=False)
+        yield Static("", id="acpx-notice", markup=False)
+        yield Input(
+            placeholder="Read-only replay"
+            if seat.read_only
+            else "Write a follow-up · Enter submits",
+            disabled=seat.read_only,
+            id="composer",
+        )
+
+    def on_resize(self, event: events.Resize) -> None:
+        if self._acpx and self.is_mounted:
+            self.query_one("#chrome").set_class(event.size.width < 84, "acpx-narrow")
+
+    def action_quit_or_detach(self) -> None:
+        if self._acpx:
+            self.exit()
+        else:
+            self.action_quit()
+
+    def _disconnected_notice(self) -> str:
+        if self._acpx_unresolved:
+            return (
+                "ACPX watch disconnected. The follow-up may have been accepted. "
+                "Check the transcript before retrying. Draft kept."
+            )
+        return "ACPX watch disconnected. Reopen to follow the session."
+
+    async def _watch_acpx(self, transcript: AcpxTranscript) -> None:
+        notice = None
+        try:
+            async with aclosing(transcript.seat.events()) as stream:
+                async for event in stream:
+                    self._acpx_dirty |= transcript.ingest(event)
+                    self._reconcile_acpx(transcript)
+        except AcpxSeatError as exc:
+            notice = str(exc)
+        except OSError:
+            pass
+        transcript.available = False
+        self._acpx_dirty = True
+        self.query_one("#acpx-notice", Static).update(notice or self._disconnected_notice())
+
+    def _refresh_acpx(self) -> None:
+        if not self._acpx_dirty or self._acpx is None:
+            return
+        self._acpx_dirty = False
+        self.query_one("#acpx-status", Static).update(self._acpx.status)
+        history = self.query_one("#acpx-history", VerticalScroll)
+        follow = history.scroll_y >= history.max_scroll_y - 1
+        self.query_one("#chat-body", Static).update(
+            self._acpx.body or "Waiting for ACPX events…"
+        )
+        if follow:
+            self.call_after_refresh(history.scroll_end, animate=False)
+
+    def _reconcile_acpx(self, transcript: AcpxTranscript) -> bool:
+        if self._acpx_unresolved is None:
+            return False
+        request_id, draft = self._acpx_unresolved
+        if request_id not in transcript.observed:
+            return False
+        self._acpx_unresolved = None
+        composer = self.query_one("#composer", Input)
+        if composer.value == draft:
+            composer.value = ""
+        self.query_one("#acpx-notice", Static).update("Follow-up confirmed by ACPX watch.")
+        return True
+
+    async def _submit_acpx(
+        self, transcript: AcpxTranscript, composer: Input, draft: str
+    ) -> None:
+        notice = self.query_one("#acpx-notice", Static)
+        # Register the prompt before dispatch: the watch may confirm the turn
+        # before the owner replies (or its acknowledgement is lost).
+        request_id = str(uuid.uuid4())
+        transcript.await_confirmation(request_id, draft)
+        self._acpx_dirty = True
+        try:
+            request = await asyncio.to_thread(
+                transcript.seat.submit, draft, request_id=request_id
+            )
+        except AcpxAcknowledgementUnknown as exc:
+            self._acpx_unresolved = (exc.request_id, draft)
+            # The watch may already have seen the turn during the submit.
+            if not self._reconcile_acpx(transcript):
+                notice.update(str(exc) if transcript.available else self._disconnected_notice())
+        except AcpxSeatError as exc:
+            # A matching start is positive evidence even if the owner subsequently
+            # reports an error. Do not offer the already-started prompt for retry.
+            if request_id in transcript.observed:
+                self._acpx_unresolved = (request_id, draft)
+                self._reconcile_acpx(transcript)
+                return
+            transcript.unconfirmed.pop(request_id, None)
+            self._acpx_dirty = True
+            notice.update(str(exc))
+        else:
+            transcript.accept(request, draft)
+            self._acpx_dirty = True
+            if composer.value == draft:
+                composer.value = ""
+            notice.update("Follow-up accepted by ACPX.")
+        finally:
+            self._acpx_sending = False
 
     def _rail_list(self) -> _SectionListView:
         items: list[ListItem] = []
@@ -254,6 +400,8 @@ class TuiApp(App[None]):
 
     def action_new_session(self) -> None:
         """``n`` starts a new conversation id for the selected seat (Wave 3a)."""
+        if self._acpx:
+            return
         seat = self._current_seat()
         if seat is None or self._input_focused() or self._chooser or self._filter_open:
             return
@@ -272,6 +420,8 @@ class TuiApp(App[None]):
 
     def action_list_sessions(self) -> None:
         """``s`` lists this seat's sessions; pick a number to resume (Wave 3a)."""
+        if self._acpx:
+            return
         seat = self._current_seat()
         if seat is None or self._input_focused() or self._filter_open:
             return
@@ -289,6 +439,8 @@ class TuiApp(App[None]):
     # -- rail filter (Wave 4b) ----------------------------------------------
     def action_find(self) -> None:
         """``/`` opens a name filter over the rail; typing narrows it."""
+        if self._acpx:
+            return
         if not self._seats or self._input_focused() or self._chooser:
             return
         if self._filter_open:
@@ -394,13 +546,20 @@ class TuiApp(App[None]):
         target = self._selected_display_index() if self._seats else None
         if target is not None:
             self._list_view.index = target
+        if self._acpx:
+            self.query_one("#chrome").set_class(self.size.width < 84, "acpx-narrow")
+            self.set_interval(0.08, self._refresh_acpx)
+            self.run_worker(self._watch_acpx(self._acpx))
+            focus_id = "#acpx-history" if self._acpx.seat.read_only else "#composer"
+            self.query_one(focus_id).focus()
+            return
         initial = _seat_by_id(self._seats, self._selected_id)
         if initial is not None:
             self._session_for(initial.id)
             self._refresh_view(initial)
 
     def on_list_view_selected(self, event: ListView.Selected) -> None:
-        if not self._seats:
+        if self._acpx or not self._seats:
             return
         seat = getattr(event.item, "seat", None)
         if not isinstance(seat, RailSeat):
@@ -420,6 +579,27 @@ class TuiApp(App[None]):
         self._refresh_view(seat)
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
+        if self._acpx:
+            if (
+                self._acpx.seat.read_only
+                or self._acpx_sending
+                or not event.value.strip()
+            ):
+                return
+            if not self._acpx.available:
+                self.query_one("#acpx-notice", Static).update(self._disconnected_notice())
+                return
+            if self._acpx_unresolved is not None:
+                self.query_one("#acpx-notice", Static).update(
+                    "Previous follow-up may have been accepted. Waiting for its turn; no resend."
+                )
+                return
+            self._acpx_sending = True
+            self.query_one("#acpx-notice", Static).update(
+                "Submitting to the ACPX queue…"
+            )
+            self.run_worker(self._submit_acpx(self._acpx, event.input, event.value))
+            return
         seat = self._current_seat()
         if seat is None or self._sending:
             event.input.value = ""
@@ -688,6 +868,7 @@ def run_tui_app(
     getter: GETTER | None = None,
     poster: POSTER | None = None,
     token: str | None = None,
+    acpx: AcpxSeat | None = None,
 ) -> None:
     """Blocking entry point used by the interactive ``os-cli tui`` path."""
     TuiApp(
@@ -697,6 +878,7 @@ def run_tui_app(
         getter=getter,
         poster=poster,
         token=token,
+        acpx=acpx,
     ).run()
 
 

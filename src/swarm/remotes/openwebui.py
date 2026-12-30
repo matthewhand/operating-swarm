@@ -1,4 +1,4 @@
-"""#812 — Open WebUI adapter (slice 2). Chat-completions streaming harness;
+"""Open WebUI adapter (slice 2). Chat-completions streaming harness;
 impls live in :mod:`swarm.core.openwebui_remote` with its own send-timeout
 helper.
 """
@@ -24,9 +24,9 @@ class OpenWebUIAdapter(RemoteAdapter):
         *,
         target: str = "",
         session_id: str | None = None,
+        remote_model: str = "",
     ) -> OperateResult:
         from swarm.core.openwebui_remote import (
-            iter_openwebui_chat,
             openwebui_send,
             send_timeout,
         )
@@ -37,13 +37,15 @@ class OpenWebUIAdapter(RemoteAdapter):
             send_timeout(timeout),
             session_id=session_id,
             target=target,
+            **({"remote_model": remote_model} if remote_model != "" else {}),
         )
 
-    def iter_chat(self, prompt, *, session_id=None, target=""):
+    def iter_chat(self, prompt, *, session_id=None, target="", remote_model=""):
         from swarm.core.openwebui_remote import iter_openwebui_chat
 
         return iter_openwebui_chat(
-            self.spec, prompt, session_id=session_id, target=target
+            self.spec, prompt, session_id=session_id, target=target,
+            **({"remote_model": remote_model} if remote_model != "" else {}),
         )
 
     def empty_reply_hint(self) -> str:

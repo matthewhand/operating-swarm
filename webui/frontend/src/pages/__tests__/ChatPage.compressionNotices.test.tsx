@@ -13,6 +13,22 @@ import ChatPage from '../ChatPage'
 import { ToastProvider } from '../../components/DaisyUI'
 import { resetConversationThreads } from '../../lib/chatMeter'
 
+/**
+ * #1874: a plain progress notice now follows a per-tier presentation mode and
+ * ships `none` on every tier. This file asserts WHICH notices an api seat gets
+ * as a status line, which is a question about seat kind rather than about the
+ * mode, so the suite pins `inline` — the behaviour it was written against — and
+ * asserts what it always asserted. All three modes are covered in
+ * `features/chat/__tests__/ChatMessageList.noticeRouting.test.tsx`.
+ */
+vi.mock('../../lib/responsivePrefs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../lib/responsivePrefs')>()
+  return {
+    ...actual,
+    loadNotificationModes: () => ({ mobile: 'inline', tablet: 'inline', desktop: 'inline' }),
+  }
+})
+
 type WsHandler = ((ev?: Event) => void) | null
 
 class MockWebSocket {

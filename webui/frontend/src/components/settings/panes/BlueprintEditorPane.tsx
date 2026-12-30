@@ -17,8 +17,34 @@ import { roleDisplayName } from '../../../lib/safety'
 import { PYTHON_CODE_CLASS, highlightPython } from '../../../lib/highlightPython'
 import { agentLabel } from '../../../lib/supportAgent'
 import { titleCase, ModuleLink } from '../shared'
+import { settingControlGroupRendered } from '../controlAudience1882'
+import { useSettingsUnsavedDraft } from '../unsavedEdits'
+import type { SettingsSurface } from '../surfaceMode'
 
-export function BlueprintEditorPane({ blueprintId }: { blueprintId: string }) {
+/** #1882 — the section id this pane's audience table is keyed by. */
+const BLUEPRINT_SECTION = 'blueprint'
+
+/** #2194 — the section a typed recipe is an unsaved draft of. */
+const BLUEPRINT_DRAFT_SECTION = 'blueprint'
+
+export function BlueprintEditorPane({
+  blueprintId,
+  surface = 'operator',
+}: {
+  blueprintId: string
+  /**
+   * #1882 — which surface is rendering this pane.
+   *
+   * `blueprint` is filed `every-user` and is one of the four rows the simple surface
+   * offers, which is right for the catalog this editor sits under and wrong for the
+   * editor itself: `updateBlueprintSource` is a `PUT` that persists the seat's
+   * Python/API recipe to the box. Defaults to `operator` for the same fail-safe
+   * reason as `GeneralPane` and `RailPane` — this pane is exported from
+   * `SettingsSheet.tsx` and rendered by callers outside this lane's ownership, and a
+   * `simple` default would remove the Save button from all of them.
+   */
+  surface?: SettingsSurface
+}) {
   const headingId = useId()
   const queryClient = useQueryClient()
   const role = agentRole({ id: blueprintId, name: blueprintId })
@@ -47,6 +73,16 @@ export function BlueprintEditorPane({ blueprintId }: { blueprintId: string }) {
   const content = liveContent || fallback
   const fromLive = Boolean(liveContent)
   const editable = live?.editable === true
+  // #1882 — the one control in this pane whose audience differs from the section's.
+  // `editable` is the server's answer to "may this file be written"; `authoring` is
+  // this surface's answer to "is writing it offered here". Both must hold. They are
+  // kept as two names rather than folded into one so that the read-only branch below
+  // is a genuine fallback — it is the same `<pre>` this pane has always rendered for
+  // a bundled or marketplace recipe — and so the sentence above the source, which
+  // distinguishes "Editing" from "Viewing", cannot describe a read-only view as an
+  // editor.
+  const authoring =
+    editable && settingControlGroupRendered(BLUEPRINT_SECTION, 'authoring', surface)
   const modules = runtimeModulesFor(role)
   const highlighted = highlightPython(content)
   const label = blueprintId
@@ -54,6 +90,22 @@ export function BlueprintEditorPane({ blueprintId }: { blueprintId: string }) {
       ? roleDisplayName(role)
       : agentLabel({ id: blueprintId, name: titleCase(blueprintId) })
     : 'Blueprint'
+
+  // #2194 — a typed recipe is unsubmitted work, and this pane is unmounted by a
+  // section switch. Two conditions, because either alone is wrong:
+  //  - `authoring` is the gate. In a simple surface there is no textarea, so there
+  //    is nothing to lose, and a guard that fired there would warn about a field
+  //    the operator cannot even see.
+  //  - compared against `content`, the source the pane last loaded, not against
+  //    "is the textarea non-empty". Typing a recipe back to what is stored is not
+  //    unsaved work, and a guard that said otherwise would train people to
+  //    confirm through it.
+  useSettingsUnsavedDraft(
+    BLUEPRINT_DRAFT_SECTION,
+    authoring && draft !== content
+      ? `The ${label} recipe you typed here has not been saved.`
+      : null,
+  )
 
   useEffect(() => {
     if (liveContent) setDraft(liveContent)
@@ -87,7 +139,7 @@ export function BlueprintEditorPane({ blueprintId }: { blueprintId: string }) {
         </h4>
         <p className="mt-1 text-sm text-base-content/70">
           {blueprintId ? (
-            editable ? (
+            authoring ? (
               <>
                 Editing <span className="font-medium">{label}</span>
                 {isExampleRole(role) ? (
@@ -170,7 +222,7 @@ export function BlueprintEditorPane({ blueprintId }: { blueprintId: string }) {
 
       {blueprintId && sourceQuery.isPending ? (
         <p className="text-sm text-base-content/60">Loading blueprint source…</p>
-      ) : blueprintId && editable ? (
+      ) : blueprintId && authoring ? (
         <div className="space-y-2">
           <Textarea
             aria-label={`${label} blueprint Python`}

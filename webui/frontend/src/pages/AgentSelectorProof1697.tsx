@@ -77,7 +77,7 @@ function ProofAddressBar({ href }: { href: string }) {
 function ProofRail({ narrow }: { narrow: boolean }) {
   return (
     <aside
-      className={`os-agent-sidebar os-agent-sidebar--left os-agent-sidebar--animated fixed inset-y-0 left-0 z-40 flex shrink-0 flex-col transition-transform duration-200 lg:relative lg:z-30 lg:translate-x-0 ${
+      className={`os-agent-sidebar os-agent-sidebar--left fixed inset-y-0 left-0 z-40 flex shrink-0 flex-col transition-transform duration-200 lg:relative lg:z-30 lg:translate-x-0 ${
         narrow ? '-translate-x-full' : 'translate-x-0'
       }`}
       style={{ width: RAIL_WIDTH }}
@@ -194,7 +194,7 @@ export function AgentSelectorProof1697() {
   return (
     <QueryClientProvider client={client}>
       <div
-        className="flex h-screen min-h-0 flex-col bg-base-100 text-base-content"
+        className="flex os-app-viewport min-h-0 flex-col bg-base-100 text-base-content"
         data-theme={theme}
         data-testid="agent-selector-1697-proof"
         data-proof-theme={theme}

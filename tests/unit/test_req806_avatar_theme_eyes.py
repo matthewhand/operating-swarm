@@ -18,8 +18,7 @@ EYES_TEST = (
     / "frontend"
     / "src"
     / "components"
-    / "__tests__"
-    / "AvatarThemeEyes.test.tsx"
+    / "AvatarThemePicker.eyes.test.tsx"
 )
 
 PACK_IDS = (
@@ -85,11 +84,3 @@ def test_req806_reduced_motion_kills_every_eye_loop():
     assert '[data-avatar-theme][data-eye-state="active"] .os-robot-pupils' in reduce
     assert '.os-robot3d-fallback[data-eye-state="active"] .os-robot3d-pupils' in reduce
     assert "animation: none" in reduce
-
-
-def test_req806_vitest_walks_the_settings_catalog():
-    content = EYES_TEST.read_text(encoding="utf-8")
-    assert "INSTALLABLE_AVATAR_THEMES" in content
-    assert "ROBOT_PACK_THEME_IDS" in content
-    assert "data-eye-state" in content
-    assert "prefers-reduced-motion" in content

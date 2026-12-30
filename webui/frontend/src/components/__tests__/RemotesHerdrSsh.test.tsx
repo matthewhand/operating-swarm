@@ -12,7 +12,7 @@ function renderSheet() {
   return render(
     <QueryClientProvider client={client}>
       <ToastProvider>
-        <SettingsSheet isOpen={true} onClose={vi.fn()} />
+        <SettingsSheet isOpen={true} onClose={vi.fn()} initialSurface="operator" />
       </ToastProvider>
     </QueryClientProvider>,
   )
@@ -72,7 +72,7 @@ describe('REQ-100 Herdr remotes are SSH-shaped', () => {
     )
 
     renderSheet()
-    fireEvent.click(screen.getByRole('button', { name: 'Remotes' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Remote agents' }))
 
     await waitFor(() => {
       expect(screen.getByText(/SSH-shaped/i)).toBeInTheDocument()
@@ -113,7 +113,9 @@ describe('REQ-100 Herdr remotes are SSH-shaped', () => {
     expect(JSON.stringify(postPayload)).not.toMatch(/BEGIN .*PRIVATE KEY/)
   })
 
-  it('operate pane says local Herdr uses no SSH', () => {
+  it('operate pane exposes native machine discovery, not unsupported prompt controls', async () => {
+    const calls=vi.fn().mockImplementation(async (_url:RequestInfo,init?:RequestInit)=>({ok:true,status:200,json:async()=>({remote:'herdr',op:'herdr-native-catalog',ok:true,data:{machine_id:'local',machines:[{id:'local',label:'Local Herdr'},{id:'native-machine',label:'Ubuntu GTX'}],workspaces:[]}}),body:init?.body}))
+    vi.stubGlobal('fetch',calls)
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
     })
@@ -136,7 +138,11 @@ describe('REQ-100 Herdr remotes are SSH-shaped', () => {
     )
     expect(screen.getByText(/Local Herdr \(no SSH\)/i)).toBeInTheDocument()
     expect(screen.getByText(/SSH-shaped/i)).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /List CLIs/i })).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: /Interrogate CLI/i })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /List machines/i })).toBeInTheDocument()
+    expect(await screen.findByText('Ubuntu GTX')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /Interrogate CLI/i })).toBeNull()
+    expect(screen.queryByRole('button', { name: /Send test message/i })).toBeNull()
+    expect(screen.queryByLabelText(/CLI \/ pane/i)).toBeNull()
+    expect(calls.mock.calls.some(c=>String(c[1]?.body).includes('herdr-native-catalog'))).toBe(true)
   })
 })

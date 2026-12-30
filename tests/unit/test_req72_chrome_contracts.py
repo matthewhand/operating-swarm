@@ -5,6 +5,7 @@ so a later SPA rewrite cannot silently drop the stub split or dual hostname keys
 Does not cover in-flight PRs (344, 370, 383, 400, 403, …).
 """
 
+import re
 from pathlib import Path
 
 from helpers.source_surface import chat_surface
@@ -48,10 +49,9 @@ def test_search_palette_bot_rows_spa_navigate_chat():
     assert "dispatchToggleTheme()" in src
 
 
-def test_chat_page_support_default_and_manage_teams():
-    """#322 Support default URL; #331/#755 Manage Teams assigns /teams/#<id>."""
+def test_chat_page_manage_teams_and_compact_feedback():
+    """Manage Teams preserves the team ID and Compact reports its outcome."""
     src = chat_surface()
-    assert "next.set('blueprint', SUPPORT_AGENT_ID)" in src
     assert "${MANAGE_TEAMS_HREF}#${encodeURIComponent(teamFromUrl)}" in src
     assert "Nothing to compact yet" in src
     assert "Compact failed" in src
@@ -94,9 +94,9 @@ def test_app_mobile_rail_and_settings_event():
     src = APP.read_text(encoding="utf-8")
     assert "OPEN_SETTINGS_EVENT" in src
     assert "setSettingsDetail" in src
-    assert "useLeftEdgeSwipe" in src
+    assert "useRailEdgeSwipe" in src
     assert "SwipeHint" in src
-    assert 'aria-label="Open agents sidebar"' not in src
+    assert not re.search(r'<button\b[^>]*\baria-label="Open agents sidebar"', src)
 
 
 def test_hostname_rail_and_settings_keys_are_distinct():

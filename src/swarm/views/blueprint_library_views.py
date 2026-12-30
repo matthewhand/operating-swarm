@@ -6,6 +6,7 @@ import json
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from django.conf import settings as dj_settings
@@ -14,6 +15,7 @@ from django.http import HttpResponse, JsonResponse
 from django.shortcuts import render
 from django.views.decorators.http import require_GET
 
+from swarm.auth import session_json_required
 from swarm.core.kind_bases import base_class_for_kind
 
 from swarm.core.blueprint_discovery import discover_blueprints
@@ -152,19 +154,24 @@ BLUEPRINT_METADATA = {
     }
 }
 
-def get_user_blueprint_library() -> dict[str, Any]:
-    """Get the user's personal blueprint library."""
-    user_config_dir = get_user_config_dir_for_swarm()
-    library_file = user_config_dir / "blueprint_library.json"
-
-    if library_file.exists():
-        try:
-            with open(library_file) as f:
-                return json.load(f)
-        except Exception as e:
-            logger.error(f"Error loading blueprint library: {e}")
-
+def get_user_blueprint_library(*, strict: bool = False) -> dict[str, Any]:
+    """Read the library, with an optional fail-closed mode for policy callers."""
+    library_file = get_user_config_dir_for_swarm() / "blueprint_library.json"
+    try:
+        with library_file.open(encoding="utf-8") as handle:
+            library = json.load(handle)
+        if not isinstance(library, dict):
+            raise ValueError("Invalid blueprint library.")
+        return library
+    except FileNotFoundError:
+        if strict and library_file.is_symlink():
+            raise
+    except Exception as exc:
+        if strict:
+            raise
+        logger.error("Error loading blueprint library: %s", exc)
     return {"installed": [], "custom": []}
+
 
 def save_user_blueprint_library(library: dict[str, Any]) -> bool:
     """Save the user's blueprint library."""
@@ -175,8 +182,18 @@ def save_user_blueprint_library(library: dict[str, Any]) -> bool:
         # Ensure directory exists
         library_file.parent.mkdir(parents=True, exist_ok=True)
 
-        with open(library_file, 'w') as f:
-            json.dump(library, f, indent=2)
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=user_config_dir, delete=False
+        ) as handle:
+            temp_path = Path(handle.name)
+            try:
+                json.dump(library, handle, indent=2)
+                handle.flush()
+                os.fsync(handle.fileno())
+                handle.close()
+                os.replace(temp_path, library_file)
+            finally:
+                temp_path.unlink(missing_ok=True)
         return True
     except Exception as e:
         logger.error(f"Error saving blueprint library: {e}")
@@ -206,7 +223,7 @@ def blueprint_source_page(request, blueprint_name):
 @login_required
 @require_GET
 def sdk_docs(request):
-    """Serve the Blueprint SDK reference (REQ-921 / #540).
+    """Serve the Blueprint SDK reference (REQ-921).
 
     Browsable at /sdk-docs/ and linked from the agent Definition pane. The
     markdown source is rendered as pre-wrapped text (no markdown dependency
@@ -288,7 +305,7 @@ def blueprint_library(request):
         logger.error(f"Error loading blueprint library: {e}")
         return HttpResponse("Error loading blueprint library", status=500)
 
-@login_required
+@session_json_required
 def blueprint_requirements_status(_request):
     """Return JSON with MCP requirements vs current configuration per blueprint."""
     try:
@@ -315,7 +332,7 @@ def blueprint_requirements_status(_request):
         logger.error(f"Error generating blueprint requirements status: {e}", exc_info=True)
         return JsonResponse({"error": "Internal server error"}, status=500)
 
-@login_required
+@session_json_required
 def add_blueprint_to_library(request, blueprint_name):
     """Add a blueprint to the user's library (authenticated)."""
     if request.method != "POST":
@@ -352,7 +369,7 @@ def add_blueprint_to_library(request, blueprint_name):
         logger.error(f"Error adding blueprint to library: {e}")
         return JsonResponse({"error": "Internal server error"}, status=500)
 
-@login_required
+@session_json_required
 def remove_blueprint_from_library(request, blueprint_name):
     """Remove a blueprint from the user's library (authenticated)."""
     if request.method != "POST":
@@ -479,7 +496,7 @@ def blueprint_creator(request):
             logger.error(f"Error creating blueprint: {e}")
             return JsonResponse({"error": "Internal server error"}, status=500)
 
-@login_required
+@session_json_required
 def generate_avatar(request, blueprint_name):
     """Generate an avatar for an existing blueprint (authenticated)."""
     if request.method != "POST":
@@ -517,7 +534,7 @@ def generate_avatar(request, blueprint_name):
         logger.error(f"Error generating avatar: {e}")
         return JsonResponse({"error": "Internal server error"}, status=500)
 
-@login_required
+@session_json_required
 def check_comfyui_status(_request):
     """Check if ComfyUI is available for avatar generation."""
     try:
@@ -592,6 +609,7 @@ from typing import Any, ClassVar
 
 from openai import AsyncOpenAI
 
+from swarm.core.filter_turn import gate_turn_input, gate_turn_output, output_gate_engaged
 from swarm.core.kind_bases import {base_class}
 
 
@@ -624,6 +642,19 @@ class {class_name}({base_class}):
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Yield OpenAI-style message chunks for /v1/chat/completions."""
         user_message = messages[-1].get("content", "") if messages else ""
+        params = kwargs.get("blueprint_params") or kwargs.get("params")
+        seat_id = getattr(self, "blueprint_id", None) or getattr(self, "name", "standalone")
+        seats = getattr(self, "agents", None)
+        refusal = await gate_turn_input(
+            seat_id=seat_id,
+            messages=messages,
+            params=params,
+            seats=seats,
+        )
+        if refusal is not None:
+            yield {{"messages": [{{"role": "assistant", "content": refusal}}], "final": True}}
+            return
+
         system = {{
             "role": "system",
             "content": (
@@ -636,33 +667,58 @@ class {class_name}({base_class}):
 
         try:
             profile = self.get_llm_profile(self.llm_profile_name)
-            base_url = profile.get("base_url") or os.getenv("LITELLM_BASE_URL") or os.getenv("OPENAI_BASE_URL")
-            api_key = (
-                profile.get("api_key")
-                or os.getenv("LITELLM_API_KEY")
-                or os.getenv("OPENAI_API_KEY")
-                or "ollama"
+            from swarm.core.llm_provider import (
+                is_privategpt_provider,
+                privategpt_client_kwargs,
+                profile_client_kwargs,
             )
-            model_name = (
-                profile.get("model")
-                or os.getenv("LITELLM_MODEL")
-                or os.getenv("DEFAULT_LLM")
-                or os.getenv("OPENAI_MODEL")
-            )
-            if not model_name:
-                raise RuntimeError(
-                    "No model configured. Set llm profile model or LITELLM_MODEL/DEFAULT_LLM."
-                )
 
-            client_kwargs: dict[str, Any] = {{"api_key": api_key}}
-            if base_url:
-                client_kwargs["base_url"] = base_url
+            model_name = profile.get("model")
+            if not isinstance(model_name, str) or not model_name.strip() or "${{" in model_name:
+                raise RuntimeError("No model configured. Set the LLM profile model.")
+            if is_privategpt_provider(profile.get("provider")):
+                from swarm.core.privategpt_client import async_create_message
+
+                text = (
+                    await async_create_message(
+                        **privategpt_client_kwargs(profile),
+                        messages=llm_messages,
+                    )
+                    or ""
+                ).strip()
+                if not text:
+                    raise RuntimeError("LLM stream returned no content")
+                if output_gate_engaged(seat_id, seats=seats):
+                    clean_text, _withheld = await gate_turn_output(
+                        seat_id=seat_id,
+                        text=text,
+                        params=params,
+                        seats=seats,
+                    )
+                    yield {{
+                        "messages": [{{
+                            "role": "assistant",
+                            "content": clean_text,
+                        }}],
+                        "final": True,
+                    }}
+                else:
+                    yield {{
+                        "messages": [{{
+                            "role": "assistant",
+                            "content": text,
+                        }}]
+                    }}
+                return
+            client_kwargs = profile_client_kwargs(profile)
             client = AsyncOpenAI(**client_kwargs)
             stream = await client.chat.completions.create(
                 model=model_name,
                 messages=llm_messages,
                 stream=True,
             )
+            gated = output_gate_engaged(seat_id, seats=seats)
+            accumulated: list[str] = []
             yielded = False
             async for chunk in stream:
                 choices = getattr(chunk, "choices", None) or []
@@ -672,12 +728,30 @@ class {class_name}({base_class}):
                 content = getattr(delta, "content", None) if delta is not None else None
                 if content:
                     yielded = True
-                    yield {{
-                        "messages": [{{
-                            "role": "assistant",
-                            "content": content,
-                        }}]
-                    }}
+                    if gated:
+                        accumulated.append(content)
+                    else:
+                        yield {{
+                            "messages": [{{
+                                "role": "assistant",
+                                "content": content,
+                            }}]
+                        }}
+            if gated and accumulated:
+                full_reply = "".join(accumulated)
+                clean_text, _withheld = await gate_turn_output(
+                    seat_id=seat_id,
+                    text=full_reply,
+                    params=params,
+                    seats=seats,
+                )
+                yield {{
+                    "messages": [{{
+                        "role": "assistant",
+                        "content": clean_text,
+                    }}],
+                    "final": True,
+                }}
             if yielded:
                 return
             raise RuntimeError("LLM stream returned no content")

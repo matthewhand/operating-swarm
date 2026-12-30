@@ -1,7 +1,7 @@
 /**
- * #1244 — the operator-facing opt-in lives in Settings → Aesthetics. It must
- * persist and mirror onto the root `data-avatar-motion` attribute the CSS
- * reduced-motion gate reads.
+ * Settings → Aesthetics → Animate avatars. The toggle defaults on. Turning it
+ * off persists `system` and clears the root attribute the CSS gate reads;
+ * turning it back on persists `always` and mirrors that attribute.
  */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -35,14 +35,29 @@ function stubFetch() {
   )
 }
 
-describe('#1244: Aesthetics avatar-motion opt-in', () => {
+describe('Aesthetics avatar-motion toggle', () => {
   afterEach(() => {
     localStorage.removeItem(AVATAR_MOTION_STORAGE_KEY)
     document.documentElement.removeAttribute(AVATAR_MOTION_ATTRIBUTE)
     vi.unstubAllGlobals()
   })
 
-  it('toggles on: persists and mirrors onto <html>', () => {
+  it('defaults on, and turning it off persists system and clears the attribute', () => {
+    stubFetch()
+    renderPane()
+    const toggle = screen.getByTestId('avatar-motion-toggle') as HTMLInputElement
+    expect(toggle.checked).toBe(true)
+    expect(document.documentElement).toHaveAttribute(AVATAR_MOTION_ATTRIBUTE, 'always')
+
+    fireEvent.click(toggle)
+
+    expect(localStorage.getItem(AVATAR_MOTION_STORAGE_KEY)).toBe('system')
+    expect(document.documentElement).not.toHaveAttribute(AVATAR_MOTION_ATTRIBUTE)
+    expect((screen.getByTestId('avatar-motion-toggle') as HTMLInputElement).checked).toBe(false)
+  })
+
+  it('an explicit system choice starts off and can be turned back on', () => {
+    localStorage.setItem(AVATAR_MOTION_STORAGE_KEY, 'system')
     stubFetch()
     renderPane()
     const toggle = screen.getByTestId('avatar-motion-toggle') as HTMLInputElement
@@ -53,19 +68,5 @@ describe('#1244: Aesthetics avatar-motion opt-in', () => {
     expect(localStorage.getItem(AVATAR_MOTION_STORAGE_KEY)).toBe('always')
     expect(document.documentElement).toHaveAttribute(AVATAR_MOTION_ATTRIBUTE, 'always')
     expect((screen.getByTestId('avatar-motion-toggle') as HTMLInputElement).checked).toBe(true)
-  })
-
-  it('toggles off: reverts to system and clears the attribute', () => {
-    localStorage.setItem(AVATAR_MOTION_STORAGE_KEY, 'always')
-    document.documentElement.setAttribute(AVATAR_MOTION_ATTRIBUTE, 'always')
-    stubFetch()
-    renderPane()
-    const toggle = screen.getByTestId('avatar-motion-toggle') as HTMLInputElement
-    expect(toggle.checked).toBe(true)
-
-    fireEvent.click(toggle)
-
-    expect(localStorage.getItem(AVATAR_MOTION_STORAGE_KEY)).toBe('system')
-    expect(document.documentElement).not.toHaveAttribute(AVATAR_MOTION_ATTRIBUTE)
   })
 })

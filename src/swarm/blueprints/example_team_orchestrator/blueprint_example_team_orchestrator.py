@@ -1,7 +1,7 @@
 """example_team_orchestrator — a coordinator that knows its sub-agents.
 
-Read this file top-to-bottom; it teaches the team axis (REQ-920 / #539;
-SDK docs: REQ-921 / #540): how a recipe coordinates multiple named
+Read this file top-to-bottom; it teaches the team axis (REQ-920;
+SDK docs: REQ-921): how a recipe coordinates multiple named
 sub-agents through roles, and how that differs from raw openai-agents
 handoff graphs.
 
@@ -16,7 +16,7 @@ The idea being taught:
     …), composes them from the team roster at run time, and speaks to
     agents AS roles so the roster can change without rewriting the
     recipe. Rosters persist in team_rosters.json (Settings → Teams);
-    role semantics live in the role model (#502 / #551).
+    role semantics live in the role model.
 
 Hooks used here, and why:
     create_starting_agent    builds the coordinator agent with per-role

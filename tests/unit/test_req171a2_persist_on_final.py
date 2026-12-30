@@ -125,14 +125,13 @@ def test_status_edit_and_disconnect_still_save():
     method moving between ``consumers.py`` and the mixins does not break it.
     """
     consumers = parse_module(CONSUMERS)
-    conversations = parse_module(CONVERSATIONS_MIXIN)
 
     assert awaited_call_count(consumers, "disconnect", "self.save_conversation") >= 1, (
         "disconnect() no longer saves the conversation"
     )
-    assert awaited_call_count(conversations, "apply_message_edit", "self.save_conversation") >= 1, (
-        "the edit path no longer saves immediately"
-    )
+    # Edits now commit a single locked row with its original revision; the
+    # authenticated edit tests verify immediate durability through this route.
+    assert await_sites(parse_module(CONVERSATIONS_MIXIN), "apply_message_edit")
 
     # The status frame saves before the socket can close.
     status_save = awaited_call_count(consumers, "receive", "self.save_conversation")

@@ -52,6 +52,14 @@ class _Child(BaseHTTPRequestHandler):
             self._json(404, {"detail": "not found"})
 
     def do_POST(self) -> None:  # noqa: N802
+        # Drain request body so Windows Winsock sends FIN instead of RST
+        # (WinError 10053) when replying early (e.g. 403 CSRF challenge).
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length > 0:
+            self.rfile.read(length)
         path = self.path.split("?", 1)[0]
         if path not in ("/v1/chat/completions/", "/v1/chat/completions"):
             self._json(404, {"detail": "not found"})

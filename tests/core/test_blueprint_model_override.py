@@ -16,9 +16,12 @@ def test_blueprint_default_model_override():
             "geese": {"default_model": "gpt-4o", "agents": {"editor": {"model": "o3-mini"}}}
         }
     }
-    with tempfile.NamedTemporaryFile(suffix='.json') as tmp:
-        Path(tmp.name).write_text(str(config).replace("'", '"'))
-        loaded = config_loader.load_config(Path(tmp.name))
+    tmp = tempfile.NamedTemporaryFile(mode='w', suffix='.json', encoding='utf-8', delete=False)
+    tmp_path = Path(tmp.name)
+    try:
+        tmp.write(str(config).replace("'", '"'))
+        tmp.close()
+        loaded = config_loader.load_config(tmp_path)
         # Blueprint-level override
         assert loaded["blueprints"]["rue_code"]["default_model"] == "o3-mini"
         assert loaded["blueprints"]["geese"]["default_model"] == "gpt-4o"
@@ -30,15 +33,20 @@ def test_blueprint_default_model_override():
         fallback = loaded["settings"]["default_llm_profile"]
         selected = llm_profiles.get(agent_requested, llm_profiles[fallback])
         assert selected["model"] == "gpt-4o"
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 def test_fallback_logs_warning(monkeypatch, caplog):
     config = {
         "llm": {"gpt-4o": {"provider": "openai", "model": "gpt-4o"}},
         "settings": {"default_llm_profile": "gpt-4o"}
     }
-    with tempfile.NamedTemporaryFile(suffix='.json') as tmp:
-        Path(tmp.name).write_text(str(config).replace("'", '"'))
-        loaded = config_loader.load_config(Path(tmp.name))
+    tmp = tempfile.NamedTemporaryFile(mode='w', suffix='.json', encoding='utf-8', delete=False)
+    tmp_path = Path(tmp.name)
+    try:
+        tmp.write(str(config).replace("'", '"'))
+        tmp.close()
+        loaded = config_loader.load_config(tmp_path)
         agent_requested = "notarealmodel"
         fallback = loaded["settings"]["default_llm_profile"]
         llm_profiles = loaded["llm"]
@@ -47,3 +55,5 @@ def test_fallback_logs_warning(monkeypatch, caplog):
         assert selected["model"] == "gpt-4o"
         # If a warning is logged, check for it (this will only pass if warning logic exists)
         # assert any("fallback" in rec.message.lower() for rec in caplog.records)
+    finally:
+        tmp_path.unlink(missing_ok=True)

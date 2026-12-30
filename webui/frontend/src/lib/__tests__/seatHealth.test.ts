@@ -17,7 +17,6 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
-  BROKEN_SUFFIX,
   __setSeatHealthProber,
   noteTurnFailure,
   noteTurnSuccess,
@@ -67,12 +66,12 @@ describe('#1658 seat health — labels', () => {
     expect(seatIsBroken({ kind: 'cli', seatId: 'codey' })).toBe(false)
   })
 
-  it('marks a broken seat in the one funnel every name flows through', async () => {
+  it('preserves the seat name when its health check fails', async () => {
     probeMock.mockResolvedValue([row('grok', 'cli', 'broken', 'usage balance exhausted')])
     trackSeatHealth([{ kind: 'cli', seatId: 'grok' }])
     await flush()
     // `grok` is a CLI blueprint id, so the label resolves on the cli key.
-    expect(agentLabel({ id: 'grok', name: 'Grok' })).toBe(`Grok ${BROKEN_SUFFIX}`)
+    expect(agentLabel({ id: 'grok', name: 'Grok' })).toBe('Grok')
     expect(seatIsBroken({ kind: 'cli', seatId: 'grok' })).toBe(true)
   })
 

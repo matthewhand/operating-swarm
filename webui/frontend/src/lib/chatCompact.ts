@@ -18,7 +18,7 @@ export interface ChatBubble {
   text: string
   streaming: boolean
   /** REQ-104 — expandable archive of the previous swarm thread. */
-  kind?: 'prior_history'
+  kind?: 'prior_history' | 'provider_switch' | 'transport_error' | 'native_history_readonly'
   ts?: string
   /** REQ-88 — provider queue wait chrome on status lines. */
   rateLimit?: import('./providerRateLimits').RateLimitWait

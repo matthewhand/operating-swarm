@@ -91,3 +91,63 @@ def test_activity_summaries_cap_and_flatten_text(tmp_path):
     text = sums["big"]["text"]
     assert "\n" not in text
     assert len(text) <= 200
+
+
+def test_catalog_age_matches_the_selected_turn_and_not_a_later_save(tmp_path):
+    path = chat_store._active_path("u0", "reply", chat_store.store_dir(base_dir=tmp_path))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = chat_store.empty_record(user_key="u0", agent_id="reply")
+    record["updated_at"] = "2026-12-29T02:00:00Z"
+    record["messages"] = [
+        {"role": "user", "content": "question", "ts": "2026-12-28T21:00:00Z"},
+        {"role": "assistant", "content": "answer", "ts": "2026-12-28T21:01:00Z"},
+        {"role": "status", "content": "rewritten", "ts": "2026-12-29T02:00:00Z"},
+    ]
+    chat_store._atomic_write(path, record)
+    summary = chat_store.rail_activity_summaries(base_dir=tmp_path, user_key="u0")["reply"]
+    assert summary["at"] == record["updated_at"]  # rank compatibility
+    assert summary["event_at"] == "2026-12-28T21:01:00Z"
+    payload = {}
+    chat_store.stamp_rail_activity(payload, summary)
+    assert payload["last_message"] == "answer"
+    assert payload["last_message_at"] == "2026-12-28T21:01:00Z"
+
+
+def test_old_reply_without_event_timestamp_keeps_preview_but_not_age(tmp_path):
+    _seed(tmp_path, "old", "2026-12-28T21:00:00Z")
+    summary = chat_store.rail_activity_summaries(base_dir=tmp_path, user_key="u0")["old"]
+    payload = {}
+    chat_store.stamp_rail_activity(payload, summary)
+    assert payload["last_message"] == "hi old"
+    assert payload["last_message_at"] == ""
+
+
+def test_rail_event_time_uses_provider_then_receipt_and_refuses_insert_time():
+    from types import SimpleNamespace
+    from datetime import datetime, timezone
+    from swarm.core.chat_db import extra_from_turn, turn_from_row
+    from swarm.core.thread_load import public_message
+
+    provider = "2026-12-28T21:00:00Z"
+    receipt = "2026-12-28T21:02:00Z"
+    assert chat_store._rail_turn_instant({"ts": provider, "received_at": receipt}) == provider
+    assert chat_store._rail_turn_instant({"rail_time_unknown": True, "ts": provider, "received_at": receipt}) == receipt
+    assert chat_store._rail_turn_instant({"rail_time_unknown": True, "ts": provider}) == ""
+    assert chat_store._rail_turn_instant({"ts": "2026-12-28T21:00:00"}) == ""
+
+    row = SimpleNamespace(sender="assistant", content="old", extra={}, timestamp=datetime.now(timezone.utc))
+    restored = turn_from_row(row)
+    assert restored["rail_time_unknown"] is True
+    assert public_message(restored)["rail_time_unknown"] is True
+    assert chat_store._rail_turn_instant(restored) == ""
+    normalized = chat_store._normalize_messages([restored])[0]
+    assert normalized["rail_time_unknown"] is True
+    assert extra_from_turn(normalized)["rail_time_unknown"] is True
+
+    row.extra = extra_from_turn({"ts": provider, "received_at": receipt})
+    restored = turn_from_row(row)
+    assert chat_store._rail_turn_instant(restored) == provider
+    normalized = chat_store._normalize_messages([restored])[0]
+    assert normalized["received_at"] == receipt
+    assert public_message(normalized)["received_at"] == receipt
+    assert chat_store._rail_turn_instant(normalized) == provider

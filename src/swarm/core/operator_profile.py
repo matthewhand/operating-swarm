@@ -1,4 +1,4 @@
-"""#1323 — operator About me profile (persist + model-context injection).
+"""operator About me profile (persist + model-context injection).
 
 The operator writes a short identity card (name, timezone, notes). It lives
 in ``UserPreference.values['operator_profile']`` and is prepended as a

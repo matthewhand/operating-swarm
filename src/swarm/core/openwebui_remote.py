@@ -7,10 +7,13 @@ Operating Swarm's own WebUI (os-webui) and must never replace it.
 from __future__ import annotations
 
 import json
+from http.client import IncompleteRead
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Iterator
+from uuid import uuid4
 
 _SEND_TIMEOUT_S = 45.0
 _MAX_LIST_PAGES = 8
@@ -237,6 +240,8 @@ def _chat_model(payload: Any) -> str:
     root = chat if isinstance(chat, dict) else payload if isinstance(payload, dict) else {}
     models = root.get("models") or (payload.get("models") if isinstance(payload, dict) else None) or []
     if isinstance(models, list) and models:
+        if len(models) != 1:
+            return ""
         first = models[0]
         if isinstance(first, str) and first.strip():
             return first.strip()
@@ -246,41 +251,39 @@ def _chat_model(payload: Any) -> str:
     return str(model or "").strip()
 
 
-def _first_model(spec: Any, timeout: float) -> str:
-    r = _remotes()
-    for path in ("/api/models", "/api/v1/models"):
-        result = _get_json(spec, path, timeout)
-        if result.status not in r._UP:
+def _finish_reason(event):
+    """An explicit non-stop terminator disqualifies a partial answer in any transport."""
+    choices = event.get("choices") if isinstance(event, dict) else None
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        return choices[0].get("finish_reason")
+    return None
+
+
+def _stream_events(lines, status):
+    """Only a complete provider response may be added to the stored chat."""
+    stopped = False
+    for line in lines:
+        text = line.strip()
+        if not text or text.startswith((":", "event:", "id:", "retry:")):
             continue
-        body = result.body
-        rows: list[Any] = []
-        if isinstance(body, dict):
-            rows = body.get("data") or body.get("models") or []
-        elif isinstance(body, list):
-            rows = body
-        for item in rows:
-            if isinstance(item, str) and item.strip():
-                return item.strip()
-            if isinstance(item, dict):
-                mid = str(item.get("id") or item.get("name") or "").strip()
-                if mid:
-                    return mid
-    return ""
-
-
-def _parse_sse_json_line(line: str) -> dict[str, Any] | None:
-    text = (line or "").strip()
-    if not text or text == "[DONE]":
-        return None
-    if text.startswith("data:"):
-        text = text[5:].strip()
-        if not text or text == "[DONE]":
-            return None
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
-        return None
-    return parsed if isinstance(parsed, dict) else None
+        payload = text.removeprefix("data:").strip()
+        if payload == "[DONE]":
+            return
+        try:
+            event = json.loads(payload)
+        except json.JSONDecodeError:
+            event = None
+        if not isinstance(event, dict):
+            yield None, status, "Malformed stream"
+            return
+        reason = _finish_reason(event)
+        if reason not in (None, "", "stop"):
+            yield None, status, "Incomplete answer"
+            return
+        stopped = stopped or reason == "stop"
+        yield event, status, ""
+    if not stopped:
+        yield None, status, "Stream closed before completion"
 
 
 def _delta_from_payload(payload: dict[str, Any]) -> str:
@@ -330,25 +333,12 @@ def _post_events(
                 yield (parsed if isinstance(parsed, dict) else None, status, err or f"http {status}")
                 return
             if "event-stream" in ctype:
-                buf = b""
-                while True:
-                    chunk = resp.read(256)
-                    if not chunk:
-                        break
-                    buf += chunk
-                    while b"\n" in buf:
-                        line, buf = buf.split(b"\n", 1)
-                        event = _parse_sse_json_line(line.decode("utf-8", errors="replace"))
-                        if event is not None:
-                            yield (event, status, "")
+                yield from _stream_events((line.decode("utf-8") for line in resp), status)
                 return
             raw = resp.read()
-            text = raw.decode("utf-8", errors="replace") if raw else ""
+            text = raw.decode("utf-8") if raw else ""
             if text.lstrip().startswith("data:"):
-                for line in text.splitlines():
-                    event = _parse_sse_json_line(line)
-                    if event is not None:
-                        yield (event, status, "")
+                yield from _stream_events(text.splitlines(), status)
                 return
             parsed = None
             if text.strip():
@@ -359,7 +349,7 @@ def _post_events(
             if isinstance(parsed, dict):
                 yield (parsed, status, "")
             elif text.strip():
-                yield ({"content": text.strip()}, status, "")
+                yield (None, status, "Malformed completion")
     except urllib.error.HTTPError as exc:
         raw = exc.read() if hasattr(exc, "read") else b""
         text = raw.decode("utf-8", errors="replace") if raw else ""
@@ -373,7 +363,7 @@ def _post_events(
         if isinstance(parsed, dict):
             err = str(parsed.get("detail") or parsed.get("error") or parsed.get("message") or "").strip()
         yield (parsed if isinstance(parsed, dict) else None, exc.code, err or f"http {exc.code}")
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, IncompleteRead) as exc:
         yield (None, None, f"{type(exc).__name__}: {exc}")
 
 
@@ -384,9 +374,9 @@ def _persist_completed(
     model: str,
     messages: list[dict[str, str]],
     timeout: float,
-) -> None:
+) -> bool:
     r = _remotes()
-    r.http_json(
+    persisted = r.http_json(
         "POST",
         f"{spec.base_url}/api/chat/completed",
         headers=r._auth_headers(spec),
@@ -395,11 +385,142 @@ def _persist_completed(
     )
 
 
+    return persisted.status in r._UP
+
+
+def _native_turn_supported(spec: Any, timeout: float) -> bool | None:
+    version = _get_json(spec, "/api/version", min(timeout, 4.0))
+    value = version.body.get("version") if isinstance(version.body, dict) else None
+    match = re.match(r"^v?(\d+)\.(\d+)\.(\d+)", value) if isinstance(value, str) else None
+    if version.status != 200 or match is None:
+        return None
+    return tuple(map(int, match.groups())) >= (0, 13, 5)
+
+
+def _native_history(payload: Any) -> tuple[str | None, dict[str, Any]]:
+    root = payload.get("chat", payload) if isinstance(payload, dict) else {}
+    history = root.get("history", {}) if isinstance(root, dict) else {}
+    messages = history.get("messages", {}) if isinstance(history, dict) else {}
+    return history.get("currentId") if isinstance(history, dict) else None, messages if isinstance(messages, dict) else {}
+
+
+def _native_tip(parent: str | None, rows: dict[str, Any]) -> str | None:
+    """Some versions leave the selected pointer on the user after saving a reply."""
+    if not parent and not rows:
+        return None
+    if not isinstance(parent, str) or not isinstance(rows.get(parent), dict):
+        raise ValueError("The selected Open WebUI branch is unavailable.")
+    tip = rows[parent]
+    if tip.get("role") != "user":
+        if tip.get("role") == "assistant" and tip.get("done") is True and str(tip.get("content") or "").strip():
+            return parent
+        raise ValueError("Select one completed reply in Open WebUI before continuing.")
+    replies = [
+        key for key, row in rows.items()
+        if isinstance(row, dict) and row.get("parentId") == parent
+        and row.get("role") == "assistant"
+    ]
+    if len(replies) == 1:
+        reply = rows[replies[0]]
+        if reply.get("done") is True and str(reply.get("content") or "").strip():
+            return replies[0]
+    raise ValueError("Select one completed reply in Open WebUI before continuing.")
+
+
+def _native_branch(parent: str | None, rows: dict[str, Any]) -> list[dict[str, str]]:
+    branch = []
+    seen = set()
+    while parent:
+        if not isinstance(parent, str) or parent in seen or not isinstance(rows.get(parent), dict):
+            raise ValueError("Open WebUI could not resolve the selected chat history.")
+        seen.add(parent)
+        row = rows[parent]
+        if row.get("role") in ("system", "user", "assistant") and isinstance(row.get("content"), str):
+            branch.append({"role": row["role"], "content": row["content"]})
+        parent = row.get("parentId")
+    return list(reversed(branch))
+
+
+def _selected_history(payload: dict, *, native: bool = False) -> tuple[str | None, list[dict[str, str]]]:
+    """Read the same selected branch for the screen and either completion protocol."""
+    current, rows = _native_history(payload)
+    if current or rows:
+        tip = _native_tip(current, rows)
+        return tip, _native_branch(tip, rows)
+    root = payload.get("chat", payload)
+    if not isinstance(root, dict):
+        raise ValueError("The selected Open WebUI chat is unavailable.")
+    history = root.get("history")
+    flat = root.get("messages")
+    if history is not None and (not isinstance(history, dict) or history.get("messages") != {}):
+        raise ValueError("The selected Open WebUI branch is unavailable.")
+    if not isinstance(flat, list) and history is None:
+        raise ValueError("Open WebUI did not provide a transcript.")
+    if native and flat:
+        raise ValueError("Open WebUI did not provide a parent for this chat. Nothing was sent.")
+    return None, _openai_messages(payload)
+
+
+def _iter_native_turn(
+    spec: Any, path: str, sid: str, loaded: Any, model: str, prompt: str, timeout: float
+) -> Iterator[tuple[str, bool, str | None]]:
+    r = _remotes()
+    try:
+        parent, history = _selected_history(loaded, native=True)
+    except ValueError as exc:
+        yield ("", True, str(exc))
+        return
+    user_id, assistant_id = str(uuid4()), str(uuid4())
+    user_row = {"id": user_id, "role": "user", "content": prompt, "parentId": parent, "models": [model]}
+    result = r.http_json(
+        "POST",
+        f"{spec.base_url}/api/chat/completions",
+        headers=r._auth_headers(spec),
+        body={
+            "model": model, "messages": history + [{"role": "user", "content": prompt}],
+            "stream": False, "chat_id": sid, "parent_id": parent,
+            "user_message": user_row, "id": assistant_id,
+        },
+        timeout=timeout,
+    )
+    if result.status in r._AUTH:
+        yield ("", True, _auth_detail())
+        return
+    if result.status not in r._UP:
+        yield ("", True, "Open WebUI did not confirm the send. Reopen the chat before retrying.")
+        return
+    persisted = _get_json(spec, path, min(timeout, 8.0))
+    cursor, saved = _native_history(persisted.body)
+    try:
+        tip = _native_tip(cursor, saved)
+    except ValueError:
+        tip = None
+    accepted = saved.get(user_id)
+    reply = saved.get(assistant_id)
+    if (
+        persisted.status == 200 and isinstance(persisted.body, dict)
+        and _finish_reason(result.body) in (None, "", "stop")
+        and (not isinstance(result.body, dict) or result.body.get("model") in (None, "", model))
+        and _chat_id(persisted.body) == sid and tip == assistant_id
+        and isinstance(accepted, dict) and accepted.get("role") == "user"
+        and accepted.get("parentId") == parent
+        and accepted.get("models") in (None, [model])
+        and accepted.get("content") == prompt and isinstance(reply, dict)
+        and reply.get("role") == "assistant" and reply.get("parentId") == user_id
+        and reply.get("model") in (None, "", model)
+        and reply.get("done") is True and isinstance(reply.get("content"), str) and reply["content"].strip()
+    ):
+        yield (reply["content"], True, None)
+        return
+    yield ("", True, "Open WebUI accepted the request, but the exact persisted reply is unconfirmed. Reopen the chat before retrying.")
+
+
 def iter_openwebui_chat(
     spec: Any,
     prompt: str,
     *,
     session_id: str | None = None,
+    remote_model: str = "",
     target: str = "",
     timeout: float = _SEND_TIMEOUT_S,
 ) -> Iterator[tuple[str, bool, str | None]]:
@@ -423,7 +544,8 @@ def iter_openwebui_chat(
         yield ("", True, "prompt is required")
         return
     chat_timeout = send_timeout(timeout)
-    loaded = _get_json(spec, f"/api/v1/chats/{urllib.parse.quote(sid, safe='')}", chat_timeout)
+    path = f"/api/v1/chats/{urllib.parse.quote(sid, safe='')}"
+    loaded = _get_json(spec, path, chat_timeout)
     if loaded.status in r._AUTH:
         yield ("", True, _auth_detail())
         return
@@ -434,10 +556,34 @@ def iter_openwebui_chat(
             loaded.error or f"Open WebUI chat {sid} was not found (http {loaded.status})",
         )
         return
-    history = _openai_messages(loaded.body)
-    model = _chat_model(loaded.body) or _first_model(spec, min(chat_timeout, 8.0))
+    if not isinstance(loaded.body, dict) or _chat_id(loaded.body) != sid:
+        yield ("", True, "Open WebUI returned a different chat. Nothing was sent.")
+        return
+    model = _chat_model(loaded.body)
+    if remote_model != "":
+        from swarm.core.remote_models import model_error
+
+        error = model_error(spec, remote_model, session_id, chat_timeout)
+        if error:
+            yield ("", True, error)
+            return
+        model = remote_model
+    elif spec.allowed_models is not None and model not in spec.allowed_models:
+        model = ""
     if not model:
-        yield ("", True, "Open WebUI chat has no model. Pick a model in Open WebUI, then resume.")
+        yield ("", True, "Pick one available model for this Open WebUI chat before sending.")
+        return
+    native = _native_turn_supported(spec, chat_timeout)
+    if native is None:
+        yield ("", True, "Could not verify the Open WebUI version. Nothing was sent.")
+        return
+    if native:
+        yield from _iter_native_turn(spec, path, sid, loaded.body, model, prompt, chat_timeout)
+        return
+    try:
+        _, history = _selected_history(loaded.body)
+    except ValueError as exc:
+        yield ("", True, str(exc))
         return
     messages = history + [{"role": "user", "content": prompt}]
     body = {
@@ -454,11 +600,17 @@ def iter_openwebui_chat(
         if http_status in r._AUTH:
             yield ("", True, _auth_detail())
             return
-        if fail and not event:
+        if fail:
             stream_error = fail
             break
         if event is None:
             continue
+        if _finish_reason(event) not in (None, "", "stop"):
+            stream_error = "Incomplete answer"
+            break
+        if event.get("model") not in (None, "", model):
+            yield ("", True, "Open WebUI reported a different model. Check the chat before retrying.")
+            return
         gateway = str(event.get("error") or event.get("detail") or "").strip()
         if gateway and gateway.lower() not in ("false", "0"):
             yield ("", True, f"Open WebUI upstream error: {gateway}")
@@ -467,37 +619,38 @@ def iter_openwebui_chat(
         if delta:
             assembled += delta
             yield (delta, False, None)
-    if assembled:
-        persisted = messages + [{"role": "assistant", "content": assembled}]
-        _persist_completed(spec, chat_id=sid, model=model, messages=persisted, timeout=chat_timeout)
-        yield ("", True, None)
+    # The server may already have accepted the stream. Retrying as a new
+    # synchronous completion can create a duplicate native turn.
+    if stream_error or not assembled.strip():
+        yield ("", True, "Open WebUI did not confirm the reply. Reopen the chat before retrying.")
         return
-    # Stream empty/missing → synchronous completions.
-    sync_body = dict(body)
-    sync_body["stream"] = False
-    result = r.http_json(
-        "POST",
-        url,
-        headers=r._auth_headers(spec),
-        body=sync_body,
-        timeout=chat_timeout,
-    )
-    payload = result.body if isinstance(result.body, dict) else {}
-    text = _delta_from_payload(payload) if isinstance(payload, dict) else ""
-    if result.status in r._UP and text.strip():
-        assembled = text.strip()
-        persisted = messages + [{"role": "assistant", "content": assembled}]
-        _persist_completed(spec, chat_id=sid, model=model, messages=persisted, timeout=chat_timeout)
-        yield (assembled, True, None)
+    messages.append({"role": "assistant", "content": assembled})
+    if not _persist_completed(spec, chat_id=sid, model=model, messages=messages, timeout=chat_timeout):
+        yield ("", True, "Could not confirm saved history. Reopen the chat before retrying.")
         return
-    if result.status in r._AUTH:
-        yield ("", True, _auth_detail())
-        return
-    yield (
-        "",
-        True,
-        stream_error or result.error or f"Open WebUI send failed (http {result.status})",
-    )
+    yield ("", True, None)
+
+
+def read_openwebui_recent_turns(remote_id: str, chat_id: str, *, timeout: float = 10.0, strict: bool = False) -> list[dict[str, str]]:
+    """Read exactly one configured Open WebUI transcript for chat hydration."""
+    from swarm.core.native_session_history import verified_rows
+
+    r = _remotes()
+    if not chat_id or not r.is_configured(remote_id):
+        return verified_rows(None, strict)
+    try:
+        spec = r.load_remote(remote_id)
+    except r.RemoteError:
+        return verified_rows(None, strict)
+    if (spec.kind or spec.id) != "openwebui" or not spec.base_url:
+        return verified_rows(None, strict)
+    page = _get_json(spec, f"/api/v1/chats/{urllib.parse.quote(chat_id, safe='')}", timeout)
+    if page.status != 200 or not isinstance(page.body, dict) or _chat_id(page.body) != chat_id:
+        return verified_rows(None, strict)
+    try:
+        return _selected_history(page.body)[1]
+    except ValueError:
+        return verified_rows(None, strict)
 
 
 def openwebui_send(
@@ -506,6 +659,7 @@ def openwebui_send(
     timeout: float,
     *,
     session_id: str | None = None,
+    remote_model: str = "",
     target: str = "",
 ) -> Any:
     """Send into an existing Open WebUI chat (never mints a new one)."""
@@ -529,7 +683,7 @@ def openwebui_send(
     assembled = ""
     error = None
     for delta, done, err in iter_openwebui_chat(
-        spec, prompt, session_id=sid, target=target, timeout=timeout
+        spec, prompt, session_id=sid, target=target, timeout=timeout, remote_model=remote_model
     ):
         if err:
             error = err

@@ -1,4 +1,4 @@
-"""#1365 — Tencent Octop adapter.
+"""Tencent Octop adapter.
 
 One remote boundary. Octop AgentTeams are not OS teams; list/send forward
 to the HTTP/WebSocket impl.

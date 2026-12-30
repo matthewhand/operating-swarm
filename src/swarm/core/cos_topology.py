@@ -1,4 +1,4 @@
-"""CoS section / topology tools (Issue #219).
+"""CoS section / topology tools.
 
 TrueForge ``create_subagent`` mints temporary agents that die with the
 session. Operating Swarm CoS is a first-class operator: REQ-154 already persists
@@ -32,6 +32,7 @@ from swarm.core.agent_mailbox_acl import put_agent_policy, resolve_acl_policy
 from swarm.core.agent_roles import (
     can_manage_topology,
     normalize_agent_role,
+    seat_role_for_wiring,
 )
 from swarm.core.agent_sections import (
     UNASSIGNED_SECTION_ID,
@@ -51,6 +52,7 @@ from swarm.core.agent_sections import (
 from swarm.core.chat_store import normalize_agent_id
 from swarm.core.rail_seats import RAIL_ROLE_IDS
 from swarm.core.team_isolation import role_of_member, teams_containing
+from swarm.core.agent_folder import INVALID_FOLDER_CHARS_RE
 from swarm.core.team_rosters import iter_normalized_rosters
 from swarm.core.transcript_roles import append_event
 from swarm.tool_executor import redact_sensitive_data
@@ -62,6 +64,7 @@ RENAME_SECTION_TOOL = "rename_section"
 ARCHIVE_SECTION_TOOL = "archive_section"
 MOVE_AGENT_TOOL = "move_agent_to_section"
 SET_TALK_ACL_TOOL = "set_talk_acl"
+SET_SECTION_FOLDER_TOOL = "set_section_folder"
 LIST_SECTIONS_TOOL = "list_sections"
 
 V1_KIND: AgentKind = "api"
@@ -77,6 +80,7 @@ ERROR_XOR = "acl_xor"
 ERROR_EMPTY = "empty_name"
 ERROR_ALREADY_ARCHIVED = "already_archived"
 ERROR_NO_TEAM = "no_team"
+ERROR_BAD_FOLDER = "invalid_folder"
 
 
 class TopologyError(Exception):
@@ -333,6 +337,56 @@ class TopologyContext:
         except TopologyError as exc:
             return exc.as_dict()
 
+    def set_section_folder(self, section_id: str, folder: str = "") -> dict[str, Any]:
+        """Assign (or, when ``folder`` is blank, clear) a section's workspace folder.
+
+        Member agents inherit it behind their own Folder. Only the path's shape
+        is checked here, the same check the SPA applies; existence is decided
+        when a session actually starts in it.
+        """
+        try:
+            self.eligible()
+            refuse_secrets(section_id, folder)
+            ident = str(section_id or "").strip()
+            if is_unassigned_section(ident):
+                raise TopologyError(ERROR_PROTECTED, "Unassigned cannot have an assigned folder.")
+            ident = self.require_section(ident)
+            path = str(folder or "").strip()
+            if path and INVALID_FOLDER_CHARS_RE.search(path):
+                raise TopologyError(
+                    ERROR_BAD_FOLDER, f"Folder {path!r} is not a valid directory path."
+                )
+            payload = self.payload()
+            sections = []
+            updated = None
+            for row in payload.get("sections") or []:
+                if row.get("id") == ident:
+                    updated = {k: v for k, v in row.items() if k != "folder"}
+                    if path:
+                        updated["folder"] = path
+                    sections.append(updated)
+                else:
+                    sections.append(row)
+            if updated is None:
+                raise TopologyError(ERROR_UNKNOWN_SECTION, f"Unknown section {ident!r}.")
+            if updated.get("archived") is True:
+                raise TopologyError(
+                    ERROR_ALREADY_ARCHIVED, f"Section {ident!r} is already archived."
+                )
+            save_sections(
+                {"schema": 1, "sections": sections, "membership": payload.get("membership") or {}},
+                self.stores.sections,
+            )
+            note = f"Set folder of section {ident}" if path else f"Cleared folder of section {ident}"
+            self._audit(note)
+            return {
+                "ok": True,
+                "section": public_section(updated or {}, members=member_ids(ident, self.payload())),
+                "audit": note,
+            }
+        except TopologyError as exc:
+            return exc.as_dict()
+
     def archive_section(self, section_id: str) -> dict[str, Any]:
         try:
             self.eligible()
@@ -355,6 +409,8 @@ class TopologyContext:
                     sections.append(archived)
                 else:
                     sections.append(item)
+            if archived is None:
+                raise TopologyError(ERROR_UNKNOWN_SECTION, f"Unknown section {ident!r}.")
             membership = {
                 aid: sid
                 for aid, sid in (payload.get("membership") or {}).items()
@@ -385,7 +441,8 @@ class TopologyContext:
                     )
                 if current.get("archived") is True:
                     raise TopologyError(
-                        ERROR_ALREADY_ARCHIVED, f"Section {target!r} is already archived."
+                        ERROR_ALREADY_ARCHIVED,
+                        f"Section {target!r} is already archived.",
                     )
             membership = dict(payload.get("membership") or {})
             if is_unassigned_section(target):
@@ -535,6 +592,10 @@ class TopologyContext:
             """Whitelist XOR blacklist who this agent may talk to (agent ids, section ids, or 'team')."""
             return self.set_talk_acl(agent_id, allow=allow, deny=deny)
 
+        def set_section_folder(section_id: str, folder: str = "") -> dict[str, Any]:
+            """Assign a workspace folder to a section (blank clears it). Members inherit it."""
+            return self.set_section_folder(section_id, folder)
+
         def list_sections() -> dict[str, Any]:
             """List active rail sections and their members."""
             return self.list_sections()
@@ -565,6 +626,11 @@ class TopologyContext:
             "or the token team (the agent's roster). Unknown ids fail honestly. "
             "CoS stays allow-all for itself."
         )
+        set_section_folder.name = SET_SECTION_FOLDER_TOOL
+        set_section_folder.description = (
+            "Assign a workspace folder to a custom rail section; member agents inherit it "
+            "unless they have their own Folder. folder='' clears it."
+        )
         list_sections.name = LIST_SECTIONS_TOOL
         list_sections.description = "List active rail sections and member agent ids."
         return [
@@ -573,6 +639,7 @@ class TopologyContext:
             archive_section,
             move_agent_to_section,
             set_talk_acl,
+            set_section_folder,
             list_sections,
         ]
 
@@ -607,6 +674,10 @@ class TopologyContext:
             """Whitelist XOR blacklist who this agent may talk to (agent ids, section ids, or 'team')."""
             return self.set_talk_acl(agent_id, allow=allow, deny=deny)
 
+        def set_section_folder(section_id: str, folder: str = "") -> dict[str, Any]:
+            """Assign a workspace folder to a section (blank clears it). Members inherit it."""
+            return self.set_section_folder(section_id, folder)
+
         def list_sections() -> dict[str, Any]:
             """List active rail sections and their members."""
             return self.list_sections()
@@ -617,6 +688,7 @@ class TopologyContext:
             function_tool(archive_section),
             function_tool(move_agent_to_section),
             function_tool(set_talk_acl),
+            function_tool(set_section_folder),
             function_tool(list_sections),
         ]
 
@@ -641,7 +713,7 @@ class TopologyContext:
 
     def _audit(self, line: str) -> None:
         text = str(redact_sensitive_data(line) or line)
-        # #1314: durable operator activity, in addition to the owner's chat status.
+        # durable operator activity, in addition to the owner's chat status.
         try:
             from swarm.core.activity_log import emit_activity
 
@@ -782,7 +854,12 @@ def context_from_runtime(
     role = role_of_member(caller_id, None, fallback=params.get("role"))
     meta = getattr(blueprint, "metadata", None) if blueprint is not None else None
     if (not role or role == "default") and isinstance(meta, dict) and meta.get("role"):
-        role = normalize_agent_role(meta.get("role"))
+        role = meta.get("role")
+    # Section / talk-ACL tools are chosen from the canonical owner's answer, not
+    # from the declaration above — the same rule the lifecycle and inbox seams
+    # follow, so one seat cannot hold the authority and miss the tools. See
+    # `seat_role_for_wiring`.
+    role = seat_role_for_wiring(caller_id, declared=role)
 
     user_key = ""
     if user is not None and getattr(user, "is_authenticated", False):
@@ -813,7 +890,7 @@ def install_topology_for_runtime(
     """Attach section/topology tools when the caller is API-kind CoS.
 
     Goes through ``ChiefOfStaffRole.attach_as_tool`` so the role owns the
-    tool-attach surface (Issue #206 Phase 3) instead of blueprint ad-hoc wiring.
+    tool-attach surface (Phase 3) instead of blueprint ad-hoc wiring.
     """
     ctx = context_from_runtime(
         caller_id=caller_id,

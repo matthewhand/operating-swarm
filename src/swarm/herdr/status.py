@@ -1,4 +1,4 @@
-"""#1728 / #1729 — one normalized Herdr status vocabulary, one mapping rule.
+"""one normalized Herdr status vocabulary, one mapping rule.
 
 Herdr's own lifecycle enum is four values, and it is published in the CLI's
 own API schema (``herdr api schema --json`` → ``event.$defs.AgentStatus``):
@@ -10,7 +10,7 @@ them for the UI and leaves the rest verbatim:
 
 | Herdr ``agent_status`` | OS seat status   | Meaning in the rail          |
 |---|---|---|
-| ``working``            | ``working``      | busy — not silent (#1729 §4)  |
+| ``working``            | ``working``      | busy — not silent (§4)  |
 | ``blocked``            | ``waiting``      | a human question is pending  |
 | ``done``               | ``finished``     | the turn ended with output   |
 | ``idle``               | ``idle``         | nothing running              |

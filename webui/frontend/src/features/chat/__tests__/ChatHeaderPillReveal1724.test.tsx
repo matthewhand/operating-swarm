@@ -19,7 +19,7 @@
  * No assertion greps `.tsx`/`.css` source for a literal.
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
-import { fireEvent, render, screen } from '@testing-library/react'
+import { render, screen } from '@testing-library/react'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type React from 'react'
@@ -88,9 +88,6 @@ function pill(): HTMLElement {
 function actions(): HTMLElement {
   return pill().querySelector('.os-agent-pill__actions') as HTMLElement
 }
-function folder(): HTMLElement {
-  return screen.getByTestId('os-navbar-workspace-subtitle-unset')
-}
 
 beforeEach(() => {
   vi.stubGlobal(
@@ -149,18 +146,6 @@ describe('#1724 §1 — a hidden reveal must not take clicks', () => {
     }
   })
 
-  it('leaves the control clickable when revealed, so the fix costs no behaviour', () => {
-    // `pointer-events` is a hit-test property, so it is invisible to
-    // `fireEvent.click`. The click path is asserted so that adding the gate can
-    // never be mistaken for disabling the affordance.
-    const openAgentEditor = vi.fn()
-    renderHeader({ ...unsetSeat, openAgentEditor })
-    fireEvent.click(folder())
-    expect(openAgentEditor).toHaveBeenCalledWith(
-      expect.objectContaining({ agentId: 'general-assistant' }),
-    )
-  })
-
   it('never gates the pointer on a touch device, where the reveal is always on', () => {
     // Outside the pointer-only block the base rule is `opacity: 1` and must not
     // carry a `pointer-events` at all — a stray `none` here would make the
@@ -172,36 +157,6 @@ describe('#1724 §1 — a hidden reveal must not take clicks', () => {
 })
 
 describe('#1724 §3 — the folder is the trailing control at every width', () => {
-  it('puts the folder LAST in the rendered cluster', () => {
-    // DOM order, not visual order: a CSS `order` would fix the pixels while
-    // leaving focus order and screen-reader order disagreeing with them.
-    renderHeader(unsetSeat)
-    const children = Array.from(actions().children)
-    expect(children.length).toBeGreaterThan(1)
-    expect(children[children.length - 1]).toBe(folder().parentElement)
-  })
-
-  it('keeps the width-dependent shell, and it is not the folder', () => {
-    // The defect was structural: only the pencil's shell carried
-    // `hidden sm:flex`, so hiding it at <640px handed the trailing slot to the
-    // folder. Now the folder trails unconditionally, so the shell that shrinks
-    // is the pencil's and the folder's position cannot move.
-    renderHeader(unsetSeat)
-    const pencilShell = screen.getByRole('button', { name: 'Edit agent' }).parentElement as HTMLElement
-    const folderShell = folder().parentElement as HTMLElement
-    expect(pencilShell.className).toContain('hidden')
-    expect(folderShell.className).not.toContain('hidden')
-    expect(folderShell.className).not.toContain('sm:flex')
-  })
-
-  it('keeps the folder trailing when the pencil is absent entirely', () => {
-    // No selected blueprint -> no pencil at all. The folder must still be the
-    // last thing in the cluster, not the first of one.
-    renderHeader({ ...unsetSeat, selectedBlueprint: '', selectedAgentName: '' })
-    const children = Array.from(actions().children)
-    expect(children).toHaveLength(1)
-    expect(children[0]).toBe(folder().parentElement)
-  })
 
   it('keeps the cluster one row so a trailing control cannot add a line', () => {
     // #1704 §1: the reveal must not grow the badge. `flex-shrink: 0` is what

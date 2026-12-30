@@ -133,7 +133,7 @@ def test_team_to_remote_loses_coordination():
     assert "attach" in lost
 
 
-def test_hop_backend_warns_grok_to_claude_list_loss(tmp_path, monkeypatch):
+def test_hop_backend_warns_grok_to_ocr_list_loss(tmp_path, monkeypatch):
     from swarm.core import agent_settings as settings_store
     from swarm.core import chat_store
     from swarm.core.cli_session_hop import hop_backend
@@ -156,13 +156,13 @@ def test_hop_backend_warns_grok_to_claude_list_loss(tmp_path, monkeypatch):
         "u1",
         "cli_agent",
         from_cli="grok",
-        to_cli="claude",
+        to_cli="ocr",
         conversation_id="thread-1324",
         mode="summary",
         base_dir=tmp_path,
     )
     assert result["capability_warning"] == (
-        "Switching from grok to claude loses session list."
+        "Switching from grok to ocr loses session list."
     )
     assert result["status"].endswith(result["capability_warning"])
     assert "Carried summary context" in result["status"]
@@ -250,7 +250,7 @@ def test_implicit_hop_notice_keeps_capability_warning(tmp_path, monkeypatch):
     prepared = prepare_cli_turn(
         "u1",
         "cli_agent",
-        "claude",
+        "ocr",
         messages + [{"role": "user", "content": "continue the limiter"}],
         "FULL PROMPT SHOULD NOT WIN",
         "continue the limiter",
@@ -261,7 +261,7 @@ def test_implicit_hop_notice_keeps_capability_warning(tmp_path, monkeypatch):
     )
     notice = prepared["notice"] or ""
     assert "Carried summary context" in notice
-    assert "Switching from grok to claude loses session list." in notice
+    assert "Switching from grok to ocr loses session list." in notice
 
 
 def test_capability_warning_redacts_secret_shaped_labels(tmp_path, monkeypatch):
@@ -285,10 +285,10 @@ def test_capability_warning_redacts_secret_shaped_labels(tmp_path, monkeypatch):
         "u1",
         "cli_agent",
         from_cli="grok",
-        to_cli="claude",
+        to_cli="ocr",
         conversation_id="thread-redact",
         from_label=secret,
-        to_label="claude",
+        to_label="ocr",
         mode="summary",
         base_dir=tmp_path,
         announced=False,

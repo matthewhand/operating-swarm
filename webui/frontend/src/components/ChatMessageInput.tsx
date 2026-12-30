@@ -19,7 +19,6 @@
 
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 'react'
 import { fetchAutocomplete } from '../lib/api'
-import { useAutoResizeTextarea } from '../features/chat/useAutoResizeTextarea'
 
 export const AUTOCOMPLETE_DEBOUNCE_MS = 250
 
@@ -59,6 +58,8 @@ interface ChatMessageInputProps {
   agentId?: string
   /** Current conversation id, passed to the autocomplete scorer. */
   conversationId?: string
+  /** Programmatically inserted suggestions are drafts for review. */
+  suppressAutocomplete?: boolean
 }
 
 export function ChatMessageInput({
@@ -68,15 +69,12 @@ export function ChatMessageInput({
   onApplyText,
   agentId,
   conversationId,
+  suppressAutocomplete = false,
 }: ChatMessageInputProps) {
   const [ghost, setGhost] = useState('')
   const [enabled, setEnabled] = useState(loadAutocompleteEnabled)
   const debounceRef = useRef<number | null>(null)
   const requestIdRef = useRef(0)
-  const requestRef = useRef<AbortController | null>(null)
-  const composingRef = useRef(false)
-
-  useAutoResizeTextarea(textareaRef, value)
 
   // Preference changes from Settings propagate live.
   useEffect(() => {
@@ -96,25 +94,12 @@ export function ChatMessageInput({
     }
   }, [])
 
-  const cancelAutocomplete = useCallback(() => {
-    clearDebounce()
-    requestIdRef.current += 1
-    requestRef.current?.abort()
-    requestRef.current = null
-  }, [clearDebounce])
-
-  useEffect(() => {
-    if (enabled) return
-    cancelAutocomplete()
-    setGhost('')
-  }, [enabled, cancelAutocomplete])
-
   // Invalidate any in-flight completion when the draft changes shape outside
   // the debounced fetch (accept, enhance, clear) — stale ghost is worse than none.
   useEffect(() => {
-    cancelAutocomplete()
+    requestIdRef.current += 1
     setGhost('')
-  }, [value, cancelAutocomplete])
+  }, [value])
 
   // #1400: the composer stays mounted across agent and conversation changes,
   // so a completion scored for the previous target must not land on the new
@@ -129,53 +114,54 @@ export function ChatMessageInput({
   useEffect(() => {
     if (seenAutocompleteTarget.current === autocompleteTarget) return
     seenAutocompleteTarget.current = autocompleteTarget
-    cancelAutocomplete()
+    clearDebounce()
+    requestIdRef.current += 1
     setGhost('')
-  }, [autocompleteTarget, cancelAutocomplete])
+  }, [autocompleteTarget, clearDebounce])
 
   const scheduleAutocomplete = useCallback(
     (draft: string) => {
-      cancelAutocomplete()
+      clearDebounce()
       if (!draft.trim()) {
         return
       }
       debounceRef.current = window.setTimeout(() => {
-        debounceRef.current = null
         const requestId = ++requestIdRef.current
-        const controller = new AbortController()
-        requestRef.current = controller
         void fetchAutocomplete(draft, {
           agent_id: agentId || undefined,
           conversation_id: conversationId || undefined,
-        }, controller.signal)
+        })
           .then((res) => {
             if (requestId !== requestIdRef.current) return // superseded
-            const completion = res.completion || ''
+            const completion = (res.completion || '').trim()
             // A completion that merely repeats the draft tail is noise.
-            setGhost(completion.trim() && !draft.endsWith(completion) ? completion : '')
+            setGhost(completion && !draft.endsWith(completion) ? completion : '')
           })
           .catch(() => {
             /* silent — ghost text is best-effort */
           })
-          .finally(() => {
-            if (requestRef.current === controller) requestRef.current = null
-          })
       }, AUTOCOMPLETE_DEBOUNCE_MS)
     },
-    [agentId, conversationId, cancelAutocomplete],
+    [agentId, conversationId, clearDebounce],
   )
 
   // Schedule on mount-of-value changes driven by typing. The [value] reset
   // effect above clears the ghost; here we re-arm the debounce for edits.
   const lastTypedRef = useRef(value)
   useEffect(() => {
+    if (suppressAutocomplete) {
+      clearDebounce()
+      requestIdRef.current += 1
+      lastTypedRef.current = value
+      return
+    }
     if (lastTypedRef.current === value) return
     lastTypedRef.current = value
-    if (!enabled || composingRef.current) return
+    if (!enabled) return
     scheduleAutocomplete(value)
-  }, [value, enabled, scheduleAutocomplete])
+  }, [value, enabled, suppressAutocomplete, clearDebounce, scheduleAutocomplete])
 
-  useEffect(() => cancelAutocomplete, [cancelAutocomplete])
+  useEffect(() => clearDebounce, [clearDebounce])
 
   const acceptGhost = useCallback(() => {
     if (!ghost) return
@@ -196,10 +182,6 @@ export function ChatMessageInput({
 
   const handleKeyDown = useCallback(
     (event: KeyboardEvent<HTMLTextAreaElement>) => {
-      if (composingRef.current || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) {
-        textareaProps.onKeyDown?.(event)
-        return
-      }
       if (ghost) {
         if (event.key === 'Tab') {
           event.preventDefault()
@@ -231,18 +213,7 @@ export function ChatMessageInput({
   return (
     <div className="os-composer-input-wrap" data-testid="chat-message-input">
       <div className="os-composer-ghost-stack">
-        <textarea ref={textareaRef as React.RefObject<HTMLTextAreaElement>} {...textareaProps} onKeyDown={handleKeyDown}
-          onCompositionStart={event => {
-            composingRef.current = true
-            cancelAutocomplete()
-            setGhost('')
-            textareaProps.onCompositionStart?.(event)
-          }}
-          onCompositionEnd={event => {
-            composingRef.current = false
-            textareaProps.onCompositionEnd?.(event)
-            if (enabled) scheduleAutocomplete(event.currentTarget.value)
-          }} />
+        <textarea ref={textareaRef as React.RefObject<HTMLTextAreaElement>} {...textareaProps} onKeyDown={handleKeyDown} />
         {ghost ? (
           <span
             className="os-composer-ghost"

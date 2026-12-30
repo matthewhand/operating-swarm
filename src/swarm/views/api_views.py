@@ -5,6 +5,7 @@ from typing import Any
 
 from asgiref.sync import async_to_sync
 from django.shortcuts import render
+from filelock import FileLock, Timeout
 from drf_spectacular.utils import extend_schema, inline_serializer
 from rest_framework import serializers, status
 from rest_framework.response import Response
@@ -21,6 +22,8 @@ from swarm.core.blueprint_source import (
 )
 from swarm.core.blueprint_source import custom_blueprint_code as _custom_blueprint_code
 from swarm.core.kind_bases import ApiKindBase
+from swarm.core.paths import get_user_config_dir_for_swarm
+from swarm.core.support_nl_blueprint import NAMED_TEAM_SOURCE
 from swarm.core.persona_parse import parse_openai_agent_personas, serialize_personas
 from swarm.core.rail_seats import (
     CustomSeatError,
@@ -266,17 +269,17 @@ class BlueprintsListView(APIView):
         try:
             available_blueprints = async_to_sync(get_available_blueprints)()
             data = []
-            # #843: the rail's time slot needs an honest instant per blueprint
+            # the rail's time slot needs an honest instant per blueprint
             # row, same as remotes/teams. The chat store is the cross-device
             # source that actually knows; a seat with no persisted thread
             # stays without the key (no fabricated "now").
             from swarm.core.chat_store import rail_activity_summaries, stamp_rail_activity, user_key_for
 
             _user = getattr(request, "user", None)
-            if _user is not None and getattr(_user, "is_authenticated", False):
-                _activity = rail_activity_summaries(user_key=user_key_for(_user))
-            else:
-                _activity = rail_activity_summaries(user_key="u0")
+            from swarm.core.rail_preview_owner import rail_preview_owner
+
+            owner = rail_preview_owner(_user)
+            _activity = rail_activity_summaries(user_key=user_key_for(_user)) if owner else {}
             # Filters: search, required_mcp
             search = (request.query_params.get("search") or "").strip().lower()
             required_mcp = (request.query_params.get("required_mcp") or "").strip().lower()
@@ -343,14 +346,17 @@ class BlueprintsListView(APIView):
                         row["provider"] = meta.get("provider")
                     if meta.get("model"):
                         row["model"] = meta.get("model")
+                    for key in ("upstream_model", "model_source"):
+                        if meta.get(key):
+                            row[key] = meta[key]
                     meta_plugins = list(meta.get("plugins") or [])
                     if meta_plugins:
                         row["plugins"] = meta_plugins
                     if not row.get("required_mcp_servers") and meta_plugins:
                         row["required_mcp_servers"] = list(meta_plugins)
-                    # #843: thread ids are the bare blueprint id for both
+                    # thread ids are the bare blueprint id for both
                     # catalog rows and custom library seats.
-                    stamp_rail_activity(row, _activity.get(blueprint_id))
+                    stamp_rail_activity(row, _activity.get(blueprint_id), owner=owner)
                     data.append(row)
             else:
                 logger.error(f"Unexpected type from get_available_blueprints: {type(available_blueprints)}")
@@ -362,9 +368,9 @@ class BlueprintsListView(APIView):
                 for row in custom_library_to_blueprint_rows(_custom_library_items())
                 if row.get("id") and row["id"] not in seen
             ]
-            # #843: custom seats ride the same store stamp as catalog rows.
+            # custom seats ride the same store stamp as catalog rows.
             for row in custom_seats:
-                stamp_rail_activity(row, _activity.get(row["id"]))
+                stamp_rail_activity(row, _activity.get(row["id"]), owner=owner)
             if search:
                 custom_seats = [
                     row
@@ -383,11 +389,11 @@ class BlueprintsListView(APIView):
                 ]
             data = custom_seats + data
 
-            # #1699 / #1700: stamp every row with what this host can actually
+            # stamp every row with what this host can actually
             # run before answering. `seat_listed` is the admission decision (a
             # greenfield install must not offer Remote-kind recipes as seats) and
             # `chat_ready` / `unavailable_reason` / `manage_links` are the
-            # fix-path half of #1700 — a dead seat is marked unavailable with a
+            # fix-path half of — a dead seat is marked unavailable with a
             # route to repair it, never left as a silent chat target. Read-only:
             # the gate writes nothing, so no install's seats can change.
             host = vanilla_seats.host_capabilities()
@@ -410,6 +416,18 @@ class BlueprintsListView(APIView):
                 if offer is not None:
                     row.update(offer.as_dict())
 
+            if request.query_params.get("recipe_identity") == "1":
+                from swarm.core.blueprint_source import bundled_directory_id, resolve_blueprint_origin
+
+                for row in data:
+                    blueprint_id = row["id"]
+                    origin = resolve_blueprint_origin(blueprint_id)
+                    row["recipe_origin"] = origin
+                    if origin == "custom" and not (_custom_blueprint_code(blueprint_id) or "").strip():
+                        row["recipe_origin"] = None
+                    if origin == "bundled":
+                        row["recipe_id"] = bundled_directory_id(blueprint_id)
+
             response_payload = {
                 "object": "list",
                 "data": data,
@@ -418,7 +436,7 @@ class BlueprintsListView(APIView):
                 # credentials (the contract `seat_doctor` reports under).
                 "host": host.as_dict(),
             }
-            return Response(response_payload, status=status.HTTP_200_OK)
+            return Response(response_payload, status=status.HTTP_200_OK, headers={"Cache-Control": "private, no-store"})
         except Exception:
             logger.exception("Error retrieving blueprints list.")
             return Response(
@@ -468,7 +486,20 @@ class CustomBlueprintsView(APIView):
     @extend_schema(summary="Create a custom blueprint", request=_custom_blueprint_request)
     def post(self, request, *_args, **_kwargs):
         try:
-            body = request.data or {}
+            directory = get_user_config_dir_for_swarm()
+            with FileLock(str(directory / "blueprint_library.json.lock"), timeout=5):
+                return self._create(request.data or {})
+        except Timeout:
+            return Response(
+                {"error": "The blueprint library is busy. Try saving again."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        except Exception:
+            logger.exception("Error creating custom blueprint")
+            return Response({"error": "internal error"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    def _create(self, body):
+        try:
             bp_id = (body.get("id") or body.get("name") or "").strip()
             if not bp_id:
                 return Response({"error": "id or name required"}, status=status.HTTP_400_BAD_REQUEST)
@@ -477,8 +508,14 @@ class CustomBlueprintsView(APIView):
             lib = get_user_blueprint_library()
             custom = lib.get("custom", [])
             existing_ids = {i.get("id") for i in custom}
-            if bp_id in existing_ids:
-                # #809: resolve the collision instead of failing "Add as
+            named_team = body.get("source") == NAMED_TEAM_SOURCE
+            if named_team and bp_id not in existing_ids and bp_id in async_to_sync(get_available_blueprints)():
+                return Response(
+                    {"error": "A built-in blueprint already uses this team name. Choose a different name."},
+                    status=status.HTTP_409_CONFLICT,
+                )
+            if bp_id in existing_ids and not named_team:
+                # resolve the collision instead of failing "Add as
                 # agent" — the created seat gets the next free <base>_N.
                 base_id = bp_id
                 counter = 2
@@ -527,6 +564,15 @@ class CustomBlueprintsView(APIView):
                         status=exc.http_status,
                     )
                 item.update(attach.stamp())
+            if named_team and bp_id in existing_ids:
+                existing = next(row for row in custom if row.get("id") == bp_id)
+                identity_fields = ("source", "kind", "company_id", "name", "code")
+                if all(existing.get(key) == item.get(key) for key in identity_fields):
+                    return Response(existing, status=status.HTTP_200_OK)
+                return Response(
+                    {"error": "A blueprint already uses this team name. Choose a different name or open the saved blueprint."},
+                    status=status.HTTP_409_CONFLICT,
+                )
             custom.append(item)
             lib["custom"] = custom
             if not save_user_blueprint_library(lib):
@@ -537,7 +583,7 @@ class CustomBlueprintsView(APIView):
                 _custom_blueprints_registry.extend(custom)
             except Exception:
                 pass
-            # #723: chat resolves seats through the metadata cache — a new
+            # chat resolves seats through the metadata cache — a new
             # custom seat must be visible without a server restart.
             invalidate_blueprint_meta_cache()
             return Response(item, status=status.HTTP_201_CREATED)
@@ -587,7 +633,7 @@ class CustomBlueprintDetailView(APIView):
             _custom_blueprints_registry.extend(items)
         except Exception:
             pass
-        # #723: the seat is gone — the metadata cache must drop it too.
+        # the seat is gone — the metadata cache must drop it too.
         invalidate_blueprint_meta_cache()
         return Response(status=status.HTTP_204_NO_CONTENT)
 
@@ -598,7 +644,12 @@ class CustomBlueprintDetailView(APIView):
             if not item:
                 return Response({"error": "not found"}, status=status.HTTP_404_NOT_FOUND)
             body = request.data or {}
-            # #1317: a later model edit must still pass the attached Company policy.
+            if "sandbox" in body:
+                from swarm.middleware import is_shared_preview_user
+
+                if is_shared_preview_user(request.user):
+                    return Response({"error": "Shared login has read-only sandbox access."}, status=403)
+            # a later model edit must still pass the attached Company policy.
             if (
                 "model" in body
                 and str(body.get("model") or "").strip()
@@ -634,7 +685,7 @@ class CustomBlueprintDetailView(APIView):
                 "rail",
                 "source",
                 "remote",
-                # #932: the agent popup's inline customisation (instruction
+                # the agent popup's inline customisation (instruction
                 # writer + provider/model pick) persists through PATCH.
                 "instructions",
                 "provider",
@@ -642,7 +693,7 @@ class CustomBlueprintDetailView(APIView):
             ]:
                 if key in body:
                     item[key] = body[key]
-            # #719: the per-agent sandbox opt-in is validated, not stored raw.
+            # the per-agent sandbox opt-in is validated, not stored raw.
             # A ``_clear`` sentinel removes the override entirely (follow settings).
             if "sandbox" in body:
                 from swarm.core.sandbox.opt_in import normalize_sandbox_param
@@ -669,7 +720,7 @@ class CustomBlueprintDetailView(APIView):
                 _custom_blueprints_registry.extend(items)
             except Exception:
                 pass
-            # #723: edited code/tags only apply once the cache is dropped.
+            # edited code/tags only apply once the cache is dropped.
             invalidate_blueprint_meta_cache()
             return Response(item, status=status.HTTP_200_OK)
         except Exception:
@@ -915,7 +966,7 @@ class BlueprintSourceView(APIView):
 
     @extend_schema(summary="Format blueprint source (proposal)", request=_source_update_request)
     def post(self, request, blueprint_id, *_args, **_kwargs):
-        """#537: pretty-print the posted draft and return it as a proposal.
+        """pretty-print the posted draft and return it as a proposal.
 
         The draft is the request body — nothing is read from or written to
         disk, so the user's unsaved edits stay theirs until they press Save
@@ -1043,8 +1094,8 @@ class CliAgentsView(APIView):
     suggestions, catalog, native_consensus, list_models, list_sessions, rail,
     modes, mode_limitations}.
     Discovery is PATH/stat only — no auth_check, no login, no network.
-    ``modes`` is CLI-first (#151): API/Blueprint/Team/Remote off until enabled.
-    ``discovered`` is the rail/picker start set (#149) — never invents missing CLIs.
+    ``modes`` is CLI-first: API/Blueprint/Team/Remote off until enabled.
+    ``discovered`` is the rail/picker start set — never invents missing CLIs.
     Live model probes are GET /v1/cli-agents/<cli>/models.
     Hop matrix is GET /v1/cli-sessions/hop/.
 
@@ -1069,16 +1120,24 @@ class CliAgentModelsView(APIView):
         return [perm() for perm in api_permission_classes()]
 
     def get(self, request, cli: str | None = None, *_args, **_kwargs):
-        from swarm.core.cli_models import list_models_all, list_models_for_picker
+        from swarm.core.cli_models import (
+            invalidate_probe_cache,
+            list_models_all,
+            list_models_for_picker,
+        )
 
         name = (cli or request.query_params.get("cli") or "").strip()
+        if request.query_params.get("refresh") in ("1", "true"):
+            invalidate_probe_cache(name or None)
+        # Track C (#2426): request path must be nonblocking — never block
+        # the HTTP worker on a slow CLI subprocess.
         if name:
-            return Response(list_models_for_picker(name).as_dict())
-        return Response([row.as_dict() for row in list_models_all()])
+            return Response(list_models_for_picker(name, nonblocking=True).as_dict())
+        return Response([row.as_dict() for row in list_models_all(nonblocking=True)])
 
 
 class CliAgentCandidatesView(APIView):
-    """Discovered candidate executable paths for a CLI name on host_cli_path.
+    """Discovered candidate executable paths for a bare CLI name on host_cli_path.
 
     GET /v1/cli-agents/candidates?name=<name> -> {"name": str, "candidates": [...]}
     """
@@ -1087,14 +1146,22 @@ class CliAgentCandidatesView(APIView):
 
     def get(self, request, *_args, **_kwargs):
         from swarm.core.cli_driver import find_cli_candidates
+        from swarm.core.cli_probe_policy import is_safe_bare_cli_query
 
         name = (request.query_params.get("name") or "").strip()
-        candidates = find_cli_candidates(name) if name else []
+        if not name:
+            return Response({"name": "", "candidates": []})
+        if not is_safe_bare_cli_query(name):
+            return Response(
+                {"error": "CLI name must be a bare executable name without path separators."},
+                status=400,
+            )
+        candidates = find_cli_candidates(name)
         return Response({"name": name, "candidates": candidates})
 
 
 class CliAgentTestView(APIView):
-    """Pre-save probe: execute <cli> --version in sanitized environment.
+    """Pre-save probe: execute an allowlisted `<cli> --version` in a sanitized environment.
 
     POST /v1/cli-agents/test {"cli": "..."} -> {"ok": bool, "version": str, "message": str}
     """
@@ -1103,11 +1170,19 @@ class CliAgentTestView(APIView):
 
     def post(self, request, *_args, **_kwargs):
         from swarm.core.cli_driver import test_cli_binary
+        from swarm.core.cli_probe_policy import resolve_allowed_http_cli_binary
 
         cli_cmd = request.data.get("cli") if isinstance(request.data, dict) else ""
-        if isinstance(cli_cmd, list):
-            cli_cmd = " ".join(cli_cmd)
-        result = test_cli_binary(str(cli_cmd or "").strip())
+        resolved = resolve_allowed_http_cli_binary(cli_cmd)
+        if resolved is None:
+            return Response(
+                {
+                    "ok": False,
+                    "message": "CLI probe over HTTP is limited to a single catalog or configured CLI binary.",
+                },
+                status=400,
+            )
+        result = test_cli_binary(resolved, allow_args=False)
         return Response(result, status=200)
 
 
@@ -1192,7 +1267,7 @@ class ConfigOptionsView(APIView):
                 "cli_traits": cli_catalog.CLI_TRAITS,
                 "model_traits": cli_catalog.MODEL_TRAITS,
                 "model_flags": cli_catalog.MODEL_FLAG,
-                # Tiny Settings / #358 hook: documented list-models argv per CLI.
+                # Tiny Settings hook: documented list-models argv per CLI.
                 "list_models": {
                     n: cli_catalog.list_models_argv(n)
                     for n in cli_catalog.catalog_names()

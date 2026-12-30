@@ -12,7 +12,7 @@
  * consume it without a renderer.
  */
 
-import type { AvatarTheme, AvatarThemeFamily } from './avatarTheme'
+import { familyForAvatarTheme, type AvatarTheme, type AvatarThemeFamily } from './avatarTheme'
 
 export type AvatarIdleMotion = 'float' | 'breathe' | 'wisp' | 'pulse' | 'none'
 export type AvatarActiveMotion =
@@ -93,6 +93,44 @@ export const AVATAR_MOTION_PROFILES: Record<AvatarThemeFamily, AvatarMotionProfi
     blink: blink(true, 'mechanical', [2200, 5800]),
     gaze: { tracking: 'smooth', radius: 3.2 },
   },
+  animated: {
+    idleMotion: 'float',
+    activeMotion: 'flutter',
+    blink: blink(true, 'organic', [2500, 5000]),
+    gaze: { tracking: 'smooth', radius: 3.2 },
+  },
+  // Rover owns baked frame playback; never add a second CSS motion/blink loop.
+  rover: {
+    idleMotion: 'none',
+    activeMotion: 'none',
+    blink: blink(false, 'none', [0, 0]),
+    gaze: { tracking: 'none', radius: 0 },
+  },
+  // Vela uses the same renderer, with its own atlas and clip metadata.
+  vela: {
+    idleMotion: 'none', activeMotion: 'none',
+    blink: blink(false, 'none', [0, 0]), gaze: { tracking: 'none', radius: 0 },
+  },
+  prism: {
+    idleMotion: 'none', activeMotion: 'none',
+    blink: blink(false, 'none', [0, 0]), gaze: { tracking: 'none', radius: 0 },
+  },
+  'torque': {
+    idleMotion: 'none', activeMotion: 'none',
+    blink: blink(false, 'none', [0, 0]), gaze: { tracking: 'none', radius: 0 },
+  },
+  'inky': {
+    idleMotion: 'none', activeMotion: 'none',
+    blink: blink(false, 'none', [0, 0]), gaze: { tracking: 'none', radius: 0 },
+  },
+  'vampire-squid': {
+    idleMotion: 'none', activeMotion: 'none',
+    blink: blink(false, 'none', [0, 0]), gaze: { tracking: 'none', radius: 0 },
+  },
+  'bobtail-squid': {
+    idleMotion: 'none', activeMotion: 'none',
+    blink: blink(false, 'none', [0, 0]), gaze: { tracking: 'none', radius: 0 },
+  },
   robots: ROBOT_PACK_MOTION,
 }
 
@@ -164,13 +202,12 @@ const ROBOT_PACK_MOTION_OVERRIDES: Partial<Record<AvatarTheme, AvatarMotionProfi
 }
 
 export function motionProfileForTheme(theme: AvatarTheme): AvatarMotionProfile {
-  const family = (
-    theme === 'bee' || theme === 'blobs' || theme === 'bland' || theme === 'robot3d'
-      ? theme
-      : 'robots'
-  ) as AvatarThemeFamily
+  // Robot-pack bodies override the shared pack profile. Every other theme,
+  // including the animated sphere, uses the profile for its family. A private
+  // list that forgot `animated` handed that family the robot baseline even
+  // though AVATAR_MOTION_PROFILES.animated existed.
   const override = ROBOT_PACK_MOTION_OVERRIDES[theme]
-  return override ?? AVATAR_MOTION_PROFILES[family]
+  return override ?? AVATAR_MOTION_PROFILES[familyForAvatarTheme(theme)]
 }
 
 /** Seeded per-agent offsets so rail-mates never animate in lockstep. */

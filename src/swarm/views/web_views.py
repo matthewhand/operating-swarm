@@ -5,9 +5,8 @@ Handles rendering index, blueprint pages, login, and serving config.
 import hashlib
 import json
 import mimetypes
+import re
 import os
-import subprocess
-import sys
 import threading
 import time
 from collections import deque
@@ -18,9 +17,10 @@ from pathlib import Path
 from django.conf import settings
 from django.contrib.auth import authenticate, login, logout
 from django.contrib.auth.decorators import login_required
+from django.contrib.auth.views import redirect_to_login
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import redirect, render
-from django.utils.cache import patch_vary_headers
+from django.utils.cache import add_never_cache_headers, patch_vary_headers
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.cache import never_cache
 
@@ -31,7 +31,7 @@ from swarm.core.paths import get_user_config_dir_for_swarm
 
 
 def load_team_rosters_safe():
-    """#1185: late-bound registry read so tests can monkeypatch cleanly."""
+    """late-bound registry read so tests can monkeypatch cleanly."""
     from swarm.core import team_rosters as rosters_core
 
     return rosters_core.load_team_rosters()
@@ -43,7 +43,9 @@ from swarm.utils.env_utils import *  # noqa: F401,F403
 # Explicit even though the star import above already provides it: the throttle
 # reads SWARM_LOGIN_THROTTLE_* on the unauthenticated path, so it must not
 # depend on a wildcard staying in place.
-from swarm.utils.env_utils import is_truthy
+from swarm.utils.env_utils import env_flag, is_truthy
+from swarm import remembered_owner
+from swarm.trusted_login import choices as trusted_choices, sign_in as trusted_sign_in
 from swarm.utils.logger_setup import setup_logger
 
 from .utils import (
@@ -86,7 +88,7 @@ def _safe_post_login_redirect(request, next_url: str | None) -> str:
     return candidate
 
 
-# REQ-106 / #768: root browser/PWA icon files live in assets/brand/ (not dist/).
+# REQ-106: root browser/PWA icon files live in assets/brand/ (not dist/).
 BRAND_ROOT_FILES = {
     "favicon.ico": "image/x-icon",
     "favicon-16.png": "image/png",
@@ -101,7 +103,7 @@ BRAND_ROOT_FILES = {
 
 
 def brand_dir() -> Path:
-    return Path(settings.BASE_DIR).parent / "assets" / "brand"
+    return settings.BRAND_ROOT
 
 
 def brand_root_file(request, filename: str):
@@ -120,12 +122,12 @@ def asgi_file_response(path: Path, content_type: str) -> HttpResponse:
 
     Django 4.2 FileResponse.streaming_content is a map(); ASGI/Daphne then
     TypeErrors on async-for and can leave CurrentThreadExecutor dead so later
-    requests hang (LAN GET / looks like a hung launch). See issue #425.
+    requests hang (LAN GET / looks like a hung launch).
     """
     return HttpResponse(path.read_bytes(), content_type=content_type)
 
 
-# #714: the SPA entry is a *pointer* to hashed assets. A browser that
+# the SPA entry is a *pointer* to hashed assets. A browser that
 # heuristic-caches it (no Cache-Control was sent) pins a deleted bundle for
 # days — seen live as resurrected "hidden by product modes" copy. The entry
 # must revalidate every load; the hashed assets are the opposite and cache
@@ -135,14 +137,14 @@ SPA_ASSET_CACHE_CONTROL = "public, max-age=31536000, immutable"
 
 
 def spa_index_response(index_file: Path) -> HttpResponse:
-    """Serve the SPA entry HTML with the never-cacheable contract (#714)."""
+    """Serve the SPA entry HTML with the never-cacheable contract."""
     resp = asgi_file_response(index_file, "text/html")
     resp["Cache-Control"] = SPA_HTML_CACHE_CONTROL
     return resp
 
 
 def spa_asset_view(request, path: str) -> HttpResponse:
-    """Serve ``/assets/*`` (content-hashed) as immutable, cache-forever (#714).
+    """Serve ``/assets/*`` (content-hashed) as immutable, cache-forever.
 
     Request-time frontend lookup so a ``dist/`` that appears after process
     start is still served (same reasoning as ``spa_chat``); the traversal
@@ -153,16 +155,44 @@ def spa_asset_view(request, path: str) -> HttpResponse:
         return HttpResponse("Not Found", status=404)
     root = (frontend_path / "assets").resolve()
     target = (root / path).resolve()
-    if not target.is_relative_to(root) or not target.is_file():
+    if not str(target).startswith(str(root)) or not target.is_file():
         return HttpResponse("Not Found", status=404)
     ctype, _ = mimetypes.guess_type(str(target))
     resp = asgi_file_response(target, ctype or "application/octet-stream")
     resp["Cache-Control"] = SPA_ASSET_CACHE_CONTROL
+    if re.fullmatch(r"browserComputer\.worker-[A-Za-z0-9_-]+\.js", path):
+        resp["Content-Security-Policy"] = (
+            "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'"
+        )
     return resp
 
 
+def require_browser_session(view):
+    """Send signed-out visitors to sign-in before the chat client mounts.
+
+    Apply to UI entry points only. Session and preview middleware have already
+    resolved the visitor. API responses, public assets and health stay unchanged.
+    """
+    @wraps(view)
+    def wrapped(request, *args, **kwargs):
+        if (
+            env_flag("SWARM_WEB_REQUIRE_LOGIN")
+            and request.method in {"GET", "HEAD"}
+            and not request.user.is_authenticated
+        ):
+            destination = _safe_post_login_redirect(request, request.get_full_path())
+            response = redirect_to_login(destination, settings.LOGIN_URL)
+            add_never_cache_headers(response)
+            patch_vary_headers(response, ("Cookie",))
+            return response
+        return view(request, *args, **kwargs)
+
+    return wrapped
+
+
+@require_browser_session
 def spa_fallback_view(request, path: str = "") -> HttpResponse:
-    """SPA catch-all — the entry pointer, never cacheable (#714)."""
+    """SPA catch-all — the entry pointer, never cacheable."""
     frontend_path = _get_frontend_path()
     if frontend_path:
         index_file = frontend_path / "index.html"
@@ -171,68 +201,25 @@ def spa_fallback_view(request, path: str = "") -> HttpResponse:
     return HttpResponse("Not Found", status=404)
 
 
-def _get_frontend_path():
-    """Get the path to the built frontend assets."""
-    # Check common build output directories
-    frontend_path = Path("webui/frontend/dist")
-    if not frontend_path.exists():
-        frontend_path = Path("webui/frontend/build")
-    return frontend_path if frontend_path.exists() else None
+def _get_frontend_path() -> Path | None:
+    """Resolve a prebuilt application. Never run a package manager on a GET."""
+    from swarm.core.build_info import frontend_dist
 
-def _ensure_frontend_built():
-    """Ensure frontend is built, attempting automatic build if possible."""
-    frontend_path = _get_frontend_path()
-    if frontend_path:
-        return frontend_path
+    return frontend_dist(settings.BASE_DIR.parent)
 
-    logger.info("Frontend build not found. Attempting to build automatically...")
-    try:
-        # Check if npm is available
-        subprocess.run(["npm", "--version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
 
-        frontend_dir = Path("webui/frontend")
-        if not frontend_dir.exists():
-            logger.error("Frontend directory not found: webui/frontend")
-            return None
+def _ensure_frontend_built() -> Path | None:
+    """Compatibility hook for the Django index fallback."""
+    return _get_frontend_path()
 
-        logger.info("Installing frontend dependencies...")
-        subprocess.run(
-            ["npm", "install", "--no-audit", "--no-fund", "--legacy-peer-deps"],
-            cwd=str(frontend_dir),
-            stdout=sys.stdout,
-            stderr=sys.stderr,
-            check=True
-        )
 
-        logger.info("Building frontend assets...")
-        subprocess.run(
-            ["npm", "run", "build"],
-            cwd=str(frontend_dir),
-            stdout=sys.stdout,
-            stderr=sys.stderr,
-            check=True
-        )
-
-        # Check which build directory was created
-        if Path("webui/frontend/dist").exists():
-            return Path("webui/frontend/dist")
-        elif Path("webui/frontend/build").exists():
-            return Path("webui/frontend/build")
-
-    except FileNotFoundError:
-        logger.error("Could not find 'npm' executable. Please install Node.js and run 'npm run build' manually in webui/frontend/")
-    except Exception as e:
-        logger.error(f"Automatic frontend build failed: {e}. Please run 'npm run build' manually in webui/frontend/")
-
-    return None
-
+@require_browser_session
 def spa_chat(request):
     """Serve the React Chat shell at ``/chat`` (first-class, not fallback-only).
 
     REQ-5d follow-up: ``/chat`` must stay the SPA chat (composer + Connected),
     not bounce to ``/agents``. Looks up ``dist/`` at request time so Chat still
-    works if assets appear after process start. Does **not** call
-    ``_ensure_frontend_built()`` (that would npm-build in tests).
+    works if assets appear after process start.
     """
     frontend_path = _get_frontend_path()
     if frontend_path:
@@ -243,6 +230,7 @@ def spa_chat(request):
     return HttpResponse("Not Found", status=404)
 
 
+@require_browser_session
 def index(request):
     """Render the main index page with dynamically discovered blueprint options."""
     # Try to serve static frontend first if available
@@ -286,7 +274,7 @@ def index(request):
         context["recent_sessions"] = []
 
     resp = render(request, "index.html", context)
-    # #714: the template fallback is still the entry pointer.
+    # the template fallback is still the entry pointer.
     resp["Cache-Control"] = SPA_HTML_CACHE_CONTROL
     return resp
 
@@ -331,7 +319,7 @@ def _oauth_providers() -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
-# #1336 — sign-in hardening for the password login form
+# sign-in hardening for the password login form
 #
 # `custom_login` is a plain Django function view, so none of the DRF machinery
 # guards it: `AnonRateThrottle` (settings.py) only applies to DRF views, and
@@ -730,6 +718,9 @@ def _throttled_login_response(request, oauth_providers: list[dict]):
         {
             "error": _INVALID_CREDENTIALS_MESSAGE,
             "oauth_providers": oauth_providers,
+            "trusted_users": trusted_choices(request),
+            "remember_owner_available": remembered_owner.available(request),
+            "remembered_owner": remembered_owner.can_sign_in(request),
         },
         status=429,
     )
@@ -741,6 +732,13 @@ def _throttled_login_response(request, oauth_providers: list[dict]):
 @_vary_cookie
 def custom_login(request):
     """Handle custom login at /accounts/login/, redirecting to 'next' URL on success."""
+    if request.method == "POST" and "remembered_owner" in request.POST:
+        destination = request.POST.get("next") or request.GET.get("next")
+        return remembered_owner.sign_in(request, _safe_post_login_redirect(request, destination))
+    if request.method == "POST" and "trusted_user" in request.POST:
+        destination = request.POST.get("next") or request.GET.get("next")
+        return trusted_sign_in(request, _safe_post_login_redirect(request, destination))
+
     oauth_providers = _oauth_providers()
     if request.method == "POST":
         username = request.POST.get("username")
@@ -773,7 +771,12 @@ def custom_login(request):
             logger.info(
                 "User %r logged in successfully. Redirecting to %r.", username, next_url
             )
-            return redirect(next_url)
+            response = redirect(next_url)
+            if request.POST.get("remember_owner") == "1":
+                remembered_owner.enroll(request, response, user)
+            else:
+                remembered_owner.forget(request, response)
+            return response
         else:
             # Authentication failed
             # Unauthenticated path -- attacker-controlled input.
@@ -815,10 +818,18 @@ def custom_login(request):
             return render(request, "account/login.html", {
                 "error": _INVALID_CREDENTIALS_MESSAGE,
                 "oauth_providers": oauth_providers,
+                "trusted_users": trusted_choices(request),
+                "remember_owner_available": remembered_owner.available(request),
+                "remembered_owner": remembered_owner.can_sign_in(request),
             })
 
     # If GET request, just render the login form
-    return render(request, "account/login.html", {"oauth_providers": oauth_providers})
+    return render(request, "account/login.html", {
+        "oauth_providers": oauth_providers,
+        "trusted_users": trusted_choices(request),
+        "remember_owner_available": remembered_owner.available(request),
+        "remembered_owner": remembered_owner.can_sign_in(request),
+    })
 
 
 @never_cache
@@ -837,11 +848,14 @@ def custom_logout(request):
     exploitable via a third-party <img src>, which is why GET only confirms.
     """
     if request.method == "POST":
+        response = redirect(_safe_post_login_redirect(request, request.POST.get("next")))
+        if request.POST.get("forget_owner") == "1":
+            remembered_owner.forget(request, response)
         logout(request)
         logger.info("User session ended via /accounts/logout/.")
-        return redirect(_safe_post_login_redirect(request, request.POST.get("next")))
+        return response
 
-    return render(request, "account/logout.html")
+    return render(request, "account/logout.html", {"remember_owner_available": remembered_owner.available(request)})
 
 
 # Default config structure to return if the actual file is missing/invalid
@@ -902,11 +916,12 @@ _DEMO_TEAM_ROSTER = {
 
 
 def _static_team_rosters_payload() -> dict | None:
-    """The static demo fixture file, if any candidate exists and parses (#1185)."""
+    """The static demo fixture file, if any candidate exists and parses."""
+    frontend = _get_frontend_path()
     candidates = [
-        Path("webui/frontend/public/team_rosters.json"),
-        Path("webui/frontend/dist/team_rosters.json"),
-        Path("src/swarm/static/team_rosters.json"),
+        *([frontend / "team_rosters.json"] if frontend else []),
+        settings.BASE_DIR.parent / "webui/frontend/public/team_rosters.json",
+        settings.BASE_DIR / "swarm/static/team_rosters.json",
     ]
     for path in candidates:
         if not path.is_file():
@@ -921,11 +936,27 @@ def _static_team_rosters_payload() -> dict | None:
 def team_rosters_json(request):
     """Serve team_rosters.json for the AGENTS sidepane (not /v1/teams/ aliases).
 
-    #1185: the registry (team_rosters.json in the user config dir, the same
+    the registry (team_rosters.json in the user config dir, the same
     store POST /v1/team-rosters/ writes) is the source of truth. The static
     demo fixture is an append-only fallback so a repo file can never shadow
     user-created rosters; registry entries win on id collision.
     """
+    if env_flag("SWARM_WEB_REQUIRE_LOGIN") or bool(get_api_auth_token()):
+        authenticated = bool(getattr(getattr(request, "user", None), "is_authenticated", False))
+        if not authenticated:
+            import hmac
+
+            auth_header = (request.META.get("HTTP_AUTHORIZATION") or "").strip()
+            expected = get_api_auth_token() or ""
+            bearer_ok = False
+            if expected and auth_header.lower().startswith("bearer "):
+                token = auth_header[7:].strip()
+                bearer_ok = bool(token) and hmac.compare_digest(token, expected)
+            if not bearer_ok:
+                response = JsonResponse({"error": "Authentication required"}, status=401)
+                add_never_cache_headers(response)
+                patch_vary_headers(response, ("Cookie", "Authorization"))
+                return response
     try:
         from swarm.core.team_rosters import serialize_roster
 
@@ -945,6 +976,7 @@ def team_rosters_json(request):
     return JsonResponse({"object": "list", "data": [_DEMO_TEAM_ROSTER]})
 
 
+@require_browser_session
 def team_launcher(request):
     """
     Render a minimal Team Launcher UI that allows selecting a blueprint (team),

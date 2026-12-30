@@ -1,3 +1,5 @@
+import { ownsRailPreview, readRailPreviewCache } from './railPreviewScope'
+
 /** Gap timestamps for the chat log. Calendar day is Australia/Sydney, not UTC. */
 
 export const CHAT_TIME_ZONE = 'Australia/Sydney'
@@ -162,8 +164,8 @@ export function truncateSnippet(text: string, maxChars = PREVIEW_SNIPPET_MAX_CHA
  * 3. Returns null if thread is empty or only contains status/empty messages.
  */
 export function selectLatestMessage(
-  messages: ReadonlyArray<{ role?: string; text?: string; content?: string; key?: string }>,
-): { role: string; text: string; key?: string } | null {
+  messages: ReadonlyArray<{ role?: string; text?: string; content?: string; key?: string; ts?: unknown; receivedAt?: unknown }>,
+): { role: string; text: string; key?: string; timestamp: number | null } | null {
   if (!Array.isArray(messages) || messages.length === 0) return null
 
   // 1. Prefer latest assistant message with non-empty text
@@ -172,7 +174,7 @@ export function selectLatestMessage(
     if (m && m.role === 'assistant') {
       const text = (m.text ?? m.content ?? '').trim()
       if (text.length > 0) {
-        return { role: 'assistant', text, key: m.key }
+        return { role: 'assistant', text, key: m.key, timestamp: railEventTimeMs(m.ts) ?? railEventTimeMs(m.receivedAt) }
       }
     }
   }
@@ -183,7 +185,7 @@ export function selectLatestMessage(
     if (m && m.role === 'user') {
       const text = (m.text ?? m.content ?? '').trim()
       if (text.length > 0) {
-        return { role: 'user', text, key: m.key }
+        return { role: 'user', text, key: m.key, timestamp: railEventTimeMs(m.ts) ?? railEventTimeMs(m.receivedAt) }
       }
     }
   }
@@ -226,6 +228,7 @@ export function classifyErrorPreview(text: string, status?: string | null): Prev
 }
 
 export type RowActivityMeta = {
+  rail_cache_scope?: unknown
   last_message_at?: unknown
   lastMessageAt?: unknown
   updated_at?: unknown
@@ -239,90 +242,73 @@ export type RowActivityMeta = {
   description?: unknown
 }
 
+/** An explicit event instant only. Never decode IDs or parse date-only values. */
+export function railEventTimeMs(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isFinite(value) && value > 1e11 ? value : null
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (!/T.*(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)) return null
+  const parsed = Date.parse(trimmed)
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null
+}
+
+/** Rail UI may still hold React Query rows from a previous account.
+ * Admit only fields carrying the scope of the very response that supplied them.
+ * Legacy per-session snippets have no account proof and are not shown here.
+ */
+export function getScopedRowLastMessage(id: string, meta?: RowActivityMeta) {
+  return getRowLastMessage(id, undefined,
+    ownsRailPreview(meta?.rail_cache_scope) ? meta : {description: meta?.description})
+}
+
 export function getRowLastMessage(
   id: string,
   sessions?: Array<{ updatedAt?: number; startedAt?: number; snippet?: string }>,
   agentMeta?: RowActivityMeta,
-  fallbackTimestampMs?: number | null,
+  _fallbackTimestampMs?: number | null,
 ): { snippet: string | null; timestamp: number | null; previewClass: PreviewClass } {
-  const rawTime =
-    agentMeta?.last_message_at ??
-    agentMeta?.lastMessageAt ??
-    agentMeta?.updated_at ??
-    agentMeta?.updatedAt // #601: camelCase APIs are not silently ignored
-  let parsedTime: number | null = null
-  if (typeof rawTime === 'number' && Number.isFinite(rawTime)) {
-    parsedTime = rawTime
-  } else if (typeof rawTime === 'string') {
-    const p = Date.parse(rawTime)
-    if (Number.isFinite(p)) parsedTime = p
-  }
+  const serverTime = railEventTimeMs(agentMeta?.last_message_at) ??
+    railEventTimeMs(agentMeta?.lastMessageAt)
+  const rawSnippet = agentMeta?.last_message ?? agentMeta?.lastMessage
+  const serverSnippet = typeof rawSnippet === 'string' && rawSnippet.trim()
+    ? rawSnippet : null
 
-  const rawSnippet =
-    (agentMeta?.last_message ?? agentMeta?.lastMessage) as string | undefined
-
-  // 1. Live thread activity in local chat sessions (REQ-177)
+  // Readers must never infer a response instant from a key, a session's
+  // creation/update time, or a different row's matching-looking text.
+  let local: ReturnType<typeof selectLatestMessage> = null
   try {
     if (typeof localStorage !== 'undefined') {
-      const rawChats = localStorage.getItem('swarm_agent_chat_sessions')
+      const rawChats = readRailPreviewCache()
       if (rawChats) {
         const parsed = JSON.parse(rawChats)
         const session = parsed?.[id]
-        if (session && Array.isArray(session.messages) && session.messages.length > 0) {
-          const selected = selectLatestMessage(session.messages)
-          if (selected) {
-            let ts = parsedTime
-            if (!ts && typeof selected.key === 'string') {
-              const match = selected.key.match(/-(\d{12,})$/)
-              if (match) ts = Number(match[1])
-            }
-            const when = ts ?? parsedTime ?? fallbackTimestampMs ?? null
-            if (rawSnippet) {
-              return finishPreview(rawSnippet, when, agentMeta, 'server')
-            }
-            const role = selected.role === 'user' ? 'user' : 'assistant'
-            return finishPreview(
-              truncateSnippet(selected.text),
-              when,
-              agentMeta,
-              role,
-              selected.text,
-            )
-          }
-        }
+        if (session && Array.isArray(session.messages)) local = selectLatestMessage(session.messages)
       }
     }
-  } catch {
-    /* storage unavailable */
-  }
+  } catch { /* storage unavailable */ }
 
-  // 2. Scale-out multi-session fallback
-  if (sessions && sessions.length > 0) {
-    const sorted = [...sessions].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
-    const top = sorted[0]
-    if (top) {
-      const when = parsedTime ?? top.updatedAt ?? top.startedAt ?? fallbackTimestampMs ?? null
-      if (rawSnippet) {
-        return finishPreview(rawSnippet, when, agentMeta, 'server')
-      }
-      return finishPreview(
-        top.snippet ? truncateSnippet(top.snippet) : null,
-        when,
-        agentMeta,
-        'activity',
-        top.snippet,
-      )
-    }
+  // Use one complete event, never pair a server snippet with a local time.
+  // Preserve a newly observed local completion while the catalog is stale.
+  if (serverSnippet && (!local || local.timestamp === null ||
+      (serverTime !== null && serverTime >= local.timestamp))) {
+    return finishPreview(serverSnippet, serverTime, agentMeta, 'server')
   }
+  if (local) {
+    const role = local.role === 'user' ? 'user' : 'assistant'
+    return finishPreview(truncateSnippet(local.text), local.timestamp, undefined, role, local.text)
+  }
+  if (serverSnippet) return finishPreview(serverSnippet, serverTime, agentMeta, 'server')
 
-  // 3. Fallback to explicit metadata or placeholder description
-  if (rawSnippet) {
-    return finishPreview(rawSnippet, parsedTime ?? fallbackTimestampMs ?? null, agentMeta, 'server')
+  // Session summaries can supply a description but not an event timestamp:
+  // their updatedAt/startedAt refers to the session, not the visible snippet.
+  const top = sessions && [...sessions].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0]
+  if (top?.snippet) {
+    return finishPreview(truncateSnippet(top.snippet), null, undefined, 'activity', top.snippet)
   }
   return finishPreview(
     (agentMeta?.snippet as string) ?? (agentMeta?.description as string) ?? null,
-    parsedTime ?? fallbackTimestampMs ?? null,
-    agentMeta,
+    null,
+    undefined,
     'placeholder',
   )
 }

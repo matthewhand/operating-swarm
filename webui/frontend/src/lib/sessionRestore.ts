@@ -26,9 +26,8 @@ export function switchedSessionNotice(title?: string | null): string {
 /** #794: stored session id is gone — never silently swap to another transcript. */
 export const MISSING_SESSION_TEXT = 'Stored session is gone'
 
-export function missingSessionNotice(sessionId?: string | null): string {
-  const id = String(sessionId || '').trim()
-  return id ? `Stored session ${id} is gone` : MISSING_SESSION_TEXT
+export function missingSessionNotice(): string {
+  return MISSING_SESSION_TEXT
 }
 
 export function restoreKindForAgent(agentId: string): RestoreKind {

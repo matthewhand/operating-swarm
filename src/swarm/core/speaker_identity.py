@@ -1,4 +1,4 @@
-"""Provider-correct speaker identity for the model (REQ-70 / #407).
+"""Provider-correct speaker identity for the model (REQ-70).
 
 Named assistant (OpenAI ``name``) when the adapter accepts it. Otherwise a
 tested delimiter wrap around the body. No second inference stack — this only

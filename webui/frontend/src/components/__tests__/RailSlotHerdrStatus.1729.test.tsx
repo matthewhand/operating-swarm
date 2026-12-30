@@ -112,7 +112,7 @@ describe('#1729 rail row status surface', () => {
     expect(screen.getByTestId('rail-unread-dot')).toBeInTheDocument()
   })
 
-  it('keeps the existing unread dot and role badge behaviour intact', () => {
+  it('keeps unread and a known timestamp visible together while badge yields', () => {
     render(
       <Row agentId="herdr:w3:p1">
         <RailRowSlot
@@ -124,9 +124,9 @@ describe('#1729 rail row status surface', () => {
         />
       </Row>,
     )
-    // Unread still wins the slot, and the badge still yields to it (#501).
+    // The unread indicator coexists with the time; the static badge yields.
     expect(screen.getByTestId('rail-unread-dot')).toBeInTheDocument()
-    expect(screen.queryByTestId('rail-row-timestamp')).toBeNull()
+    expect(screen.getByTestId('rail-row-timestamp')).toHaveTextContent('2m')
     expect(screen.queryByTestId('role-badge')).toBeNull()
   })
 

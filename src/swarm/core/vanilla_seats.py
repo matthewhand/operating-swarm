@@ -1,4 +1,4 @@
-"""Vanilla / first-run admission gate for the seat catalog (#1699 / #1700 / #1725).
+"""Vanilla / first-run admission gate for the seat catalog.
 
 Why this module exists
 ----------------------
@@ -7,18 +7,18 @@ Why this module exists
 — the rail, the composer picker and ``GET /v1/models``' model ids are all views
 onto it — and it was served straight out of the discovery cache with no
 admission and no readiness information at all. Three consequences, which
-#1699, #1700 and #1725 each describe one face of:
+and each describe one face of:
 
 * a greenfield install advertised **Remote-kind** recipes as chat targets
-  (#1699). A remote is a harness on another box; nothing about a fresh install
+ . A remote is a harness on another box; nothing about a fresh install
   makes one reachable, and listing it assumes the operator already has remotes.
 * a row that **cannot run a turn** — no resolvable provider/model, a missing CLI
   binary, a remote nobody added — was presented as a chat target, and the
   failure it produced (``blueprint 'cos' was not found or could not be
-  initialized``) carried no fix path (#1700);
+  initialized``) carried no fix path;
 * the one server component that already *knew* whether inference was usable
   (:func:`swarm.core.support_context.live_context`) had **no SPA consumer**, so
-  the "no API provider yet" fact could not reach the top of the chat (#1725).
+  the "no API provider yet" fact could not reach the top of the chat.
 
 There is no row *creation* and no write in this module. It answers two
 questions about rows that already exist, and publishes both so no client has to
@@ -31,7 +31,7 @@ Why the checks are capability checks and not a name list
 --------------------------------------------------------
 
 A denylist of blueprint ids would need extending on every rename and would
-silently go stale — the exact "a field with no consumer" trap #1725 is about.
+silently go stale — the exact "a field with no consumer" trap is about.
 Every rule here reads a fact about the *host* instead:
 
 * **kind** comes from the recipe's *own declared kind base*
@@ -61,7 +61,7 @@ Fail-open, deliberately
 Only a **positively proven** blocker flips a flag. Anything this module cannot
 decide — an unreadable config, a recipe with no declared provider that a host
 might still serve, a kind added tomorrow — stays listed and ready. A tip or a
-badge that can be wrong is worse than none (#1700's own constraint), and a gate
+badge that can be wrong is worse than none (own constraint), and a gate
 that hides a working seat is the same defect as the one being fixed.
 
 New install vs existing install
@@ -99,11 +99,11 @@ logger = logging.getLogger(__name__)
 #: the *recipe* identity, not a harness a turn runs on.
 KIND_BLUEPRINT = "blueprint"
 
-#: Seat kinds a first-run install is allowed to *offer* (#1699).
+#: Seat kinds a first-run install is allowed to *offer*.
 #:
 #: CLI, API, Blueprint and Team are shipped recipes that work from the checkout
 #: alone. ``remote`` is not: it presumes the operator already has remotes
-#: configured, which is the assumption #1699 rejects.
+#: configured, which is the assumption rejects.
 #:
 #: A *kind* set, not a blueprint-id list, so renaming or adding a recipe cannot
 #: silently change the rule. Asserted against ``kind_bases``' own vocabulary by
@@ -123,7 +123,7 @@ SOURCE_USER = "user"
 #: in-app rather than navigating away.
 #:
 #: Deliberately *not* a mirror of every Settings pane. A constant with no
-#: emitter is a public surface with no consumer — the exact shape #1725 is
+#: emitter is a public surface with no consumer — the exact shape is
 #: about — so this list holds only the routes a verdict can actually produce,
 #: and ``tests/core/test_vanilla_readiness_1700.py`` asserts each one is
 #: emitted by some verdict and that no other href ever is.
@@ -368,7 +368,7 @@ def seat_offer(
     """Admission + readiness for one catalog row.
 
     A ``SOURCE_USER`` row is never withheld: the operator installed that seat
-    on purpose, and #1699 is about what a *first-run* install ships, not about
+    on purpose, and is about what a *first-run* install ships, not about
     hiding someone's work. Readiness is still reported, because "the remote you
     added is gone" is useful on an existing install too.
     """
@@ -383,7 +383,7 @@ def seat_offer(
         and kind not in SEAT_OFFER_KINDS
         and not caps.configured_remote_ids
     ):
-        # #1699: a greenfield install has no remote, so a Remote-kind recipe can
+        # a greenfield install has no remote, so a Remote-kind recipe can
         # only fail. Withhold it from the seat list; it stays in the Settings
         # catalog, and it comes back the moment a remote is added.
         seat_listed = False

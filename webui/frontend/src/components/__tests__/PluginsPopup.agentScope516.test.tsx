@@ -9,10 +9,10 @@ import { MemoryRouter } from 'react-router-dom'
 import PluginsPopup from '../PluginsPopup'
 import { publishCurrentAgent } from '../../lib/currentAgent'
 
-function renderPopup() {
+function renderPopup(localSeat?: string) {
   return render(
     <MemoryRouter initialEntries={['/chat?blueprint=codey']}>
-      <PluginsPopup open onClose={vi.fn()} />
+      <PluginsPopup open localSeat={localSeat} onClose={vi.fn()} />
     </MemoryRouter>,
   )
 }
@@ -39,6 +39,15 @@ describe('#516 PluginsPopup — agent scope', () => {
     const copy = screen.getByTestId('os-plugins-source')
     expect(copy).toHaveTextContent(/this agent/i)
     expect(copy.textContent).not.toMatch(/this chat/i)
+  })
+
+  it('keeps Add bound to the originating agent after a different tab changes seat', async () => {
+    renderPopup('support')
+    const toggle = await screen.findByRole('switch', { name: /Web Search/i })
+    localStorage.setItem('swarm_current_agent', JSON.stringify({ id: 'other', kind: 'api' }))
+    fireEvent(window, new StorageEvent('storage', { key: 'swarm_current_agent' }))
+    fireEvent.click(toggle)
+    expect(JSON.parse(localStorage.getItem('swarm_agent_plugin_tools')!)).toEqual({ support: ['web_search'] })
   })
 
   it('toggle writes under the agent key and reads back per agent', async () => {

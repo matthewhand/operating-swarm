@@ -1,3 +1,4 @@
+import { __resetRailPreviewScopeForTests } from '../../lib/railPreviewScope'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { render, screen, waitFor, act, fireEvent, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -8,7 +9,7 @@ import AgentAvatar from '../../components/AgentAvatar'
 import { resetConversationThreads } from '../../lib/chatMeter'
 import { clearAllQueuedSends } from '../../lib/chatQueue'
 import { AVATAR_THEME_STORAGE_KEY, saveAvatarTheme } from '../../lib/avatarTheme'
-import { OPEN_AGENT_EDITOR_EVENT } from '../../lib/agentSettings'
+import { OPEN_AGENT_EDITOR_EVENT, saveLocalAgentDropdown } from '../../lib/agentSettings'
 import { OPEN_GENERATIONS_EVENT } from '../../components/settings/generationsEntry'
 import { saveEnabledPluginToolIds } from '../../lib/chatPluginTools'
 import { CLI_RUN_STATE_EVENT, cliRunStateFromEvent } from '../../lib/cliRunState'
@@ -16,6 +17,29 @@ import { peekApprovalWait, resetAgentAttention } from '../../lib/agentAttention'
 import { __resetAgentDraftsForTests } from '../../features/chat/usePerAgentDraft'
 import { VOICE_NOTE_HOLD_MS } from '../../lib/voiceNotes'
 import { saveBubbleTheme } from '../../lib/bubbleTheme'
+import { saveSendButtonTiers } from '../../lib/composerAffordances'
+import { revealNavbarTools } from '../../lib/__tests__/helpers/navbarTools'
+
+/**
+ * #1874: a plain progress notice now follows a per-tier presentation mode, and
+ * it ships `none` on every tier. The assertions in this file are about status
+ * CHROME — that a CLI session start is reconstructed as a status line with a
+ * `data-ts` and no bubble, that a resume does not print a second "Started a
+ * new" line — and they were written when the row was unconditional.
+ *
+ * So this suite pins the mode to `inline` and asserts exactly what it always
+ * asserted. Presentation-mode coverage lives in
+ * `features/chat/__tests__/ChatMessageList.noticeRouting.test.tsx`, which owns
+ * all three modes including the default. Nothing here is relaxed or deleted; it
+ * is given the precondition it now needs.
+ */
+vi.mock('../../lib/responsivePrefs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../lib/responsivePrefs')>()
+  return {
+    ...actual,
+    loadNotificationModes: () => ({ mobile: 'inline', tablet: 'inline', desktop: 'inline' }),
+  }
+})
 
 type WsHandler = ((ev?: Event) => void) | null
 
@@ -60,6 +84,18 @@ class MockWebSocket {
       new CloseEvent('close', { code: 4401, reason: 'authentication required' }),
     )
   }
+}
+
+function verifiedThreadFetch(input: RequestInfo | URL) {
+  const url = new URL(String(input), 'http://localhost')
+  const data = url.pathname === '/chat/thread/'
+    ? {
+        agent_id: url.searchParams.get('agent'),
+        conversation_id: url.searchParams.get('conversation_id'),
+        messages: [],
+      }
+    : { data: [] }
+  return Promise.resolve({ ok: true, status: 200, json: async () => data } as Response)
 }
 
 function renderChat(initialEntry = '/chat') {
@@ -244,7 +280,7 @@ describe('ChatPage Unavailable / Sign-in CTA + connection status', () => {
     const composer = screen.getByRole('textbox', { name: 'Chat message' })
     // #167: a connecting/closed socket must never block typing.
     expect(composer).not.toBeDisabled()
-    expect(composer).toHaveAttribute('placeholder', 'Message Support')
+    expect(composer).toHaveAttribute('placeholder', 'Message OS Bot')
     // #1070: the send button is permanently mounted — idle renders it disabled, not absent.
     expect(screen.getByRole('button', { name: /^Send$/i })).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Voice input' })).toBeInTheDocument()
@@ -280,10 +316,14 @@ describe('ChatPage Unavailable / Sign-in CTA + connection status', () => {
       'href',
       `/accounts/login/?next=${encodeURIComponent('/chat?blueprint=hybrid_team')}`,
     )
-    expect(screen.getByRole('button', { name: /Reconnect/i })).toBeInTheDocument()
-    const statusRegion = screen.getByRole('status', { name: 'Connection status' })
-    expect(statusRegion).toHaveTextContent(/Unavailable — sign in required/i)
-    expect(screen.getByText(/session cookie/i)).toBeInTheDocument()
+    const authNotice = screen.getByTestId('chat-auth-required')
+    expect(authNotice).toContainElement(signIn)
+    expect(authNotice).toHaveAttribute('aria-live', 'polite')
+    expect(authNotice).toHaveTextContent('Your draft is kept locally.')
+    expect(screen.queryByRole('button', { name: /Reconnect/i })).not.toBeInTheDocument()
+    const composer = screen.getByRole('textbox', { name: 'Chat message' })
+    fireEvent.change(composer, { target: { value: 'draft while signed out' } })
+    expect(composer).toHaveValue('draft while signed out')
   })
 
   it('does not blame login when the socket never opens (ASGI/network)', async () => {
@@ -396,15 +436,20 @@ describe('ChatPage websocket constructor-failure reconnect (#334)', () => {
   })
 })
 
-describe('ChatPage default Support query (#336)', () => {
+describe('ChatPage default Primary query (#336)', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
     resetConversationThreads()
   })
 
-  it('keeps cli/model/session params when injecting the Support blueprint', async () => {
+  it.each([
+    { entry: '/chat?cli=grok&model=x&session=s1', cli: 'grok', blueprint: 'cli_agent', other: 'support' },
+    { entry: '/chat?model=x&session=s1', cli: null, blueprint: 'support', other: 'cli_agent' },
+  ])('defaults to $blueprint while preserving the query', async ({ entry, cli, blueprint, other }) => {
     class MockWs {
+      static OPEN = 1
       static instances: MockWs[] = []
+      readyState = 1
       url: string
       onopen: WsHandler = null
       onmessage: WsHandler = null
@@ -414,6 +459,9 @@ describe('ChatPage default Support query (#336)', () => {
       constructor(url: string) {
         this.url = url
         MockWs.instances.push(this)
+        queueMicrotask(() => {
+          this.onopen?.(new Event('open'))
+        })
       }
     }
     MockWs.instances = []
@@ -421,11 +469,7 @@ describe('ChatPage default Support query (#336)', () => {
     vi.stubGlobal('WebSocket', MockWs as unknown as typeof WebSocket)
     vi.stubGlobal(
       'fetch',
-      vi.fn().mockResolvedValue({
-        ok: true,
-        status: 200,
-        json: async () => ({ data: [] }),
-      } as Response),
+      vi.fn(verifiedThreadFetch),
     )
 
     function QueryProbe() {
@@ -439,7 +483,7 @@ describe('ChatPage default Support query (#336)', () => {
     render(
       <QueryClientProvider client={client}>
         <ToastProvider>
-          <MemoryRouter initialEntries={['/chat?cli=grok&model=x&session=s1']}>
+          <MemoryRouter initialEntries={[entry]}>
             <QueryProbe />
             <ChatPage />
           </MemoryRouter>
@@ -450,11 +494,21 @@ describe('ChatPage default Support query (#336)', () => {
     await waitFor(() => {
       const qs = screen.getByTestId('chat-query').textContent || ''
       const params = new URLSearchParams(qs)
-      expect(params.get('blueprint')).toBe('support')
-      expect(params.get('cli')).toBe('grok')
+      // `?cli=` names a host on the shared CLI blueprint. Injecting `support`
+      // here made the picked CLI an API seat: `isCliAgent` read false and the
+      // host, its models and its conversation were ignored.
+      expect(params.get('blueprint')).toBe(blueprint)
+      expect(params.get('cli')).toBe(cli)
       expect(params.get('model')).toBe('x')
       expect(params.get('session')).toBe('s1')
     })
+    await waitFor(() => expect(MockWs.instances.some((ws) => ws.send.mock.calls.length)).toBe(true))
+    const subscribeBlueprints = MockWs.instances
+      .flatMap((w) => w.send.mock.calls.map((c) => JSON.parse(String(c[0]))))
+      .filter((frame) => frame.kind === 'subscribe')
+      .map((frame) => frame.blueprint)
+    expect(subscribeBlueprints).not.toContain(other)
+    expect(subscribeBlueprints).toContain(blueprint)
   })
 })
 
@@ -1159,11 +1213,12 @@ describe('ChatPage computer-control pane (REQ-80)', () => {
     vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket)
     vi.stubGlobal(
       'fetch',
-      vi.fn().mockResolvedValue({
+      vi.fn().mockImplementation(async (input: RequestInfo) => ({
         ok: true,
         status: 200,
-        json: async () => ({ data: [] }),
-      } as Response),
+        json: async () => String(input).includes('/activity/?capability=1')
+          ? { supported: true, computer_supported: true } : ({ data: [] }),
+      } as Response)),
     )
   })
 
@@ -1171,14 +1226,17 @@ describe('ChatPage computer-control pane (REQ-80)', () => {
     vi.unstubAllGlobals()
   })
 
-  it('shows a top-right Computer control tool by default (not agent-attached)', async () => {
+  it('opens Computer control from Advanced agent settings', async () => {
     renderChat()
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
 
-    const tools = screen.getByRole('toolbar', { name: 'Chat tools' })
-    const trigger = screen.getByRole('button', { name: 'Computer control' })
+    fireEvent.click(await screen.findByRole('button',{name:'Expand agent panel'}))
+    fireEvent.click(await screen.findByRole('button',{name:'Settings'}))
+    const tools = screen.getByText('Advanced', { selector: 'summary' }).parentElement!
+    fireEvent.click(tools.querySelector('summary')!)
+    const trigger = await screen.findByRole('button', { name: 'Computer control' })
     expect(tools).toContainElement(trigger)
     expect(trigger).toHaveAttribute('aria-label', 'Computer control')
     expect(trigger).not.toHaveTextContent(/Computer control/i)
@@ -1188,7 +1246,8 @@ describe('ChatPage computer-control pane (REQ-80)', () => {
     const dialog = screen.getByRole('dialog', { name: 'Computer control', hidden: true })
     expect(dialog).toHaveClass('modal-open')
     expect(dialog).toHaveClass('modal-end')
-    expect(dialog).toHaveTextContent(/Routines/)
+    expect(dialog).toHaveTextContent(/Desktop Pool/)
+    expect(dialog).not.toHaveTextContent(/Routines/)
     expect(dialog).toHaveTextContent(/screen/)
     expect(dialog.textContent).not.toMatch(/WIP|:8001/i)
     expect(screen.getByRole('textbox', { name: 'Chat message' })).toBeInTheDocument()
@@ -1236,7 +1295,11 @@ describe('ChatPage header Edit control (REQ-120)', () => {
     expect(edit.closest('.tooltip')).toHaveAttribute('data-tip', 'Edit agent')
 
     fireEvent.click(edit)
-    expect(opened).toEqual([{ agentId: 'support' }])
+    expect(screen.getByRole('button',{name:'Settings'})).toHaveAttribute('aria-pressed','true')
+    const advanced = screen.getByText('Advanced', { selector: 'summary' })
+    fireEvent.click(advanced)
+    fireEvent.click(screen.getByRole('button', { name: 'Open agent configuration' }))
+    expect(opened).toEqual([{ agentId: 'support', agentName: 'OS Bot' }])
     window.removeEventListener(OPEN_AGENT_EDITOR_EVENT, onOpen)
   })
 })
@@ -1261,7 +1324,7 @@ describe('ChatPage markdown bubbles', () => {
     resetConversationThreads()
   })
 
-  it('defaults /chat to Support with a quiet system pill, not a transcript dump', async () => {
+  it('defaults /chat to Primary with a quiet system pill, not a transcript dump', async () => {
     const briefing =
       '**Agents**\n- Support · support\n\n**Inference** off\n\n**Gate** — dangerous tool call? yes/no. Until wired, all approved.\n**Skeptic** — prompt done? If not, findings go back to retry.'
     vi.stubGlobal(
@@ -1288,9 +1351,11 @@ describe('ChatPage markdown bubbles', () => {
               { id: 'codey', name: 'Codey', description: 'Code' },
               {
                 id: 'support',
-                name: 'Support',
+                name: 'Primary',
                 description: 'Onboarding. First team.',
-                role: 'support',
+                // The role moved from `support` to `primary` in #2096. The
+                // catalog row is what `/v1/blueprints/` now serves.
+                role: 'primary',
               },
             ],
           }),
@@ -1303,7 +1368,7 @@ describe('ChatPage markdown bubbles', () => {
       MockWebSocket.instances[0]?.open()
     })
 
-    expect(screen.getByRole('heading', { name: 'Support' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Primary' })).toBeInTheDocument()
     expect(screen.queryByRole('combobox', { name: 'Blueprint' })).not.toBeInTheDocument()
     expect(screen.queryByTestId('chat-md')).not.toBeInTheDocument()
     expect(screen.queryByText('Connected and ready')).not.toBeInTheDocument()
@@ -1343,8 +1408,8 @@ describe('ChatPage markdown bubbles', () => {
       MockWebSocket.instances[0]?.open()
     })
 
-    const identity = screen.getByLabelText('Agent identity: Support')
-    expect(within(identity).getByRole('heading', { name: 'Support' })).toBeInTheDocument()
+    const identity = screen.getByLabelText('Agent identity: OS Bot')
+    expect(within(identity).getByRole('heading', { name: 'OS Bot' })).toBeInTheDocument()
     expect(identity.querySelector('[data-agent-avatar="default"]')).toBeTruthy()
   })
 
@@ -1900,28 +1965,30 @@ describe('ChatPage Grok composer and per-agent threads', () => {
 
     expect(screen.getByRole('textbox', { name: 'Chat message' })).toHaveAttribute(
       'placeholder',
-      'Message Support',
+      'Message OS Bot',
     )
+    const file = vi.spyOn(screen.getByTestId('composer-file-input'), 'click')
     fireEvent.click(screen.getByRole('button', { name: 'Add' }))
-    expect(screen.getByRole('menuitem', { name: 'Add files' })).toBeInTheDocument()
-    expect(screen.getByRole('menuitem', { name: 'Compact' })).toBeInTheDocument()
-    expect(screen.queryByRole('menuitem', { name: 'Compose team' })).not.toBeInTheDocument()
-    fireEvent.keyDown(window, { key: 'Escape' })
-    expect(screen.queryByRole('menuitem', { name: 'Compact' })).not.toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Add' }))
-    expect(screen.getByRole('menuitem', { name: 'Add files' })).toBeInTheDocument()
-    expect(screen.getByRole('menuitem', { name: 'Compact' })).toBeInTheDocument()
+    expect(file).toHaveBeenCalledOnce()
+    expect(screen.queryByRole('menu', { name: 'Chat actions' })).toBeNull()
+    expect(screen.queryByRole('menuitem', { name: 'Compact' })).toBeNull()
     expect(screen.queryByRole('menuitem', { name: 'Blueprints' })).not.toBeInTheDocument()
     expect(screen.queryByRole('menuitem', { name: 'Teams' })).not.toBeInTheDocument()
     expect(screen.queryByRole('menuitem', { name: 'Settings' })).not.toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Open settings' })).toBeInTheDocument()
+    // Settings is rail chrome: the navbar's top-right no longer carries a gear,
+    // and the rail footer entry is pinned by
+    // `components/__tests__/RailFooterSettings1942.test.tsx`. The picker menu
+    // above must stay free of a Settings item too.
+    expect(screen.queryByRole('button', { name: 'Open settings' })).not.toBeInTheDocument()
+    revealNavbarTools()
+    expect(screen.getByRole('button', {name:'Expand agent panel'})).toBeVisible()
     expect(screen.getByRole('button', { name: 'Edit agent' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Voice input' })).toBeInTheDocument()
     // #776: the navbar estimate meter is gone. The composer badge is the one
     // meter, and it renders only once usage is known (WS frame / API) — no
     // invented numbers on a fresh chat.
     expect(screen.queryByTestId('context-usage-badge')).toBeNull()
-    expect(document.querySelector('.os-chat-header [data-avatar-theme="blobs"]')).toBeInTheDocument()
+    expect(document.querySelector('.os-chat-header__layer [data-avatar-theme="blobs"]')).toBeInTheDocument()
   })
 
   it('#427: clicking Add files on a CLI seat toasts explanation and closes menu', async () => {
@@ -1930,8 +1997,7 @@ describe('ChatPage Grok composer and per-agent threads', () => {
       MockWebSocket.instances[0]?.open()
     })
 
-    fireEvent.click(screen.getByRole('button', { name: 'Add' }))
-    const addFilesBtn = screen.getByRole('menuitem', { name: 'Add files' })
+    const addFilesBtn = screen.getByRole('button', { name: 'Add' })
     expect(addFilesBtn).toHaveAttribute('aria-disabled', 'true')
     fireEvent.click(addFilesBtn)
     expect(await screen.findByText(/File attachments aren’t supported for CLI or remote seats/)).toBeInTheDocument()
@@ -1946,7 +2012,7 @@ describe('ChatPage Grok composer and per-agent threads', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Add' }))
     // The menu is open (Add files is there) but Compact is absent, not greyed.
-    expect(screen.getByRole('menuitem', { name: 'Add files' })).toBeInTheDocument()
+    expect(screen.queryByRole('menu', { name: 'Chat actions' })).toBeNull()
     expect(screen.queryByTestId('composer-compact-button')).not.toBeInTheDocument()
     expect(screen.queryByRole('menuitem', { name: 'Compact' })).not.toBeInTheDocument()
     expect(screen.queryByText(/no api is configured/i)).not.toBeInTheDocument()
@@ -1958,8 +2024,8 @@ describe('ChatPage Grok composer and per-agent threads', () => {
       MockWebSocket.instances[0]?.open()
     })
 
-    fireEvent.click(screen.getByRole('button', { name: 'Add' }))
-    const compact = screen.getByRole('menuitem', { name: 'Compact' })
+    fireEvent.click(screen.getByRole('button', { name: 'Context window usage' }))
+    const compact = await screen.findByRole('button', { name: 'Compact' })
     expect(compact).not.toHaveAttribute('aria-disabled', 'true')
   })
 
@@ -1988,8 +2054,7 @@ describe('ChatPage Grok composer and per-agent threads', () => {
       MockWebSocket.instances[0]?.open()
     })
 
-    fireEvent.click(screen.getByRole('button', { name: 'Add' }))
-    const addFilesBtn = screen.getByRole('menuitem', { name: 'Add files' })
+    const addFilesBtn = screen.getByRole('button', { name: 'Add' })
     expect(addFilesBtn).toHaveAttribute('aria-disabled', 'true')
     fireEvent.click(addFilesBtn)
 
@@ -1997,6 +2062,11 @@ describe('ChatPage Grok composer and per-agent threads', () => {
   })
 
   it('REQ-76: circular up-arrow send appears only while the field has text', async () => {
+    // This pins the PAINTED control's own cosmetics (the round class and its
+    // glyph), so it asks for a tier that paints it — desktop now ships hidden,
+    // and the clipped stand-in that hides behind has neither. The hidden tier's
+    // own contract lives in ChatBottomDock.sendVisibility.test.tsx.
+    saveSendButtonTiers({ mobile: true, tablet: true, desktop: true })
     renderChat()
     await act(async () => {
       MockWebSocket.instances[0]?.open()
@@ -2038,7 +2108,7 @@ describe('ChatPage Grok composer and per-agent threads', () => {
     expect(screen.queryByTestId('composer-stop')).toBeNull()
   })
 
-  it('#631: ghosts composer shortcut chips — the ↵ hint only exists with a queued send', async () => {
+  it('ghosts every composer shortcut chip — the composer paints no kbd at all', async () => {
     renderChat()
     await act(async () => {
       MockWebSocket.instances[0]?.open()
@@ -2052,35 +2122,37 @@ describe('ChatPage Grok composer and per-agent threads', () => {
     fireEvent.focus(composer)
     expect(screen.queryByTestId('composer-send-hint')).not.toBeInTheDocument()
     fireEvent.change(composer, { target: { value: 'draft' } })
-    expect(screen.getByTestId('composer-clear-hint')).toBeInTheDocument()
+    expect(screen.queryByTestId('composer-clear-hint')).toBeNull()
 
     fireEvent.change(composer, { target: { value: '' } })
     expect(screen.queryByTestId('composer-send-hint')).not.toBeInTheDocument()
   })
 
   it('shows a Blobs header avatar by default and falls back to bland when opted in', async () => {
+    localStorage.setItem('os.animatedAvatars', 'off')
     renderChat('/chat?blueprint=codey')
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
-    const headerBlob = document.querySelector('.os-chat-header [data-avatar-theme="blobs"]')
+    const headerBlob = document.querySelector('.os-chat-header__layer [data-avatar-theme="blobs"]')
     expect(headerBlob).toBeInTheDocument()
     expect(headerBlob).toHaveAttribute('data-eye-state', 'idle')
 
     act(() => {
       saveAvatarTheme('bland')
     })
-    expect(document.querySelector('.os-chat-header [data-avatar-theme="blobs"]')).not.toBeInTheDocument()
+    expect(document.querySelector('.os-chat-header__layer [data-avatar-theme="blobs"]')).not.toBeInTheDocument()
     localStorage.removeItem(AVATAR_THEME_STORAGE_KEY)
   })
 
   it('shows Bee header avatars when the Bee theme is selected', async () => {
+    localStorage.setItem('os.animatedAvatars', 'off')
     saveAvatarTheme('bee')
     renderChat('/chat?blueprint=codey')
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
-    const headerBee = document.querySelector('.os-chat-header [data-avatar-theme="bee"]')
+    const headerBee = document.querySelector('.os-chat-header__layer [data-avatar-theme="bee"]')
     expect(headerBee).toBeInTheDocument()
     expect(headerBee?.querySelector('[data-googly="true"]')).toBeTruthy()
     expect(['side-on', 'face-only', 'flying', 'honeycell', 'bumblebee', 'top-down']).toContain(
@@ -2107,8 +2179,9 @@ describe('ChatPage Grok composer and per-agent threads', () => {
   })
 
   it('opens the session id from ?session= without leaving Chat mounted', async () => {
+    vi.stubGlobal('fetch', vi.fn(verifiedThreadFetch))
     renderChat('/chat?blueprint=codey&session=sess-worker-2')
-    expect(MockWebSocket.instances[0]?.url).toContain('/ws/spa/')
+    await waitFor(() => expect(MockWebSocket.instances[0]?.url).toContain('/ws/spa/'))
     expect(screen.getByRole('textbox', { name: 'Chat message' })).toBeInTheDocument()
   })
 
@@ -2184,10 +2257,9 @@ describe('ChatPage Grok composer and per-agent threads', () => {
     })
     expect(await screen.findByText('prior question')).toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Add' }))
-    await act(async () => {
-      fireEvent.click(screen.getByRole('menuitem', { name: 'Compact' }))
-    })
+    fireEvent.click(screen.getByRole('button', { name: 'Context window usage' }))
+    const compact = await screen.findByRole('button', { name: 'Compact' })
+    await act(async () => { fireEvent.click(compact) })
 
     const blocks = await screen.findAllByTestId('chat-summary')
     expect(blocks.length).toBe(2)
@@ -2217,7 +2289,7 @@ const DEMO_ROSTER = {
   ],
 }
 
-function stubTeamAndBlueprints() {
+function stubTeamAndBlueprints(directCodey = false) {
   vi.stubGlobal(
     'fetch',
     vi.fn().mockImplementation(async (input: RequestInfo) => {
@@ -2233,7 +2305,8 @@ function stubTeamAndBlueprints() {
         ok: true,
         status: 200,
         json: async () => ({
-          data: [{ id: 'codey', name: 'Codey', description: 'Code assistant' }],
+          data: [{ id: 'codey', name: 'Codey', description: 'Code assistant',
+            ...(directCodey ? { rail: true, seat_listed: true, seat_kind: 'api', chat_ready: true } : {}) }],
         }),
       } as Response
     }),
@@ -2294,24 +2367,17 @@ describe('ChatPage remotes dropdown (REQ-59)', () => {
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
-    const pill = await screen.findByTestId('routing-pill-agent')
-    expect(screen.getByTestId('navbar-routing-picker')).toHaveAttribute('data-seat-kind', 'remote')
-    expect(pill).toHaveAttribute('data-value', 'omb')
-    fireEvent.click(pill)
-    // #681: the provider stage lists only *configured* remotes — kinds are
-    // not providers. The Manage footer moved into the dialog.
-    await screen.findByTestId('composer-picker')
-    const options = screen
-      .getAllByTestId('composer-picker-row')
-      .map((opt) => opt.textContent)
-    expect(options.some((text) => text?.includes('OpenMousBot'))).toBe(true)
+    fireEvent.click(await screen.findByRole('button',{name:'Expand agent panel'}))
+    fireEvent.click(await screen.findByRole('button',{name:'Settings'}))
+    const provider = await screen.findByLabelText('Remote provider')
+    expect(provider).toHaveValue('omb')
+    expect(screen.queryByTestId('navbar-routing-picker')).toBeNull()
+    const options = within(provider).getAllByRole('option').map(row => row.textContent)
     expect(options.every((text) => !text?.includes('Hermes'))).toBe(true)
     expect(options.every((text) => !text?.includes('Rakazo'))).toBe(true)
     expect(options.every((text) => !/\bOMB\b/.test(text || ''))).toBe(true)
-    expect(screen.getByTestId('composer-picker').textContent).not.toContain('No remotes')
-    // #836: unified cross-provider footer on every seat kind.
-    expect(screen.getByTestId('composer-picker-manage')).toHaveTextContent('Manage providers')
-    expect(screen.getByTestId('navbar-routing-picker').textContent).not.toMatch(/\bOMB\b/)
+    expect(provider).toHaveTextContent('OpenMousBot')
+    expect(provider).not.toHaveTextContent('No remotes')
   })
 
   it('shows the bound remote name for a remote agent (Issue #745)', async () => {
@@ -2351,20 +2417,14 @@ describe('ChatPage remotes dropdown (REQ-59)', () => {
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
-    const pill = await screen.findByTestId('routing-pill-agent')
-    expect(pill).toHaveAttribute('data-value', 'omb')
-    fireEvent.click(pill)
-    // #681: stage 2 for the bound remote — its (empty here) agent list under
-    // the always-present Use-default row; 'No remotes' chrome never appears.
-    const boundRow = (await screen.findAllByTestId('composer-picker-row')).find((el) =>
-      el.textContent?.includes('OpenMousBot'),
-    )
-    fireEvent.click(boundRow!)
-    expect(screen.getByTestId('composer-picker-breadcrumb')).toHaveTextContent('OpenMousBot')
-    const rows = screen.getAllByTestId('composer-picker-row')
-    // No agents are listed for this remote in the fixture, so the default row
-    // is the provider-fallback form (no declared default id to name).
-    expect(rows[0]).toHaveTextContent('Use default')
+    fireEvent.click(await screen.findByRole('button',{name:'Expand agent panel'}))
+    fireEvent.click(await screen.findByRole('button',{name:'Settings'}))
+    const provider = await screen.findByLabelText('Remote provider')
+    expect(provider).toHaveValue('omb')
+    expect(screen.queryByTestId('navbar-routing-picker')).toBeNull()
+    // No agents are configured for this remote in the fixture, and no
+    // 'No remotes' chrome ever appears.
+    expect(screen.queryByTestId('composer-picker-breadcrumb')).toBeNull()
     expect(screen.queryByText('No remotes')).not.toBeInTheDocument()
   })
 
@@ -2399,9 +2459,9 @@ describe('ChatPage remotes dropdown (REQ-59)', () => {
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
-    await waitFor(() => {
-      expect(screen.getByRole('button', { name: 'Add remote' })).toBeInTheDocument()
-    })
+    fireEvent.click(await screen.findByRole('button',{name:'Expand agent panel'}))
+    fireEvent.click(await screen.findByRole('button',{name:'Settings'}))
+    fireEvent.click(await screen.findByRole('button',{name:'Add remote'}))
     expect(screen.queryByRole('combobox', { name: 'Remote' })).not.toBeInTheDocument()
     expect(screen.queryByText('No remotes')).not.toBeInTheDocument()
     expect(opened).toContainEqual({ section: 'remotes', addRemote: true })
@@ -2448,17 +2508,12 @@ describe('ChatPage remotes dropdown (REQ-59)', () => {
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
-    const pill = await screen.findByTestId('routing-pill-agent')
-    expect(pill).toHaveTextContent('default')
-    fireEvent.click(pill)
-    // #681: the unbound remote's provider row sits on stage 1; selecting it
-    // offers the Use-default row — 'No remotes' chrome never appears.
-    const unboundRow = (await screen.findAllByTestId('composer-picker-row')).find((el) =>
-      el.textContent?.includes('OpenMousBot'),
-    )
-    fireEvent.click(unboundRow!)
-    const rows = screen.getAllByTestId('composer-picker-row')
-    expect(rows[0]).toHaveTextContent('Use default')
+    fireEvent.click(await screen.findByRole('button',{name:'Expand agent panel'}))
+    fireEvent.click(await screen.findByRole('button',{name:'Settings'}))
+    const provider = await screen.findByLabelText('Remote provider')
+    expect(provider).toHaveValue('')
+    fireEvent.change(provider, {target:{value:'omb'}})
+    await waitFor(() => expect(provider).toHaveValue('omb'))
     expect(screen.queryByText('No remotes')).not.toBeInTheDocument()
   })
 
@@ -2552,10 +2607,8 @@ describe('ChatPage remotes dropdown (REQ-59)', () => {
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
-    expect(await screen.findByTestId('navbar-routing-picker')).toHaveAttribute(
-      'data-seat-kind',
-      'remote',
-    )
+    expect(await screen.findByLabelText('Team recipient')).toBeInTheDocument()
+    expect(screen.queryByTestId('navbar-routing-picker')).toBeNull()
   })
 })
 
@@ -2593,7 +2646,23 @@ describe('ChatPage team member dropdown', () => {
     expect(screen.getByRole('heading', { name: 'Demo Team' })).toBeInTheDocument()
   })
 
-  it('#528: the navbar shows the team chat face where a single agent gets an avatar', async () => {
+  it('opens only the exact verified fleet member and returns to the original channel', async () => {
+    stubTeamAndBlueprints(true)
+    renderChat('/chat?team=demo-team&session=stewie')
+    const member = await screen.findByRole('button', { name: /Open Codey chat/ })
+    expect(member.querySelector('[data-role-ring="fleet"]')).not.toBeNull()
+    expect(screen.queryByRole('button', { name: /Open Stewie chat/ })).toBeNull()
+
+    fireEvent.click(member)
+    const back = await screen.findByRole('button', { name: 'Return to Demo Team' })
+    expect(screen.getByTestId('selected-agent-header')).not.toHaveAttribute('data-pill-mode', 'group')
+    expect(screen.getByTestId('selected-agent-header')).toHaveTextContent('Codey')
+    fireEvent.click(back)
+    expect(await screen.findByRole('heading', { name: 'Demo Team' })).toBeInTheDocument()
+    expect(screen.getByTestId('header-team-avatar')).toHaveAttribute('data-face-agent-id', 'stewie')
+  })
+
+  it('#528: the navbar shows independent team member pills rather than a composite', async () => {
     renderChat('/chat?team=demo-team')
     await act(async () => {
       MockWebSocket.instances[0]?.open()
@@ -2606,12 +2675,23 @@ describe('ChatPage team member dropdown', () => {
     // members render as two avatars in a circle — while the chat-target id
     // stays on the button.
     expect(button).toHaveAttribute('data-face-agent-id', 'codey')
-    expect(within(button).getByTestId('os-group-avatar')).toBeInTheDocument()
-    expect(within(button).getAllByTestId('os-group-avatar-face')).toHaveLength(2)
+    expect(within(button).queryByTestId('os-group-avatar')).not.toBeInTheDocument()
+    expect(within(button).getAllByTestId('header-team-member-pill')).toHaveLength(2)
     expect(screen.queryByTestId('header-avatar-generations')).not.toBeInTheDocument()
 
-    // Switching the active member updates the face (#755 picker path).
+    // Adding a second member must not paint the joined id as a face.
     fireEvent.click(await screen.findByTestId('routing-pill-agent'))
+    fireEvent.click(await screen.findByTestId('os-model-row-stewie'))
+    await waitFor(() => {
+      expect(screen.getByTestId('routing-pill-agent').getAttribute('title') || '').toContain('codey,stewie')
+      expect(screen.getByTestId('header-team-avatar')).toHaveAttribute(
+        'data-face-agent-id',
+        'codey',
+      )
+    })
+
+    // An exclusive switch still updates the face (#755 picker path).
+    fireEvent.click(await screen.findByTestId('os-model-row-all'))
     fireEvent.click(await screen.findByTestId('os-model-row-stewie'))
     await waitFor(() => {
       expect(screen.getByTestId('header-team-avatar')).toHaveAttribute(
@@ -2621,7 +2701,7 @@ describe('ChatPage team member dropdown', () => {
     })
   })
 
-  it('#528: the avatar is not a dead-end control when no member resolves', async () => {
+  it('#528: an empty channel keeps its editor without a phantom member', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn().mockImplementation(async (input: RequestInfo) => {
@@ -2641,15 +2721,9 @@ describe('ChatPage team member dropdown', () => {
       MockWebSocket.instances[0]?.open()
     })
 
-    const button = await screen.findByTestId('header-team-avatar')
-    // No member to open generations for, so the control must not claim to open
-    // anything: disabled, out of the tab order, and named after the team.
-    expect(button).toBeDisabled()
-    expect(button).toHaveAttribute('tabindex', '-1')
-    expect(button).not.toHaveAttribute('aria-haspopup', 'dialog')
-    // It claims no member face, because there is no member — the mark falls back
-    // to the team's own id rather than naming a member that does not exist.
-    expect(button).not.toHaveAttribute('data-face-agent-id')
+    const channel = await screen.findByRole('group', { name: 'Channel: Empty' })
+    expect(screen.queryByTestId('header-team-avatar')).not.toBeInTheDocument()
+    expect(channel.querySelector('button[title="Edit channel: Empty"]')).toBeEnabled()
   })
 
   it('shows Mode A kind-clear names in the team chat header dropdown', async () => {
@@ -2802,6 +2876,37 @@ describe('ChatPage team member dropdown', () => {
       ws.send.mock.calls
         .map((call) => JSON.parse(String(call[0])))
         .filter((frame) => frame.message && frame.type !== 'status'),
+    ).toHaveLength(1)
+  })
+
+  it('queues a multi-member send while an all-members turn is in flight', async () => {
+    renderChat('/chat?team=demo-team')
+    await act(async () => {
+      MockWebSocket.instances[0]?.open()
+    })
+
+    const composer = await screen.findByRole('textbox', { name: 'Chat message' })
+    fireEvent.click(await screen.findByTestId('routing-pill-agent'))
+    fireEvent.click(await screen.findByTestId('os-model-row-all'))
+    fireEvent.change(composer, { target: { value: 'first compose' } })
+    fireEvent.click(screen.getByRole('button', { name: /^Send$/i }))
+
+    const ws = MockWebSocket.instances[0]!
+    await waitFor(() => {
+      expect(ws.send).toHaveBeenCalled()
+    })
+
+    fireEvent.click(await screen.findByTestId('routing-pill-agent'))
+    fireEvent.click(await screen.findByTestId('os-model-row-codey'))
+    fireEvent.click(await screen.findByTestId('os-model-row-stewie'))
+    fireEvent.change(composer, { target: { value: 'both of them' } })
+    fireEvent.click(screen.getByRole('button', { name: /^Send$/i }))
+    const queued = await screen.findByTestId('queued-row')
+    expect(queued).toHaveTextContent('both of them')
+    expect(
+      ws.send.mock.calls
+        .map((call) => JSON.parse(String(call[0])))
+        .filter((frame) => frame.kind === 'chat.send' && frame.message && frame.type !== 'status'),
     ).toHaveLength(1)
   })
 
@@ -2963,7 +3068,9 @@ describe('ChatPage per-agent thread switch (REQ-14 #319)', () => {
 })
 
 describe('ChatPage selected session persist (#794)', () => {
+  const owner = 'c'.repeat(48)
   beforeEach(() => {
+    __resetRailPreviewScopeForTests(owner)
     MockWebSocket.instances = []
     Element.prototype.scrollIntoView = vi.fn()
     vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket)
@@ -2974,6 +3081,11 @@ describe('ChatPage selected session persist (#794)', () => {
         const url = String(input)
         if (url.includes('/chat/thread/')) {
           const cid = new URL(url, 'http://localhost').searchParams.get('conversation_id')
+          if (cid === 'sess-wrong') {
+            return { ok: true, status: 200, json: async () => ({
+              agent_id: 'codey', conversation_id: 'different-session', messages: [],
+            }) } as Response
+          }
           if (cid === 'sess-notes') {
             return {
               ok: true,
@@ -2981,6 +3093,7 @@ describe('ChatPage selected session persist (#794)', () => {
               json: async () => ({
                 agent_id: 'codey',
                 conversation_id: 'sess-notes',
+                rail_cache_scope: owner,
                 session_title: 'Notes',
                 messages: [
                   { role: 'user', content: 'notes from A' },
@@ -3022,6 +3135,7 @@ describe('ChatPage selected session persist (#794)', () => {
               json: async () => ({
                 agent_id: 'cli_agent',
                 conversation_id: 'cli-cli_agent-abc',
+                rail_cache_scope: owner,
                 messages: [
                   { role: 'status', content: 'Switched to grok session sid-1.' },
                   { role: 'user', content: 'from cli A' },
@@ -3050,10 +3164,19 @@ describe('ChatPage selected session persist (#794)', () => {
   })
 
   afterEach(() => {
+    __resetRailPreviewScopeForTests()
     vi.unstubAllGlobals()
     vi.restoreAllMocks()
     resetConversationThreads()
     window.localStorage.clear()
+  })
+
+  it('holds the socket when selected history returns a different conversation', async () => {
+    renderChat('/chat?blueprint=codey&session=sess-wrong')
+    expect(await screen.findAllByText('Could not verify this session’s history. Select it again to retry.')).not.toHaveLength(0)
+    await act(async () => { MockWebSocket.instances[0]?.open() })
+    const frames = MockWebSocket.instances.flatMap(ws => ws.send.mock.calls.map(([value]) => JSON.parse(String(value))))
+    expect(frames.some(frame => frame.kind === 'subscribe' && frame.conversationId === 'sess-wrong')).toBe(false)
   })
 
   it('rehydrates the selected Django session after unmount without ?session=', async () => {
@@ -3104,14 +3227,14 @@ describe('ChatPage selected session persist (#794)', () => {
       MockWebSocket.instances[0]?.open()
     })
     expect(await screen.findByTestId('chat-status')).toHaveTextContent(
-      'Stored session sess-gone is gone',
+      'Stored session is gone',
     )
     expect(screen.queryByText('older session')).not.toBeInTheDocument()
     expect(screen.queryByText('notes from A')).not.toBeInTheDocument()
   })
 })
 
-describe('ChatPage Support default URL (REQ-5c #322)', () => {
+describe('ChatPage Primary default URL (REQ-5c #322)', () => {
   beforeEach(() => {
     MockWebSocket.instances = []
     Element.prototype.scrollIntoView = vi.fn()
@@ -3131,7 +3254,7 @@ describe('ChatPage Support default URL (REQ-5c #322)', () => {
     resetConversationThreads()
   })
 
-  it('canonicalizes a missing blueprint onto Support without clobbering ?team=', async () => {
+  it('canonicalizes a missing blueprint onto Primary without clobbering ?team=', async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     render(
       <QueryClientProvider client={client}>
@@ -3148,7 +3271,7 @@ describe('ChatPage Support default URL (REQ-5c #322)', () => {
     await waitFor(() => {
       expect(screen.getByTestId('search-probe')).toHaveTextContent('blueprint=support')
     })
-    expect(await screen.findByRole('heading', { name: 'Support' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'OS Bot' })).toBeInTheDocument()
   })
 })
 
@@ -3177,10 +3300,9 @@ describe('ChatPage Compact empty/failure toasts (REQ-37 #365)', () => {
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
-    fireEvent.click(screen.getByRole('button', { name: 'Add' }))
-    await act(async () => {
-      fireEvent.click(screen.getByRole('menuitem', { name: 'Compact' }))
-    })
+    fireEvent.click(screen.getByRole('button', { name: 'Context window usage' }))
+    const compact = await screen.findByRole('button', { name: 'Compact' })
+    await act(async () => { fireEvent.click(compact) })
     expect(await screen.findByText('Nothing to compact yet.')).toBeInTheDocument()
   })
 
@@ -3222,10 +3344,9 @@ describe('ChatPage Compact empty/failure toasts (REQ-37 #365)', () => {
       MockWebSocket.instances[0]?.open()
     })
     expect(await screen.findByText('prior question')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Add' }))
-    await act(async () => {
-      fireEvent.click(screen.getByRole('menuitem', { name: 'Compact' }))
-    })
+    fireEvent.click(screen.getByRole('button', { name: 'Context window usage' }))
+    const compact = await screen.findByRole('button', { name: 'Compact' })
+    await act(async () => { fireEvent.click(compact) })
     expect(await screen.findByText('Compact failed')).toBeInTheDocument()
     expect(screen.getByText(/boom/i)).toBeInTheDocument()
   })
@@ -3297,7 +3418,7 @@ describe('ChatPage Compact empty/failure toasts (REQ-37 #365)', () => {
       }),
     )
 
-    renderChat('/chat?blueprint=codey')
+    renderChat('/chat?blueprint=codey&session=c-meter')
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
@@ -3321,17 +3442,16 @@ describe('ChatPage Compact empty/failure toasts (REQ-37 #365)', () => {
       )
     })
     const badge = screen.getByTestId('context-usage-badge')
-    expect(badge).toHaveTextContent('12k tokens')
+    expect(badge).toHaveTextContent('12k / 128k tok')
 
-    fireEvent.click(screen.getByRole('button', { name: 'Add' }))
-    await act(async () => {
-      fireEvent.click(screen.getByRole('menuitem', { name: 'Compact' }))
-    })
+    fireEvent.click(screen.getByRole('button', { name: 'Context window usage' }))
+    const compact = await screen.findByRole('button', { name: 'Compact' })
+    await act(async () => { fireEvent.click(compact) })
     await screen.findByTestId('chat-summary')
-    expect(screen.getByTestId('context-usage-badge')).toHaveTextContent('600 tokens')
+    expect(screen.getByTestId('context-usage-badge')).toHaveTextContent('600 / 128k tok')
   })
 
-  it('hover Compact posts a span ending at that message', async () => {
+  it('hover Compress to here posts a span ending at that message', async () => {
     const compactPayload = {
       summary: {
         id: 1,
@@ -3391,7 +3511,7 @@ describe('ChatPage Compact empty/failure toasts (REQ-37 #365)', () => {
       MockWebSocket.instances[0]?.open()
     })
     expect(await screen.findByText('first answer')).toBeInTheDocument()
-    const buttons = screen.getAllByRole('button', { name: 'Compact' })
+    const buttons = screen.getAllByRole('button', { name: 'Compress to here' })
     expect(buttons.length).toBeGreaterThan(0)
     await act(async () => {
       fireEvent.click(buttons[1])
@@ -3408,7 +3528,9 @@ describe('ChatPage Compact empty/failure toasts (REQ-37 #365)', () => {
   })
 
   it('opens session token diagnostics popup when clicking the context badge (REQ-115, #776)', async () => {
-    renderChat('/chat?blueprint=support')
+    vi.stubGlobal('fetch', vi.fn(verifiedThreadFetch))
+    renderChat('/chat?blueprint=support&session=c1')
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1))
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
@@ -3433,14 +3555,16 @@ describe('ChatPage Compact empty/failure toasts (REQ-37 #365)', () => {
     const badge = screen.getByTestId('context-usage-badge')
     expect(badge).toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: 'Context window usage' }))
-    fireEvent.click(screen.getByRole('button', { name: 'More details' }))
+    fireEvent.click(badge)
+
     expect(await screen.findByTestId('token-diagnostics-modal')).toBeInTheDocument()
     expect(screen.getByText('Session Token Diagnostics')).toBeInTheDocument()
   })
 
   it('renders the context badge for API agents and not for CLI or remote agents (#776)', async () => {
-    const { unmount: unmountApi } = renderChat('/chat?blueprint=support')
+    vi.stubGlobal('fetch', vi.fn(verifiedThreadFetch))
+    const { unmount: unmountApi } = renderChat('/chat?blueprint=support&session=c1')
+    await waitFor(() => expect(MockWebSocket.instances).toHaveLength(1))
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
@@ -3652,7 +3776,7 @@ describe('ChatPage voice input stub (PR #322 / REQ-77)', () => {
     expect(screen.getByRole('button', { name: 'Send' })).toBeDisabled()
   })
 
-  it('#1322 transcription toggle uses system STT and does not auto-send', async () => {
+  it('#1322 system STT cannot transcribe a recorded note: says so, keeps the note, sends nothing', async () => {
     class FakeRec {
       onresult: ((event: { results: Array<Array<{ transcript: string }>> }) => void) | null = null
       onend: (() => void) | null = null
@@ -3674,9 +3798,8 @@ describe('ChatPage voice input stub (PR #322 / REQ-77)', () => {
     })
     await recordUntilOffer()
     fireEvent.click(screen.getByTestId('voice-note-transcribe'))
-    expect(await screen.findByDisplayValue('hello from mic')).toBeInTheDocument()
-    expect(await screen.findByTestId('stt-path')).toHaveTextContent(/system/i)
-    expect(screen.getByRole('button', { name: 'Send' })).toBeInTheDocument()
+    expect(await screen.findByText(/System speech recognition cannot transcribe this recording/i)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Send voice note' })).toBeInTheDocument()
     const ws = MockWebSocket.instances[0]!
     expect(ws.send.mock.calls.filter((c) => !String(c[0]).includes('"kind":"subscribe"'))).toHaveLength(0)
   })
@@ -3969,7 +4092,7 @@ function mockChatFetches(options: {
         status: 200,
         json: async () => ({
           agent_id: options.blueprint,
-          conversation_id: `agt-1-${options.blueprint}`,
+          conversation_id: body.conversation_id || `agt-1-${options.blueprint}`,
           kind,
           editable: kind === 'api',
           messages,
@@ -4058,7 +4181,7 @@ describe('ChatPage REQ-49 message edit (API vs CLI/remote)', () => {
     await waitFor(() => {
       expect(screen.getByText('engineered question')).toBeInTheDocument()
     })
-    expect(screen.getByTestId('edited-hint')).toBeInTheDocument()
+    expect(await screen.findByTestId('edited-hint')).toBeInTheDocument()
 
     await waitFor(() => {
       const patchCall = fetchMock.mock.calls.find(
@@ -4073,9 +4196,7 @@ describe('ChatPage REQ-49 message edit (API vs CLI/remote)', () => {
     })
 
     const ws = MockWebSocket.instances[0]!
-    expect(chatSendPayload(ws)).toEqual({
-      edit: { index: 0, content: 'engineered question' },
-    })
+    expect(chatSendPayload(ws)).toEqual({})
 
     const composer = screen.getByRole('textbox', { name: 'Chat message' })
     fireEvent.change(composer, { target: { value: 'follow up' } })
@@ -4260,7 +4381,11 @@ describe('ChatPage dropdown status lines (REQ-46)', () => {
           const body = JSON.parse(String(init?.body || '{}')) as {
             from_cli?: string
             to_cli?: string
+            preference_phase?: string
           }
+          if (body.preference_phase === 'preview') return {
+            ok: true, status: 200, json: async () => ({proof: 'fixture-proof', tokens: 12, token_budget: 4000}),
+          } as Response
           const fromCli = body.from_cli || 'antigravity'
           const toCli = body.to_cli || 'grok'
           return {
@@ -4268,6 +4393,7 @@ describe('ChatPage dropdown status lines (REQ-46)', () => {
             status: 200,
             json: async () => ({
               object: 'cli_session_hop',
+              ...(body.preference_phase === 'confirm' ? {event_id: 'fixture-switch'} : {}),
               agent_id: 'cli_agent',
               conversation_id: 'thread-1',
               from_cli: fromCli,
@@ -4334,7 +4460,7 @@ describe('ChatPage dropdown status lines (REQ-46)', () => {
     fireEvent.click(await screen.findByTestId('os-model-row-stewie'))
 
     const status = await screen.findByTestId('chat-status')
-    expect(status).toHaveTextContent('Rig target: Codey (agent/coder) → Stewie (agent/ops)')
+    expect(status).toHaveTextContent('Rig target: Codey (agent/coder) → Codey, Stewie')
     expect(status).toHaveClass('os-chat-status')
     expect(status.className).not.toMatch(/chat-start|chat-end/)
     expect(status.querySelector('.chat-bubble')).toBeNull()
@@ -4342,7 +4468,7 @@ describe('ChatPage dropdown status lines (REQ-46)', () => {
     expect(store.messages).toHaveLength(1)
     expect(store.messages[0]).toEqual({
       role: 'status',
-      content: 'Rig target: Codey (agent/coder) → Stewie (agent/ops)',
+      content: 'Rig target: Codey (agent/coder) → Codey, Stewie',
     })
 
     first.unmount()
@@ -4352,7 +4478,7 @@ describe('ChatPage dropdown status lines (REQ-46)', () => {
     })
 
     const restored = await screen.findByTestId('chat-status')
-    expect(restored).toHaveTextContent('Rig target: Codey (agent/coder) → Stewie (agent/ops)')
+    expect(restored).toHaveTextContent('Rig target: Codey (agent/coder) → Codey, Stewie')
     expect(restored.className).not.toMatch(/chat-start|chat-end/)
     expect(screen.getAllByTestId('chat-status')).toHaveLength(1)
   })
@@ -4366,28 +4492,33 @@ describe('ChatPage dropdown status lines (REQ-46)', () => {
       MockWebSocket.instances[0]?.open()
     })
 
-    const cliPill = await screen.findByTestId('routing-pill-agent')
-    fireEvent.click(cliPill)
-    // #681/#682: stage 1 lists providers (CLI seats included); picking the
-    // grok provider and accepting its default selects that CLI.
-    fireEvent.click(await screen.findByText('grok'))
-    fireEvent.click(screen.getAllByTestId('composer-picker-row')[0])
+    fireEvent.click(await screen.findByRole('button',{name:'Expand agent panel'}))
+    fireEvent.click(await screen.findByRole('button',{name:'Settings'}))
+    const provider = await screen.findByLabelText('CLI provider')
+    const original = Object.getOwnPropertyDescriptor(HTMLDialogElement.prototype, 'showModal')
+    Object.defineProperty(HTMLDialogElement.prototype, 'showModal', {
+      configurable: true,
+      value(this: HTMLDialogElement) { this.open = true },
+    })
+    try {
+      fireEvent.change(provider, {target:{value:'grok'}})
+      const confirmation = await screen.findByRole('dialog', {name:'Switch CLI provider'}) as HTMLDialogElement
+      expect(screen.queryByTestId('chat-status')).not.toBeInTheDocument()
+      confirmation.returnValue = 'direct'
+      fireEvent(confirmation, new Event('close'))
+    } finally {
+      if (original) Object.defineProperty(HTMLDialogElement.prototype, 'showModal', original)
+      else Reflect.deleteProperty(HTMLDialogElement.prototype, 'showModal')
+    }
 
-    const status = await screen.findByTestId('chat-status')
+    const status = await screen.findByRole('note')
     expect(status).toHaveTextContent(
       'Started a new grok session (antigravity → grok). Carried summary context (12 tokens).',
     )
-    expect(status).toHaveClass('os-chat-status')
-    expect(status.className).not.toMatch(/chat-start|chat-end/)
     expect(status.querySelector('.chat-bubble')).toBeNull()
     expect(screen.queryByText(/CLI: antigravity → grok/)).not.toBeInTheDocument()
-    expect(screen.getAllByTestId('chat-status')).toHaveLength(1)
-    expect(store.messages).toHaveLength(1)
-    expect(store.messages[0]).toEqual({
-      role: 'status',
-      content:
-        'Started a new grok session (antigravity → grok). Carried summary context (12 tokens).',
-    })
+    expect(screen.getAllByRole('note')).toHaveLength(1)
+    expect(store.messages).toHaveLength(0)
   })
 
   it('renders one CLI routing picker and hides API and Remotes controls (REQ-133 / REQ-200)', async () => {
@@ -4399,11 +4530,10 @@ describe('ChatPage dropdown status lines (REQ-46)', () => {
       MockWebSocket.instances[0]?.open()
     })
 
-    expect(await screen.findByTestId('navbar-routing-picker')).toBeInTheDocument()
-    expect(screen.getAllByTestId('navbar-routing-picker')).toHaveLength(1)
-    expect(screen.getByTestId('routing-pill-agent')).toBeInTheDocument()
-    expect(screen.queryByRole('combobox', { name: 'CLI' })).not.toBeInTheDocument()
-    expect(screen.queryByRole('combobox', { name: 'Model' })).not.toBeInTheDocument()
+    fireEvent.click(await screen.findByRole('button',{name:'Expand agent panel'}))
+    fireEvent.click(await screen.findByRole('button',{name:'Settings'}))
+    expect(await screen.findByLabelText('CLI provider')).toHaveValue('antigravity')
+    expect(screen.queryByTestId('navbar-routing-picker')).toBeNull()
     expect(screen.queryByRole('combobox', { name: 'API' })).not.toBeInTheDocument()
     expect(screen.queryByRole('combobox', { name: 'Remote' })).not.toBeInTheDocument()
   })
@@ -4486,39 +4616,26 @@ describe('ChatPage per-agent dropdown persist (REQ-180)', () => {
   it('keeps CLI + model after reload and uses them on the next send', async () => {
     stubCliChat()
 
-    const first = renderChat('/chat?blueprint=cli_agent&mode=cli&cli=grok')
+    // #1812: the model is bound on the seat (agent config), not the composer —
+    // the composer control is the provider (CLI) select.
+    const first = renderChat('/chat?blueprint=cli_agent&mode=cli&cli=grok&model=grok-4')
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
 
-    const cliPill = await screen.findByTestId('routing-pill-agent')
-    fireEvent.click(cliPill)
-    // #681/#682: descend into the antigravity provider, accept the default
-    // (the CLI itself), then reopen and pick its probed model row.
-    fireEvent.click(await screen.findByText('antigravity'))
-    fireEvent.click(screen.getAllByTestId('composer-picker-row')[0])
-    fireEvent.click(screen.getByTestId('routing-pill-agent'))
-    // Reopening lands on stage 1 — descend into antigravity again, then pick
-    // its probed model row.
-    fireEvent.click(await screen.findByText('antigravity'))
-    // #757: the closed pill now shows the leaf model, so the 'grok-4' row is
-    // no longer unique by text — click inside the two-stage dialog.
-    const pickerDialog = screen.getByTestId('composer-picker')
-    fireEvent.click(within(pickerDialog).getByText('grok-4'))
-    // #743/#884: the pill reads specific-first (model / provider).
-    expect(screen.getByTestId('routing-pill-agent')).toHaveAttribute('data-value', 'grok-4 / antigravity')
+    expect(await screen.findByLabelText('Model')).toHaveValue('grok-4')
 
     first.unmount()
+    // A previously explicit dropdown choice is persisted by the routing control.
+    // Dropping query parameters alone is not a saved choice, and must never
+    // infer Grok merely because it is installed.
+    saveLocalAgentDropdown('cli_agent', { cli: 'grok', model: 'grok-4' })
     renderChat('/chat?blueprint=cli_agent&mode=cli')
     await act(async () => {
       MockWebSocket.instances[MockWebSocket.instances.length - 1]?.open()
     })
 
-    const restoredCli = await screen.findByTestId('routing-pill-agent')
-    await waitFor(() => {
-      // #743/#884: the pill reads specific-first (model / provider).
-      expect(restoredCli).toHaveAttribute('data-value', 'grok-4 / antigravity')
-    })
+    expect(await screen.findByLabelText('Model')).toHaveValue('grok-4')
 
     const composer = screen.getByRole('textbox', { name: 'Chat message' })
     fireEvent.change(composer, { target: { value: 'run with saved pin' } })
@@ -4527,7 +4644,7 @@ describe('ChatPage per-agent dropdown persist (REQ-180)', () => {
     const sent = JSON.parse(ws.send.mock.calls.map((c) => String(c[0])).find((s) => !s.includes('"kind":"subscribe"')) as string as string)
     expect(sent.message).toBe('run with saved pin')
     expect(sent.blueprint).toBe('cli_agent')
-    expect(sent.params).toMatchObject({ cli: 'antigravity', model: 'grok-4' })
+    expect(sent.params).toMatchObject({ cli: 'grok', model: 'grok-4' })
   })
 })
 
@@ -4598,26 +4715,10 @@ describe('ChatPage cascading navbar picker (REQ-200)', () => {
       MockWebSocket.instances[0]?.open()
     })
 
-    expect(await screen.findByTestId('navbar-routing-picker')).toBeInTheDocument()
-    expect(screen.getAllByTestId('navbar-routing-picker')).toHaveLength(1)
-    expect(screen.getByTestId('routing-face')).toHaveAttribute(
-      'title',
-      'gemini-3.8-flash / agy / medium',
-    )
-    // #757: the closed pill shows the leaf model only; the full path stays
-    // on title/data-value (asserted above via routing-face title).
-    expect(screen.getByTestId('routing-pill-agent')).toHaveTextContent('gemini-3.8-flash')
-
-    // #681/#682: the two-stage picker carries the effort pick — descend into
-    // the agy provider, then the probed model row is a model-dimension pick,
-    // same base → effort change.
-    fireEvent.click(screen.getByTestId('routing-pill-agent'))
-    fireEvent.click(await screen.findByText('agy'))
-    fireEvent.click(await screen.findByText('gemini-3.8-flash-high'))
-    const status = await screen.findByTestId('chat-status')
-    expect(status).toHaveTextContent('Effort: medium → high')
-    expect(status.className).not.toMatch(/chat-start|chat-end/)
-    expect(screen.getByTestId('routing-pill-agent')).toHaveAttribute('data-value', 'gemini-3.8-flash / agy / high')
+    const dialog = await screen.findByLabelText('Model')
+    expect(dialog).toHaveValue('gemini-3.8-flash-medium')
+    expect(within(dialog).getByText('gemini-3.8-flash-high')).toBeTruthy()
+    expect(within(dialog).getByText('gemini-3.8-flash-medium')).toBeTruthy()
   })
 })
 describe('ChatPage seat state survives navigation (#229)', () => {
@@ -4932,6 +5033,7 @@ const API_PALETTE_PROFILES = {
   profiles: [
     {
       id: 'orchestration',
+      connection_id:'orchestration',enabled:true,model_type:'chat',base_url:'https://test.invalid',
       object: 'llm_profile',
       source: 'test',
       owned_by: 'test',
@@ -4948,6 +5050,7 @@ const API_PALETTE_PROFILES = {
     {
       id: 'claude-work',
       object: 'llm_profile',
+      connection_id:'claude-work',enabled:true,model_type:'chat',base_url:'https://test.invalid',
       source: 'test',
       owned_by: 'test',
       name: 'Claude Work',
@@ -5024,74 +5127,62 @@ describe('ChatPage API model palette (#281)', () => {
     resetConversationThreads()
   })
 
-  it('#681: opens the two-stage picker on API pill click — provider stage, not a dropdown', async () => {
+  it('the API pill opens the gateway picker on this seat’s LLM profiles', async () => {
     renderChat('/chat?blueprint=api_agent')
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
-    const pill = await screen.findByTestId('routing-pill-agent')
-    expect(screen.getByTestId('navbar-routing-picker')).toHaveAttribute('data-seat-kind', 'api')
-    expect(pill).toHaveTextContent('Orchestration')
-    fireEvent.click(pill)
-    const dialog = await screen.findByTestId('composer-picker')
-    // #837: stage 1 drops the redundant 'Providers' header entirely.
-    expect(screen.queryByTestId('composer-picker-breadcrumb')).toBeNull()
-    expect(screen.getByTestId('composer-picker-input')).toBeInTheDocument()
-    expect(screen.queryByTestId('routing-menu-agent')).not.toBeInTheDocument()
-    expect(screen.queryByTestId('os-model-search-palette')).not.toBeInTheDocument()
-    expect(dialog).toBeInTheDocument()
+    const dialog = await screen.findByLabelText('Model')
+    expect(within(dialog).getByText('gpt-4o')).toBeTruthy()
+    expect(within(dialog).getByText('anthropic/claude-3-5-sonnet')).toBeTruthy()
+    expect(within(dialog).queryByText('Claude Work')).toBeNull()
+    expect(dialog).toHaveValue('orchestration')
   })
 
-  it('#681: descends to the API provider and picks a specific profile', async () => {
+  it.each(['', '&model=default'])('keeps an incomplete custom model draft local (%s)', async profile => {
+    renderChat('/chat?blueprint=api_agent&custom_model=hidden-precise' + profile)
+    await act(async () => { MockWebSocket.instances[0]?.open() })
+    const draft = await screen.findByRole('textbox', { name: 'Chat message' })
+    fireEvent.change(draft, { target: { value: 'Must not use another model' } })
+    fireEvent.keyDown(draft, { key: 'Enter' })
+    expect(draft).toHaveValue('Must not use another model')
+    const frames = MockWebSocket.instances.flatMap(ws => ws.send.mock.calls)
+    expect(frames.some(([wire]) => String(wire).includes('Must not use another model'))).toBe(false)
+  })
+
+  it('accepting the gateway default applies the declared profile', async () => {
     renderChat('/chat?blueprint=api_agent')
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
-    fireEvent.click(await screen.findByTestId('routing-pill-agent'))
-    fireEvent.click(await screen.findByText('API gateway'))
-    expect(screen.getByTestId('composer-picker-breadcrumb')).toHaveTextContent('API gateway')
-    // Use-default row first, then the real profiles from the payload.
-    const rows = screen.getAllByTestId('composer-picker-row')
-    expect(rows[0]).toHaveTextContent('Use default for API gateway')
-    fireEvent.click(screen.getByText('Claude Work'))
-    await waitFor(() => {
-      expect(screen.queryByTestId('composer-picker')).not.toBeInTheDocument()
-    })
-    expect(screen.getByTestId('routing-pill-agent')).toHaveAttribute('data-value', 'claude-work')
+    const model = await screen.findByLabelText('Model')
+    fireEvent.change(model,{target:{value:'orchestration'}})
+    expect(model).toHaveValue('orchestration')
   })
 
-  it('#681: Enter accepts the highlighted row — query skips the default row', async () => {
+  it('offers keyboard accessible API profile selection', async () => {
     renderChat('/chat?blueprint=api_agent')
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
-    fireEvent.click(await screen.findByTestId('routing-pill-agent'))
-    fireEvent.click(await screen.findByText('API gateway'))
-    fireEvent.change(screen.getByTestId('composer-picker-input'), {
-      target: { value: 'mini' },
-    })
-    fireEvent.keyDown(screen.getByTestId('composer-picker-input'), { key: 'Enter' })
-    await waitFor(() => {
-      expect(screen.queryByTestId('composer-picker')).not.toBeInTheDocument()
-    })
-    expect(screen.getByTestId('routing-pill-agent')).toHaveAttribute(
-      'data-value',
-      'orchestration-mini',
-    )
+    const model = await screen.findByRole('combobox',{name:'Model'})
+    model.focus()
+    expect(model).toHaveFocus()
+    fireEvent.change(model,{target:{value:'orchestration'}})
+    expect(model).toHaveValue('orchestration')
   })
 
-  it('#681: launches Settings from the Manage API footer of the two-stage picker', async () => {
+  it('opens provider settings independently of the model field', async () => {
     const opened: Array<{ section?: string }> = []
     const onOpen = (event: Event) => {
       opened.push((event as CustomEvent<{ section?: string }>).detail ?? {})
     }
     window.addEventListener('swarm:open-settings', onOpen)
-    renderChat('/chat?blueprint=api_agent')
+    renderChat('/chat?blueprint=api_agent&settings=providers')
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
-    fireEvent.click(await screen.findByTestId('routing-pill-agent'))
-    fireEvent.click(await screen.findByTestId('composer-picker-manage'))
+    await waitFor(() => expect(opened).toContainEqual({ section:'providers' }))
     window.removeEventListener('swarm:open-settings', onOpen)
     await waitFor(() => {
       expect(screen.queryByTestId('composer-picker')).not.toBeInTheDocument()
@@ -5192,7 +5283,7 @@ describe('ChatPage remote ask_user card (#221 / TrueForge)', () => {
     expect(screen.getByRole('radio', { name: 'canary' })).toBeDisabled()
   })
 
-  it('failure mode: a question frame with no choices renders no card and sends nothing', async () => {
+  it('renders a free-text-only remote question and sends the exact answer', async () => {
     const ws = await openRemoteChat()
     await act(async () => {
       ws.onmessage?.(
@@ -5207,10 +5298,46 @@ describe('ChatPage remote ask_user card (#221 / TrueForge)', () => {
         }),
       )
     })
-    expect(screen.queryByTestId('question-card')).not.toBeInTheDocument()
-    const sentQuestionAnswer = ws.send.mock.calls
-      .map((call) => String(call[0]))
-      .some((frame) => frame.includes('question_answer'))
-    expect(sentQuestionAnswer).toBe(false)
+    const card = screen.getByTestId('question-card')
+    expect(card).toHaveTextContent('Free text only?')
+    expect(within(card).queryAllByRole('radio')).toHaveLength(0)
+    const input = within(card).getByRole('textbox', { name: 'Other' })
+    fireEvent.change(input, { target: { value: 'A real answer' } })
+    fireEvent.click(within(card).getByRole('button', { name: 'Send' }))
+    expect(chatSendPayload(ws)).toEqual({ type: 'question_answer', id: 'q-empty', answer: 'A real answer' })
+    expect(input).toBeDisabled()
+  })
+})
+
+describe('native history read-only continuation', () => {
+  it.each(['qwen', 'gemini', 'omp'])('keeps an imported %s draft out of dispatch', async provider => {
+    MockWebSocket.instances = []
+    Element.prototype.scrollIntoView = vi.fn()
+    vi.stubGlobal('WebSocket', MockWebSocket as unknown as typeof WebSocket)
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), 'http://localhost')
+      const data = url.pathname === '/chat/thread/' ? {
+        agent_id: url.searchParams.get('agent'),
+        conversation_id: url.searchParams.get('conversation_id'),
+        turns: [{ role: 'user', content: 'Imported question' }],
+        ui_events: [{ role: 'status', kind: 'native_history_readonly', content: 'Imported native history' }],
+      } : { data: [{ id: 'cli_agent', name: 'CLI Agent', description: 'CLI' }] }
+      return { ok: true, status: 200, json: async () => data } as Response
+    }))
+    try {
+      renderChat('/chat?blueprint=cli_agent&cli=' + provider)
+      await act(async () => { MockWebSocket.instances[0]?.open() })
+      expect(await screen.findByTestId('chat-native-history-readonly')).toBeInTheDocument()
+      const draft = screen.getByRole('textbox', { name: 'Chat message' })
+      fireEvent.change(draft, { target: { value: 'Keep this draft' } })
+      const send = screen.getByRole('button', { name: /^Send$/ })
+      expect(send).toBeDisabled()
+      fireEvent.keyDown(draft, { key: 'Enter' })
+      expect(draft).toHaveValue('Keep this draft')
+      expect(MockWebSocket.instances.flatMap(ws => ws.send.mock.calls).some(([frame]) =>
+        String(frame).includes('Keep this draft'))).toBe(false)
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 })

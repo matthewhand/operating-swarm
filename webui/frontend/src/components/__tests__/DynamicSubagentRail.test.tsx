@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { render, screen, act, fireEvent, waitFor, within } from '@testing-library/react'
+import { render, screen, act, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import AgentSidebar from '../AgentSidebar'
@@ -128,102 +128,69 @@ describe('Dynamic Subagents Rail Integration (AgentSidebar first-class citizen)'
     window.removeEventListener(DYNAMIC_SUBAGENT_SPAWNED_EVENT, listener)
   })
 
-  it('renders dynamically spawned subagent on the sidepane rail as a first-class citizen', async () => {
+  it('never places a spawned subagent on the side pane or rail, active or done', async () => {
     registerDynamicSubagent({
       id: 'sub-review',
-      name: 'Code Reviewer',
+      name: 'Web input',
       parentAgentId: 'codey',
       role: 'engineer',
       status: 'completed',
       summary: 'Static analysis and test verifications',
     })
+    registerDynamicSubagent({
+      id: 'sub-live',
+      name: 'Web controls',
+      parentAgentId: 'codey',
+      role: 'support',
+      status: 'running',
+      summary: 'Handling interactive query',
+    })
 
     renderSidebar()
 
-    // Subagents section header is present
-    expect(await screen.findByText('Subagents')).toBeInTheDocument()
-
-    // Subagent item is visible as a first-class citizen on the rail
-    const subagentRow = screen.getByText('Code Reviewer')
-    expect(subagentRow).toBeInTheDocument()
-
-    // Has rail ID and list item container
-    const railItem = document.querySelector('[data-rail-id="sub-review"]')
-    expect(railItem).toBeInTheDocument()
-    expect(within(railItem as HTMLElement).getByText('Code Reviewer')).toBeInTheDocument()
-    // Role badge overlay
-    expect(within(railItem as HTMLElement).getByText('Engineer')).toBeInTheDocument()
+    expect(await screen.findByText('Codey')).toBeInTheDocument()
+    expect(screen.queryByText('Subagents')).not.toBeInTheDocument()
+    expect(screen.queryByText('Web input')).not.toBeInTheDocument()
+    expect(screen.queryByText('Web controls')).not.toBeInTheDocument()
+    expect(document.querySelector('[data-rail-id="sub-review"]')).toBeNull()
+    expect(document.querySelector('[data-rail-id="sub-live"]')).toBeNull()
   })
 
-  it('reactively displays dynamically spawned subagents when spawned event fires while mounted', async () => {
+  it('does not add a Subagents rail section when a spawn event fires while mounted', async () => {
     renderSidebar()
 
-    // Initially no Subagents section
     expect(screen.queryByText('Subagents')).not.toBeInTheDocument()
-    expect(screen.queryByText('Live Assistant')).not.toBeInTheDocument()
 
-    // Dynamically spawn subagent during runtime
     await act(async () => {
       registerDynamicSubagent({
         id: 'sub-live',
-        name: 'Live Assistant',
+        name: 'Tv native',
+        parentAgentId: 'codey',
         role: 'support',
         status: 'running',
         summary: 'Handling interactive query',
       })
     })
 
-    // Now Subagents section and item appear reactively!
-    expect(await screen.findByText('Subagents')).toBeInTheDocument()
-    expect(screen.getByText('Live Assistant')).toBeInTheDocument()
-    expect(document.querySelector('[data-rail-id="sub-live"]')).toBeInTheDocument()
+    expect(await screen.findByText('Codey')).toBeInTheDocument()
+    expect(screen.queryByText('Subagents')).not.toBeInTheDocument()
+    expect(screen.queryByText('Tv native')).not.toBeInTheDocument()
+    expect(document.querySelector('[data-rail-id="sub-live"]')).toBeNull()
   })
 
-  it('supports multiple dynamic subagents and toggling the Subagents section', async () => {
-    registerDynamicSubagent({
-      id: 'sub-1',
-      name: 'Alpha Worker',
-      role: 'engineer',
-      status: 'completed',
-    })
-    registerDynamicSubagent({
-      id: 'sub-2',
-      name: 'Beta Tester',
-      role: 'skeptic',
-      status: 'running',
-    })
-
-    renderSidebar()
-
-    const subagentsHeader = await screen.findByText('Subagents')
-    expect(subagentsHeader).toBeInTheDocument()
-    expect(screen.getByText('Alpha Worker')).toBeInTheDocument()
-    expect(screen.getByText('Beta Tester')).toBeInTheDocument()
-
-    // Toggle collapse on Subagents section header
-    fireEvent.click(subagentsHeader)
-
-    // When collapsed, rows in the section are hidden
-    expect(screen.queryByText('Alpha Worker')).not.toBeInTheDocument()
-    expect(screen.queryByText('Beta Tester')).not.toBeInTheDocument()
-
-    // Click again to expand
-    fireEvent.click(subagentsHeader)
-    expect(screen.getByText('Alpha Worker')).toBeInTheDocument()
-    expect(screen.getByText('Beta Tester')).toBeInTheDocument()
-  })
-
-  it('updates dynamic subagent status reactively', async () => {
+  it('updates dynamic subagent status in storage without creating a rail row', async () => {
     registerDynamicSubagent({
       id: 'sub-status',
       name: 'Status Agent',
+      parentAgentId: 'codey',
       role: 'engineer',
       status: 'running',
       summary: 'Task in progress',
     })
 
     renderSidebar()
-    expect(await screen.findByText('Status Agent')).toBeInTheDocument()
+    expect(await screen.findByText('Codey')).toBeInTheDocument()
+    expect(screen.queryByText('Status Agent')).not.toBeInTheDocument()
 
     await act(async () => {
       updateDynamicSubagentStatus('sub-status', 'completed', 'Task finished successfully')
@@ -232,13 +199,13 @@ describe('Dynamic Subagents Rail Integration (AgentSidebar first-class citizen)'
     const updated = loadDynamicSubagents().find((s) => s.id === 'sub-status')
     expect(updated?.status).toBe('completed')
     expect(updated?.summary).toBe('Task finished successfully')
+    expect(document.querySelector('[data-rail-id="sub-status"]')).toBeNull()
   })
 })
 
-// #843: subagent spawn timestamps must survive the SidebarAgent mapping —
-// the rail's time slot reads last_message_at, which used to be dropped here,
-// leaving subagent rows as the only seats without an activity time.
-describe('Dynamic Subagent activity timestamps (#843)', () => {
+// #2558: spawned helpers stay off the rail. The mapper may still carry a
+// timestamp for other surfaces, but the side pane must not grow a row.
+describe('Dynamic Subagent rail exclusion (#2558)', () => {
   let queryClient: QueryClient
 
   beforeEach(() => {
@@ -257,7 +224,7 @@ describe('Dynamic Subagent activity timestamps (#843)', () => {
     vi.restoreAllMocks()
   })
 
-  it('renders the spawn timestamp on the subagent rail row', async () => {
+  it('does not render a rail row or timestamp for a spawned subagent', async () => {
     registerDynamicSubagent({
       id: 'sub-timed',
       name: 'Timed Worker',
@@ -275,13 +242,10 @@ describe('Dynamic Subagent activity timestamps (#843)', () => {
       </QueryClientProvider>,
     )
 
-    await waitFor(
-      () => {
-        const row = document.querySelector('[data-rail-id="sub-timed"]')
-        expect(row).not.toBeNull()
-        expect(within(row as HTMLElement).getByText('Just now')).toBeInTheDocument()
-      },
-      { timeout: 5000 },
-    )
+    await waitFor(() => {
+      expect(screen.getByText('Codey')).toBeInTheDocument()
+    })
+    expect(document.querySelector('[data-rail-id="sub-timed"]')).toBeNull()
+    expect(screen.queryByText('Timed Worker')).not.toBeInTheDocument()
   })
 })

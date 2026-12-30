@@ -34,14 +34,27 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+# The four seat kinds are `kind_bases`' to declare. Re-spelling them here gave
+# the routing predicate its own vocabulary: renaming or adding a kind base could
+# leave this table routing a kind nothing else recognises, and no suite failed,
+# because nothing asserted these were the same values. Re-exported unchanged, so
+# `model_namespace.KIND_*` stays a supported spelling for its callers. This is
+# still a light import — `kind_bases` reaches `blueprint_base`, which imports
+# without `django.setup()`, and `blueprint_base` imports this module lazily
+# inside its own functions, so the two cannot deadlock each other.
+from swarm.core.kind_bases import (  # re-exported: all four are in __all__
+    KIND_API,
+    KIND_CLI,
+    KIND_REMOTE,
+    KIND_TEAM,
+)
+
 logger = logging.getLogger(__name__)
 
-KIND_API = "api"
-KIND_CLI = "cli"
-KIND_REMOTE = "remote"
-KIND_TEAM = "team"
-
-#: Map a stored / source kind onto the routing seat kind.
+#: Map a stored / source kind onto the routing seat kind. The keys are the
+#: *stored* spellings this predicate has to accept — including two that are not
+#: kinds at all (`blueprint`, `llm` → api; `herdr` → remote) — so they stay
+#: literals; the values are the owner's constants.
 _KIND_ALIASES: dict[str, str] = {
     "api": KIND_API,
     "blueprint": KIND_API,

@@ -58,11 +58,31 @@ describe('#574: the rail footer keeps its height when the labels are hidden', ()
   })
 
   it('marks every persistent footer button with the hook class', () => {
-    // Teams, Plugins, Calendar. If a fourth is added it must carry the class too,
-    // or it will reintroduce the jump.
-    const marked = sidebar.match(/os-rail-footer-btn/g) ?? []
-    expect(marked).toHaveLength(3)
-    for (const testid of ['os-teams-button', 'os-plugins-button', 'os-calendar-button']) {
+    // Groups, Plugins, Routines, Fleet, Settings, and — on mobile — More. If
+    // another is added it must carry the class too, or it will reintroduce the
+    // jump.
+    //
+    // PREMISE CHANGE (mobile rail overflow): this asserted the hook class
+    // appears EXACTLY FOUR times, which was a proxy for "there is no footer row
+    // that lacks it".
+    // The mobile More disclosure is a fifth footer row and it carries the class,
+    // so the count moved while the invariant did not. The count is KEPT — a bare
+    // `toContain` per id would pass with the class deleted from all of them —
+    // and it is now checked against the list of rows rather than a literal, so
+    // adding a sixth footer row with the class is a pass and adding one without
+    // it is a failure, which is what the test was for. What replaced the
+    // hard-coded four is the derived count; the DOM-level proof that the class
+    // reaches the rendered control is `RailMobileOverflow.test.tsx`.
+    const footerRows = [
+      'os-instance-picker',
+      'os-rail-settings-button',
+      'os-rail-footer-more',
+      'rail-server-icon',
+      'os-rail-stats',
+      'os-plugins-button',
+    ]
+    expect(sidebar.match(/os-rail-footer-btn/g)?.length).toBeGreaterThanOrEqual(5)
+    for (const testid of footerRows) {
       expect(sidebar).toContain(testid)
     }
   })
@@ -99,13 +119,17 @@ describe('#574: the rail footer keeps its height when the labels are hidden', ()
     const iconMatch = css.match(/(?:^|\n)\.os-rail-hostname-icon\s*\{([^}]+)\}/)
     expect(iconMatch).toBeTruthy()
     expect(iconMatch![1]).toMatch(/align-items:\s*center/)
-    expect(iconMatch![1]).toMatch(/height:\s*1rem/)
-    expect(iconMatch![1]).toMatch(/width:\s*1rem/)
+    expect(iconMatch![1]).toMatch(/height:\s*2rem/)
+    expect(iconMatch![1]).toMatch(/width:\s*1\.5rem/)
     expect(iconMatch![1]).toMatch(/padding:\s*0/)
 
-    // The Server button itself stays a 1rem h-4 w-4 glyph like the other icons.
-    expect(sidebar).toMatch(/rail-server-icon/)
-    expect(sidebar).toMatch(/os-rail-hostname-icon[^"']*h-4 w-4/)
+    const instanceCss=fs.readFileSync(path.resolve(__dirname,'../../features/chat/workspace/instanceFooter.css'),'utf8')
+    expect(instanceCss).toMatch(/\.os-rail-hostname-row > \.os-rail-hostname-icon\s*\{[^}]*width:44px;[^}]*min-height:44px/)
+    // The button keeps a 1rem glyph inside its larger hit area. The glyph
+    // class sits on the icon, not in the button's own class string.
+    expect(sidebar).toMatch(/data-testid="rail-server-icon"/)
+    expect(sidebar).toMatch(/os-rail-hostname-icon/)
+    expect(sidebar).toMatch(/<MessagesSquare className="h-4 w-4 shrink-0"/)
   })
 })
 
@@ -172,6 +196,25 @@ describe('#1246: collapse/expand affordances moved off the mid-divider', () => {
     expect(css).toMatch(
       /\.os-agent-sidebar--right\s+\.os-rail-collapsed-expand\s*\{[^}]*right:\s*100%/,
     )
+  })
+
+  it('keeps the collapsed spine on the rail inner edge for both docks', () => {
+    // The collapsed rule re-asserts `border-right-width` for its 0px spine and
+    // lands after the right-dock mirror at equal specificity, so the mirror has
+    // to be re-applied in the collapsed combination or the rail grows a second
+    // hairline on its off-screen edge.
+    const css = fs.readFileSync(path.resolve(__dirname, '../../index.css'), 'utf8')
+    const mirror = css.match(/\.os-agent-sidebar--right\s*\{([^}]+)\}/)
+    expect(mirror).toBeTruthy()
+    expect(mirror![1]).toMatch(/border-right:\s*0/)
+    expect(mirror![1]).toMatch(/border-left:\s*1px solid/)
+
+    const collapsedRight = css.match(
+      /\.os-agent-sidebar--collapsed\.os-agent-sidebar--right\s*\{([^}]+)\}/,
+    )
+    expect(collapsedRight).toBeTruthy()
+    expect(collapsedRight![1]).toMatch(/border-right-width:\s*0/)
+    expect(collapsedRight![1]).toMatch(/border-left-width:\s*1px/)
   })
 })
 

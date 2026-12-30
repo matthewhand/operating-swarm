@@ -32,21 +32,9 @@ const SHOTS = [
     palette: 'speech',
   },
   {
-    file: 'reactions-1411-dark-picker.png',
+    file: 'reactions-1411-dark-irc-turn.png',
     theme: 'dark',
-    view: 'picker',
-    palette: 'speech',
-  },
-  {
-    file: 'reactions-1411-light-picker.png',
-    theme: 'light',
-    view: 'picker',
-    palette: 'speech',
-  },
-  {
-    file: 'reactions-1411-dark-irc-picker.png',
-    theme: 'dark',
-    view: 'picker',
+    view: 'turn',
     palette: 'irc',
   },
 ] as const
@@ -69,22 +57,11 @@ test.describe('#1411 reaction-only turns', () => {
       await expect(page.getByTestId('proof-url-1411')).toContainText(`view=${shot.view}`)
       await expect(page.getByTestId('proof-caption-1411')).toContainText('/chat?blueprint=jeeves')
 
-      if (shot.view === 'picker') {
-        const picker = page.getByTestId('message-reaction-picker')
-        await expect(picker).toBeVisible()
-        if (shot.palette === 'irc') {
-          await expect(picker.getByRole('button', { name: 'React with 👀' })).toBeVisible()
-          await expect(picker.getByRole('button', { name: 'React with 🚀' })).toHaveCount(0)
-        } else {
-          await expect(picker.getByRole('button', { name: 'React with 👍' })).toBeVisible()
-          await expect(picker.getByRole('button', { name: 'React with 🚀' })).toBeVisible()
-        }
-      } else {
-        await expect(page.getByTestId('reaction-only-bubble')).toBeVisible()
-        const pill = page.getByTestId('reaction-👍')
-        await expect(pill).toBeVisible()
-        await expect(pill).toHaveText('👍')
-      }
+      await expect(page.getByTestId('reaction-only-bubble')).toBeVisible()
+      const pill = page.getByTestId('reaction-👍').or(page.getByTestId('reaction-👀'))
+      await expect(pill.first()).toBeVisible()
+      // Reactions are agent-to-operator only: the row is a record, not a control.
+      await expect(page.getByTestId('message-reactions-row').locator('button')).toHaveCount(0)
 
       await page.screenshot({ path: dest, fullPage: true })
       copyFileSync(dest, artifact)

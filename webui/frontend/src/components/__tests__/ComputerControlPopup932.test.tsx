@@ -11,6 +11,7 @@
 import { fireEvent, render, screen, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import ComputerRoutinesPane from '../ComputerRoutinesPane'
 import { ComputerControlStub } from '../ComputerControlStub'
 
 type RoutineRow = {
@@ -89,30 +90,30 @@ describe('#932 computer popup rework', () => {
 
   it('A: routine rows and schedule entries render as bordered buttons', async () => {
     routines.push(makeRoutine())
-    const dialog = await openPane()
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const dialog = render(<QueryClientProvider client={client}>
+      <ComputerRoutinesPane agentId={AGENT.id} agentName={AGENT.name} />
+    </QueryClientProvider>).container
     await within(dialog).findByText('Ship notes')
     const row = within(dialog).getByRole('button', { name: /Ship notes/ })
     expect(row.className).toMatch(/\bbtn\b/)
   })
 
-  it('B: the screen-session row sits above the tab strip and survives tab switches', async () => {
+  it('B: the screen-session row sits above the Desktop Pool', async () => {
     const dialog = await openPane()
-    const sessionRow = within(dialog).getByTestId('computer-session-row')
-    const tablist = within(dialog).getByRole('tablist')
-    expect(sessionRow.compareDocumentPosition(tablist) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
-    // Switch tabs: the session row persists.
-    fireEvent.click(within(dialog).getByRole('tab', { name: /Test schedule/ }))
-    expect(within(dialog).getByTestId('computer-session-row')).toBeInTheDocument()
+    const row = within(dialog).getByTestId('computer-session-row')
+    const pool = within(dialog).getByTestId('desktop-pool-screen-pane')
+    expect(row.compareDocumentPosition(pool) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   })
 
-  it('#1447: the Agent tab is gone; Routines and Test schedule remain', async () => {
+  it('#1447: agent settings and routine controls stay out of the popup', async () => {
     const dialog = await openPane({ ...AGENT })
-    const tabs = within(dialog).getAllByRole('tab')
-    expect(tabs.map((tab) => tab.textContent)).toEqual(['Routines', 'Test schedule'])
+    const tabs = within(dialog).queryAllByRole('tab')
+    expect(tabs.map((tab) => tab.textContent)).toEqual([])
     expect(within(dialog).queryByRole('tab', { name: /^Agent$/i })).toBeNull()
     expect(within(dialog).queryByTestId('agent-customisation-pane')).toBeNull()
     expect(within(dialog).queryByLabelText('Agent name')).toBeNull()
     expect(within(dialog).queryByLabelText('System instruction')).toBeNull()
-    expect(within(dialog).getByRole('heading', { name: 'Routines' })).toBeInTheDocument()
+    expect(within(dialog).queryByRole('heading', { name: 'Routines' })).toBeNull()
   })
 })

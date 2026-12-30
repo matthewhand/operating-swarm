@@ -135,10 +135,11 @@ def probe_cli_help(executable: str, *, timeout: float = 3.0) -> str:
 
 def write_mcp_config_file(servers: dict[str, dict[str, Any]]) -> str:
     """Write ``{mcpServers: ...}`` to a private temp file; return its path."""
+    from swarm.tui.session_auth import write_private_file
+
     directory = tempfile.mkdtemp(prefix="swarm-mcp-")
     path = Path(directory) / "mcp.json"
-    path.write_text(json.dumps({"mcpServers": servers}), encoding="utf-8")
-    os.chmod(path, 0o600)
+    write_private_file(path, json.dumps({"mcpServers": servers}).encode("utf-8"), exclusive=True)
     return str(path)
 
 

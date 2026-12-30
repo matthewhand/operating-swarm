@@ -1,4 +1,4 @@
-"""#812 — OpenMousBot adapter (slice 2). Simple list/send pair; the legacy
+"""OpenMousBot adapter (slice 2). Simple list/send pair; the legacy
 chain passed target positionally between the two.
 """
 
@@ -27,3 +27,12 @@ class OmbAdapter(RemoteAdapter):
         from swarm.core import remotes
 
         return remotes._omb_send(self.spec, prompt, target, timeout)
+
+    def operate_thread(
+        self, op: str, timeout: float, *, target: str, thread_id: str, prompt: str, send_id: str
+    ) -> OperateResult:
+        from swarm.remotes.omb_threads import operate_omb_thread
+
+        return operate_omb_thread(
+            self.spec, op, timeout, target=target, thread_id=thread_id, prompt=prompt, send_id=send_id
+        )

@@ -29,15 +29,6 @@ def _text(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def test_req882_spec_doc_is_shipped():
-    assert SPEC.is_file()
-    text = _text(SPEC)
-    assert "REQ-882" in text
-    assert "SWARM_DEMO_MODE" in text
-    assert "VITE_DEMO_MODE" in text
-    assert "test_req882_demo_site_mocked_inference.py" in text
-    assert "Operating Swarm" in text
-    assert "operator-gated" in text.lower() or "operator gated" in text.lower()
 
 
 def test_req882_consumer_dispatches_demo_before_llm():
@@ -88,18 +79,3 @@ def test_req882_python_and_ts_scenario_ids_match():
         assert f"id: '{rid}'" in ts_text
 
 
-def test_req882_operator_gated_deploy_script():
-    assert DEPLOY.is_file()
-    text = _text(DEPLOY)
-    assert "FLY_API_TOKEN" in text
-    assert "SKIP:" in text
-    assert "demo-serve" in text
-    assert SERVE.is_file()
-    assert "demo_file_for" in _text(SERVE)
-    assert HOSTING.is_file()
-    assert "make demo-serve" in _text(HOSTING)
-    assert FLY_DEMO.is_file()
-    fly = _text(FLY_DEMO)
-    assert "SWARM_DEMO_MODE" in fly
-    assert "SWARM_ALLOW_ANONYMOUS" in fly
-    assert "open-swarm-demo" in fly

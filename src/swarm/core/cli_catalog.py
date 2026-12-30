@@ -6,14 +6,14 @@ supported CLI that is installed on the host but not yet in the user's swarm
 config. ``LIST_MODELS`` documents each CLI's real non-interactive list-models
 argv (see :mod:`swarm.core.cli_models` and ``swarm-cli list-models``).
 
-REQ-157 / #565: the **configured** ``cli_agents`` list stays empty until the
+REQ-157: the **configured** ``cli_agents`` list stays empty until the
 user adds (Settings one-click or ``swarm-cli cli-agents --init --write``).
 Startup / ``GET /v1/cli-agents/`` **discovers** binaries on PATH (and known
 user-local dirs) and prepopulates the **suggested / addable** set. Discovery
 is ``which`` / ``stat`` only — never ``auth_check``, never a login probe,
 never a network call.
 
-CLI-first product modes (#151 / #149): shipped defaults turn **CLI on** and
+CLI-first product modes: shipped defaults turn **CLI on** and
 **API / Blueprint / Team / Remote off** until Settings enables them. The rail
 and agent picker start from **discovered host CLIs only** — a known catalog
 name that is not on PATH (pi absent) stays absent. ``known`` is the full
@@ -22,9 +22,9 @@ opt-in.
 
 Known catalog names (agy is the antigravity CLI): grok, agy, claude, gemini,
 codex, opencode, kilocode, pi, omp, qwen, ocr. ``ocr`` is a reviewer CLI
-(#1363), not a chat agent: it is absent from ``SIDEBAR_CLIS``.
+, not a chat agent: it is absent from ``SIDEBAR_CLIS``.
 
-Remote/headless serving (Issue #180): opencode and kilocode can attach to a
+Remote/headless serving: opencode and kilocode can attach to a
 ``serve`` endpoint on another box. See :mod:`swarm.core.cli_remote`.
 
 Each entry runs the CLI **one-shot, non-interactive, auto-approve** (full
@@ -51,14 +51,17 @@ Known per-CLI gotchas are encoded here so the defaults *just run* (verified live
   token as the prompt*. ``agy -p --output-format json 'hi'`` errors with
   ``-p took "--output-format" as its prompt``. Attach the prompt to the flag
   (``-p={prompt}``) and keep ``--output-format`` as a sibling flag.
-* **pi 0.74.2 rejects ``--`` and has no approval flag at all.** Its parser is
-  hand-rolled with no ``--`` terminator (``Unknown option: --``) and its core
-  ships no permission popups, so there is no ``--approve`` to pass either.
-  The prompt therefore rides on **stdin** via ``prompt_mode: "stdin"`` — pi's
-  own docs document merging piped stdin into the print-mode prompt. A
-  positional prompt cannot be made safe here: ``@`` starts a file argument and
-  ``-`` starts an option, and nothing escapes either. Do not "fix" this by
-  re-adding ``--`` or ``--approve``; both are rejected by the binary.
+* **pi never takes a positional prompt, and ``--approve`` is a trap.** On the 0.74.2
+  build this entry was derived from, the hand-rolled parser rejects ``--``
+  (``Unknown option: --``) and the core ships no permission popups, so there was
+  no ``--approve`` to pass either. On the 0.85.1 build Swarm actually resolves
+  (see the ``pi`` entry), ``--`` exists but ``--approve`` now means *project
+  trust* — load the repo's settings and extensions unasked — which pi's own
+  security.md says is not a safety property. The prompt therefore rides on
+  **stdin** via ``prompt_mode: "stdin"``; pi's docs document merging piped stdin
+  into the print-mode prompt, on both builds. A positional prompt cannot be made
+  safe here: ``@`` starts a file argument and ``-`` starts an option. Do not
+  "fix" this by re-adding ``--`` or ``--approve``.
 
 The gemini default uses the fast flash tier (no ``-m``). To select the pro tier
 use ``with_model("gemini", "gemini-3-pro-preview", timeout=600)`` — but note
@@ -76,19 +79,19 @@ from typing import Any
 from swarm.core.kind_bases import CliSlashCommand
 from swarm.utils.cli_path import extra_cli_path_dirs, host_cli_path
 
-# REQ-910 / #641: per-CLI **native slash commands**, declared by the provider
+# REQ-910: per-CLI **native slash commands**, declared by the provider
 # (ADR-005 ``CliKindBase`` capability) and published verbatim in
 # ``GET /v1/cli-agents/`` as ``slash_commands`` so the webui composer derives
 # its popup from data — never a hardcoded list in JSX.
 #
-# Blocking investigation recorded in #641: **omp print mode does not dispatch
+# Blocking finding: **omp print mode does not dispatch
 # slash commands.** oh-my-pi's own docs (``slash-command-internals.md`` §2)
 # dispatch built-ins only in *TUI and ACP/RPC modes*; ``cli-reference.md``
 # shows no ``--compress``/compaction launch flag; and the ``omp compress``
 # *subcommand* is an unrelated file-to-prompt-register tool. omp therefore
 # declares ``/compress`` with ``available=False``: the popup greys it with the
 # reason and it is never sent as chat text (the server-side compact flow is
-# #636's surface).
+# surface).
 CLI_SLASH_COMMANDS: dict[str, tuple[CliSlashCommand, ...]] = {
     "omp": (
         CliSlashCommand(
@@ -117,9 +120,9 @@ def cli_slash_commands_payload() -> dict[str, list[dict[str, Any]]]:
     }
 
 
-# #636: per-CLI provider-native compact hooks, populated as providers verify
+# per-CLI provider-native compact hooks, populated as providers verify
 # their CLI's real compact command on a CliKindBase subclass. Ships empty —
-# an unverified argv template would be the dishonest surface #641 walked back.
+# an unverified argv template would be the dishonest surface walked back.
 CLI_COMPACT_HOOKS: dict[str, str] = {}
 
 
@@ -129,7 +132,7 @@ def cli_compact_payload() -> dict[str, str]:
 
 
 def seat_capabilities_payload(extra_bases: list[type] | None = None) -> dict[str, dict]:
-    """JSON-safe per-kind seat capabilities for ``GET /v1/cli-agents/`` (#551).
+    """JSON-safe per-kind seat capabilities for ``GET /v1/cli-agents/``.
 
     The published channel: the frontend derives attach/compact/plugins gates
     from this data instead of comparing kind strings. ``extra_bases`` lets a
@@ -165,26 +168,46 @@ def seat_capabilities_payload(extra_bases: list[type] | None = None) -> dict[str
         for kind, base in bases.items()
     }
 
+def _windows_pathext_list() -> list[str]:
+    pathext = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+    return [e.lower() for e in pathext.split(";") if e]
+
+
+def _has_pathext_suffix(name: str, exts: list[str]) -> bool:
+    lower = name.lower()
+    return any(lower.endswith(ext) for ext in exts)
+
+
 def which_cli(exe: str) -> str | None:
     """Resolve ``exe`` on the same PATH runs use (``host_cli_path``).
 
     Walks ``host_cli_path`` in order (same doctrine as ``find_cli_candidates``)
     so ``SWARM_CLI_PATH_DIRS`` / in-image bins win over later PATHEXT hits.
-    #1718: skip Windows PE binaries on Linux (Docker Desktop host mounts).
+    On Windows, within each directory checks ``PATHEXT`` extensions before the
+    bare extensionless npm shim so ``CreateProcess`` does not hit WinError 193.
+    Skips Windows PE binaries on Linux (Docker Desktop host mounts).
     """
     from swarm.utils.cli_path import is_runnable_cli_binary
 
     if not exe:
         return None
     if os.path.sep in exe or (os.altsep and os.altsep in exe):
+        if sys.platform == "win32":
+            pathext = _windows_pathext_list()
+            if not _has_pathext_suffix(exe, pathext):
+                for ext in pathext:
+                    sibling = exe + ext
+                    if is_runnable_cli_binary(sibling):
+                        return sibling
         return exe if is_runnable_cli_binary(exe) else None
     path = host_cli_path()
     exts = [""]
     if sys.platform == "win32":
-        pathext = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD")
-        # Bare name first so extensionless shims in configured dirs win over a
-        # later ``pi.CMD`` on the real Windows PATH.
-        exts = [""] + [e.lower() for e in pathext.split(";") if e]
+        pathext = _windows_pathext_list()
+        # Directory precedence still wins over later PATH entries, while within
+        # a single directory PATHEXT (.cmd/.exe) beats the extensionless POSIX
+        # npm shim that Windows cannot execute directly (WinError 193).
+        exts = pathext + [""] if not _has_pathext_suffix(exe, pathext) else [""] + pathext
     for directory in path.split(os.pathsep):
         if not directory:
             continue
@@ -193,6 +216,46 @@ def which_cli(exe: str) -> str | None:
             if is_runnable_cli_binary(candidate):
                 return candidate
     return None
+
+
+def locate_cli_file(exe: str) -> str | None:
+    """First matching file on the host CLI path, including non-runnable files.
+
+    ``which_cli`` only returns a file this OS can exec. A present but
+    non-executable file, or a Windows PE shim, is still an installation.
+    """
+    if not exe:
+        return None
+    if os.path.sep in exe or (os.altsep and os.altsep in exe):
+        return exe if os.path.isfile(exe) else None
+    path = host_cli_path()
+    exts = [""]
+    if sys.platform == "win32":
+        pathext = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+        exts = [""] + [e.lower() for e in pathext.split(";") if e]
+    for directory in path.split(os.pathsep):
+        if not directory:
+            continue
+        for ext in exts:
+            candidate = os.path.join(directory, exe + ext)
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
+def cli_readiness(exe: str) -> dict[str, Any]:
+    """Filesystem readiness for one executable. Does not probe auth or run it."""
+    from swarm.utils.cli_path import classify_cli_binary
+
+    located = locate_cli_file(exe)
+    kind = classify_cli_binary(located)
+    return {
+        "installation": kind["installation"],
+        "executable": kind["executable"],
+        "authentication": "not_probed",
+        "execution": "not_run",
+        "path": located if kind["executable"] != "missing" else None,
+    }
 
 
 # name -> adapter config dict (same shape as one `cli_agents` entry).
@@ -281,7 +344,7 @@ CATALOG: dict[str, dict[str, Any]] = {
         # `litellm` provider in ~/.codex/config.toml pins the gateway's
         # `base_url` alongside `env_key = "OPENAI_API_KEY"`. The address is the
         # operator's own LAN endpoint, so it is deliberately NOT copied here —
-        # #1670's tracked-files sanitisation gate rejects private RFC1918
+        # tracked-files sanitisation gate rejects private RFC1918
         # literals, and a hardcoded copy would be one edit away from a real
         # internal host leaking into the repo. The unit does not export
         # OPENAI_API_KEY (it is absent from both EnvironmentFiles), so codex
@@ -302,12 +365,19 @@ CATALOG: dict[str, dict[str, Any]] = {
         "mode": "write",
         "timeout": 240,
         "env_allowlist": ["OPENAI_API_KEY"],
+        # Opt-in probe only (`discover_auth` / `--check-auth`). Discovery stays
+        # PATH/stat and does not run this argv.
+        "auth_check": ["codex", "login", "status"],
+        # ``codex login status`` exits non-zero for two very different reasons:
+        # "Not logged in" (exit 1) and a rejected argv (exit 2). Only the first
+        # is evidence about credentials, so only it counts as a denial.
+        "auth_denials": ["not logged in"],
     },
     "opencode": {
         # --model: opencode's built-in default errors as "not supported"; an
         # explicit model is required. OpenRig dogfood default is Space Bunny
         # free (`opencode/space-bunny-free`) with `--auto` so CLI seats keep
-        # working when Grok Bot quota is exhausted (#1747). Override via
+        # working when Grok Bot quota is exhausted. Override via
         # seat model / `opencode models` (e.g. litellm/orchestration,
         # opencode-go/*). --model and --auto before `--`.
         "cmd": [
@@ -359,50 +429,58 @@ CATALOG: dict[str, dict[str, Any]] = {
         "timeout": 240,
     },
     "pi": {
-        # Re-derived from `pi --help` on pi **0.74.2** (the installed build).
-        # The previous argv was written against a remembered pi and is rejected
-        # outright by this one — `pi -p --mode text --approve -- <prompt>`
-        # exits with `Error: Unknown options: --approve, --`, so the seat could
-        # not start at all. Three facts from the binary's own help pin this argv:
+        # **Which pi this runs against.** NOT the one on your ambient PATH.
+        # `which_cli("pi")` walks `host_cli_path()`, and
+        # `swarm.utils.cli_path.extra_cli_path_dirs()` scans the newest nvm
+        # node bin *before* the static user bins on purpose (see
+        # `tests/core/test_cli_path_discovery.py`), so a `pi` installed twice
+        # resolves to the newer one. On the reference host that is three
+        # installs: bare `which pi` finds the stale user-bin copy at 0.74.2,
+        # while Swarm runs 0.85.1 from the newest nvm prefix. Derive this argv
+        # from `which_cli("pi") --help`, never from `pi --help`.
         #
-        # 1. **There is no --approve, and no approval concept to approve.**
-        #    `pi --help` lists no such flag, and the string "approve" does not
-        #    occur anywhere in the @earendil-works/pi-coding-agent 0.74.2
-        #    package. pi's own docs (usage.md, Design Principles) say it
-        #    "intentionally does not include built-in MCP, sub-agents,
-        #    permission popups, plan mode, to-dos, or background bash" — the
-        #    core has no permission gate, so there is nothing to auto-approve.
-        #    Dropped rather than replaced; do not re-add an invented synonym.
-        # 2. **pi has no `--` terminator.** Its parser is hand-rolled
-        #    (dist/cli/args.js) with no separator branch, so `--` is parsed as
-        #    an unknown long flag: `pi -p --mode text -- hi` -> `Error: Unknown
-        #    option: --`. Unknown long flags are fatal too, and a positional
-        #    starting with `-` is `Unknown option: -x` while one starting with
-        #    `@` is silently eaten as a @file argument. So a positional prompt
-        #    cannot be made safe: there is no escape hatch to reach for.
-        #    Consequence: **do not** let _protect_prompt_argv insert `--` for
-        #    this CLI — it would inject exactly the flag pi rejects.
+        # The argv below was re-derived from 0.74.2's help and re-verified
+        # live against it on 2026-09-28. It was re-read against 0.85.1's help
+        # on 2026-10-01 and every flag it uses still exists there, unchanged;
+        # two of the three facts below have since stopped being true of the
+        # running build; the conclusions they support survive regardless.
+        #
+        # 1. **Never pass `--approve`. On 0.74.2 there was no such flag at all**
+        #    ("Error: Unknown options: --approve"). On 0.85.1 it exists and
+        #    means something else: `usage.md` — "Trust project-local files for
+        #    this run", i.e. project *trust*, an input-loading guard. pi's own
+        #    security.md says so outright: project trust "does not make
+        #    untrusted code, untrusted prompts, or untrusted model output
+        #    safe". So the flag whose name promises to approve tool execution
+        #    silently means "load this repo's settings and extensions without
+        #    asking". Neither build has a tool-approval flag, and neither ever
+        #    will under this name — dropped, do not re-add it or any synonym.
+        # 2. **Do not let _protect_prompt_argv insert a `--` terminator.** On
+        #    0.74.2 that was mandatory: its hand-rolled parser
+        #    (dist/cli/args.js) has no separator branch, so `--` parses as an
+        #    unknown long flag and `pi -p --mode text -- hi` exits `Error:
+        #    Unknown option: --`; unknown long flags are fatal too, a
+        #    positional starting with `-` is `Unknown option: -x`, and one
+        #    starting with `@` is silently eaten as an @file argument, so a
+        #    positional prompt could not be made safe. 0.85.1 added a real
+        #    `--` ("End option parsing"), so the hazard is gone — but fact 3
+        #    still rules the escape hatch out, and argv is not where a prompt
+        #    belongs.
         # 3. **-p reads piped stdin.** `pi --help` documents `--print, -p
-        #    Non-interactive mode: process prompt and exit`, and usage.md:
-        #    "In print mode, pi also reads piped stdin and merges it into the
-        #    initial prompt" (`cat README.md | pi -p "Summarize this text"`).
-        #    Feeding the prompt on stdin is therefore a documented pi feature,
-        #    not a workaround — and it is the only channel that is immune to
-        #    both mangling hazards above. prompt_mode "stdin" also keeps the
-        #    prompt out of argv, so the user can never inject a pi option.
+        #    Non-interactive mode: process prompt and exit`, and usage.md on
+        #    0.85.1 still says "In print mode, pi also reads piped stdin and
+        #    merges it into the initial prompt" (`cat README.md | pi -p
+        #    "Summarize this text"`). Feeding the prompt on stdin is therefore
+        #    a documented pi feature, not a workaround — and it is the only
+        #    channel that is immune to both mangling hazards above.
+        #    prompt_mode "stdin" also keeps the prompt out of argv, so the user
+        #    can never inject a pi option.
         #
         # --no-session is smoke/verify only (see SMOKE_FLAGS) so production
         # runs can resume with --session.
-        # #1186: pin the provider-qualified model. A bare slug (tiny) makes pi
-        # fall back to the openai provider and 401. The old `litellm/tiny` pin
-        # no longer resolves (pi errors `Model "litellm/tiny" not found`), and
-        # `litellm-local/*` hangs when the loopback gateway is down. Use the
-        # reachable operator gateway declared in ~/.pi/agent/models.json.
-        # Verified live 2026-09-26: `litellm-fly/orchestration` -> exit 0.
-        # Re-verified 2026-09-28 against 0.74.2 with this exact argv: the
-        # corrected shape (plus a probe-only --no-extensions to step around a
-        # host-side extension/version skew that is NOT a catalog problem) exits
-        # 0 and answers.
+        # Inherit the native profile's current provider/model; a historic
+        # litellm-fly/orchestration generated pin must not override the user's
+        # later native local default. The runtime checks exact availability.
         #
         # NOT fixed here: `pi-subagents` and `pi-mcp-adapter` (installed under
         # the nvm node-22 prefix) import
@@ -410,7 +488,8 @@ CATALOG: dict[str, dict[str, Any]] = {
         # longer ships, so every pi run aborts with
         # "Cannot find module .../pi-ai/dist/index.js/compat". That is a host
         # install skew, not an argv defect — this entry is correct without it.
-        "cmd": ["pi", "-p", "--mode", "text", "--model", "litellm-fly/orchestration"],
+        "cmd": ["pi", "-p", "--mode", "text"],
+        "model_source": "provider_default",
         "parse": "text",
         "mode": "write",
         "prompt_mode": "stdin",
@@ -431,7 +510,7 @@ CATALOG: dict[str, dict[str, Any]] = {
         "timeout": None,
     },
     "ocr": {
-        # Alibaba Open Code Review (#1363). `ocr review` is cobra.NoArgs — the
+        # Alibaba Open Code Review. `ocr review` is cobra.NoArgs — the
         # seat instruction is NOT a positional prompt. prompt_mode "none" keeps
         # stdin closed and lets augment_ocr_argv add --from/--to/--commit/--path,
         # --audience agent, and --background=<prose>. JSON goes to stdout via
@@ -463,10 +542,10 @@ NATIVE_CONSENSUS: dict[str, list[str]] = {
 # ``{session_id}`` is replaced with the stored id. Distinct from Django/API
 # conversation ids and from OS ``start_new_session`` (process-group kill).
 #
-# List capability (#795): ``works`` = a real provider list (CLI argv or the
+# List capability: ``works`` = a real provider list (CLI argv or the
 # CLI's own session store); ``paste-only`` = resume by id, no verified list;
 # ``unsupported`` = no list and no resume. Never invent picker rows.
-# Provider list is the SoT for CLI resume — Django Select/New (#469) is not.
+# Provider list is the SoT for CLI resume — Django Select/New is not.
 #
 # antigravity is **not** in CATALOG (not wired). Agy is the catalog name;
 # headless resume is ``agy -p --conversation <id>``.
@@ -476,7 +555,7 @@ LIST_CAPABILITY_UNSUPPORTED = "unsupported"
 LIST_CAPABILITIES = frozenset(
     {LIST_CAPABILITY_WORKS, LIST_CAPABILITY_PASTE_ONLY, LIST_CAPABILITY_UNSUPPORTED}
 )
-# Native transcript export for a quota hop (#531). Catalog CLIs are summary
+# Native transcript export for a quota hop. Catalog CLIs are summary
 # inject only until a non-interactive export argv is verified. Fixtures may
 # set ``export_argv`` to exercise the transcript path. Never invent export.
 EXPORT_CAPABILITY_TRANSCRIPT = "transcript"
@@ -505,15 +584,87 @@ DEFAULT_AGY_CONVERSATIONS_DIR = "~/.gemini/antigravity-cli/conversations"
 QWEN_SESSIONS_STORE = "qwen_sessions"
 DEFAULT_QWEN_PROJECTS_DIR = "~/.qwen/projects"
 # omp (Oh My Pi) persists every session as JSONL under its agent dir; the
-# visible `-p` output is plain text, so ids are read from the store (#640).
+# visible `-p` output is plain text, so ids are read from the store.
 OMP_SESSIONS_STORE = "omp_sessions"
 DEFAULT_OMP_SESSIONS_DIR = "~/.omp/agent/sessions"
+# Codex native home: state_*.sqlite threads, thread_history_*.sqlite items,
+# and legacy rollout JSONL under sessions/. Not a Swarm-owned session DB.
+CODEX_SESSIONS_STORE = "codex_sessions"
+DEFAULT_CODEX_HOME = "~/.codex"
+# Claude Code persists each session as ``<projects>/<escaped-cwd>/<uuid>.jsonl``,
+# one level below the project folder; the stem is the id ``claude --resume``
+# takes. Subagent side-files (``agent-<hex>.jsonl``) share the folder and are
+# NOT resumable ids, so the lister demands a canonical UUID stem.
+CLAUDE_PROJECTS_STORE = "claude_projects"
+DEFAULT_CLAUDE_PROJECTS_DIR = "~/.claude/projects"
+# Gemini CLI writes ``<tmp>/<hash>/chats/session-<ts>-<hex>.json[l]``. The
+# filename suffix is a short checksum, not a resumable id, so the lister reads
+# the whole bounded file and emits a row only when a canonical UUID survives
+# complete JSON or complete JSONL validation. A truncated prefix is not a row.
+GEMINI_SESSIONS_STORE = "gemini_sessions"
+DEFAULT_GEMINI_SESSIONS_DIR = "~/.gemini/tmp"
+# Pi (0.74.2 ``--help``: ``--session <path|id>``, partial UUID accepted)
+# persists ``<sessions>/<encoded-cwd>/<timestamp>_<uuid>.jsonl`` — the id is
+# the last underscore token and is uuid-derived.
+PI_SESSIONS_STORE = "pi_sessions"
+DEFAULT_PI_SESSIONS_DIR = "~/.pi/agent/sessions"
+# Store kinds whose CLI holds a writer lock on a thread while it is live. Only
+# these take part in the observe/resume/fork/join contract; a store without a
+# lock has no second writer to refuse.
+LOCKED_SESSION_STORES = frozenset({CODEX_SESSIONS_STORE})
+
+# ``session_workspace_scoped`` declares whether a harness's session survives
+# the directory it was minted in, which decides whether Swarm checks that
+# directory before replaying a stored id.
+#
+# **A CLI that has not declared it is not claimed either way**, so the guard
+# stays off for it. That is not leniency — it is the only direction that is
+# recoverable, because the two mistakes are not symmetric:
+#
+# * Guard a harness that actually keeps its sessions outside the workspace and
+#   Swarm destroys a live session on **every** turn, for good. The workspace
+#   recorded next to an auto-minted per-run id is gone by the next turn by
+#   construction, so the seat stops resuming altogether and every turn opens a
+#   fresh session and says so.
+# * Leave the guard off a harness that is in fact workspace-scoped and the cost
+#   is one extra spawn, which :func:`swarm.core.cli_sessions.is_resume_failure_text`
+#   recovers from inside the same turn — and that classifier is *structural*, so
+#   it does not need to know which harness it is looking at.
+#
+# So silence must not be read as "verified independent of its workspace". An
+# operator who has verified one sets ``session_workspace_scoped`` on
+# ``cli_agents.<name>``; ``CliAdapter.session_policy`` prefers the config value
+# over this table for every name, declared or not.
+#
+# Only the four entries below declare, and each is backed by a layout
+# Operating Swarm reads itself in :mod:`swarm.core.cli_session_stores` — the
+# store is read from a path that either contains the cwd or provably does not:
+#
+#   grok   ``~/.grok/sessions/<url-encoded-cwd>/<sid>/chat_history.jsonl``
+#          → cwd is in the path (``_grok_session_file``)
+#   qwen   ``~/.qwen/projects/<escaped-cwd>/chats/<sid>.jsonl``
+#          → cwd is in the path (``_qwen_session_file``)
+#   omp    ``~/.omp/agent/sessions/<encoded-cwd>/<ts>_<sid>.jsonl``
+#          → cwd is in the path (``list_omp_sessions``)
+#   agy    ``~/.gemini/antigravity-cli/conversations/<uuid>.db``
+#          → flat and id-keyed, no cwd anywhere in the path
+#          (``list_agy_conversations``)
+#
+# Claude, Gemini and Pi now have listing layouts this module reads. That is
+# not a ``session_workspace_scoped`` declaration: Gemini's project binding is
+# the CLI agent's resume guard, and Claude and Pi stay undeclared here.
+# Codex, opencode, kilocode and ocr still have no store layout this flag
+# could honestly describe, so they inherit the do-not-claim default.
+# Opencode's store, for instance, is a single flat sqlite file *to us* and
+# says nothing about how opencode keys a session internally. Declaring any
+# of those four workspace-scoped would be guessing.
 
 SESSION: dict[str, dict[str, Any]] = {
     "grok": {
         "resume_argv": ["--resume", "{session_id}"],
         "resume_insert": 1,
         "session_id_paths": [".sessionId", ".session_id"],
+        "session_workspace_scoped": True,
         "list_argv": ["grok", "sessions", "list", "--limit", "50"],
         "list_capability": LIST_CAPABILITY_WORKS,
         "notes": (
@@ -527,35 +678,51 @@ SESSION: dict[str, dict[str, Any]] = {
         "resume_argv": ["--resume", "{session_id}"],
         "resume_insert": 1,
         "session_id_paths": [".session_id"],
-        "list_capability": LIST_CAPABILITY_PASTE_ONLY,
+        "list_store": CLAUDE_PROJECTS_STORE,
+        "list_store_dir": DEFAULT_CLAUDE_PROJECTS_DIR,
+        "list_capability": LIST_CAPABILITY_WORKS,
         "notes": (
             "claude -p --resume <uuid> (also -r). JSON result includes session_id "
             "even when parse is json:.result. A resume may mint a new session_id; "
             "store the latest. --session-id names a new session, not a resume. "
-            "List is paste-only: ``claude --resume`` without an id is a TUI picker."
+            "List reads the provider store instead of the TUI picker: "
+            "~/.claude/projects/<escaped-cwd>/<uuid>.jsonl (uuid stem + mtime). "
+            "Subagent side-files (agent-<hex>.jsonl) are not resumable and are "
+            "excluded."
         ),
     },
     "gemini": {
         "resume_argv": ["--resume", "{session_id}"],
         "resume_insert": 1,
         "session_id_paths": [".session_id", ".sessionId"],
-        "list_capability": LIST_CAPABILITY_PASTE_ONLY,
+        "list_store": GEMINI_SESSIONS_STORE,
+        "list_store_dir": DEFAULT_GEMINI_SESSIONS_DIR,
+        "list_capability": LIST_CAPABILITY_WORKS,
         "notes": (
             "gemini -p --resume <uuid> (also -r). --session-id starts a NEW "
             "session and conflicts with --resume. Capture id from JSON when present. "
-            "List is paste-only — no verified non-interactive list argv."
+            "List reads the provider store: ~/.gemini/tmp/<hash>/chats/session-*.json[l]. "
+            "The filename suffix is a short checksum, not an id — the lister reads a "
+            "complete bounded JSON/JSONL for sessionId and emits a row only when a "
+            "canonical UUID is validated, so an unrecognised file yields no row."
         ),
     },
     "codex": {
         "resume_argv": ["resume", "{session_id}"],
+        "fork_argv": ["fork", "{session_id}"],
         "resume_insert": 2,  # after `codex exec` → `codex exec resume <id> …`
         "session_id_paths": [".thread_id", ".session_id"],
-        "list_capability": LIST_CAPABILITY_PASTE_ONLY,
+        "list_store": CODEX_SESSIONS_STORE,
+        "list_store_dir": DEFAULT_CODEX_HOME,
+        "list_capability": LIST_CAPABILITY_WORKS,
         "notes": (
-            "codex exec resume <SESSION_ID> <prompt> (subcommand, not a --flag). "
-            "Default catalog parse is text; thread_id appears when --json is used. "
+            "codex exec resume <SESSION_ID> resumes an unlocked thread. "
+            "codex exec fork <SESSION_ID> starts a new thread and is the "
+            "continuation when a native writer lock is held. "
             "Interactive `codex resume` is a TUI — do not use it here. "
-            "List is paste-only — no verified non-interactive list argv."
+            "List reads the configured Codex home (state sqlite threads, "
+            "paginated thread_history items, and legacy sessions JSONL). "
+            "A locked thread is observe-only until the operator forks."
         ),
     },
     "opencode": {
@@ -600,6 +767,7 @@ SESSION: dict[str, dict[str, Any]] = {
         "resume_strip": ["--no-session", "--continue", "-c"],
         "session_id_paths": [".session", ".id"],
         "list_store": OMP_SESSIONS_STORE,
+        "session_workspace_scoped": True,
         "list_store_dir": DEFAULT_OMP_SESSIONS_DIR,
         "list_capability": LIST_CAPABILITY_WORKS,
         "notes": (
@@ -615,6 +783,7 @@ SESSION: dict[str, dict[str, Any]] = {
         "resume_insert": 1,
         "session_id_paths": [".conversation_id", ".conversationId"],
         "list_store": AGY_CONVERSATIONS_STORE,
+        "session_workspace_scoped": False,
         "list_capability": LIST_CAPABILITY_WORKS,
         "notes": (
             "agy -p --conversation <id>. --continue is most-recent, not "
@@ -633,7 +802,9 @@ SESSION: dict[str, dict[str, Any]] = {
         "resume_insert": 2,  # after `pi -p` → `pi -p --session <id> …`
         "resume_strip": ["--no-session", "--continue", "-c"],
         "session_id_paths": [".session", ".id"],
-        "list_capability": LIST_CAPABILITY_PASTE_ONLY,
+        "list_store": PI_SESSIONS_STORE,
+        "list_store_dir": DEFAULT_PI_SESSIONS_DIR,
+        "list_capability": LIST_CAPABILITY_WORKS,
         "notes": (
             "pi -p --session <path|id> (VERIFIED in pi 0.74.2 --help). "
             "--resume/-r is a session *picker*; --continue/-c is the last "
@@ -641,7 +812,8 @@ SESSION: dict[str, dict[str, Any]] = {
             "pi's arg parser is order-independent, so --session may sit at "
             "resume_insert 2 ahead of the rest of the flags. "
             "Smoke/verify injects --no-session (ephemeral); production cmd does not. "
-            "List is paste-only — no verified non-interactive list argv."
+            "List reads the provider store: "
+            "~/.pi/agent/sessions/<encoded-cwd>/<timestamp>_<uuid>.jsonl."
         ),
     },
     "ocr": {
@@ -665,6 +837,7 @@ SESSION: dict[str, dict[str, Any]] = {
         "resume_strip": ["--continue", "-c"],
         "session_id_paths": [".session_id"],
         "list_store": QWEN_SESSIONS_STORE,
+        "session_workspace_scoped": True,
         "list_store_dir": DEFAULT_QWEN_PROJECTS_DIR,
         "list_capability": LIST_CAPABILITY_WORKS,
         "notes": (
@@ -695,7 +868,7 @@ RECENT_SESSION_LIMIT = 10
 
 
 
-# #855 slice D — session-cluster helpers moved verbatim to swarm.core.cli.sessions (patch-safe: bodies resolve catalog references through a late-bound handle; names are rebound here so the import surface is unchanged).
+# slice D — session-cluster helpers moved verbatim to swarm.core.cli.sessions (patch-safe: bodies resolve catalog references through a late-bound handle; names are rebound here so the import surface is unchanged).
 from swarm.core.cli import sessions as _cli_sessions  # noqa: E402
 
 _cli_agent_entry = _cli_sessions._cli_agent_entry
@@ -780,7 +953,7 @@ CLI_SIDEBAR: dict[str, dict[str, str]] = {
 
 
 
-# #855 slice D — model-cluster helpers moved verbatim to swarm.core.cli.models (patch-safe: bodies resolve catalog references through a late-bound handle; names are rebound here so the import surface is unchanged).
+# slice D — model-cluster helpers moved verbatim to swarm.core.cli.models (patch-safe: bodies resolve catalog references through a late-bound handle; names are rebound here so the import surface is unchanged).
 from swarm.core.cli import models as _cli_models  # noqa: E402
 
 cli_traits = _cli_models.cli_traits
@@ -862,15 +1035,15 @@ def cli_from_rail_id(agent_id: str | None) -> str | None:
     return None
 
 
-# CLI-first product modes (#151) — RETIRED (#736): surfaces are **always on
-# if configured**. The Settings toggle was unreliable (#594, #710) and the
+# CLI-first product modes — RETIRED: surfaces are **always on
+# if configured**. The Settings toggle was unreliable and the
 # synthetic gating only produced "hidden by product modes" noise. Nothing is
 # advertised or filtered any more; legacy configs carrying
 # ``settings.product_modes`` still parse (the key is advisory and ignored).
-# Full contract archived in docs/archive/product-modes.md (PR #955).
+# Full contract archived in docs/archive/product-modes.md.
 def _discovered_default_cli(discovered: list[str]) -> str:
     """First discovered catalog CLI; never invent a missing executable."""
-    found = [name for name in discovered if name in CATALOG]
+    found = [name for name in discovered if name in CATALOG and name not in {"grok", "xai"}]
     for name in SIDEBAR_CLIS:
         if name in found:
             return name
@@ -885,7 +1058,7 @@ def _fusion_default_cli(
     """``cli_fusion.default_cli`` when it names a present catalog CLI, else "".
 
     The config's explicit default wins over the alphabetical configured-first /
-    discovered fallback (#149 precedence) — but only when the named CLI is
+    discovered fallback (precedence) — but only when the named CLI is
     genuinely present (configured or discovered on PATH). A name that is absent
     is ignored so the payload never advertises an executable we cannot run.
     """
@@ -909,12 +1082,12 @@ def rail_cli_rows(
     that is not installed. Host CLIs are picked from the chat CLI dropdown,
     not as four separate rail ids. ``grok_agent``-style ids still map via
     :func:`cli_from_rail_id` for old bookmarks. Both seats always ship
-    (#736 always-on-if-configured).
+    (always-on-if-configured).
     """
     if discovered is None:
         discovered = discover_host_clis()
-    default_cli = _discovered_default_cli(discovered)
-    # #736: always-on-if-configured — the former ``modes["cli"]`` /
+    default_cli = resolve_default_cli(config, discovered=discovered)
+    # always-on-if-configured — the former ``modes["cli"]`` /
     # ``modes["api"]`` gates are gone; both rows always ship.
     rows: list[dict[str, Any]] = [
         {
@@ -924,7 +1097,7 @@ def rail_cli_rows(
             "cli": default_cli,
             "kind": "cli",
             "description": "Host CLI — pick a discovered catalog CLI in the header.",
-            "installed": bool(default_cli),
+            "installed": bool(default_cli and default_cli in discovered),
         },
         {
             "id": "api_agent",
@@ -943,6 +1116,34 @@ def session_policy(name: str) -> dict[str, Any] | None:
     """How ``name`` names and resumes a CLI session, or None if undocumented."""
     entry = SESSION.get(name)
     return _deepcopy(entry) if entry is not None else None
+
+
+#: What an entry that says nothing about workspace scoping is assumed to be.
+#: **Not** claimed, on purpose — see the ``session_workspace_scoped`` note above
+#: the :data:`SESSION` table for the asymmetry that decides it. A CLI absent
+#: from the catalog entirely shares it, so an unknown harness is resumed exactly
+#: as it was before the guard existed.
+SESSION_WORKSPACE_SCOPED_DEFAULT = False
+
+
+def session_workspace_scoped(name: str) -> bool:
+    """True when ``name``'s sessions die with the directory they ran in.
+
+    The per-harness half of the workspace guard, and the reason it lives here
+    rather than in the shared classifier: only a harness that has *said* its
+    sessions are workspace-scoped may be asked about its workspace, because
+    skipping a resume that would have worked costs the operator the session —
+    repeatedly. Callers consult this before
+    :func:`swarm.core.cli_sessions.session_workspace_missing`, which is only
+    meaningful for a harness whose sessions are in fact tied to their
+    workspace; asking it about agy (a flat, id-keyed store) would throw away a
+    perfectly resumable session every time its workspace was cleaned up.
+    """
+    entry = SESSION.get(str(name or "").strip()) or {}
+    declared = entry.get("session_workspace_scoped")
+    if isinstance(declared, bool):
+        return declared
+    return SESSION_WORKSPACE_SCOPED_DEFAULT
 
 
 def smoke_flags(name: str) -> list[str]:
@@ -995,25 +1196,48 @@ def suggested_cli_agents(config: dict[str, Any] | None = None) -> dict[str, dict
     return suggest_unconfigured(configured_cli_names(config), installed_only=True)
 
 
+def resolve_default_cli(
+    config: dict[str, Any] | None = None,
+    *,
+    configured: list[str] | None = None,
+    discovered: list[str] | None = None,
+) -> str:
+    """Resolve the default CLI name without triggering ACP or model probes."""
+    cfg_names = configured if configured is not None else configured_cli_names(config)
+    disc_names = discovered if discovered is not None else discover_host_clis()
+    from swarm.blueprints.common.cli_fusion_support import (
+        inherited_cli_choice,
+    )
+    from swarm.core.cli_adapter import CliAdapterRegistry
+
+    registry = CliAdapterRegistry.from_config(config)
+    requested_default = str(((config or {}).get("cli_fusion") or {}).get("default_cli") or "").strip()
+    if requested_default:
+        # A saved custom name is deliberate policy, but an old generated
+        # Grok default or unavailable provider is not permission to substitute.
+        if requested_default in registry.names():
+            return inherited_cli_choice(requested_default, registry, config) or ""
+        # Discovery advertises installation, not authority to dispatch from
+        # an unconfigured catalogue row. Keep the stored choice untouched.
+        return ""
+    return ""  # Discovery/configuration is not a default routing policy.
+
+
 def cli_agents_catalog_payload(config: dict[str, Any] | None = None) -> dict[str, Any]:
     """Public ``GET /v1/cli-agents/`` body: configured vs discovered candidates.
 
     ``known`` / ``clis`` is the full catalog (documentation, not the start set).
     ``configured`` is opt-in (empty until add). ``discovered`` / ``installed``
-    are the PATH seed and the CLI-first starting set (#149). ``suggestions`` is
+    are the PATH seed and the CLI-first starting set. ``suggestions`` is
     discovered-minus-configured with a ready catalog entry for one-click add.
-    ``modes`` is the always-on advertisement (#736): legacy consumers reading
+    ``modes`` is the always-on advertisement: legacy consumers reading
     the key see every surface enabled.
     Never includes secrets. Never invents a missing executable.
     """
     configured = configured_cli_names(config)
     discovered = discover_host_clis()
     suggestions = suggested_cli_agents(config)
-    default_cli = (
-        _fusion_default_cli(config, configured, discovered)
-        or next((name for name in configured if name), "")
-        or _discovered_default_cli(discovered)
-    )
+    default_cli = resolve_default_cli(config, configured=configured, discovered=discovered)
     return {
         "clis": catalog_names(),
         "known": list(KNOWN_CLIS),
@@ -1025,7 +1249,7 @@ def cli_agents_catalog_payload(config: dict[str, Any] | None = None) -> dict[str
         "paths": discovered_cli_paths(),
         "suggestions": suggestions,
         "default_cli": default_cli,
-        # #736: no ``modes`` advertisement — surfaces are always on if
+        # no ``modes`` advertisement — surfaces are always on if
         # configured; the retired key is not sent (legacy clients treat a
         # missing key as all-on).
         "native_consensus": dict(NATIVE_CONSENSUS),
@@ -1040,8 +1264,13 @@ def cli_agents_catalog_payload(config: dict[str, Any] | None = None) -> dict[str
         "slash_commands": cli_slash_commands_payload(),
         "cli_compact": cli_compact_payload(),
         "seat_capabilities": seat_capabilities_payload(),
+        "readiness": {
+            name: cli_readiness(CATALOG[name]["cmd"][0]) for name in catalog_names()
+        },
         "remote": _remote_catalog_payload(),
         "remote_boxes": _remote_boxes_payload(config),
+        "acp": _acp_catalog_payload(),
+        "acpx": _acpx_catalog_payload(),
     }
 
 
@@ -1049,6 +1278,27 @@ def _remote_catalog_payload() -> dict[str, dict[str, Any]]:
     from swarm.core.cli_remote import remote_catalog
 
     return remote_catalog()
+
+
+def _acp_catalog_payload() -> dict[str, dict[str, Any]]:
+    """Per-CLI ACP probe plus a cached ``initialize`` handshake when the binary exists."""
+    from swarm.core.acp_capability import probe_installed_handshakes
+    from swarm.core.acp_launch import acp_probe_payload
+
+    names = list(catalog_names())
+    handshakes = probe_installed_handshakes(names, timeout=4.0)
+    return acp_probe_payload(names, handshakes=handshakes)
+
+
+def _acpx_catalog_payload() -> dict[str, Any]:
+    from swarm.core.acp_launch import PINNED_ACPX_VERSION
+    from swarm.core.acp_mode import acpx_is_available
+
+    return {
+        "installed": acpx_is_available(),
+        "version": PINNED_ACPX_VERSION,
+        "install": f"npm install -g acpx@{PINNED_ACPX_VERSION}",
+    }
 
 
 def _remote_boxes_payload(config: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -1126,14 +1376,15 @@ def build_starter_config(installed: list[str] | None = None) -> dict[str, Any]:
     first available); the panels include *every* installed CLI, so the other
     agents are only engaged for the multi-agent paths. Includes a default ``llm``
     block so the config passes validation. Historically it also carried
-    CLI-first ``settings.product_modes`` (#151); that gating is retired (#736)
+    CLI-first ``settings.product_modes``; that gating is retired
     so starter configs no longer advertise the key. When nothing is installed,
-    returns just the llm + empty ``cli_agents`` — never invents absent CLIs (#149).
+    returns just the llm + empty ``cli_agents`` — never invents absent CLIs.
     """
     if installed is None:
         installed = installed_catalog_clis()
     agents = {n: catalog_entry(n) for n in installed if n in CATALOG}
-    names = sorted(agents)
+    # Keep Grok discoverable for explicit selection, never generate it as a default.
+    names = sorted(n for n in agents if n not in {"grok", "xai"})
     cfg: dict[str, Any] = {
         "llm": {
             "default": {
@@ -1146,7 +1397,7 @@ def build_starter_config(installed: list[str] | None = None) -> dict[str, Any]:
         "cli_agents": agents,
     }
     if names:
-        primary = next((c for c in ("grok", "claude") if c in names), names[0])
+        primary = next((c for c in ("claude",) if c in names), names[0])
         cfg["cli_fusion"] = {
             "default_cli": primary,
             "default_preset": "all",

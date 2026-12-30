@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
+import { MAX_FOLDER_PATH_LEN } from '../agentFolder'
 import {
   EMPTY_SECTION_HINT,
   NEW_SECTION_PLACEHOLDER,
@@ -18,11 +19,17 @@ import {
   partitionRowsBySection,
   railSectionsParam,
   renameSection,
+  sectionFolder,
+  sectionFolderForAgent,
+  sectionHasFolder,
   sectionIdForAgent,
+  clearSectionFolder,
   setSectionCollapsed,
+  setSectionFolder,
   setSectionInternalOnly,
   toggleSectionCollapsed,
   toggleSectionInternalOnly,
+  type RailSectionsState,
 } from '../railSections'
 
 describe('railSections (REQ-209)', () => {
@@ -46,6 +53,26 @@ describe('railSections (REQ-209)', () => {
       membership: {},
       unassignedCollapsed: false,
     })
+  })
+
+  it('normalizes section and agent ids by trimming and drops whitespace-only section ids', () => {
+    const parsed = parseRailSections(
+      JSON.stringify({
+        sections: [
+          { id: '   ', name: 'Ghost' },
+          { id: ' sec_dev ', name: 'Dev', folder: ' /tmp/dev ' },
+        ],
+        membership: { ' coder ': ' sec_dev ' },
+      }),
+    )
+    expect(parsed.sections).toEqual([
+      { id: 'sec_dev', name: 'Dev', folder: '/tmp/dev', collapsed: false, internalOnly: false },
+    ])
+    expect(parsed.membership).toEqual({ coder: 'sec_dev' })
+    expect(sectionIdForAgent('coder', parsed)).toBe('sec_dev')
+    expect(sectionFolder(parsed, 'sec_dev')).toBe('/tmp/dev')
+    const updated = setSectionFolder(parsed, ' sec_dev ', '/tmp/new')
+    expect(sectionFolder(updated, 'sec_dev')).toBe('/tmp/new')
   })
 
   it('creates a section, places the agent, and persists names + membership', () => {
@@ -164,5 +191,101 @@ describe('railSections (REQ-209)', () => {
     expect(partitionRowsBySection([{ id: 'pat' }], locked)[0].internalOnly).toBe(true)
     const unlocked = toggleSectionInternalOnly(locked, created.section.id)
     expect(canSectionTalk('pat', 'cos', unlocked).reason).toBe('section_unlocked')
+  })
+
+  it('Issue #2364: assigns, persists, clears and partitions section folder', () => {
+    const created = createSectionWithAgent(
+      { sections: [], membership: {}, unassignedCollapsed: false },
+      'worker',
+      'Workspace Team',
+    )
+    expect(sectionFolder(created.state, created.section.id)).toBe('')
+
+    // Assign folder
+    const withFolder = setSectionFolder(created.state, created.section.id, ' /dev/my-project ')
+    expect(sectionFolder(withFolder, created.section.id)).toBe('/dev/my-project')
+    expect(withFolder.sections[0].folder).toBe('/dev/my-project')
+
+    // partitionRowsBySection includes folder on custom block
+    const blocks = partitionRowsBySection([{ id: 'worker' }], withFolder)
+    expect(blocks[0].folder).toBe('/dev/my-project')
+    expect(blocks[1].folder).toBe('') // Unassigned block has no folder
+
+    // Clear folder
+    const cleared = setSectionFolder(withFolder, created.section.id, undefined)
+    expect(sectionFolder(cleared, created.section.id)).toBe('')
+    expect(partitionRowsBySection([{ id: 'worker' }], cleared)[0].folder).toBe('')
+  })
+})
+
+/* ── #2364 — the Section's default working Folder ─────────────────────────── */
+
+describe('railSections section folders (#2364)', () => {
+  afterEach(() => {
+    localStorage.removeItem(RAIL_SECTIONS_STORAGE_KEY)
+  })
+
+  const base = { sections: [], membership: {}, unassignedCollapsed: false }
+
+  it('assigns, changes and clears through one operation, persisted each time', () => {
+    const created = createSection(base, 'Build')
+    const id = created.section.id
+    // Unset reads as '' and is NOT "has folder" — no placeholder glyph.
+    expect(sectionFolder(created.state, id)).toBe('')
+    expect(sectionHasFolder(created.state, id)).toBe(false)
+    expect(sectionHasFolder(base, UNASSIGNED_SECTION_ID)).toBe(false)
+
+    const assigned = setSectionFolder(created.state, id, '  /srv/work/build  ')
+    expect(sectionFolder(assigned, id)).toBe('/srv/work/build')
+    expect(sectionHasFolder(assigned, id)).toBe(true)
+    // persisted, so a reload sees the same folder
+    expect(parseRailSections(localStorage.getItem(RAIL_SECTIONS_STORAGE_KEY) || '').sections[0].folder).toBe(
+      '/srv/work/build',
+    )
+
+    const changed = setSectionFolder(assigned, id, './other')
+    expect(sectionFolder(changed, id)).toBe('./other')
+
+    const cleared = clearSectionFolder(changed, id)
+    expect(sectionFolder(cleared, id)).toBe('')
+    expect(sectionHasFolder(cleared, id)).toBe(false)
+    expect(parseRailSections(localStorage.getItem(RAIL_SECTIONS_STORAGE_KEY) || '').sections[0].folder).toBe('')
+
+    // set('' ) and Clear are the same state: blank must not resurrect an icon.
+    expect(setSectionFolder(cleared, id, '')).toEqual(cleared)
+    expect(setSectionFolder(cleared, id, '   ')).toEqual(cleared)
+  })
+
+  it('refuses an unusable path instead of storing it as unset', () => {
+    const { state: created, section } = createSection(base, 'Build')
+    for (const bad of ['/srv/a*b', '/srv/a?b', '/srv/a"b', '/srv/a<b', '/srv/a|b', '/srv/a\nb', 'x'.repeat(MAX_FOLDER_PATH_LEN + 1)]) {
+      const next = setSectionFolder(created, section.id, bad)
+      expect(sectionFolder(next, section.id)).toBe('')
+      expect(sectionHasFolder(next, section.id)).toBe(false)
+    }
+    // An unassigned "section" owns no properties, so assigning is a no-op.
+    expect(setSectionFolder(created, UNASSIGNED_SECTION_ID, '/srv/x')).toBe(created)
+    // A section id that is not in state.sections (a derived rail block) is a
+    // no-op too — it must not fabricate a section.
+    expect(setSectionFolder(created, 'os-block', '/srv/x')).toBe(created)
+  })
+
+  it('sanitizes on read, so a stored bad value renders as unset', () => {
+    const seeded = createSection(base, 'Build')
+    const created = setSectionFolder(seeded.state, seeded.section.id, '/ok')
+    const tampered: RailSectionsState = {
+      ...created,
+      sections: created.sections.map((s) => ({ ...s, folder: '/srv/a*b' })),
+    }
+    expect(sectionFolder(tampered, tampered.sections[0].id)).toBe('')
+    expect(sectionHasFolder(tampered, tampered.sections[0].id)).toBe(false)
+  })
+
+  it('reports a section default for display without claiming precedence', () => {
+    const created = createSectionWithAgent(base, 'rakazo')
+    const withFolder = setSectionFolder(created.state, created.section.id, '/srv/work')
+    expect(sectionFolderForAgent('rakazo', withFolder)).toBe('/srv/work')
+    // An agent in no section has no section default — never the cwd.
+    expect(sectionFolderForAgent('reachy', withFolder)).toBe('')
   })
 })

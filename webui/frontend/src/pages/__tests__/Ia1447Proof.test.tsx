@@ -28,25 +28,27 @@ describe('Ia1447Proof harness', () => {
     vi.unstubAllGlobals()
   })
 
-  it('computer surface shows Routines + Test schedule and no Agent tab', async () => {
+  it('computer surface shows the Desktop Pool without agent tabs', async () => {
     window.history.pushState({}, '', `${IA_1447_PROOF_PATH}?surface=computer`)
     render(<Ia1447Proof />)
     expect(screen.getByTestId('proof-chrome-1447')).toBeInTheDocument()
     expect(screen.getByTestId('proof-url-1447').textContent).toContain(IA_1447_PROOF_PATH)
     expect(screen.getByTestId('proof-url-1447').textContent).toContain('surface=computer')
-    expect(screen.getByTestId('proof-caption-1447').textContent).toMatch(/no Agent tab/)
+    expect(screen.getByTestId('proof-caption-1447').textContent).toMatch(/Desktop Pool/)
 
     const dialog = await screen.findByRole('dialog', { name: 'Computer control', hidden: true })
-    expect(within(dialog).getAllByRole('tab').map((tab) => tab.textContent)).toEqual([
-      'Routines',
-      'Test schedule',
-    ])
-    expect(within(dialog).queryByRole('tab', { name: /^Agent$/ })).toBeNull()
-    // The routines pane is a lazy chunk fed by a query — wait for it rather
-    // than racing its first paint.
-    expect(await within(dialog).findByRole('heading', { name: 'Routines' })).toBeInTheDocument()
+    expect(await within(dialog).findByTestId('desktop-pool-screen-pane')).toBeInTheDocument()
+    expect(within(dialog).queryAllByRole('tab')).toHaveLength(0)
     const header = document.querySelector('header.os-chat-header')
-    expect(header?.querySelector('[data-testid="header-avatar-generations"]')).toBeTruthy()
+    expect(header, 'the navbar band still mounts').toBeTruthy()
+    // #1879: the avatar lives in the floating pill, which is a SIBLING of the
+    // band now rather than a child (it had to leave: a `z-index: 30` band over a
+    // `backdrop-filter` is a stacking context and cannot be painted over by
+    // anything inside it). The claim here is "the live header's avatar is
+    // mounted", so it is asked of the layer the header and its pill share.
+    const headerLayer = document.querySelector('.os-chat-header__layer')
+    expect(headerLayer?.querySelector('[data-testid="header-avatar-generations"]')).toBeTruthy()
+    expect(headerLayer?.contains(header)).toBe(true)
     expect(screen.queryByTestId('agent-config-sidepane')).toBeNull()
     expect(screen.queryByTestId('proof-generations-opened')).toBeNull()
   })
@@ -58,7 +60,13 @@ describe('Ia1447Proof harness', () => {
     const header = document.querySelector('header.os-chat-header')
     expect(header).toBeTruthy()
     const avatar = screen.getByTestId('header-avatar-generations')
-    expect(header?.contains(avatar)).toBe(true)
+    // #1879: the avatar is inside the floating PILL, which is a sibling of the
+    // band rather than a child of it — a child could never paint over a
+    // `z-index: 30` band. It stays in the same header layer, so the proof that
+    // the live header's avatar opens the config surface is unchanged.
+    const headerLayer = document.querySelector('.os-chat-header__layer')
+    expect(headerLayer?.contains(avatar)).toBe(true)
+    expect(header?.contains(avatar)).toBe(false)
     expect(avatar).toHaveAttribute('aria-label', 'Open Codey configuration')
     expect(screen.getByRole('button', { name: 'Edit agent' })).toBeInTheDocument()
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 
 import pytest
@@ -266,8 +267,13 @@ class TestActivityLogLock:
         assert len(lines) == 8
         actions = {json.loads(line)["action"] for line in lines}
         assert actions == {f"tick.{i}" for i in range(8)}
-        mode = log_path.stat().st_mode & 0o777
-        assert mode == 0o600
+        if os.name == "nt":
+            from swarm.tui.session_auth import is_private_to_owner
+
+            assert is_private_to_owner(log_path) is True
+        else:
+            mode = log_path.stat().st_mode & 0o777
+            assert mode == 0o600
 
 
 class TestActivityEventLimits:

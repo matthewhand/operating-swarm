@@ -197,7 +197,7 @@ def _is_noise(p: Path) -> bool:
 
 
 def _guard_filesystem_tool(tool_name: str) -> None:
-    """#1312: deny a filesystem tool when the active bot's allowlist says so.
+    """deny a filesystem tool when the active bot's allowlist says so.
 
     Uses the active safety session's agent id; no policy → no-op.
     """
@@ -505,7 +505,8 @@ class FilesystemToolset:
             )
         rp = self._resolve(path)
         rp.parent.mkdir(parents=True, exist_ok=True)
-        rp.write_text(content, encoding="utf-8")
+        # Keep the bytes on disk consistent with the write limit and receipt.
+        rp.write_text(content, encoding="utf-8", newline="")
         self._audit("write", str(rp), True, f"{len(content)}c")
         return {"path": str(rp), "bytes": len(content.encode("utf-8", "replace"))}
 
@@ -562,7 +563,7 @@ class FilesystemToolset:
         Returns an empty list if the ``agents`` SDK is unavailable, so importing
         this module never hard-fails in CLI-only deployments.
 
-        #1312: each tool is also gated by the active per-bot command allowlist
+        each tool is also gated by the active per-bot command allowlist
         (matched by exact tool name). No policy → no change.
         """
         try:

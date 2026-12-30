@@ -510,16 +510,14 @@ async def run_persona_swarm_with_runner(
             seed_files=None,  # already seeded into tools workspace
         )
 
-    # #737: bare Agent(...)s inherit the SDK's gpt-4o /responses default —
-    # pin the framework chat model before handing them to Runner.
+    # Every as_tool persona runs its own SDK agent. A missing route must
+    # never be swallowed and then sent to the SDK's implicit model.
     try:
         from swarm.core.blueprint_base import apply_agent_model_defaults
 
-        apply_agent_model_defaults(coordinator)
-    except Exception:
-        pass
-
-    try:
+        for name, persona in agents.items():
+            if not name.startswith("_"):
+                apply_agent_model_defaults(persona)
         result = await Runner.run(coordinator, user_message, max_turns=max_turns)
         final = str(getattr(result, "final_output", None) or result)
         return PersonaSwarmResult(
@@ -547,8 +545,10 @@ async def run_persona_swarm_with_runner(
         )
     except Exception as e:
         logger.info("Runner path unavailable (%s); falling back to scripted MoA-B", e)
-        # Scripted path on same workspace; re-seed files if provided.
-        return run_scripted_persona_swarm(
-            workspace,
-            seed_files=seed_files,
-        )
+        # This optional demonstration has always supported an offline path.
+        # It is not a live model result and must never be presented as one.
+        offline = run_scripted_persona_swarm(workspace, seed_files=seed_files)
+        offline.final = "Scripted offline demonstration — no live model result.\n" + offline.final
+        for step in offline.steps:
+            step.tool_trace.append("path=scripted-offline")
+        return offline

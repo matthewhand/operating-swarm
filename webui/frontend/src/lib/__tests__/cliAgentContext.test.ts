@@ -5,6 +5,7 @@ import {
   designedCliSeat,
   discoverChatClis,
   honestChatCliModels,
+  isAgyProjectSeatId,
   isApiBlueprintId,
   isCliAgentContext,
   isCliBlueprintId,
@@ -17,6 +18,8 @@ describe('isCliBlueprintId', () => {
     expect(isCliBlueprintId('cli_fusion')).toBe(true)
     expect(isCliBlueprintId('cli_map')).toBe(true)
     expect(isCliBlueprintId('CLI_ORCHESTRATOR')).toBe(true)
+    expect(isCliBlueprintId('agy_agent')).toBe(true)
+    expect(isCliBlueprintId('unknown_agent')).toBe(false)
   })
 
   it('rejects blueprint-mode slugs', () => {
@@ -167,12 +170,14 @@ describe('preferredChatCli', () => {
     expect(preferredChatCli(['grok', 'claude'], 'antigravity')).toBe('antigravity')
   })
 
-  it('prefers grok when nothing is selected', () => {
-    expect(preferredChatCli(['claude', 'grok'], '')).toBe('grok')
+  it('does not auto-select Grok when nothing is selected', () => {
+    expect(preferredChatCli(['grok', 'claude'], '')).toBe('')
+    expect(preferredChatCli(['grok'], '')).toBe('')
+    expect(preferredChatCli(['grok'], 'grok')).toBe('grok')
   })
 
-  it('takes the first name when grok is absent', () => {
-    expect(preferredChatCli(['claude', 'gemini'], '')).toBe('claude')
+  it('does not infer an unverified provider when no default was supplied', () => {
+    expect(preferredChatCli(['claude', 'gemini'], '')).toBe('')
   })
 })
 
@@ -328,5 +333,13 @@ describe('designedCliSeat', () => {
     expect(designedCliSeat('missing', designs)).toBeNull()
     expect(designedCliSeat('', designs)).toBeNull()
     expect(designedCliSeat('hass-eng', null)).toBeNull()
+  })
+})
+
+describe('AGY project seat detection', () => {
+  it('treats an unresolved composer seat as a regular chat', () => {
+    expect(isAgyProjectSeatId(undefined)).toBe(false)
+    expect(isAgyProjectSeatId(null)).toBe(false)
+    expect(isAgyProjectSeatId('test-project-agy')).toBe(true)
   })
 })

@@ -221,10 +221,8 @@ def test_remotes_set_herdr_and_missing_is_error(tmp_path: Path):
         "remotes",
         "set",
         "herdr",
-        "--base-url",
-        "http://127.0.0.1:9",
-        "--api-key-env",
-        "HERDR_API_KEY",
+        "--herdr-mode",
+        "local",
         "--config",
         str(cfg),
         xdg_root=tmp_path / "xdg",
@@ -232,8 +230,9 @@ def test_remotes_set_herdr_and_missing_is_error(tmp_path: Path):
     )
     assert proc.returncode == 0, proc.stderr + proc.stdout
     data = json.loads(cfg.read_text(encoding="utf-8"))
-    assert data["remotes"]["herdr"]["base_url"] == "http://127.0.0.1:9"
-    assert data["remotes"]["herdr"]["api_key"] == "${HERDR_API_KEY}"
+    assert data["remotes"]["herdr"]["herdr_mode"] == "local"
+    assert "base_url" not in data["remotes"]["herdr"]
+    assert "api_key" not in data["remotes"]["herdr"]
     listed = run_swarm_cli("remotes", "list", "--config", str(cfg), xdg_root=tmp_path / "xdg", timeout=30)
     assert listed.returncode == 0
     assert "herdr" in listed.stdout

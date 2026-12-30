@@ -6,7 +6,8 @@
  *
  * 1. ChatHeader renders the `os-chat-header` bar: agent identity, session
  *    switchers (API/CLI/remote), aux-task indicator, and the tools toolbar
- *    (computer-control stub, theme toggle, settings).
+ *    (computer-control stub, seat-editor dials, theme toggle, and the settings
+ *    gear that only appears when the rail cannot carry it).
  * 2. ChatPage consumes the module and no longer declares the header JSX
  *    inline.
  */
@@ -14,7 +15,9 @@ import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { fireEvent, render, screen, act, waitFor, within } from '@testing-library/react'
 import type React from 'react'
 import { ChatHeader } from '../ChatHeader'
+import { revealNavbarTools } from '../../../lib/__tests__/helpers/navbarTools'
 import AgentAvatar from '../../../components/AgentAvatar'
+import { saveAvatarTheme } from '../../../lib/avatarTheme'
 import { OPEN_GENERATIONS_EVENT } from '../../../components/settings/generationsEntry'
 import { recordTurnFrame, resetTurnRegistry } from '../../../lib/agentTurns'
 
@@ -31,7 +34,9 @@ function baseProps(overrides: Record<string, unknown> = {}): Record<string, unkn
     Settings: () => <span data-testid="settings-glyph" />,
     Pencil: () => <span data-testid="pencil-glyph" />,
     Folder: () => <span data-testid="folder-glyph" />,
-    PanelLeft: () => <span data-testid="panel-left-glyph" />,
+    PanelLeft: ({ className }: { className?: string }) => (
+      <span data-testid="panel-left-glyph" className={className} />
+    ),
     roleCssClass: (role: string) => `os-agent-role-${role}`,
     ThemeToggle: () => <span data-testid="theme-toggle" />,
     activeChatAgentId: 'a1',
@@ -111,6 +116,22 @@ describe('#1236 — avatar right-click opens agent config', () => {
     return { openAgentEditor }
   }
 
+  it('opens the concrete CLI seat settings from the shared chat route', () => {
+    const { openAgentEditor } = renderHeader({
+      activeChatAgentId: 'omp_agent',
+      headerFaceAgentId: 'omp_agent',
+      selectedBlueprint: 'cli_agent',
+      selectedAgentName: 'OMP',
+      selectedAgent: { id: 'cli_agent', name: 'OpenCode', avatar_path: '/open-code-avatar.svg' },
+      AgentAvatar: ({ src }: { src?: string }) => <span data-testid="omp-face" data-avatar-src={src} />,
+    })
+    expect(screen.getByTestId('omp-face')).not.toHaveAttribute('data-avatar-src')
+    fireEvent.contextMenu(screen.getByTestId('header-avatar-generations'))
+    expect(openAgentEditor).toHaveBeenCalledWith(
+      expect.objectContaining({ agentId: 'omp_agent', agentName: 'OMP' }),
+    )
+  })
+
   it('right-click on the header avatar opens the agent editor', () => {
     const { openAgentEditor } = renderHeader({ selectedBlueprint: 'general-assistant' })
     const avatar = screen.getByTestId('header-avatar-generations')
@@ -144,6 +165,36 @@ describe('#1236 — avatar right-click opens agent config', () => {
     fireEvent.click(screen.getByTestId('header-avatar-generations'))
     expect(screen.getByTestId('agent-config-sidepane')).toBeInTheDocument()
     expect(setGenerationsOpen).not.toHaveBeenCalled()
+    vi.unstubAllGlobals()
+  })
+
+  it('header-pill avatar tap opens config and does not start a poke', () => {
+    saveAvatarTheme('animated')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ profiles: [], data: [] }),
+      }),
+    )
+    render(
+      <ChatHeader
+        {...(baseProps({
+          AgentAvatar,
+          headerFaceAgentId: 'codey',
+          selectedBlueprint: 'codey',
+          selectedAgentName: 'Codey',
+          selectedAgent: { id: 'codey', name: 'Codey' },
+        }) as React.ComponentProps<typeof ChatHeader>)}
+      />,
+    )
+    const trigger = screen.getByTestId('header-avatar-generations')
+    const host = trigger.querySelector('[data-animated-avatar-host]')
+    expect(host).toHaveAttribute('data-avatar-poke', 'off')
+    fireEvent.click(host!)
+    expect(screen.getByTestId('agent-config-sidepane')).toBeInTheDocument()
+    expect(host?.getAttribute('data-poke')).toBeNull()
+    expect(host?.querySelector('[data-poke]')).toBeNull()
     vi.unstubAllGlobals()
   })
 
@@ -215,24 +266,38 @@ describe('#856 slice J — ChatHeader', () => {
   it('renders the header bar with the tools toolbar', () => {
     render(<ChatHeader {...(baseProps() as React.ComponentProps<typeof ChatHeader>)} />)
     expect(document.querySelector('header.os-chat-header')).toBeTruthy()
+    revealNavbarTools()
     expect(screen.getByRole('toolbar', { name: 'Chat tools' })).toBeTruthy()
-    expect(screen.getByTestId('theme-toggle')).toBeTruthy()
+    expect(screen.queryByTestId('theme-toggle')).toBeNull()
   })
 
-  it('the settings button broadcasts OPEN_SETTINGS_EVENT', () => {
-    const spy = vi.fn()
-    window.addEventListener('swarm:open-settings', spy)
-    render(<ChatHeader {...(baseProps() as React.ComponentProps<typeof ChatHeader>)} />)
-    screen.getByLabelText('Open settings').click()
-    expect(spy).toHaveBeenCalledTimes(1)
-    window.removeEventListener('swarm:open-settings', spy)
+  it('never mounts a settings gear in the navbar, including a closed drawer', () => {
+    const closed = render(
+      <ChatHeader
+        {...(baseProps({ narrow: true, railOpen: false }) as React.ComponentProps<typeof ChatHeader>)}
+      />,
+    )
+    expect(screen.queryByLabelText('Open settings')).toBeNull()
+    expect(screen.queryByTestId('os-navbar-settings-btn')).toBeNull()
+    closed.unmount()
+
+    const wide = render(<ChatHeader {...(baseProps() as React.ComponentProps<typeof ChatHeader>)} />)
+    expect(screen.queryByLabelText('Open settings')).toBeNull()
+    wide.unmount()
+
+    render(
+      <ChatHeader
+        {...(baseProps({ narrow: true, railOpen: true }) as React.ComponentProps<typeof ChatHeader>)}
+      />,
+    )
+    expect(screen.queryByLabelText('Open settings')).toBeNull()
   })
 
-  it('renders the empty-remote Add remote affordance only when flagged', () => {
+  it('never puts provider setup in the header', () => {
     const first = render(
       <ChatHeader {...(baseProps({ showEmptyRemoteChrome: true }) as React.ComponentProps<typeof ChatHeader>)} />,
     )
-    expect(screen.getByText('Add remote')).toBeTruthy()
+    expect(screen.queryByText('Add remote')).toBeNull()
     first.unmount()
     render(<ChatHeader {...(baseProps() as React.ComponentProps<typeof ChatHeader>)} />)
     expect(screen.queryByText('Add remote')).toBeNull()
@@ -295,60 +360,20 @@ describe('#1257 — folder subtitle leading-ellipsis + click-to-change', () => {
   const full = '/home/dev/very/long/path/to/open-swarm-private — branch: main'
   const display = '.../long/path/to/open-swarm-private — branch: main'
 
-  it('renders the truncated display while the title keeps the full path', () => {
+  it('does not expose a bound path in the identity', () => {
     render(
       <ChatHeader
         {...(baseProps({
           workspaceSubtitle: full,
           workspaceSubtitleDisplay: display,
+          workspaceSubtitleAccessible: display,
           workspaceFolderEditable: true,
         }) as React.ComponentProps<typeof ChatHeader>)}
       />,
     )
-    const subtitle = screen.getByTestId('os-navbar-workspace-subtitle')
-    expect(subtitle.tagName).toBe('BUTTON')
-    expect(subtitle).toHaveTextContent(display)
-    expect(subtitle).not.toHaveTextContent(full)
-    expect(subtitle).toHaveAttribute('title', full)
-  })
-
-  it('clicking the subtitle opens the agent/folder settings flow', () => {
-    const openAgentEditor = vi.fn()
-    render(
-      <ChatHeader
-        {...(baseProps({
-          openAgentEditor,
-          selectedBlueprint: 'general-assistant',
-          workspaceSubtitle: full,
-          workspaceSubtitleDisplay: display,
-        }) as React.ComponentProps<typeof ChatHeader>)}
-      />,
-    )
-    fireEvent.click(screen.getByTestId('os-navbar-workspace-subtitle'))
-    expect(openAgentEditor).toHaveBeenCalledWith(
-      expect.objectContaining({ agentId: 'general-assistant' }),
-    )
-  })
-
-  it('reveals a Select folder affordance when nothing is bound and opens the flow', () => {
-    const openAgentEditor = vi.fn()
-    render(
-      <ChatHeader
-        {...(baseProps({
-          openAgentEditor,
-          selectedBlueprint: 'general-assistant',
-          workspaceSubtitle: '',
-          workspaceFolderEditable: true,
-        }) as React.ComponentProps<typeof ChatHeader>)}
-      />,
-    )
-    const unset = screen.getByTestId('os-navbar-workspace-subtitle-unset')
-    expect(unset).toHaveClass('os-navbar-identity-subtitle--unset')
-    expect(unset).toHaveTextContent('Select folder')
-    fireEvent.click(unset)
-    expect(openAgentEditor).toHaveBeenCalledWith(
-      expect.objectContaining({ agentId: 'general-assistant' }),
-    )
+    expect(screen.queryByTestId('os-navbar-workspace-subtitle')).toBeNull()
+    expect(screen.queryByText(display)).toBeNull()
+    expect(screen.getByTestId('selected-agent-header')).not.toHaveAccessibleName(/long\/path/)
   })
 
   it('never offers the folder affordance when the seat cannot bind a folder', () => {
@@ -386,6 +411,50 @@ describe('#1202 follow-up — mobile navbar fits, role badge under the name, age
     expect(screen.getByRole('button', { name: 'Open agent list' })).toBeInTheDocument()
   })
 
+  it('puts the rail toggle in the leading slot for a left-docked rail', () => {
+    setViewportWidth(768)
+    render(
+      <ChatHeader
+        {...(baseProps({
+          narrow: true,
+          railOpen: false,
+          railSide: 'left',
+          openRail: vi.fn(),
+        }) as React.ComponentProps<typeof ChatHeader>)}
+      />,
+    )
+    const toggle = screen.getByRole('button', { name: 'Open agent list' })
+    expect(screen.getByTestId('chat-header-lead')).toContainElement(toggle)
+    expect(toggle).toHaveAttribute('data-rail-side', 'left')
+    expect(screen.getByTestId('panel-left-glyph')).not.toHaveClass('scale-x-[-1]')
+  })
+
+  it('moves the rail toggle to the trailing slot for a right-docked rail', () => {
+    setViewportWidth(768)
+    render(
+      <ChatHeader
+        {...(baseProps({
+          narrow: true,
+          railOpen: false,
+          railSide: 'right',
+          openRail: vi.fn(),
+        }) as React.ComponentProps<typeof ChatHeader>)}
+      />,
+    )
+    revealNavbarTools()
+    const toggle = screen.getByRole('button', { name: 'Open agent list' })
+    // The toggle belongs to the rail's own edge: with the rail docked right it
+    // leaves the header's leading slot for the trailing one, next to the
+    // settings gear the other controls share.
+    expect(screen.getByTestId('chat-header-lead')).not.toContainElement(toggle)
+    expect(toggle).toHaveAttribute('data-rail-side', 'right')
+    const tools = screen.getByRole('toolbar', { name: 'Chat tools' })
+    expect(tools).toContainElement(toggle)
+    // The glyph mirrors with the dock, so the panel edge it depicts is the edge
+    // the drawer actually opens from.
+    expect(screen.getByTestId('panel-left-glyph')).toHaveClass('scale-x-[-1]')
+  })
+
   it('renders the role badge under the name as a slim pill', () => {
     render(
       <ChatHeader
@@ -409,28 +478,10 @@ describe('#1202 follow-up — mobile navbar fits, role badge under the name, age
     expect(name.compareDocumentPosition(badge) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   })
 
-  it('lists available agents instead of opening the current agent config', () => {
-    const onNavigate = vi.fn()
-    const openAgentEditor = vi.fn()
-    render(
-      <ChatHeader
-        {...(baseProps({
-          allPaletteAgents: [
-            { id: 'codey', label: 'Codey', kind: 'api' },
-            { id: 'agy', label: 'Agy', kind: 'cli' },
-          ],
-          selectedBlueprint: 'codey',
-          navigateToPaletteAgent: onNavigate,
-          openAgentEditor,
-        }) as React.ComponentProps<typeof ChatHeader>)}
-      />,
-    )
-
-    fireEvent.click(screen.getByTestId('os-navbar-agent-picker'))
-    expect(screen.getByTestId('os-navbar-agent-picker-menu')).toBeInTheDocument()
-    fireEvent.click(screen.getByTestId('os-navbar-agent-option-agy'))
-    expect(onNavigate).toHaveBeenCalledWith('agy', 'cli')
-    expect(openAgentEditor).not.toHaveBeenCalled()
+  it('omits the provider bot control on the API seat', () => {
+    render(<ChatHeader {...(baseProps({ isApiAgent: true }) as React.ComponentProps<typeof ChatHeader>)} />)
+    expect(screen.queryByTestId('os-navbar-agent-picker')).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Find a bot' })).not.toBeInTheDocument()
   })
 })
 

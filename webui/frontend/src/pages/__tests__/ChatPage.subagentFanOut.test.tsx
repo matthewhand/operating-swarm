@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { render, screen, act, fireEvent } from '@testing-library/react'
+import { render, screen, act } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import ChatPage from '../ChatPage'
@@ -13,7 +13,7 @@ class MockWebSocket {
   onopen: (() => void) | null = null
   onmessage: ((event: MessageEvent) => void) | null = null
   onclose: (() => void) | null = null
-  onerror: (() => void) | null = null
+  onerror: ((event: Event) => void) | null = null
   sent: string[] = []
 
   constructor(url: string) {
@@ -104,7 +104,7 @@ describe('ChatPage Dynamic Subagent Fan-Out UI/UX', () => {
     resetConversationThreads()
   })
 
-  it('renders inline subagent fan-out block when subagent_fan_out ws frame arrives', async () => {
+  it('registers fan-out helpers without an in-stream card or history overlay', async () => {
     renderChat('/chat?blueprint=codey')
     await act(async () => {
       MockWebSocket.instances[0]?.open()
@@ -156,30 +156,20 @@ describe('ChatPage Dynamic Subagent Fan-Out UI/UX', () => {
       )
     })
 
-    // SubagentFanOutBlock is rendered inline
-    expect(await screen.findByTestId('subagent-fan-out-block')).toBeInTheDocument()
-    expect(screen.getByText('3 Subagents Fanned Out')).toBeInTheDocument()
-    expect(screen.getByText('Spec Specialist')).toBeInTheDocument()
-    expect(screen.getByText('Code Builder')).toBeInTheDocument()
-    expect(screen.getByText('Outlined system specifications.')).toBeInTheDocument()
+    const log = screen.getByRole('log', { name: 'Conversation' })
+    expect(screen.queryByTestId('subagent-fan-out-block')).toBeNull()
+    expect(log.querySelector('[data-testid="subagent-history"]')).toBeNull()
 
-    // Subagents automatically registered in dynamic subagents storage
     const stored = loadDynamicSubagents()
     expect(stored.map((s) => s.id)).toContain('subagent-spec')
     expect(stored.map((s) => s.id)).toContain('subagent-builder')
+    expect(stored.find((s) => s.id === 'subagent-spec')?.parentAgentId).toBe('codey')
 
-    // Click comms pill to reveal transcript
-    const pill = screen.getByTestId('inter-agent-comm-pill')
-    expect(pill).toHaveTextContent('Spec → Builder')
-    fireEvent.click(pill)
-
-    expect(await screen.findByTestId('inter-agent-transcript')).toBeInTheDocument()
-    expect(
-      screen.getByText('Here are the design tokens and API endpoints.'),
-    ).toBeInTheDocument()
+    expect(screen.queryByTestId('os-navbar-subagents-btn')).toBeNull()
+    expect(screen.queryByTestId('subagent-history-pane')).toBeNull()
   })
 
-  it('renders inline subagent fan-out block when teammate_task with subagents arrives', async () => {
+  it('does not paint a list-only teammate Helpers card', async () => {
     renderChat('/chat?blueprint=codey')
     await act(async () => {
       MockWebSocket.instances[0]?.open()
@@ -205,8 +195,9 @@ describe('ChatPage Dynamic Subagent Fan-Out UI/UX', () => {
       )
     })
 
-    expect(await screen.findByTestId('subagent-fan-out-block')).toBeInTheDocument()
-    expect(screen.getByText('Remote Worker 1')).toBeInTheDocument()
-    expect(screen.getByText('Completed data migration step')).toBeInTheDocument()
+    expect(screen.queryByTestId('subagent-fan-out-block')).toBeNull()
+    expect(screen.queryByTestId('teammate-task-card')).toBeNull()
+    expect(screen.queryByTestId('os-navbar-subagents-btn')).toBeNull()
+    expect(loadDynamicSubagents().map((item) => item.id)).toContain('remote-worker-1')
   })
 })

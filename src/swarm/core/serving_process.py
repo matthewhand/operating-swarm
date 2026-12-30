@@ -52,7 +52,20 @@ def mark_serving() -> None:
 
 
 def _parts(argv: list[str] | None) -> list[str]:
-    return list(sys.argv if argv is None else argv)
+    if argv is not None:
+        return list(argv)
+    parts = list(sys.argv)
+    original = getattr(sys, "orig_argv", [])
+    # Python replaces the program word with the package's __main__.py before
+    # Django imports the application. Match it against the actual -m launch.
+    if parts and original and _is_python_launcher(original[0]):
+        path = parts[0].replace("\\", "/").lower()
+        for module in _ASGI_BASENAMES:
+            if (path.endswith(f"/{module}/__main__.py")
+                    and any(flag == "-m" and value == module
+                            for flag, value in zip(original, original[1:], strict=False))):
+                return list(original)
+    return parts
 
 
 def _basename(part: str) -> str:

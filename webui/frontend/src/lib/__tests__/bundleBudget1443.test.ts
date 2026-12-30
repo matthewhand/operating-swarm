@@ -14,8 +14,32 @@ const SCRIPT = join(FRONTEND, 'scripts', 'bundle-budget.mjs')
 // the specifier (including `@vite-ignore`). Grouping parens count:
 // import(('three')), import(/* @vite-ignore */ ('three')).
 // Opening and closing quotes must match.
-// Keep in sync with _THREE_SPEC in tests/core/test_bundle_budget_1443.py.
-const _GAP = '(?:\\s+|/\\*[\\s\\S]*?\\*/|//[^\\n\\r]*)*'
+//
+// Two ambiguities live in this one gap, and both cost 2**(N-1).
+//
+// Whitespace: `\s+` inside a `*` can split a run of N spaces 2^(N-1) ways. `\s`
+// inside the same star accepts the same strings and removes the split.
+//
+// Comments: `/*[\s\S]*?\*/` can close at any *later* `*/`, so a chain of comments
+// has the same freedom — 3.59 s to reject a 25-comment probe. The body is made
+// unambiguous instead of the iteration committed, because JavaScript has no
+// atomic group: `new RegExp('(?>x)')` throws `Invalid group`, so the Python
+// twin's `(?>\s+|...)*` cannot be copied here. `[^*]` and `\*(?!/)` are disjoint
+// and together cover every character, so the engine has exactly one way through
+// a comment body — the same language as the lazy form, with none of the
+// backtracking. The three alternatives then start on disjoint characters
+// (`\s`, `//`, `/*`), so the outer star is deterministic too.
+//
+// Neither ambiguity is hypothetical. `agentModelDefault.ts` carries a Markdown
+// table row with 34 spaces after `from`, and scanning that one 6.7 kB file cost
+// 48 s of CPU here — which put gate 2 red on every run of every commit, because
+// this file's whole-tree test cannot finish inside the budget.
+//
+// Keep in sync with _GAP in tests/core/test_bundle_budget_1443.py. That twin
+// makes the same two repairs, and reaches the same verdicts on 4,943 generated
+// shapes with no disagreement, but it commits each iteration with `(?>...)`
+// because Python's `re` has atomic groups and JavaScript's does not.
+const _GAP = '(?:\\s|/\\*(?:[^*]|\\*(?!/))*\\*/|//[^\\n\\r]*)*'
 const _SPEC = 'three(?:/[^\'"`]*)?'
 // Call paren, then any extra grouping parens before the specifier.
 const _OPEN = `\\(${_GAP}(?:\\(${_GAP})*`
@@ -194,6 +218,53 @@ describe('#1443 bundle budget', () => {
     }
   })
 
+  it.each([
+    // `agentModelDefault.ts` has a markdown table row 34 spaces after `from`, so
+    // the whitespace probe is a real shape, not a synthetic one.
+    ['whitespace', 'from' + ' '.repeat(30) + '|'],
+    // 30 segments is where the comment chain is unambiguously over the bound in
+    // V8: 25 measured 0.19-1.05 s depending on host load, which straddles it.
+    ['block comments', 'import(' + '/* c */ '.repeat(30) + 'x'],
+  ])('rejects a 2**(N-1) %s gap without re-partitioning it', (_shape, probe) => {
+    // Cost, not semantics, and a number rather than a timeout. Under the shipped
+    // gap these cost 2.02 s and 5.48 s to reject here (21.96 s and 3.59 s under
+    // Python's `re`); with both ambiguities repaired they cost single-digit
+    // microseconds, so the 250 ms bound has ~3e4 of headroom and a loaded host
+    // cannot turn a microsecond into a quarter second.
+    const started = performance.now()
+    expect(THREE_SPEC.test(probe)).toBe(false)
+    const elapsed = performance.now() - started
+    expect(elapsed, `${elapsed.toFixed(3)}ms to reject a ${probe.length}-char ${_shape} probe`).toBeLessThan(250)
+  })
+
+  it('still matches through a whole comment iteration', () => {
+    // The repair makes the comment body unambiguous rather than committing each
+    // iteration, so prove a match still spans whitespace, a comment, a line
+    // comment, and grouping parens — and still stops where it must.
+    expect(THREE_SPEC.test("import/* a *//* b */ 'three'")).toBe(true)
+    expect(THREE_SPEC.test("import   // @vite-ignore\n   ('three')")).toBe(true)
+    expect(THREE_SPEC.test("require.resolve /* x */ (('three'))")).toBe(true)
+    expect(THREE_SPEC.test("import/* 'three' */ 'react'")).toBe(false)
+  })
+
+  it('no longer swallows code inside a comment to close one', () => {
+    // The one behaviour change, named rather than buried. `/*[\s\S]*?\*/` could
+    // close at any *later* `*/`, so a gap could match a shape only by swallowing
+    // a `)` and a second comment whole — the same freedom that costs 2**(N-1).
+    // No import statement writes that: between the keyword and the specifier
+    // there is whitespace and comments, and parens only in the `import(...)`
+    // form, which `_OPEN` spells out.
+    //
+    // This is the assertion that pins the *comment* repair, and it does so on
+    // shape rather than on cost: at 25 comment segments the lazy form measured
+    // 0.19 s here against a 250 ms bound, so a cost bound alone would not have
+    // caught it in this engine. The verdict is the thing that moved.
+    expect(THREE_SPEC.test("import( /*a*/ /*b*/ ) ( /*c*/ 'three'")).toBe(false)
+    expect(THREE_SPEC.test("import /*a*/ /*b*/ ( /*c*/ 'three')")).toBe(true)
+    expect(THREE_SPEC.test("import /*a*/ ( /*b*/ /*c*/ 'three')")).toBe(true)
+    expect(THREE_SPEC.test("import( /*a*/ /*b*/ /*c*/ 'three')")).toBe(true)
+  })
+
   it('only posePlayer.ts imports three', () => {
     const hits: string[] = []
     const walk = (dir: string) => {
@@ -206,7 +277,7 @@ describe('#1443 bundle budget', () => {
         }
         if (!/\.(ts|tsx)$/.test(name)) continue
         if (THREE_SPEC.test(readFileSync(path, 'utf8'))) {
-          hits.push(path.slice(SRC.length + 1).replaceAll('\\', '/'))
+          hits.push(path.slice(SRC.length + 1).split('\\').join('/'))
         }
       }
     }

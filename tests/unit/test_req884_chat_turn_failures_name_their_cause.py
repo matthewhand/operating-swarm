@@ -77,9 +77,39 @@ def test_req884_a_failed_error_send_cannot_itself_escape():
 
 
 def test_req884_error_frames_are_not_model_context():
-    """send_error_message documents this; keep the guarantee visible."""
-    text = _text(CONSUMERS)
-    assert "deliberately NOT appended to ``self.messages``" in text
+    """A typed execution error is durable UI chrome; assistant prose is not."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+    from swarm.consumers import DjangoChatConsumer
+    from swarm.core.transcript_roles import messages_for_model, reconstruct_display
+    from swarm.core.thread_load import public_message
+
+    consumer = DjangoChatConsumer()
+    link = {"id": "a" * 32}
+    consumer._current_turn = lambda: SimpleNamespace(response_link=link)
+    consumer.messages = [{"role": "user", "content": "hi", "seq": 0},
+                         {"role": "assistant", "content": "The model said invalid model.", "seq": 1}]
+    consumer.ui_events = []
+    consumer.send = AsyncMock()
+    consumer._persist_completed_turn = AsyncMock()
+    div = "message-response-" + link["id"]
+    detail = "AnythingLLM upstream error: invalid model"
+    async def run():
+        with patch("swarm.consumers.render_to_string", return_value="status") as render:
+            await consumer.send_error_message(div, detail)
+            await consumer.send_error_message(div, detail)
+            await consumer.send_error_message("unaccepted", "not sent")
+            assert render.call_count == 3
+    asyncio.run(run())
+    assert len(consumer.ui_events) == 1
+    consumer._persist_completed_turn.assert_awaited_once()
+    event = public_message(reconstruct_display(consumer.messages, consumer.ui_events)[-1])
+    assert event["role"] == "status" and event["kind"] == "transport_error"
+    assert event["transport_event_id"] == div
+    assert event["content"] == detail
+    assert detail not in str(messages_for_model([*consumer.messages, *consumer.ui_events]))
+    assert "The model said invalid model." in str(messages_for_model(consumer.messages))
 
 
 def test_req884_placeholder_helpers_exist():

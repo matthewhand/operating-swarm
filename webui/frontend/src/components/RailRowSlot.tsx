@@ -17,7 +17,7 @@ import {
  *
  * | Tenant | Role | Yields |
  * |---|---|---|
- * | unread dot | live and actionable | never — it wins while unread |
+ * | unread dot | live and actionable | never — coexists with the timestamp |
  * | timestamp | the slot's default owner (REQ-67 `#67`) | last (narrowest widths) |
  * | role badge | **static** | before the time *and* the tip |
  * | ⌥N tip | transient chrome | first |
@@ -125,7 +125,7 @@ export default function RailRowSlot({
   return (
     <span
       ref={ref}
-      className="os-rail-slot relative flex shrink-0 items-center" 
+      className="os-rail-slot relative flex shrink-0 items-center gap-1"
       data-testid="rail-row-slot"
       data-role={dataRole}
       data-herdr-status={herdrSeatId ? herdrStatus : undefined}
@@ -147,7 +147,8 @@ export default function RailRowSlot({
           aria-label="Unread"
           data-testid="rail-unread-dot"
         />
-      ) : timestampLabel ? (
+      ) : null}
+      {timestampLabel ? (
         <span className="os-rail-timestamp os-rail-slot__time" data-testid="rail-row-timestamp">
           {timestampLabel}
         </span>

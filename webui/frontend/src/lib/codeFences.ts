@@ -13,6 +13,7 @@ export function setupCodeFenceControls(
   root: HTMLElement,
   expandedIndices: Set<number>,
   onToggle?: (index: number, expanded: boolean) => void,
+  unwrappedIndices = new Set<number>(),
 ) {
   const pres = root.querySelectorAll('pre')
   pres.forEach((pre, index) => {
@@ -41,18 +42,42 @@ export function setupCodeFenceControls(
       copyBtn.dataset.testid = 'code-copy'
       copyBtn.setAttribute('aria-label', 'Copy code')
       copyBtn.textContent = 'Copy'
-      copyBtn.addEventListener('click', (event) => {
+      copyBtn.addEventListener('click', async (event) => {
         event.preventDefault()
         event.stopPropagation()
-        void copyTextToClipboard(fullText)
+        const result = await copyTextToClipboard(fullText)
         if (copyBtn) {
-          copyBtn.textContent = 'Copied!'
+          copyBtn.textContent = result === 'copied' ? 'Copied!' : result === 'empty' ? 'Nothing to copy' : 'Copy failed'
           setTimeout(() => {
             if (copyBtn) copyBtn.textContent = 'Copy'
           }, 1500)
         }
       })
       actions.appendChild(copyBtn)
+    }
+
+    let wrap = actions.querySelector<HTMLButtonElement>('[data-testid="code-wrap"]')
+    if (!wrap) {
+      wrap = document.createElement('button')
+      wrap.type = 'button'
+      wrap.className = 'btn btn-ghost btn-xs os-code-expand'
+      wrap.dataset.testid = 'code-wrap'
+      wrap.setAttribute('aria-label', 'Wrap code')
+      wrap.textContent = 'Wrap'
+      actions.insertBefore(wrap, copyBtn)
+    }
+    const updateWrap = () => {
+      const wrapped = !unwrappedIndices.has(index)
+      pre.classList.toggle('os-code--nowrap', !wrapped)
+      wrap.setAttribute('aria-pressed', String(wrapped))
+    }
+    updateWrap()
+    wrap.onclick = event => {
+      event.preventDefault()
+      event.stopPropagation()
+      if (unwrappedIndices.has(index)) unwrappedIndices.delete(index)
+      else unwrappedIndices.add(index)
+      updateWrap()
     }
 
     if (!isLong) {
@@ -103,11 +128,11 @@ export function setupCodeFenceControls(
       if (expandedIndices.has(index)) {
         expandedIndices.delete(index)
         onToggle?.(index, false)
-        setupCodeFenceControls(root, expandedIndices, onToggle)
+        setupCodeFenceControls(root, expandedIndices, onToggle, unwrappedIndices)
       } else {
         expandedIndices.add(index)
         onToggle?.(index, true)
-        setupCodeFenceControls(root, expandedIndices, onToggle)
+        setupCodeFenceControls(root, expandedIndices, onToggle, unwrappedIndices)
       }
     }
   })

@@ -59,7 +59,16 @@ def test_get_empty_when_no_row(api_client):
         "operator_profile",
         "about_me",
         "activity_log_visibility",
+        "role_assignments",
+        "floating_badge_fields",
+        "model_favourites",
+        "user_reaction_emojis",
+        "composer_target_tint",
+        "context_idle_compaction",
+        "timezone",
     ]
+    assert body["user_reaction_emojis"] == ["👍", "👎"]
+    assert body["composer_target_tint"] is True
     assert body["context_auto_compress_pct"] == 80
     assert body["context_strategy"] == "compress"
     assert body["context_cull_trigger_pct"] == 90
@@ -150,6 +159,8 @@ def test_prefs_are_isolated_per_user():
     assert bob_body["favourites"] == []
     assert bob_body["hidden_agents"] == ["stewie"]
     assert UserPreference.objects.count() == 2
+    assert alice_body["rail_cache_scope"] != bob_body["rail_cache_scope"]
+    assert alice_client.get("/v1/preferences/").json()["rail_cache_scope"] == alice_body["rail_cache_scope"]
 
 
 @pytest.mark.django_db
@@ -169,6 +180,7 @@ def test_guests_share_the_primary_operator_bag_when_auth_off():
     assert other["empty"] is False
     assert other["hidden_agents"] == ["codey"]
     assert other["guest"] is True
+    assert "rail_cache_scope" not in other
     assert other["principal"] == primary_operator_principal()
 
 
@@ -307,7 +319,12 @@ def test_rail_sections_roundtrip(api_client):
     canonical = {
         **state,
         "sections": [
-            {**s, "internalOnly": s.get("internalOnly", False)} for s in state["sections"]
+            {
+                **s,
+                "internalOnly": s.get("internalOnly", False),
+                "folder": s.get("folder", ""),
+            }
+            for s in state["sections"]
         ],
     }
     assert resp.json()["rail_sections"] == canonical

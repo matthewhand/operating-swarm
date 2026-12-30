@@ -125,7 +125,15 @@ describe('LLMProfilesSaveGuards (REQ-188B-3)', () => {
 
     renderSheet()
 
-    expect(await screen.findByRole('list', { name: 'Configured LLM profiles' })).toBeInTheDocument()
+    expect(await screen.findByRole('list', { name: 'Provider connections and model catalogues' })).toBeInTheDocument()
+
+    // The list and the Default select render off the same fetch, but only the
+    // pane's hydration effect gives the select its value, and that lands a
+    // frame later. Save reads that value, and sends no default at all when it
+    // is still empty — so wait for the seeded select, not for the list.
+    await waitFor(() => {
+      expect(screen.getByLabelText('Default')).toHaveValue('gpt-5.6-terra')
+    })
 
     const saveButton = screen.getByRole('button', { name: 'Save LLM profiles' })
     expect(saveButton).toBeEnabled()

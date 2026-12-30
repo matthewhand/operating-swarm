@@ -1,5 +1,5 @@
 /** #1323 — operator About me profile. */
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Button, Input, Textarea, useToast } from '../.././DaisyUI'
 import {
   EMPTY_OPERATOR_PROFILE,
@@ -9,11 +9,31 @@ import {
   type OperatorProfile,
 } from '../../../lib/userPrefs'
 
+import { useSettingsUnsavedDraft } from '../unsavedEdits'
+
+/** #2194 — the section this pane's draft is registered under. */
+const ABOUT_ME_SECTION = 'about-me'
+
 export function AboutMePane() {
   const { success, error: toastError } = useToast()
   const [profile, setProfile] = useState<OperatorProfile>(EMPTY_OPERATOR_PROFILE)
   const [loaded, setLoaded] = useState(false)
   const [saving, setSaving] = useState(false)
+  // #2194 — what the *server* last acknowledged, so "unsaved" means "differs from
+  // what is stored" rather than "is not empty". An operator who saves a note and
+  // keeps typing, or who types one and deletes it back to what was stored, has no
+  // unsaved edit to warn about, and a guard that warned anyway would train people
+  // to click through it. `null` means "not hydrated yet", which is silent: a form
+  // nobody has filled in has nothing to lose.
+  const persistedRef = useRef<OperatorProfile | null>(null)
+  useSettingsUnsavedDraft(
+    ABOUT_ME_SECTION,
+    loaded &&
+      persistedRef.current !== null &&
+      JSON.stringify(profile) !== JSON.stringify(persistedRef.current)
+      ? 'The “About me” details have not been saved.'
+      : null,
+  )
 
   useEffect(() => {
     let cancelled = false
@@ -26,6 +46,7 @@ export function AboutMePane() {
         return
       }
       setProfile(parseOperatorProfile(prefs.operator_profile))
+      persistedRef.current = parseOperatorProfile(prefs.operator_profile)
       setLoaded(true)
     })
     return () => {
@@ -41,6 +62,10 @@ export function AboutMePane() {
     setSaving(false)
     if (saved) {
       setProfile(parseOperatorProfile(saved.operator_profile))
+      // The server's answer is the new baseline. Without this a successful save
+      // would leave the draft registered and the next section switch would warn
+      // about something that is already stored.
+      persistedRef.current = parseOperatorProfile(saved.operator_profile)
       success('About me saved', 'Agents will see this on the next turn.')
     } else {
       toastError('About me not saved', 'Could not store the operator profile for this account.')

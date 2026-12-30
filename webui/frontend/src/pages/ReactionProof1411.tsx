@@ -1,30 +1,31 @@
 /**
  * Vite/Playwright harness for #1411 visual proof.
  *
- * Unique route: `/__proof__/reactions-1411?theme=dark|light&view=turn|picker|hydrated&palette=speech|simple|irc`
+ * Unique route: `/__proof__/reactions-1411?theme=dark|light&view=turn|hydrated&palette=speech|simple|irc`
  * In-frame URL chrome repeats `window.location.href` so each screenshot
  * carries a distinct path without secrets.
+ *
+ * The `picker` view is gone with the operator palette. What remains is the
+ * agent's acknowledgement: a reaction-only turn, and the same turn rehydrated
+ * from the thread payload.
  */
 import { useEffect, useMemo, useState } from 'react'
 import { ToastProvider } from '../components/DaisyUI'
 import { ChatMessageBubble } from '../components/ChatMessageBubble'
 import MessageReactionPills from '../components/MessageReactionPills'
-import MessageRowActions from '../components/MessageRowActions'
-import { THEME_REACTION_EMOJIS, type ReactionThemeId } from '../lib/bubbleThemes/reactions'
+import { type ReactionThemeId } from '../lib/bubbleThemes/reactions'
 
 export const REACTIONS_1411_PROOF_PATH = '/__proof__/reactions-1411'
 
 type ProofTheme = 'dark' | 'light'
-type ProofView = 'turn' | 'picker' | 'hydrated'
+type ProofView = 'turn' | 'hydrated'
 
 function readTheme(): ProofTheme {
   return new URLSearchParams(window.location.search).get('theme') === 'light' ? 'light' : 'dark'
 }
 
 function readView(): ProofView {
-  const view = new URLSearchParams(window.location.search).get('view')
-  if (view === 'picker' || view === 'hydrated') return view
-  return 'turn'
+  return new URLSearchParams(window.location.search).get('view') === 'hydrated' ? 'hydrated' : 'turn'
 }
 
 function readPalette(): ReactionThemeId {
@@ -79,23 +80,16 @@ export function ReactionProof1411() {
     }
   }, [theme, view])
 
-  useEffect(() => {
-    if (view !== 'picker') return
-    document.querySelector<HTMLButtonElement>('[data-testid="message-add-reaction"]')?.focus()
-  }, [view, palette])
-
   const emoji = palette === 'irc' ? '👀' : '👍'
   const caption =
-    view === 'picker'
-      ? `${palette} theme palette — picker open on /chat?blueprint=jeeves`
-      : view === 'hydrated'
-        ? `Reloaded from GET /chat/thread/ on /chat?blueprint=jeeves — reaction-only ${emoji} still visible`
-        : `Reaction-only turn on /chat?blueprint=jeeves — ${emoji} is the whole reply, visible without hover`
+    view === 'hydrated'
+      ? `Reloaded from GET /chat/thread/ on /chat?blueprint=jeeves — reaction-only ${emoji} still visible`
+      : `Reaction-only turn on /chat?blueprint=jeeves — ${emoji} is the whole reply, visible without hover`
 
   return (
     <ToastProvider>
       <div
-        className="min-h-screen bg-base-100 text-base-content"
+        className="os-app-viewport-min bg-base-100 text-base-content"
         data-testid="reactions-1411-proof"
         data-theme={theme}
         data-proof-view={view}
@@ -109,34 +103,22 @@ export function ReactionProof1411() {
           <div className="chat chat-end">
             <div className="chat-bubble bg-neutral text-neutral-content">ship it</div>
           </div>
-          {view === 'picker' ? (
-            <div className="mt-6 flex justify-end" data-testid="proof-picker-1411">
-              <MessageRowActions
-                text="ship it"
-                forceVisible
-                reactionPickerOpen
-                onAddReaction={() => {}}
-                reactionEmojis={[...THEME_REACTION_EMOJIS[palette]]}
-              />
-            </div>
-          ) : (
-            <ChatMessageBubble
-              role="assistant"
-              agentName="Jeeves"
-              text=""
-              streaming={false}
-              editing={false}
-              reactionOnly
-              onCancelEdit={() => {}}
-              onSaveEdit={() => {}}
-              theme={palette}
-            >
-              <MessageReactionPills
-                alwaysVisible
-                reactions={[{ emoji, count: 1, agentReacted: true }]}
-              />
-            </ChatMessageBubble>
-          )}
+          <ChatMessageBubble
+            role="assistant"
+            agentName="Jeeves"
+            text=""
+            streaming={false}
+            editing={false}
+            reactionOnly
+            onCancelEdit={() => {}}
+            onSaveEdit={() => {}}
+            theme={palette}
+          >
+            <MessageReactionPills
+              alwaysVisible
+              reactions={[{ emoji, count: 1, agentReacted: true }]}
+            />
+          </ChatMessageBubble>
         </div>
       </div>
     </ToastProvider>

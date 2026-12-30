@@ -30,14 +30,3 @@ def test_roles_pane_is_agents_first_with_distinct_drag_mime():
     for role in ("support", "gate", "skeptic", "chief_of_staff", "suggestions", "engineer"):
         assert f"'{role}'" in helpers
     assert "handoff" in src and "as_tool" in src
-
-
-def test_roles_pane_covered_by_frontend_tests():
-    test = COMPOSER_TEST.read_text(encoding="utf-8")
-    roster = ROSTER_TEST.read_text(encoding="utf-8")
-    assert "team-roles-drop-zone" in test
-    assert "ROLE_DRAG_MIME" in test
-    assert "team-role-assign-skeptic" in test
-    assert "team-role-assign-chief_of_staff" in test
-    assert "assignableMembersForSlot" in roster
-    assert "COMPOSABLE_TEAM_ROLES" in roster

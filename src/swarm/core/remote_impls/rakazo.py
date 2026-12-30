@@ -1,4 +1,4 @@
-"""#812 slice 5 — Rakazo impl bodies, moved verbatim out of
+"""slice 5 — Rakazo impl bodies, moved verbatim out of
 ``swarm.core.remotes``. References to other moved names go
 through ``R`` (the remotes module object) so monkeypatching on
 ``remotes`` still lands: behaviorally this is the same code.
@@ -76,7 +76,7 @@ def _rakazo_list(spec: RemoteSpec, timeout: float) -> OperateResult:
         bots = result.body.get("json") if isinstance(result.body, dict) else result.body
         count = len(bots) if isinstance(bots, list) else "?"
         return R.OperateResult(
-            remote="rakazo",
+            remote=spec.id,
             op="list",
             ok=True,
             detail=f"Rakazo listed {count} bot(s) via POST /rpc/bots/list",
@@ -85,7 +85,7 @@ def _rakazo_list(spec: RemoteSpec, timeout: float) -> OperateResult:
         )
     if result.status in R._AUTH:
         return R.OperateResult(
-            remote="rakazo",
+            remote=spec.id,
             op="list",
             ok=False,
             detail=(
@@ -99,7 +99,7 @@ def _rakazo_list(spec: RemoteSpec, timeout: float) -> OperateResult:
             gap="rakazo_rpc_requires_better_auth_session",
         )
     return R.OperateResult(
-        remote="rakazo",
+        remote=spec.id,
         op="list",
         ok=False,
         detail=result.error or f"Rakazo list failed (http {result.status})",
@@ -109,65 +109,137 @@ def _rakazo_list(spec: RemoteSpec, timeout: float) -> OperateResult:
     )
 
 
+def _body_object(result: HttpResult) -> dict[str, Any]:
+    body = result.body
+    if isinstance(body, dict) and isinstance(body.get("json"), dict):
+        return body["json"]
+    return {}
+
+
+def _accepted_without_reply(spec: RemoteSpec, receipt: dict[str, Any], detail: str,
+                            *, thread_id: str = "", status: int | None = None) -> OperateResult:
+    # The send has happened. A read failure is not a failed dispatch and must
+    # never encourage the user or caller to resend. The deterministic chat
+    # path renders this as a non-context transport/status event.
+    return R.OperateResult(
+        remote=spec.id, op="send", ok=False,
+        detail=f"Rakazo accepted the message, but {detail}. Check the original bot conversation; do not resend.",
+        http_status=status, data={**receipt, "thread_id": thread_id, "accepted": True},
+        gap="rakazo_reply_unconfirmed",
+    )
+
+
 def _rakazo_send(spec: RemoteSpec, prompt: str, target: str, timeout: float) -> OperateResult:
     if not prompt.strip():
-        return R.OperateResult(remote="rakazo", op="send", ok=False, detail="prompt is required")
+        return R.OperateResult(remote=spec.id, op="send", ok=False, detail="prompt is required")
     bot_id = (target or "").strip()
     if not bot_id:
-        listed = _rakazo_list(spec, timeout)
-        if not listed.ok:
-            return R.OperateResult(
-                remote="rakazo",
-                op="send",
-                ok=False,
-                detail="Need a Rakazo botId (or a working list). " + listed.detail,
-                http_status=listed.http_status,
-                data=listed.data,
-                gap=listed.gap,
-            )
-        bots = listed.data.get("json") if isinstance(listed.data, dict) else listed.data
-        if isinstance(bots, list) and bots and isinstance(bots[0], dict):
-            bot_id = str(bots[0].get("id") or "")
-        if not bot_id:
-            return R.OperateResult(
-                remote="rakazo",
-                op="send",
-                ok=False,
-                detail="Rakazo list returned no bot id; pass target=botId",
-                data=listed.data,
-            )
+        return R.OperateResult(
+            remote=spec.id, op="send", ok=False,
+            detail="Select a Rakazo bot before sending.", gap="rakazo_bot_required",
+        )
+    deadline = time.monotonic() + float(timeout)
     result = _rakazo_rpc(
         spec,
         "/rpc/threads/send",
         {"botId": bot_id, "text": prompt},
-        timeout,
+        max(0.01, min(float(timeout), 30.0)),
     )
     if result.status in R._UP:
-        return R.OperateResult(
-            remote="rakazo",
-            op="send",
-            ok=True,
-            detail=f"sent Rakazo thread via POST /rpc/threads/send (bot {bot_id})",
-            http_status=result.status,
-            data=result.body,
-        )
+        raw = _body_object(result)
+        if not (isinstance(raw.get("taskId"), str) and raw["taskId"] and
+                isinstance(raw.get("runId"), str) and raw["runId"] and
+                type(raw.get("seq")) is int and raw["seq"] >= 0):
+            return R.OperateResult(
+                spec.id, "send", False,
+                "Rakazo did not confirm an identifiable receipt. Check the original bot conversation; do not resend.",
+                http_status=result.status, gap="rakazo_send_unconfirmed",
+            )
+        receipt = {"task_id": raw["taskId"], "run_id": raw["runId"], "seq": raw["seq"]}
+        # The native RPC result is a receipt, never an assistant answer.
+        # Poll that bot's owned thread, on the same authenticated connection.
+        # Only persisted text from this exact run, bot, thread and after the
+        # receipt sequence may become conversation context.
+        thread_id = ""
+        while time.monotonic() < deadline:
+            R.raise_if_remote_cancelled()
+            remaining = deadline - time.monotonic()
+            snapshot_response = _rakazo_rpc(
+                spec, "/rpc/threads/get", {"botId": bot_id}, max(0.01, min(remaining, 15.0))
+            )
+            if snapshot_response.status not in R._UP:
+                return _accepted_without_reply(
+                    spec, receipt, "the original reply could not be read",
+                    thread_id=thread_id, status=snapshot_response.status,
+                )
+            snapshot = _body_object(snapshot_response)
+            sid = snapshot.get("threadId")
+            rows = snapshot.get("messages")
+            if (snapshot.get("botId") != bot_id or not isinstance(sid, str) or not sid or
+                    (thread_id and sid != thread_id) or not isinstance(rows, list)):
+                return _accepted_without_reply(
+                    spec, receipt, "the returned thread identity could not be verified",
+                    thread_id=thread_id, status=snapshot_response.status,
+                )
+            thread_id = sid
+            current = snapshot.get("run")
+            active = snapshot.get("activeRuns", [])
+            if not isinstance(active, list):
+                return _accepted_without_reply(spec, receipt, "the run status could not be verified",
+                                               thread_id=thread_id, status=snapshot_response.status)
+            matching = [run for run in [current, *active]
+                        if isinstance(run, dict) and run.get("id") == receipt["run_id"]]
+            states = {run.get("status") for run in matching if isinstance(run.get("status"), str)}
+            if states & {"failed", "cancelled"}:
+                return _accepted_without_reply(spec, receipt, "the native run did not complete",
+                                               thread_id=thread_id, status=snapshot_response.status)
+            if states & {"waiting_input", "waiting_takeover"}:
+                return _accepted_without_reply(spec, receipt, "the native run needs your input",
+                                               thread_id=thread_id, status=snapshot_response.status)
+            matched_messages: list[tuple[int, str]] = []
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                row_id = row.get("id")
+                if (not isinstance(row_id, str) or not row_id or row_id.startswith(("progress:", "subagent:"))
+                        or row.get("role") != "bot" or row.get("botId") != bot_id
+                        or row.get("threadId") != thread_id or row.get("runId") != receipt["run_id"]
+                        or type(row.get("seq")) is not int or row["seq"] <= receipt["seq"]):
+                    continue
+                blocks = row.get("blocks")
+                if not isinstance(blocks, list):
+                    continue
+                text = "\n".join(block["text"].strip() for block in blocks
+                                 if isinstance(block, dict) and block.get("kind") == "text"
+                                 and isinstance(block.get("text"), str) and block["text"].strip())
+                if text:
+                    matched_messages.append((row["seq"], text))
+            if matched_messages and (not matching or states == {"completed"}):
+                reply = "\n\n".join(text for _, text in sorted(set(matched_messages)))
+                return R.OperateResult(
+                    remote=spec.id, op="send", ok=True, detail=reply, http_status=snapshot_response.status,
+                    data={**receipt, "thread_id": thread_id, "accepted": True, "text": reply},
+                )
+            R.interruptible_sleep(min(0.4, max(0.0, deadline - time.monotonic())))
+        return _accepted_without_reply(spec, receipt, "the reply is still pending",
+                                       thread_id=thread_id, status=result.status)
     if result.status in R._AUTH:
         return R.OperateResult(
-            remote="rakazo",
-            op="send",
-            ok=False,
-            detail="Rakazo /rpc/threads/send requires Better Auth. Health still works without it.",
-            http_status=result.status,
-            data=result.body,
-            gap="rakazo_rpc_requires_better_auth_session",
+            remote=spec.id, op="send", ok=False,
+            detail="Rakazo refused access. Reconnect its Better Auth session in provider settings. Nothing was sent.",
+            http_status=result.status, gap="rakazo_rpc_requires_better_auth_session",
+            action=R._settings_action(spec.id),
+        )
+    if result.status is None:
+        return R.OperateResult(
+            spec.id, "send", False,
+            "Rakazo's send receipt was not received. Check the original bot conversation; do not resend.",
+            gap="rakazo_send_unconfirmed",
         )
     return R.OperateResult(
-        remote="rakazo",
+        remote=spec.id,
         op="send",
         ok=False,
         detail=R._unreachable_detail(result, "Rakazo send"),
         http_status=result.status,
-        data=result.body or result.text,
     )
-
-

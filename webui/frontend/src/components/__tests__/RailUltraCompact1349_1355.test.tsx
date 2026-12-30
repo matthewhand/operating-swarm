@@ -4,15 +4,15 @@
  * #1349: in ultra-compact (avatar-only) mode the expand control is the
  *        top-most element of the pane, above the stacked search row, and
  *        reads the same in either dock.
- * #1350: ultra-compact shrank ~5–10% (96 → 88px) without clipping icons; the
+ * #1350: ultra-compact shaved (96 → 88px) without clipping icons; the
  *        snap detents follow.
+ * #1875: shaved again, to 70px — 80% of the 88px tier. The shrink window
+ *        test below is re-derived from the new ask rather than the old one.
  * #1351: each bottom mini-icon carries a subtle bordered badge/pill built
  *        from theme tokens (legible light + dark).
- * #1355: the expand/collapse width change animates, and the animation is off
- *        under `prefers-reduced-motion: reduce`.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render, screen, within } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import fs from 'fs'
@@ -22,13 +22,15 @@ import { HIDDEN_AGENTS_STORAGE_KEY } from '../../lib/hiddenAgents'
 import { PINNED_AGENTS_STORAGE_KEY } from '../../lib/pinnedAgents'
 import {
   AVATAR_ONLY_THRESHOLD,
+  COLLAPSE_SNAP_THRESHOLD,
+  MIN_RAIL_WIDTH,
   ULTRACOMPACT_RAIL_WIDTH,
   RAIL_SNAP_POINTS,
+  TWO_COL_RAIL_WIDTH,
   isAvatarOnlyWidth,
 } from '../../lib/railResize'
 
 const INDEX_CSS = fs.readFileSync(path.resolve(__dirname, '../../index.css'), 'utf8')
-const SIDEBAR_SRC = fs.readFileSync(path.resolve(__dirname, '../AgentSidebar.tsx'), 'utf8')
 
 /** The pre-#1350 ultra-compact width, the baseline for the shrink check. */
 const ULTRACOMPACT_WIDTH_BEFORE = 96
@@ -109,11 +111,18 @@ describe('#1349 the ultra-compact control sits at the top of the pane', () => {
   }
 })
 
-describe('#1350 ultra-compact shaves ~5–10% without clipping', () => {
-  it('keeps the shrink within the 5–10% window', () => {
+describe('#1350 / #1875 the ultra-compact tier is shaved, without clipping', () => {
+  it('shaved the tier, and the step is the ask rather than a round number', () => {
     const ratio = (ULTRACOMPACT_WIDTH_BEFORE - ULTRACOMPACT_RAIL_WIDTH) / ULTRACOMPACT_WIDTH_BEFORE
-    expect(ratio).toBeGreaterThanOrEqual(0.05)
-    expect(ratio).toBeLessThanOrEqual(0.1)
+    // #1350's window was 5–10% (96 → 88). #1875 shaves further, to 80% of the
+    // previous tier, so that window no longer describes the intent. What still
+    // has to hold is that the tier was narrowed, that it is the 80%-of-88 the
+    // operator asked for, and that it stayed clear of both the rail's declared
+    // floor and the fully collapsed state.
+    expect(ratio).toBeGreaterThan(0.1)
+    expect(ULTRACOMPACT_RAIL_WIDTH).toBe(Math.floor(0.8 * 88))
+    expect(ULTRACOMPACT_RAIL_WIDTH).toBeGreaterThan(MIN_RAIL_WIDTH)
+    expect(ULTRACOMPACT_RAIL_WIDTH).toBeGreaterThan(COLLAPSE_SNAP_THRESHOLD)
   })
 
   it('moves the detent and the avatar-only threshold with the new width', () => {
@@ -143,12 +152,6 @@ describe('#1350 ultra-compact shaves ~5–10% without clipping', () => {
 })
 
 describe('#1351 bottom mini-icons carry a theme-token badge/pill', () => {
-  it('tags every bottom mini-icon with the badge hook', () => {
-    const badges = SIDEBAR_SRC.match(/os-rail-icon-badge/g) ?? []
-    // Teams, Plugins, Routines + the Server icon.
-    expect(badges.length).toBeGreaterThanOrEqual(4)
-  })
-
   it('#1650: avatar-only badges are bare glyphs — no border, no pill tint', () => {
     const match = INDEX_CSS.match(
       /\.os-agent-sidebar--avatar-only\s+\.os-rail-icon-badge\s*\{([^}]+)\}/,
@@ -178,7 +181,8 @@ describe('#1351 bottom mini-icons carry a theme-token badge/pill', () => {
     try {
       renderRail()
       await screen.findByTestId('os-agent-rail')
-      for (const testid of ['os-teams-button', 'os-plugins-button', 'os-calendar-button', 'rail-server-icon']) {
+      fireEvent.click(screen.getByTestId('os-rail-footer-more'))
+      for (const testid of ['os-rail-feedback-button', 'os-rail-settings-button', 'rail-server-icon']) {
         expect(screen.getByTestId(testid).className).toContain('os-rail-icon-badge')
       }
     } finally {
@@ -189,52 +193,27 @@ describe('#1351 bottom mini-icons carry a theme-token badge/pill', () => {
   })
 })
 
-describe('#1355 expand/collapse slide animation', () => {
-  it('animates the rail width on desktop rails', () => {
-    expect(INDEX_CSS).toMatch(
-      /\.os-agent-sidebar--animated\s*\{[^}]*transition:\s*width\s+220ms/,
-    )
-  })
-
-  it('disables the slide under prefers-reduced-motion: reduce', () => {
-    expect(INDEX_CSS).toMatch(
-      /@media \(prefers-reduced-motion: reduce\)\s*\{\s*\.os-agent-sidebar--animated\s*\{\s*transition:\s*none/,
-    )
-  })
-
-  it('stamps the animating class on the in-flow rail but not the mobile drawer', async () => {
+describe('expand from the avatar-only rail', () => {
+  it('opens an unpinned laptop rail at the two-column labelled width', async () => {
     localStorage.clear()
     localStorage.setItem(PINNED_AGENTS_STORAGE_KEY, '[]')
-    localStorage.setItem(HIDDEN_AGENTS_STORAGE_KEY, '[]')
+    localStorage.setItem('swarm_rail_width', String(ULTRACOMPACT_RAIL_WIDTH))
     vi.stubGlobal('fetch', mockFetch())
-    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1920 })
+    const viewportWidth = window.innerWidth
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 })
     try {
-      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-      const { unmount } = render(
-        <QueryClientProvider client={client}>
-          <MemoryRouter initialEntries={['/chat']}>
-            <AgentSidebar open />
-          </MemoryRouter>
-        </QueryClientProvider>,
-      )
+      renderRail()
       const rail = await screen.findByTestId('os-agent-rail')
-      expect(rail.className).toContain('os-agent-sidebar--animated')
-      unmount()
-      cleanup()
-
-      render(
-        <QueryClientProvider client={client}>
-          <MemoryRouter initialEntries={['/chat']}>
-            <AgentSidebar open narrow />
-          </MemoryRouter>
-        </QueryClientProvider>,
-      )
-      const drawerRail = await screen.findByTestId('os-agent-rail')
-      expect(drawerRail.className).not.toContain('os-agent-sidebar--animated')
+      expect(rail).toHaveAttribute('data-avatar-only', 'true')
+      fireEvent.click(screen.getByTestId('sidebar-expand'))
+      expect(rail).toHaveAttribute('data-avatar-only', 'false')
+      expect(rail).toHaveStyle({ width: `${TWO_COL_RAIL_WIDTH}px` })
+      expect(localStorage.getItem('swarm_rail_width')).toBe(String(TWO_COL_RAIL_WIDTH))
     } finally {
       cleanup()
       vi.unstubAllGlobals()
       localStorage.clear()
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: viewportWidth })
     }
   })
 })

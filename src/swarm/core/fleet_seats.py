@@ -1,4 +1,4 @@
-"""Named fleet seats: agent id → matching tool → assigned project (Issue #162).
+"""Named fleet seats: agent id → matching tool → assigned project.
 
 Mirrors Grok Bot / CLI-proxy fleet shape inside open-swarm instead of
 parallel poly-seats. Reuses ``agent_settings`` folder binding and
@@ -31,7 +31,7 @@ SCHEMA = 1
 ENV_SEATS_PATH = "SWARM_FLEET_SEATS_PATH"
 PASS_MARKER = "_fleet_seat_pass.txt"
 
-# Talk-to short names already used by software_dev (Issue #162 Success 1).
+# Talk-to short names already used by software_dev (Success 1).
 SHORT_SEATS: frozenset[str] = frozenset(
     {"cos", "engineer", "skeptic", "coding-requirements-gate"}
 )

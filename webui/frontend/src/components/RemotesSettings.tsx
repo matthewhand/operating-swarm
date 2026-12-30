@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import type { ReactElement } from 'react'
-import { filterRemoteSessionRows, sessionsFromOperateResult } from '../lib/remoteSessions'
+import { filterRemoteSessionRows, remoteAgentsFromOperate, remoteListsSessions, sessionsFromOperateResult } from '../lib/remoteSessions'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertCircle, Plus, Server } from 'lucide-react'
 import { Alert, Button, Input, Select, Textarea, useToast } from './DaisyUI'
@@ -20,7 +20,9 @@ import {
   type RemoteRoutine,
 } from '../lib/api'
 import { isOpenMousBotKind, OPENMOUSBOT_LABEL, remoteKindLabel } from '../lib/remoteKinds'
-import { herdrLocationLabel, isHerdrKind } from '../lib/remotes'
+import { herdrLocationLabel, isHerdrKind, isOrcaKind, isSendEligible } from '../lib/remotes'
+import OpenMousBotThreads from './OpenMousBotThreads'
+import OrcaChat from './OrcaChat'
 
 export const REMOTES_QUERY_KEY = ['remotes-list'] as const
 
@@ -130,6 +132,7 @@ export function AddRemoteForm({
   const [sshIdentityEnv, setSshIdentityEnv] = useState('')
   const [sshAgent, setSshAgent] = useState(true)
   const herdr = isHerdrKind(kind)
+  const orca = isOrcaKind(kind)
 
   const addMutation = useMutation({
     mutationFn: () =>
@@ -139,7 +142,9 @@ export function AddRemoteForm({
         // #503: an optional human name makes two instances of one kind
         // distinguishable in the picker/rail without editing config JSON.
         ...(title.trim() ? { title: title.trim() } : {}),
-        ...(herdr
+        ...(orca
+          ? {}
+          : herdr
           ? {
               herdr_mode: herdrMode,
               ...(herdrMode === 'local' && baseUrl.trim() ? { base_url: baseUrl.trim() } : {}),
@@ -157,10 +162,18 @@ export function AddRemoteForm({
             }),
       }),
     onSuccess: (remote) => {
-      queryClient.setQueryData(REMOTES_QUERY_KEY, (prev: { object?: string; kinds?: RemoteKind[]; data?: RemoteConnection[] } | undefined) => {
+      queryClient.setQueryData(REMOTES_QUERY_KEY, (prev: { object?: string; kinds?: RemoteKind[]; configured?: RemoteConnection[]; data?: RemoteConnection[] } | undefined) => {
         const kinds = prev?.kinds ?? []
         const data = [...(prev?.data ?? []).filter((row) => row.id !== remote.id), remote]
-        return { object: 'list' as const, kinds, data }
+        const configured = Array.isArray(prev?.configured)
+          ? [...prev.configured.filter((row) => row.id !== remote.id), remote]
+          : undefined
+        return {
+          object: 'list' as const,
+          kinds,
+          ...(configured ? { configured } : {}),
+          data,
+        }
       })
       queryClient.invalidateQueries({ queryKey: REMOTES_QUERY_KEY })
       success('Remote added', remoteKindLabel(remote.id, remote.label))
@@ -173,21 +186,43 @@ export function AddRemoteForm({
 
   const [testResult, setTestResult] = useState<RemoteHealthResult | null>(null)
   const [isTesting, setIsTesting] = useState(false)
+  const mountedRef = useRef(true)
+  const testSeqRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      testSeqRef.current += 1
+    }
+  }, [])
+
+  useEffect(() => {
+    testSeqRef.current += 1
+    setTestResult(null)
+    setIsTesting(false)
+  }, [kind, remoteId, baseUrl, apiKeyEnv, herdrMode, sshTarget, sshIdentityEnv, sshAgent])
 
   const handleTestConnection = async () => {
+    const seq = ++testSeqRef.current
     setIsTesting(true)
     setTestResult(null)
     try {
       const res = await testRemoteCandidate({
         kind,
         id: remoteId.trim() || undefined,
-        base_url: baseUrl.trim() || undefined,
-        api_key_env: apiKeyEnv.trim() || undefined,
+        ...(orca
+          ? {}
+          : {
+              base_url: baseUrl.trim() || undefined,
+              api_key_env: apiKeyEnv.trim() || undefined,
+            }),
         herdr_mode: herdr ? herdrMode : undefined,
         ssh_target: herdr && herdrMode === 'ssh' ? sshTarget.trim() : undefined,
         ssh_identity_env: herdr && herdrMode === 'ssh' && sshIdentityEnv.trim() ? sshIdentityEnv.trim() : undefined,
         ssh_agent: herdr && herdrMode === 'ssh' ? sshAgent : undefined,
       })
+      if (!mountedRef.current || seq !== testSeqRef.current) return
       setTestResult(res)
       if (res.ok) {
         success('Connection test passed', res.detail || `${res.latency_ms ?? 0}ms latency`)
@@ -195,6 +230,7 @@ export function AddRemoteForm({
         error('Connection test failed', res.detail || 'Endpoint unreachable')
       }
     } catch (err) {
+      if (!mountedRef.current || seq !== testSeqRef.current) return
       const msg = err instanceof Error ? err.message : String(err)
       setTestResult({
         remote: remoteId.trim() || kind,
@@ -204,7 +240,9 @@ export function AddRemoteForm({
       })
       error('Connection test error', msg)
     } finally {
-      setIsTesting(false)
+      if (mountedRef.current && seq === testSeqRef.current) {
+        setIsTesting(false)
+      }
     }
   }
 
@@ -220,6 +258,8 @@ export function AddRemoteForm({
         <p className="mt-1 text-sm text-base-content/70">
           {herdr
             ? 'Herdr is SSH-shaped — not an HTTP remote like OpenMousBot, Hermes, or Rakazo. Local talks to Herdr on this host (no SSH). Remote SSHs to that Herdr host, then uses Herdr’s CLIs there.'
+            : orca
+            ? 'Swarm uses the host-resolved orca-ide CLI for read-only inventory. Chat access requires a local chat assigned to your account.'
             : 'Pick a kind, then enter a base URL and an optional api-key-env name (placeholder only — never paste a token).'}
         </p>
       </div>
@@ -307,6 +347,16 @@ export function AddRemoteForm({
             </>
           )}
         </>
+      ) : orca ? (
+        <Input
+          label="Name (optional)"
+          name="remote-title"
+          value={title}
+          onChange={(event) => setTitle(event.target.value)}
+          placeholder="e.g. Local Orca"
+          autoComplete="off"
+          spellCheck={false}
+        />
       ) : (
         <>
           <Input
@@ -373,8 +423,14 @@ export function AddRemoteForm({
   )
 }
 
-export function botsFromOperate(result: RemoteOperateResult | undefined): Array<{ id: string; name?: string }> {
+export function botsFromOperate(result: RemoteOperateResult | undefined, kind = ''): Array<{ id: string; name?: string }> {
   if (!result?.data) return []
+  if (kind.trim().toLowerCase() === 'rakazo') {
+    const rakazoRows = remoteAgentsFromOperate(result.data, 'rakazo')
+    if (rakazoRows.length > 0) {
+      return rakazoRows.map((row) => ({ id: row.id, name: row.label }))
+    }
+  }
   const sessions = sessionsFromOperateResult(result)
   if (sessions.length > 0) {
     return sessions.map((row) => ({ id: row.id, name: row.title }))
@@ -456,7 +512,7 @@ export function humanizeCron(cron: string): string {
   return cron
 }
 
-export function RemoteOperatePane({ remote }: { remote: RemoteConnection }) {
+export function RemoteOperatePane({ remote,connectionOnly=false,canConfigure=true }: { remote: RemoteConnection;connectionOnly?:boolean;canConfigure?:boolean }) {
   const { error, success } = useToast()
   const queryClient = useQueryClient()
   const label = remoteKindLabel(remote.id, remote.label || remote.title)
@@ -473,12 +529,24 @@ export function RemoteOperatePane({ remote }: { remote: RemoteConnection }) {
       error('Rename failed', err.message)
     },
   })
-  const isOmb = isOpenMousBotKind(remote.id)
-  const isHerdr = isHerdrKind(remote.id)
-  // Herdr's send hard-requires a target (src/swarm/core/remotes.py), so Send
-  // mirrors the Interrogate CLI guard beside it. Other kinds keep Send enabled:
-  // an empty target is legal for them (e.g. OMB creates a bot when none exist).
-  const requiresTarget = isHerdr
+  const [connectionDraft,setConnectionDraft]=useState<{base_url:string;api_key_env:string}|null>(null)
+  const configureMutation=useMutation({
+    mutationFn:()=>patchRemote(remote.id,{
+      ...connectionDraft && connectionDraft.base_url!==remote.base_url ? {base_url:connectionDraft.base_url.trim()}:{},
+      ...connectionDraft && connectionDraft.api_key_env!==(remote.api_key_env||'') ? {api_key_env:connectionDraft.api_key_env.trim()}:{},
+    }),
+    onSuccess:()=>{setConnectionDraft(null);void queryClient.invalidateQueries({queryKey:REMOTES_QUERY_KEY});void queryClient.invalidateQueries({queryKey:['configured-remotes']});success('Connection saved','')},
+    onError:(err:Error)=>error('Could not save connection',err.message),
+  })
+  const isOmb = isOpenMousBotKind(remote.kind || '') || isOpenMousBotKind(remote.id)
+  const isHerdr = isHerdrKind(remote.kind?.trim() || remote.id)
+  const isOrca = isOrcaKind(remote.kind || remote.id)
+  const canList = !connectionOnly && remote.capabilities?.list !== false
+  const canSend = isSendEligible(remote)
+  const remoteKind = remote.kind || remote.id
+  const diagnosticUnavailable = ['trueforge', 'openmuse'].includes(remoteKind)
+  const isSessionsRemote = remoteListsSessions(remote)
+  const requiresListedTarget = isSessionsRemote || isOmb
   // #453 follow-up, browser-verified on the LAN app: switching the Remote
   // picker reused this component instance (same element type, same position),
   // so `listed`, `botId`, and the target adopted from them survived the switch.
@@ -488,13 +556,22 @@ export function RemoteOperatePane({ remote }: { remote: RemoteConnection }) {
   // response out of the pane regardless: a target list from one remote is never
   // a valid target for another.
   const belongsHere = (result: { remote?: string }) => result.remote === remote.id
-  const hasRoutines = Boolean(remote.capabilities?.routines)
+  const hasRoutines = !connectionOnly && Boolean(remote.capabilities?.routines)
   const [health, setHealth] = useState<RemoteHealthResult | null>(null)
   const [listed, setListed] = useState<RemoteOperateResult | null>(null)
   const [sent, setSent] = useState<RemoteOperateResult | null>(null)
-  const [interrogated, setInterrogated] = useState<RemoteOperateResult | null>(null)
   const [botId, setBotId] = useState('')
-  const [prompt, setPrompt] = useState('')
+  const [nativeLocked, setNativeLocked] = useState(false)
+  // A draft belongs to the recipient it was written for, even after
+  // refreshing a roster or returning from another bot.
+  const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const draftKey = JSON.stringify([remote.id, botId.trim()])
+  const prompt = drafts[draftKey] ?? ''
+  const setPrompt = (text: string) => setDrafts(previous => ({ ...previous, [draftKey]: text }))
+  const selectBot = (id: string) => {
+    setBotId(id)
+    setSent(null)
+  }
   const [sessionQuery, setSessionQuery] = useState('')
 
   const routinesQuery = useQuery({
@@ -520,12 +597,10 @@ export function RemoteOperatePane({ remote }: { remote: RemoteConnection }) {
   })
 
   const listMutation = useMutation({
-    mutationFn: () => operateRemote(remote.id, { op: 'list' }, { timeoutMs: OPERATE_LIST_TIMEOUT_MS }),
+    mutationFn: () => isHerdr ? operateRemote(remote.id,{op:'herdr-native-catalog',machine_id:'local'},{timeoutMs:OPERATE_LIST_TIMEOUT_MS}) : operateRemote(remote.id, { op: 'list' }, { timeoutMs: OPERATE_LIST_TIMEOUT_MS }),
     onSuccess: (result) => {
       if (!belongsHere(result)) return
       setListed(result)
-      const bots = botsFromOperate(result)
-      if (!botId && bots[0]?.id) setBotId(bots[0].id)
     },
     onError: (err: Error) => {
       setListed({
@@ -537,14 +612,9 @@ export function RemoteOperatePane({ remote }: { remote: RemoteConnection }) {
     },
   })
 
-  // #453: the pane used to open with no target, and `botId` was only ever filled
-  // by an explicit List — so the first Send could never succeed and the operator
-  // got "target is required" after a round trip. List once on mount so the pane
-  // starts from the real target set. A remote with an empty list leaves Send
-  // disabled below rather than failing later.
   const autoListedRef = useRef(false)
   useEffect(() => {
-    if (autoListedRef.current) return
+    if (!canList || autoListedRef.current) return
     autoListedRef.current = true
     listMutation.mutate()
     // Mount-only. Depending on the mutation identity would re-list on every
@@ -552,28 +622,12 @@ export function RemoteOperatePane({ remote }: { remote: RemoteConnection }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  const interrogateMutation = useMutation({
-    mutationFn: () =>
-      operateRemote(remote.id, { op: 'interrogate', target: botId.trim() }, { timeoutMs: 12000 }),
-    onSuccess: (result) => {
-      if (belongsHere(result)) setInterrogated(result)
-    },
-    onError: (err: Error) => {
-      setInterrogated({
-        remote: remote.id,
-        op: 'interrogate',
-        ok: false,
-        detail: err.message || 'interrogate failed',
-      })
-    },
-  })
-
   const sendMutation = useMutation({
     mutationFn: () =>
       operateRemote(
         remote.id,
         {
-          op: 'send',
+          op: remoteKind === 'hermes' ? 'diagnostic-send' : 'send',
           prompt: prompt.trim(),
           target: botId.trim(),
           session_id: botId.trim() || undefined,
@@ -594,7 +648,12 @@ export function RemoteOperatePane({ remote }: { remote: RemoteConnection }) {
     },
   })
 
-  const bots = useMemo(() => botsFromOperate(listed ?? undefined), [listed])
+  const bots = useMemo(() => botsFromOperate(listed ?? undefined, remote.kind || remote.id), [listed, remote.kind, remote.id])
+  const herdrMachines = isHerdr && listed?.ok && listed.remote===remote.id && listed.data && typeof listed.data==='object' && Array.isArray((listed.data as {machines?:unknown}).machines) ? (listed.data as {machines:{id:string;label:string}[]}).machines : []
+  const validTarget = Boolean(botId.trim()) && (
+    !requiresListedTarget || (listed?.ok && !listMutation.isPending && bots.some(bot => bot.id === botId.trim()))
+  )
+  const sendBlocked = !validTarget || sendMutation.isPending || nativeLocked || diagnosticUnavailable
   const visibleBots = useMemo(
     () =>
       filterRemoteSessionRows(
@@ -603,7 +662,6 @@ export function RemoteOperatePane({ remote }: { remote: RemoteConnection }) {
       ).map((row) => ({ id: row.id, name: row.title !== row.id ? row.title : undefined })),
     [bots, sessionQuery],
   )
-  const isSessionsRemote = Boolean(remote.capabilities?.sessions) || ['anythingllm', 'openwebui', 'flowise', 'n8n'].includes(remote.id)
   const healthTone =
     health?.state === 'UP' ? 'success' : health?.state === 'DOWN' ? 'warning' : health ? 'info' : undefined
 
@@ -613,13 +671,13 @@ export function RemoteOperatePane({ remote }: { remote: RemoteConnection }) {
         <div className="flex items-start justify-between gap-2">
           <h4 className="text-lg font-semibold">{label}</h4>
           {/* #503: name an instance in the product — no config-JSON hand-editing. */}
-          <button
+          {canConfigure && <button
             type="button"
             className="btn btn-ghost btn-xs"
             onClick={() => setNameDraft(remote.title || '')}
           >
             Rename
-          </button>
+          </button>}
         </div>
         {nameDraft !== null && (
           <form
@@ -651,13 +709,23 @@ export function RemoteOperatePane({ remote }: { remote: RemoteConnection }) {
         <p className="mt-1 text-sm text-base-content/70">
           {isHerdr
             ? herdrLocationLabel(remote)
+            : isOrca
+            ? remote.host_label || 'Local Orca (read-only metadata)'
             : `${remote.base_url || 'No base URL'}${remote.api_key_env ? ` · env ${remote.api_key_env}` : ''}`}
         </p>
-        <ApiKeyInfo remote={remote} />
+        {connectionOnly && canConfigure && !isHerdr && !isOrca && <Button type="button" size="xs" variant="ghost"
+          onClick={()=>setConnectionDraft({base_url:remote.base_url,api_key_env:remote.api_key_env||''})}>Edit connection</Button>}
+        {connectionDraft && <form aria-label="Edit connection" className="space-y-2" onSubmit={event=>{event.preventDefault();configureMutation.mutate()}}>
+          <Input label="Base URL" name="remote-edit-base-url" value={connectionDraft.base_url} onChange={event=>setConnectionDraft({...connectionDraft,base_url:event.target.value})} />
+          <Input label="API key environment name" name="remote-edit-key-env" value={connectionDraft.api_key_env} onChange={event=>setConnectionDraft({...connectionDraft,api_key_env:event.target.value})} autoComplete="off" />
+          <Button type="submit" size="sm" loading={configureMutation.isPending} disabled={!connectionDraft.base_url.trim()||(!connectionDraft.api_key_env.trim()&&Boolean(remote.api_key_env))||(connectionDraft.base_url===remote.base_url&&connectionDraft.api_key_env===(remote.api_key_env||''))}>Save connection</Button>
+          <Button type="button" size="sm" variant="ghost" onClick={()=>setConnectionDraft(null)}>Cancel</Button>
+        </form>}
+        {!isOrca && <ApiKeyInfo remote={remote} />}
         {isHerdr ? (
           <p className="mt-1 text-sm text-base-content/70">
             Remote Herdr is SSH-shaped — not an HTTP remote like OpenMousBot / Hermes / Rakazo.
-            Health, list, send, and interrogate go to Herdr on that host (then its CLIs).
+            Read-only native machines and terminal tabs are available. Open Herdr from the rail and use History; prompt sending is not supported.
           </p>
         ) : null}
       </div>
@@ -670,27 +738,18 @@ export function RemoteOperatePane({ remote }: { remote: RemoteConnection }) {
           loading={healthMutation.isPending}
           onClick={() => healthMutation.mutate()}
         >
-          Health
+          Check connection
         </Button>
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          loading={listMutation.isPending}
-          onClick={() => listMutation.mutate()}
-        >
-          {isOmb ? 'List bots' : isHerdr ? 'List CLIs' : 'List'}
-        </Button>
-        {isHerdr ? (
+        {canList ? (
           <Button
             type="button"
             variant="outline"
             size="sm"
-            loading={interrogateMutation.isPending}
-            disabled={!botId.trim()}
-            onClick={() => interrogateMutation.mutate()}
+            loading={listMutation.isPending}
+            disabled={nativeLocked || (isOmb && sendMutation.isPending)}
+            onClick={() => listMutation.mutate()}
           >
-            Interrogate CLI
+            {isOmb ? 'List bots' : isHerdr ? 'List machines' : 'List'}
           </Button>
         ) : null}
       </div>
@@ -702,18 +761,22 @@ export function RemoteOperatePane({ remote }: { remote: RemoteConnection }) {
         >
           <div className="space-y-1 text-sm">
             <p>
-              <span className="font-medium">{health.state}</span>
-              {health.ok ? '' : ' — report, not a crash'}
+              <span className="font-medium">Connection {health.state}</span>
             </p>
             <p className="text-base-content/70">{health.detail}</p>
+            {!connectionOnly&&canSend&&<p>Sending depends on the selected target and its permissions.</p>}
           </div>
         </Alert>
       )}
 
-      {listed && (
+      {listed && isHerdr && (
+        <div className="space-y-2"><p className="text-sm font-medium">Native machines{listed.ok ? ` (${herdrMachines.length})` : ' unavailable'}</p>
+        {herdrMachines.length>0?<ul className="space-y-1 text-sm">{herdrMachines.map(machine=><li key={machine.id}>{machine.label}</li>)}</ul>:<p className="text-sm">{listed.detail}</p>}</div>
+      )}
+      {listed && !isHerdr && (
         <div className="space-y-2">
           <p className="text-sm font-medium">
-            {isOmb ? 'Bots' : isHerdr ? 'CLIs / panes' : isSessionsRemote ? 'Sessions' : 'List'}
+            {isOmb ? 'Bots' : isHerdr ? 'CLIs / panes' : isSessionsRemote ? 'Sessions' : 'List'}{listed.ok ? ` (${bots.length})` : ' unavailable'}
           </p>
           {listed.ok && bots.length > 5 ? (
             <Input
@@ -737,10 +800,11 @@ export function RemoteOperatePane({ remote }: { remote: RemoteConnection }) {
                         ? 'border-primary bg-primary/10'
                         : 'border-base-300 bg-base-200/60'
                     }`}
-                    onClick={() => setBotId(bot.id)}
+                    aria-pressed={botId === bot.id}
+                    disabled={sendMutation.isPending || nativeLocked}
+                    onClick={() => selectBot(bot.id)}
                   >
-                    {bot.id}
-                    {bot.name ? ` · ${bot.name}` : ''}
+                    <span className="block truncate" title={bot.id}>{bot.name || bot.id}</span>
                   </button>
                 </li>
               ))}
@@ -757,50 +821,72 @@ export function RemoteOperatePane({ remote }: { remote: RemoteConnection }) {
         </div>
       )}
 
-      <form
-        className="space-y-3"
-        onSubmit={(event) => {
-          event.preventDefault()
-          sendMutation.mutate()
-        }}
-      >
-        <Input
-          label={isOmb ? 'Bot id' : isHerdr ? 'CLI / pane' : 'Target'}
-          name="remote-bot-id"
-          value={botId}
-          onChange={(event) => setBotId(event.target.value)}
-          placeholder={isOmb ? 'bot id' : isHerdr ? 'w3:p1 or grok' : 'optional target'}
-          autoComplete="off"
-          spellCheck={false}
-        />
-        <Textarea
-          label="Message"
-          name="remote-send-prompt"
-          value={prompt}
-          onChange={(event) => setPrompt(event.target.value)}
-          placeholder="Message to send"
-          rows={3}
-          required
-        />
-        <Button
-          type="submit"
-          variant="primary"
-          size="sm"
-          loading={sendMutation.isPending}
-          disabled={requiresTarget && !botId.trim()}
+      {!connectionOnly && (isOrca ? (
+        remote.assigned_chats?.length ? (
+          <OrcaChat key={remote.id} remoteId={remote.id} chats={remote.assigned_chats} />
+        ) : (
+          <p className="text-sm text-base-content/70">
+            No Orca chats are assigned to your account. Ask your Swarm administrator to assign a local Orca chat.
+          </p>
+        )
+      ) : canSend && diagnosticUnavailable ? (
+        <p className="text-sm">Diagnostic send is unavailable for this provider because a rejected target can create a new conversation. Use the provider's chat or task view.</p>
+      ) : canSend ? (
+        <form aria-label="Diagnostic send"
+          className="space-y-3"
+          onSubmit={(event) => {
+            event.preventDefault()
+            if (!sendBlocked && prompt.trim()) sendMutation.mutate()
+          }}
         >
-          Send
-        </Button>
-      </form>
+          <p className="text-sm font-semibold">Diagnostic send</p>
+          <p className="text-sm">Choose a test target and enter a short test message. This sends to the selected remote.</p>
+          <Input
+            label={isOmb ? 'Bot id' : isHerdr ? 'CLI / pane' : 'Target'}
+            name="remote-bot-id"
+            value={botId}
+            disabled={sendMutation.isPending || nativeLocked}
+            onChange={(event) => selectBot(event.target.value)}
+            readOnly={requiresListedTarget}
+            placeholder={requiresListedTarget ? 'Select a target above' : 'Enter an explicit target'}
+            autoComplete="off"
+            spellCheck={false}
+          />
+          <Textarea
+            label="Test message"
+            name="remote-send-prompt"
+            value={prompt}
+            onChange={(event) => setPrompt(event.target.value)}
+            placeholder="Message to send"
+            rows={3}
+            required
+          />
+          <Button
+            type="submit"
+            variant="primary"
+            size="sm"
+            loading={sendMutation.isPending}
+            disabled={sendBlocked || !prompt.trim()}
+          >
+            Send test message
+          </Button>
+        </form>
+      ) : (
+        <p className="text-xs text-base-content/65">
+          {isHerdr ? 'Native terminal is read-only; no prompt controls are available.' : 'Read-only local metadata connection; chat dispatch is not supported.'}
+        </p>
+      ))}
 
-      {interrogated && (
-        <Alert type={interrogated.ok ? 'success' : 'warning'} icon={<AlertCircle className="h-5 w-5" />}>
-          <span className="text-sm">{interrogated.detail}</span>
-        </Alert>
-      )}
-      {sent && (
+      {!connectionOnly && isOmb && canSend && (validTarget || listMutation.isPending || nativeLocked) && botId.trim() ? (
+        <fieldset disabled={sendMutation.isPending || listMutation.isPending} className="min-w-0">
+          <OpenMousBotThreads key={JSON.stringify([remote.id, botId.trim()])}
+            remoteId={remote.id} botId={botId.trim()} onLockChange={setNativeLocked} />
+        </fieldset>
+      ) : null}
+
+      {!connectionOnly && sent && (
         <Alert type={sent.ok ? 'success' : 'warning'} icon={<AlertCircle className="h-5 w-5" />}>
-          <span className="text-sm">{sent.detail}</span>
+          <span className="text-sm">Diagnostic {sent.ok ? 'accepted' : 'failed'} for {botId}. {sent.detail}</span>
         </Alert>
       )}
 

@@ -19,7 +19,7 @@ import logging
 from typing import Any, ClassVar
 
 from swarm.blueprints.common import cli_fusion_support as support
-from swarm.blueprints.common.cli_deliberation_base import CliDeliberationBase
+from swarm.core.kind_bases import CliKindBase
 from swarm.core.cli_adapter import CliAdapterRegistry
 from swarm.core.consensus import safe_json
 
@@ -51,7 +51,7 @@ overlap or contradiction. Return only the combined answer.
 """
 
 
-class CliMapBlueprint(CliDeliberationBase):
+class CliMapBlueprint(CliKindBase):
     """Plan → map across workers → reduce."""
 
     metadata: ClassVar[dict[str, Any]] = {
@@ -71,43 +71,64 @@ class CliMapBlueprint(CliDeliberationBase):
 
     def __init__(self, blueprint_id: str = "cli_map", config=None, config_path=None, **kwargs):
         super().__init__(blueprint_id, config=config, config_path=config_path, **kwargs)
+        self._params: dict[str, Any] = {}
+
+    def set_params(self, params: dict[str, Any] | None) -> None:
+        self._params = dict(params or {})
 
     def _resolve(
         self, params: dict[str, Any], registry: CliAdapterRegistry
     ) -> tuple[str | None, list[str], str | None]:
         """Resolve (planner, workers, reducer), falling back to cli_fusion config."""
-        mc = self.get_strategy_config("cli_map")
-        default_cli = self.get_default_cli()
+        mc = (self._config or {}).get("cli_map") or {}
+        fusion = (self._config or {}).get("cli_fusion") or {}
 
-        planner = params.get("planner") or mc.get("planner") or default_cli
-        reducer = params.get("reducer") or mc.get("reducer") or default_cli
-        workers = params.get("workers") or mc.get("workers")
-        if not workers:
-            single = params.get("worker") or mc.get("worker")
-            if single:
-                workers = [single]
-            else:
-                preset = self.get_fusion_preset()
-                workers = preset.get("panel") or registry.available() or registry.names()
+        planner = params.get("planner") or mc.get("planner") or fusion.get("default_cli")
+        reducer = params.get("reducer") or mc.get("reducer") or fusion.get("default_cli")
+        if "workers" in params:
+            workers = params["workers"]
+        elif "worker" in params:
+            workers = [params["worker"]] if params["worker"] else []
+        else:
+            workers = mc.get("workers")
+            if not workers:
+                single = mc.get("worker")
+                if single:
+                    workers = [single]
+                else:
+                    preset = (fusion.get("presets") or {}).get(fusion.get("default_preset")) or {}
+                    workers = preset.get("panel") or []
 
         known = set(registry.names())
-        workers = [w for w in (workers or []) if w in known]
+        workers = [w for w in workers if w in known] if isinstance(workers, list) else []
         if planner and planner not in known:
             planner = None
         if reducer and reducer not in known:
             reducer = None
+        if not params.get("planner"):
+            planner = support.inherited_cli_choice(planner, registry, self._config)
+        if "workers" not in params and "worker" not in params:
+            workers = support.inherited_cli_panel(workers, registry, self._config)
+        if not params.get("reducer"):
+            reducer = support.inherited_cli_choice(reducer, registry, self._config)
         return planner, workers, reducer
 
     def _max_items(self, params: dict[str, Any]) -> int:
-        return self.bounded_int(params, "max_items", default=DEFAULT_MAX_ITEMS, max_val=20)
+        raw = params.get("max_items", ((self._config or {}).get("cli_map") or {}).get("max_items", DEFAULT_MAX_ITEMS))
+        try:
+            return max(1, min(int(raw), 20))
+        except (TypeError, ValueError):
+            return DEFAULT_MAX_ITEMS
 
     async def run(self, messages: list[dict[str, Any]], **kwargs) -> Any:
-        prompt, registry, workdir, err = self.prepare_deliberation(messages)
-        if err:
-            yield err
+        params = dict(self._params)
+
+        prompt = support.render_prompt(messages)
+        if not prompt:
+            yield support.message_chunk("No prompt provided.", final=True)
             return
 
-        params = dict(self._params)
+        registry = support.apply_overrides(support.build_registry(self._config), params)
         planner, workers, reducer = self._resolve(params, registry)
         if not workers:
             yield support.message_chunk(
@@ -116,6 +137,13 @@ class CliMapBlueprint(CliDeliberationBase):
             )
             return
 
+        from swarm.core.workdir import WorkdirEscapeError
+
+        try:
+            workdir = support.resolve_workdir(params)
+        except WorkdirEscapeError as e:
+            yield support.message_chunk(str(e), final=True)
+            return
         max_items = self._max_items(params)
 
         # 1. Decompose — explicit items, else the planner.

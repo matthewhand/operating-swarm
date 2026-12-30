@@ -78,6 +78,12 @@ export interface SeatDoctorRow {
 export interface SeatDoctorTotals {
   seats: number
   broken: number
+  /**
+   * Seats whose bucket is `not_configured`. They are also inside `broken`.
+   * Reports captured before this field existed omit it; the pane still counts
+   * the gap from the rows.
+   */
+  not_configured?: number
   unverified: number
   ok: number
 }

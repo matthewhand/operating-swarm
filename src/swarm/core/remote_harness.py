@@ -5,7 +5,7 @@ and nested open-swarm are **implementations** (``impl_id``), not extra
 top-level kinds. Computer-control remotes (OMB / Rakazo) are classified
 server-side by :attr:`RemoteCapabilities.operate`; the live verbs stay
 list / send until ADR-007 Phase 3 wires computer ops, and that internal
-flag is not published to clients (#1672).
+flag is not published to clients.
 
 Thin wrappers bind existing ``swarm.core.remotes`` adapters onto this
 protocol. Do not invent a fifth classifier kind. No secrets. No Neon.
@@ -21,7 +21,7 @@ USER_FACING_KIND = "remote"
 
 # Catalog impl ids. ``swarm`` is the nested open-swarm remote — not the
 # stored fine kind ``swarm`` (persona/swarm *designs*, which stay API).
-REMOTE_IMPL_IDS: tuple[str, ...] = ("hermes", "anythingllm", "openwebui", "flowise", "n8n", "omb", "rakazo", "herdr", "swarm", "trueforge", "octop", "openmuse")
+REMOTE_IMPL_IDS: tuple[str, ...] = ("hermes", "anythingllm", "openwebui", "flowise", "n8n", "omb", "rakazo", "herdr", "swarm", "trueforge", "octop", "openmuse", "paperclip", "orca", "openrig")
 
 # Ids that classifiers treat as Remote (exclude design-kind ``swarm``).
 REMOTE_IMPL_CLASSIFIER_IDS: frozenset[str] = frozenset(
@@ -46,11 +46,6 @@ REMOTE_IMPL_CLASSIFIER_IDS: frozenset[str] = frozenset(
         "open-swarm",
         "openswarm",
         "open_swarm",
-        "operating-swarm",
-        "operating_swarm",
-        "os-peer",
-        "ospeer",
-        "os_peer",
         "trueforge",
         "true_forge",
         "true-forge",
@@ -61,6 +56,15 @@ REMOTE_IMPL_CLASSIFIER_IDS: frozenset[str] = frozenset(
         "openmuse",
         "open-muse",
         "open_muse",
+        "paperclip",
+        "paper-clip",
+        "paper_clip",
+        "paperclipai",
+        "orca",
+        "openrig",
+        "orca-ade",
+        "orca_ade",
+        "orca-ide",
     }
 )
 
@@ -72,11 +76,6 @@ _IMPL_ALIASES: dict[str, str] = {
     "open-swarm": "swarm",
     "openswarm": "swarm",
     "open_swarm": "swarm",
-    "operating-swarm": "swarm",
-    "operating_swarm": "swarm",
-    "os-peer": "swarm",
-    "ospeer": "swarm",
-    "os_peer": "swarm",
     "true_forge": "trueforge",
     "true-forge": "trueforge",
     "tencent-octop": "octop",
@@ -90,6 +89,12 @@ _IMPL_ALIASES: dict[str, str] = {
     "n8n-io": "n8n",
     "open-muse": "openmuse",
     "open_muse": "openmuse",
+    "paper-clip": "paperclip",
+    "paper_clip": "paperclip",
+    "paperclipai": "paperclip",
+    "orca-ade": "orca",
+    "orca_ade": "orca",
+    "orca-ide": "orca",
 }
 
 REMOTE_IMPL_LABELS: dict[str, str] = {
@@ -101,10 +106,13 @@ REMOTE_IMPL_LABELS: dict[str, str] = {
     "omb": "OpenMousBot",
     "rakazo": "Rakazo",
     "herdr": "Herdr",
-    "swarm": "Operating Swarm",
+    "swarm": "Swarm",
     "trueforge": "TrueForge",
     "octop": "Tencent Octop",
     "openmuse": "OpenMuse",
+    "paperclip": "Paperclip",
+    "orca": "Orca",
+    "openrig": "OpenRig",
 }
 
 # Transport as the operator sees it. Herdr is CLI locally and SSH remotely.
@@ -121,6 +129,9 @@ REMOTE_IMPL_TRANSPORT: dict[str, str] = {
     "trueforge": "http",
     "octop": "http",
     "openmuse": "http",
+    "paperclip": "http",
+    "orca": "cli",
+    "openrig": "http",
 }
 
 COMPUTER_OPS: frozenset[str] = frozenset(
@@ -128,11 +139,21 @@ COMPUTER_OPS: frozenset[str] = frozenset(
 )
 
 # Capability keys that stay on the server and are NOT published to clients
-# (#1672). A published key is a promise the client may act on, so a capability
+# A published key is a promise the client may act on, so a capability
 # the client cannot use — and the server cannot back up — must not be in the
 # payload at all. Silent absence is honest; a `false` the client renders as
 # "not supported" when the real answer is "not built yet" is not.
 SERVER_SIDE_ONLY_CAPABILITIES: tuple[str, ...] = ("operate",)
+
+# Impls whose operate-list rows are conversations, never a nested roster.
+# They still list (`list=True`) and still resume (`sessions=True`); what they
+# do not have is an agent to pick. Publishing their session rows under an
+# agents key is how "Reply with exactly: OK" ended up as a selectable agent,
+# with picking it writing the Sessions control's own `?session=` param.
+#
+# The default is the opposite of this set: a harness owns its own metadata, so
+# an impl that exposes models/bots/panes/CLIs keeps the roster it already had.
+AGENTLESS_IMPL_IDS: frozenset[str] = frozenset({"openmuse", "orca", "hermes", "anythingllm"})
 
 
 @dataclass(frozen=True)
@@ -144,7 +165,7 @@ class RemoteCapabilities:
     health: bool = True
     # Computer-control operate (ADR-007). OMB / Rakazo declare it; stubbed.
     #
-    # #1672: server-side classification ONLY — not published. The computer
+    # server-side classification ONLY — not published. The computer
     # verb is a stub for *every* impl (ADR-007 Phase 3 is parked, see
     # docs/adr/007-local-computer-control.md §6 item 3), so
     # ``computer_operate_stub()`` answers ``computer_operate_unwired`` even
@@ -158,16 +179,41 @@ class RemoteCapabilities:
     routines: bool = False
     # List payload carries resumable session rows (Hermes, AnythingLLM threads).
     sessions: bool = False
+    # List payload carries a nested AGENT roster a navbar picker can offer
+    # (Hermes models, OpenMousBot bots, Herdr panes, TrueForge experts).
+    #
+    # Declared False by a sessions-only harness whose rows are conversations.
+    # Published, because the SPA acts on it: the Agents control is unmounted
+    # for such a remote instead of offering it a taxonomy the remote does not
+    # have, and the composer routing picker stops reading the same rows as
+    # models. Without a declaration the client cannot tell "no agents" from
+    # "an older server", so the key has to be on the wire.
+    agents: bool = True
+    # The impl's unit of delegated work is a **task** with its own external
+    # id and lifecycle, not a chat turn (Paperclip issues).
+    #
+    # Published, because the SPA must not present a task harness as a chat
+    # one. It is the axis a surface reads to disable the native
+    # session/streaming controls instead of offering a composer whose reply
+    # could only ever be an acknowledgement, and it keeps the two facts
+    # separate: `tasks` says what the operator submits, `sessions` says
+    # whether there is a transcript to return to. A harness may declare both
+    # only when it really has both.
+    tasks: bool = False
+    # A dedicated native queue workspace, distinct from generic task/chat APIs.
+    native_queue: bool = False
     # The impl can pause a send on an operator question and resume with the
     # answer. Declaring it opts the remote into the chat ask-user bridge; a
     # remote that cannot ask stays exactly as before.
     elicit_questions: bool = False
     transport: str = "http"
-    # #851: Server-side conversation context management (omit prior history).
+    # Server-side conversation context management (omit prior history).
     server_managed_context: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         payload = asdict(self)
+        if not self.native_queue:
+            payload.pop("native_queue", None)
         for key in SERVER_SIDE_ONLY_CAPABILITIES:
             payload.pop(key, None)
         return payload
@@ -304,16 +350,20 @@ def capabilities_for(impl_id: str) -> RemoteCapabilities:
     harness = _REGISTRY.get(rid)
     if harness is not None:
         return harness.capabilities
+    if rid == "openrig":
+        return RemoteCapabilities(list=False, send=False, health=False, agents=False, native_queue=True)
     computer = rid in {"omb", "rakazo"}
     server_managed = rid in {"flowise", "herdr", "octop", "openmuse"}
     return RemoteCapabilities(
-        list=True,
-        send=True,
+        list=rid != "orca",
+        send=rid not in {"orca", "herdr"},
         health=True,
         operate=computer,
-        interrogate=rid == "herdr",
+        interrogate=False,
         routines=rid == "trueforge",
         sessions=rid in {"hermes", "anythingllm", "openwebui", "flowise", "n8n", "trueforge", "octop", "openmuse"},
+        agents=rid not in AGENTLESS_IMPL_IDS,
+        tasks=rid == "paperclip",
         elicit_questions=rid in {"trueforge", "openmuse"},
         transport=REMOTE_IMPL_TRANSPORT.get(rid, "http"),
         server_managed_context=server_managed,
@@ -496,11 +546,6 @@ def is_remote_impl_id(raw: str | None) -> bool:
     for sep in ("_", "-"):
         if sep in key:
             prefix = _IMPL_ALIASES.get(key.split(sep, 1)[0], key.split(sep, 1)[0])
-            # ``swarm-<slug>`` is designer id space (slugify produces hyphens),
-            # but ``swarm_<slug>`` cannot be a design id — it stays a named
-            # instance, same as ``trueforge_prod``.
-            if prefix == "swarm" and sep == "_":
-                return True
             if prefix in REMOTE_IMPL_CLASSIFIER_IDS and prefix != "swarm":
                 return True
     return False
@@ -712,7 +757,7 @@ def computer_operate_stub(impl_id: str, op: str) -> Any:
     that is not a computer vendor at all, and a computer vendor whose verb is
     not built yet. ``caps.operate`` is the server-side half of that
     classification and is deliberately absent from the published payload
-    (#1672) — this gap, not a capability flag, is what a client can be told.
+    this gap, not a capability flag, is what a client can be told.
     """
     from swarm.core.remotes import OperateResult
 

@@ -1,6 +1,6 @@
-"""#855 slice 2 — advisor / skeptic pipeline methods, moved verbatim.
+"""slice 2 — advisor / skeptic pipeline methods, moved verbatim.
 
-Wired advisors (#181) and the skeptic rework loop run their own inference
+Wired advisors and the skeptic rework loop run their own inference
 and emit follow-up notes; they hold no connection state beyond ``self``.
 Kernel references route through the late-bound ``R`` handle so patches on
 ``swarm.consumers`` (AsyncOpenAI, _compacted_context, ...) keep landing.
@@ -28,7 +28,7 @@ class AdviceMixin:
     """Mixin host for the moved advice methods (MRO-merged into DjangoChatConsumer)."""
 
     async def _emit_advisor_followup(self, agent_blueprint_id, reply_text, params=None):
-            """#181: wired advisor posts one concise follow-up advice note.
+            """wired advisor posts one concise follow-up advice note.
 
             After the advised agent's turn completes, the advisor reviews the
             transcript slice and posts a single advice line — styled as a status
@@ -117,15 +117,15 @@ class AdviceMixin:
                 f"{slice_text}"
             )
 
-            from swarm.utils.env_utils import get_llm_base_url, openai_client_kwargs
+            from swarm.utils.env_utils import (
+                get_chat_llm_model,
+                get_llm_base_url,
+                openai_client_kwargs,
+            )
 
             base_url = get_llm_base_url()
             client_kwargs = openai_client_kwargs()
-            model = (
-                os.environ.get("LITELLM_MODEL")
-                or os.environ.get("OPENAI_MODEL")
-                or os.environ.get("DEFAULT_LLM")
-            )
+            model = get_chat_llm_model()
             if not model:
                 from swarm.core.llm_task_routing import (
                     load_swarm_config,
@@ -162,10 +162,10 @@ class AdviceMixin:
 
 
     async def _run_skeptic_rework_loop(self, blueprint_id, prompt, first_output, params=None):
-            """#199: adversarial audit + bounded rework when a skeptic is wired.
+            """adversarial audit + bounded rework when a skeptic is wired.
 
             After the worker's first reply completes, the roster-wired skeptic
-            (role='skeptic' + team wires, resolved like the #181 advisor) audits
+            (role='skeptic' + team wires, resolved like the advisor) audits
             the exchange. FAIL verdicts auto-prompt the worker with the findings
             (rework rounds, default 2, cap 5 — never unbounded). Each round is
             surfaced as a status line and recorded, so the transcript shows the
@@ -269,17 +269,17 @@ class AdviceMixin:
 
 
     async def _short_default_model_call(self, prompt, *, max_tokens, system=None):
-            """Single non-streaming default-model completion (advisor #181 pattern)."""
+            """Single non-streaming default-model completion (advisor pattern)."""
             from swarm.core.blueprint_discovery import discover_blueprints
-            from swarm.utils.env_utils import get_llm_base_url, openai_client_kwargs
+            from swarm.utils.env_utils import (
+                get_chat_llm_model,
+                get_llm_base_url,
+                openai_client_kwargs,
+            )
 
             base_url = get_llm_base_url()
             client_kwargs = openai_client_kwargs()
-            model = (
-                os.environ.get("LITELLM_MODEL")
-                or os.environ.get("OPENAI_MODEL")
-                or os.environ.get("DEFAULT_LLM")
-            )
+            model = get_chat_llm_model()
             if not model:
                 from swarm.core.llm_task_routing import model_id_for_profile, resolve_chat_model
 

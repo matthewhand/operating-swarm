@@ -98,6 +98,7 @@ describe('AgentEditor Generate avatar (REQ-83)', () => {
     const { fetchMock } = stubFetch({ configured: false })
     renderEditor()
     const dialog = await screen.findByRole('dialog', { name: /Edit /i, hidden: true })
+    fireEvent.click(within(dialog).getByRole('tab', { name: 'Media' }))
     const generate = await within(dialog).findByRole('button', { name: 'Generate avatar' })
     expect(generate).toBeDisabled()
     expect(within(dialog).getByTestId('generate-avatar-disabled-hint')).toHaveTextContent(
@@ -115,6 +116,7 @@ describe('AgentEditor Generate avatar (REQ-83)', () => {
     const { getGeneratePayload } = stubFetch({ configured: true })
     renderEditor()
     const dialog = await screen.findByRole('dialog', { name: /Edit /i, hidden: true })
+    fireEvent.click(within(dialog).getByRole('tab', { name: 'Media' }))
     const generate = await within(dialog).findByRole('button', { name: 'Generate avatar' })
     await waitFor(() => {
       expect(generate).not.toBeDisabled()

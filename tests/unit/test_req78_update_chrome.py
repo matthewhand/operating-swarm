@@ -39,7 +39,12 @@ CHAT_WS = REPO / "webui/frontend/src/lib/chatWs.ts"
 
 
 def test_update_chrome_sits_right_of_system_name_not_on_server_icon():
-    """Placement: server icon → hostname → update chrome, left to right.
+    """Placement: hostname row, then server icon, then update chrome.
+
+    The compact rail replaced the hostname text node with ``os-rail-hostname-row``.
+    The server button carries the hostname in its accessible name, and the
+    update chrome is the next sibling inside that row. Painting it inside the
+    server button would put the alarm on the icon itself.
 
     The ordering assertion is positional, so it survives class-name churn; the
     colour assertions are scoped to the two chrome states' own rules rather
@@ -48,11 +53,13 @@ def test_update_chrome_sits_right_of_system_name_not_on_server_icon():
     """
 
     sidebar = SIDEBAR.read_text(encoding="utf-8")
-    hostname_idx = sidebar.index('id="os-rail-hostname"')
-    chrome_idx = sidebar.index("<UpdateChrome />")
+    row_idx = sidebar.index("os-rail-hostname-row")
     server_idx = sidebar.index('data-testid="rail-server-icon"')
-    assert server_idx < hostname_idx < chrome_idx, (
-        "REQ-78 order is server icon, then hostname, then the update chrome"
+    chrome_idx = sidebar.index("<UpdateChrome />")
+    button_close = sidebar.index("</button>", server_idx)
+    assert row_idx < server_idx < button_close < chrome_idx, (
+        "REQ-78 order is the hostname row, then the server icon, then the "
+        "update chrome as the next sibling — not painted on the server icon"
     )
 
     css = read_css(CSS)

@@ -132,3 +132,109 @@ def test_session_commands_never_write_a_cache_session_store(chat_dir, tmp_path, 
 
     assert not (cache / "sessions").exists()
     assert list(cache.iterdir()) == []
+
+
+def test_subprocess_provider_listing_uses_the_config_and_folder(tmp_path, chat_dir):
+    import os
+    import subprocess
+    import sys
+
+    _seed(chat_dir, cli_sessions={"fixture-provider": "sess-project"})
+    folder = tmp_path / "project"
+    folder.mkdir()
+    config_path = tmp_path / "swarm.json"
+    code = (
+        "from pathlib import Path; import json; "
+        f"assert Path.cwd() == Path({str(folder)!r}); "
+        "print(json.dumps([{'id': 'sess-project', 'title': 'Fixture project'}]))"
+    )
+    config_path.write_text(json.dumps({
+        "cli_agents": {"fixture-provider": {"list_argv": [sys.executable, "-c", code]}},
+    }))
+    prefix = [sys.executable, "-c", "from swarm.core.swarm_cli import app; app()", "session"]
+    flags = ["--provider", "fixture-provider", "--config", str(config_path), "--folder", str(folder)]
+    commands = [
+        (["list", "--agent", "codey", "--json"], "sess-project"),
+        (["show", "codey"], "stored id sess-project is still reported"),
+    ]
+    env = {**os.environ, "SWARM_CHAT_DIR": str(chat_dir)}
+    for args, expected in commands:
+        result = subprocess.run([*prefix, *args, *flags], capture_output=True, text=True, env=env, timeout=30)
+        assert result.returncode == 0, result.stderr
+        if args[0] == "list":
+            assert [row["id"] for row in json.loads(result.stdout)["provider"]["rows"]] == [expected]
+        else:
+            assert expected in result.stdout
+
+
+@pytest.mark.usefixtures("chat_dir")
+def test_invalid_explicit_folder_cannot_fall_back_to_provider_context():
+    result = runner.invoke(
+        swarm_cli.app, ["session", "list", "--provider", "fixture", "--folder", "relative-folder"],
+    )
+    assert result.exit_code == 2
+    assert "Invalid value for --folder" in result.output
+    assert "must be an absolute" in result.output
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_live_omp_listing_uses_authenticated_server_only(monkeypatch, live):
+    import httpx
+
+    from swarm.tui import client
+
+    def no_local_scan(*_args, **_kwargs):
+        pytest.fail("live discovery must not open a provider store or local recents")
+
+    def perform(_credential, _transport, method, url, _headers, **_kwargs):
+        request = httpx.Request(method, url)
+        assert method == "GET" and request.url.path == "/v1/cli-sessions/"
+        assert dict(request.url.params) == {"agent": "omp_agent", "cli": "omp", "live": "1"}
+        return httpx.Response(200, request=request, json={
+            "object": "cli_session_list", "agent_id": "omp_agent", "cli": "omp",
+            "live_acp": live, "sessions": [{"id": "native-b"}],
+        })
+
+    monkeypatch.setattr(swarm_cli, "_iter_chat_session_rows", no_local_scan)
+    monkeypatch.setattr(swarm_cli, "_inspect_provider_sessions", no_local_scan)
+    monkeypatch.setattr(client, "_perform", perform)
+    monkeypatch.setattr(client, "_resolve_credential", lambda _token: client.Credential(None))
+    monkeypatch.setattr(client, "_transport_for", lambda *_args: None)
+    result = runner.invoke(swarm_cli.app, [
+        "session", "list", "--provider", "omp", "--agent", "omp_agent", "--live",
+        "--base-url", "http://example.invalid", "--json",
+    ])
+    if live:
+        assert result.exit_code == 0, result.output
+        assert json.loads(result.stdout)["provider"]["rows"] == [{"id": "native-b"}]
+    else:
+        assert result.exit_code != 0 and "native-b" not in result.output
+        assert "live OMP" in result.output
+
+
+def test_live_pi_needs_a_confirmed_server_binding(monkeypatch):
+    import httpx
+
+    from swarm.tui import client
+
+    selected = {"id": "session-b", "conversation_id": "chat-b", "binding_tag": "b" * 64}
+    payload = {"object": "cli_session_list", "agent_id": "pi_agent", "cli": "pi",
+               "bound_pi": True, "sessions": [selected]}
+
+    def perform(_credential, _transport, method, url, _headers, **_kwargs):
+        request = httpx.Request(method, url)
+        assert method == "GET" and request.url.path == "/v1/cli-sessions/"
+        assert dict(request.url.params) == {"agent": "pi_agent", "cli": "pi", "live": "1"}
+        return httpx.Response(200, request=request, json=payload)
+
+    monkeypatch.setattr(client, "_perform", perform)
+    monkeypatch.setattr(client, "_resolve_credential", lambda _token: client.Credential(None))
+    monkeypatch.setattr(client, "_transport_for", lambda *_args: None)
+    args = ["session", "list", "--provider", "pi", "--agent", "pi_agent", "--live", "--json"]
+    result = runner.invoke(swarm_cli.app, args)
+    assert result.exit_code == 0 and "session-b" in result.output
+    payload["bound_pi"] = False
+    assert runner.invoke(swarm_cli.app, args).exit_code != 0
+    payload["bound_pi"] = True
+    selected.pop("binding_tag")
+    assert runner.invoke(swarm_cli.app, args).exit_code != 0

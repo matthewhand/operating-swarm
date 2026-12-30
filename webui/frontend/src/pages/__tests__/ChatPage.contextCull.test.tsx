@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { render, screen, act, fireEvent } from '@testing-library/react'
+import { render, screen, act, fireEvent, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import ChatPage from '../ChatPage'
@@ -143,7 +143,7 @@ describe('ChatPage REQ-121 start context from here', () => {
     expect(await screen.findByText('first answer')).toBeInTheDocument()
     const buttons = await screen.findAllByRole('button', { name: 'Start context from here' })
     expect(buttons.length).toBeGreaterThan(0)
-    expect(screen.queryByRole('button', { name: 'Compact' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Compress to here' })).not.toBeInTheDocument()
 
     await act(async () => {
       fireEvent.click(buttons[0])
@@ -171,6 +171,14 @@ describe('ChatPage REQ-121 start context from here', () => {
       'fetch',
       vi.fn().mockImplementation(async (input: RequestInfo) => {
         const url = String(input)
+        const route = new URL(url, 'http://localhost')
+        if (route.pathname === '/chat/thread/') {
+          return { ok: true, status: 200, json: async () => ({
+            agent_id: route.searchParams.get('agent'),
+            conversation_id: route.searchParams.get('conversation_id'),
+            messages: [],
+          }) } as Response
+        }
         if (url.includes('/v1/preferences/')) {
           return {
             ok: true,
@@ -192,7 +200,8 @@ describe('ChatPage REQ-121 start context from here', () => {
         return { ok: true, status: 200, json: async () => ({ data: [] }) } as Response
       }),
     )
-    renderChat('/chat?blueprint=support')
+    renderChat('/chat?blueprint=support&session=c1')
+    await waitFor(() => expect(MockWebSocket.instances.length).toBeGreaterThan(0))
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
@@ -214,8 +223,7 @@ describe('ChatPage REQ-121 start context from here', () => {
         }),
       )
     })
-    fireEvent.click(screen.getByRole('button', { name: 'Context window usage' }))
-    fireEvent.click(screen.getByRole('button', { name: 'More details' }))
+    fireEvent.click(screen.getByTestId('context-usage-badge'))
     expect(await screen.findByTestId('token-diagnostics-modal')).toBeInTheDocument()
     expect(await screen.findByTestId('diag-context-strategy')).toHaveTextContent('Cull')
     expect(screen.getByTestId('diag-last-context-event')).toHaveTextContent('None yet')

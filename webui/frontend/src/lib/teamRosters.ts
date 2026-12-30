@@ -1,3 +1,5 @@
+import { seatAvatarSrc } from './seatAvatar'
+
 /**
  * Team rosters for the AGENTS sidepane + team-member chat dropdown.
  *
@@ -81,6 +83,9 @@ export interface TeamMember {
 }
 
 export interface TeamRoster {
+  /** The client sample can be opened explicitly but grants no workspace mode. */
+  exampleOnly?: true
+  chiefOfStaffId?: string
   id: string
   name: string
   description: string
@@ -92,14 +97,35 @@ export interface TeamRoster {
   personas?: Array<{ name: string }>
   /** #601: server-stamped activity instant (epoch ms), absent when unknown. */
   lastMessageAt?: number
+  rail_cache_scope?: string
   /** #844: server-derived recent-activity snippet, absent when unknown. */
   lastMessage?: string
   /** #1441: ``error`` when lastMessage is a failure preview. */
   lastMessageClass?: 'error'
+  /**
+   * The stored scheduling flag, **verbatim** — never coerced here.
+   *
+   * `serialize_roster` publishes a real bool, but a row that arrived some other
+   * way can carry the string `"false"`, and `normalize_sequential`
+   * (`src/swarm/core/team_rosters.py`) reads that as **off** while JavaScript
+   * truthiness reads it as on. The one coercion is `relationForRoster`
+   * (`lib/groupingTaxonomy.ts`), the TypeScript mirror of `relation_for_roster`
+   * in `src/swarm/core/grouping.py`; this module stores and forwards, exactly
+   * as `RigTopologyInput.sequential` does.
+   *
+   * **This field used to be dropped here.** `/team_rosters.json` — the endpoint
+   * `fetchTeamRosters` reads for the rail — serves `serialize_roster`, so the
+   * flag arrived and `parseRoster` discarded it. Every rail consumer therefore
+   * saw `undefined`, which reads as a fan-out, so a relay was indistinguishable
+   * from a fan-out on the rail. Nothing failed: an absent field is
+   * indistinguishable from an absent answer.
+   */
+  sequential?: unknown
 }
 
 /** One-team fixture so the sidepane stays visible without a live roster file. */
 export const DEMO_TEAM_ROSTER: TeamRoster = {
+  exampleOnly: true,
   id: 'demo-team',
   name: 'Demo Rig',
   description: 'Example multi-agent roster',
@@ -123,11 +149,141 @@ export function memberOptionLabel(member: TeamMember): string {
   return kindRole ? `${name} (${kindRole})` : name
 }
 
+/**
+ * Member ids named by a send target.
+ *
+ * `all`, `*`, and a blank target name nobody — they address the roster.
+ * A comma-separated list names each id; empty pieces are dropped.
+ */
+export function splitMemberTarget(target: string | null | undefined): string[] {
+  const dest = (target ?? '').trim()
+  if (!dest || dest === ALL_MEMBERS_TARGET || dest === '*') return []
+  return dest.split(',').map((part) => part.trim()).filter(Boolean)
+}
+
+/**
+ * The one member a team target addresses.
+ *
+ * A subset (`codey,stewie`) and a whole-roster target address more than one
+ * seat, so callers that paint or lock a single member get `''`.
+ */
+export function singleAddressedMember(target: string | null | undefined): string {
+  const parts = splitMemberTarget(target)
+  return parts.length === 1 ? parts[0] : ''
+}
+
+/** Roster ids a send can name. The All-members sentinel is not a member. */
+export function rosterMemberIds(memberIds: readonly string[]): string[] {
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const raw of memberIds) {
+    const id = raw.trim()
+    if (!id || id === ALL_MEMBERS_TARGET || id === '*') continue
+    if (seen.has(id)) continue
+    seen.add(id)
+    out.push(id)
+  }
+  return out
+}
+
+/**
+ * True when the target addresses the whole roster.
+ *
+ * `all`, `*`, and a blank target do. A comma-separated list does not, even
+ * when it happens to name every current member: that list is a subset that
+ * would miss someone added later, and the explicit All-members choice is the
+ * one the URL stores as `members=all`.
+ */
+export function isWholeRosterTarget(target: string | null | undefined): boolean {
+  return splitMemberTarget(target).length === 0
+}
+
+export interface MemberSelectionCount {
+  selected: number
+  total: number
+}
+
+/**
+ * How many roster members the send target addresses, over how many exist.
+ *
+ * A whole-roster target counts as every member (`4/4`), not as one sentinel
+ * row. A subset counts only ids that are actually on the roster, so a stale
+ * id cannot inflate the numerator.
+ */
+export function memberSelectionCount(
+  target: string | null | undefined,
+  memberIds: readonly string[],
+): MemberSelectionCount {
+  const roster = rosterMemberIds(memberIds)
+  const total = roster.length
+  if (isWholeRosterTarget(target)) return { selected: total, total }
+  const known = new Set(roster)
+  const selected = splitMemberTarget(target).filter((id) => known.has(id)).length
+  return { selected, total }
+}
+
+/** The count the team picker paints: `2/4 selected`. */
+export function formatMemberSelectionCount(count: MemberSelectionCount): string {
+  return `${count.selected}/${count.total} selected`
+}
+
+/**
+ * The one member Solo should address.
+ *
+ * The highlighted roster row wins, so Solo follows the arrow-key highlight
+ * rather than a hidden default. Otherwise the member already addressed alone
+ * stays addressed. Otherwise the first roster member. An empty roster has
+ * nobody to address, so the target stays the whole-roster sentinel.
+ */
+export function soloMemberTarget(
+  current: string | null | undefined,
+  highlightedId: string | null | undefined,
+  memberIds: readonly string[],
+): string {
+  const roster = rosterMemberIds(memberIds)
+  if (roster.length === 0) return ALL_MEMBERS_TARGET
+  const highlight = (highlightedId ?? '').trim()
+  if (highlight && roster.includes(highlight)) return highlight
+  const addressed = splitMemberTarget(current).filter((id) => roster.includes(id))
+  if (addressed.length === 1) return addressed[0]
+  return roster[0]
+}
+
+/**
+ * Next send target after a palette row is toggled.
+ *
+ * All members replaces the list. A member is added or removed. The last
+ * remaining member stays selected: clearing it used to fall through to
+ * everyone, so unchecking the seat you were talking to broadcast the next
+ * send. Whole-roster is only the All members row.
+ */
+export function toggleTeamMemberTarget(
+  current: string | null | undefined,
+  memberId: string,
+): string {
+  const id = memberId.trim()
+  if (!id || id === ALL_MEMBERS_TARGET || id === '*') return ALL_MEMBERS_TARGET
+  const currentList = splitMemberTarget(current)
+  if (currentList.includes(id)) {
+    if (currentList.length === 1) return currentList[0]
+    return currentList.filter((item) => item !== id).join(',')
+  }
+  return [...currentList, id].join(',')
+}
+
 /** Human label for the team send-target dropdown (All members or a seat). */
 export function memberTargetLabel(target: string, team: TeamRoster | null | undefined): string {
-  if (!target || target === ALL_MEMBERS_TARGET) return 'All members'
-  const member = team?.members.find((item) => item.id === target)
-  return member ? memberOptionLabel(member) : target
+  const parts = splitMemberTarget(target)
+  if (parts.length === 0) return 'All members'
+  if (parts.length === 1) {
+    const member = team?.members.find((item) => item.id === parts[0])
+    return member ? memberOptionLabel(member) : parts[0]
+  }
+  const names = parts.map((part) => {
+    const member = team?.members.find((item) => item.id === part)
+    return member ? (member.name || member.id) : part
+  })
+  return names.join(', ')
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -157,6 +313,8 @@ function parseMember(raw: unknown): TeamMember | null {
   if (typeof rec.startedAt === 'number' && Number.isFinite(rec.startedAt)) {
     member.startedAt = rec.startedAt
   }
+  const avatarSrc = seatAvatarSrc(rec)
+  if (avatarSrc) member.avatarSrc = avatarSrc
   if (rec.working === true) member.working = true
   if (rec.status === 'running' || rec.status === 'finished') member.status = rec.status
   if (typeof rec.snippet === 'string') member.snippet = rec.snippet
@@ -197,6 +355,7 @@ function parseRoster(raw: unknown): TeamRoster | null {
         })
         .filter((item): item is { name: string } => item !== null)
     : undefined
+  const chief = rec.chief_of_staff_id ?? rec.chiefOfStaffId
   const personaCount =
     typeof rec.persona_count === 'number' && Number.isFinite(rec.persona_count)
       ? rec.persona_count
@@ -205,10 +364,19 @@ function parseRoster(raw: unknown): TeamRoster | null {
     id,
     name,
     description,
+    ...(rec.exampleOnly === true ? { exampleOnly: true as const } : {}),
     members,
+    ...(typeof chief === 'string' && members.some((m) => m.id === chief)
+      ? { chiefOfStaffId: chief }
+      : {}),
     ...(blueprintId ? { blueprintId, blueprint: blueprintId } : {}),
     ...(personaCount != null ? { persona_count: personaCount } : {}),
     ...(personas ? { personas } : {}),
+    // Forwarded uncoerced, and only when the key is actually present, so an
+    // absent flag stays absent rather than becoming a stored `false` — the
+    // difference the composer reads to decide whether the operator ever chose.
+    ...('sequential' in rec ? { sequential: rec.sequential } : {}),
+    ...(typeof rec.rail_cache_scope === 'string' ? {rail_cache_scope: rec.rail_cache_scope} : {}),
     ...parseRosterLastMessageAt(rec),
     ...parseRosterLastMessageText(rec),
     ...parseRosterLastMessageClass(rec),

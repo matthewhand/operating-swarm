@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertCircle, Image as ImageIcon } from 'lucide-react'
 import { Alert, Button, Input, useToast } from './DaisyUI'
@@ -12,11 +12,14 @@ import {
   isImageGenConfigured,
   parseImageGenSettings,
 } from '../lib/imageGenSettings'
+import { useSettingsUnsavedDraft } from './settings/unsavedEdits'
 
 /**
  * Settings → Image generation (REQ-83). Base URL, model id, api-key env name
  * only. Empty/off does not guess a host.
  */
+const IMAGE_GEN_SECTION = 'image-gen'
+
 export default function ImageGenPane() {
   const { success, error: toastError } = useToast()
   const queryClient = useQueryClient()
@@ -32,13 +35,34 @@ export default function ImageGenPane() {
 
   const parsed = parseImageGenSettings(settingsQuery.data ?? EMPTY_IMAGE_GEN)
 
+  // #2194 — this pane was not in the sheet's unsaved-edit registry, so a typed
+  // endpoint was discarded by a section switch without a word. The audit missed it
+  // because the pane reads as "provider settings" and every provider form already
+  // in the registry is an *add* form. Compared against what the server last
+  // acknowledged, so typing a value back to what is stored goes quiet.
+  const persistedRef = useRef<{ base_url: string; model: string; api_key_env: string } | null>(null)
   useEffect(() => {
     if (!settingsQuery.data) return
     const next = parseImageGenSettings(settingsQuery.data)
+    persistedRef.current = {
+      base_url: next.base_url,
+      model: next.model,
+      api_key_env: next.api_key_env,
+    }
     setBaseUrl(next.base_url)
     setModel(next.model)
     setApiKeyEnv(next.api_key_env)
   }, [settingsQuery.data])
+
+  const edited =
+    persistedRef.current !== null &&
+    (baseUrl !== persistedRef.current.base_url ||
+      model !== persistedRef.current.model ||
+      apiKeyEnv !== persistedRef.current.api_key_env)
+  useSettingsUnsavedDraft(
+    IMAGE_GEN_SECTION,
+    edited ? 'The image-generation connection has not been saved.' : null,
+  )
 
   const saveMutation = useMutation({
     mutationFn: () =>

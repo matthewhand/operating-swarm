@@ -263,17 +263,12 @@ def test_discovery_and_writers_delegate_to_paths_helper():
     blueprint_base = (repo / "src" / "swarm" / "core" / "blueprint_base.py").read_text(
         encoding="utf-8"
     )
-    config_resolver = (repo / "src" / "swarm" / "core" / "config_resolver.py").read_text(
-        encoding="utf-8"
-    )
     assert "return get_swarm_config_file(DEFAULT_CONFIG_FILENAME)" in loader
     assert 'Path.home() / ".config"' not in remotes
     assert "get_user_config_dir_for_swarm()" in dotenv
     assert 'base / "swarm" / ".env"' not in dotenv
     assert "get_swarm_config_file()" in blueprint_base
     assert "Path.home() / '.config/swarm/swarm_config.json'" not in blueprint_base
-    assert "get_swarm_config_file()" in config_resolver
-    assert "Path.home() / '.config/swarm/swarm_config.json'" not in config_resolver
 
 
 def test_blueprint_profile_fallback_honors_xdg_config_home(tmp_path, monkeypatch):
@@ -332,7 +327,6 @@ def test_startup_migration_is_off_under_pytest(monkeypatch):
 
 
 def test_startup_migration_opt_in_and_force_off(monkeypatch):
-    monkeypatch.delenv("SWARM_CONFIG_DIR", raising=False)
     monkeypatch.setenv("SWARM_ALLOW_CONFIG_MIGRATE_IN_TESTS", "1")
     monkeypatch.delenv("SWARM_SKIP_CONFIG_MIGRATE", raising=False)
     assert startup_should_migrate_config() is True
@@ -617,9 +611,4 @@ def test_health_url_reports_resolved_config_root(tmp_path, monkeypatch):
     for path in ("/health", "/health/"):
         response = client.get(path)
         assert response.status_code == 200
-        assert response.data["status"] == "ok"
-        assert response.data["config_root"] == str(root)
-        # OS-peer handshake: the same body advertises app + version so a
-        # parent can flag an incompatible child.
-        assert response.data["app"] == "operating-swarm"
-        assert response.data["version"]
+        assert response.data == {"status": "ok", "config_root": str(root)}

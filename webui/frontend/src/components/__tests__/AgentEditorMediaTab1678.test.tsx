@@ -117,13 +117,14 @@ afterEach(() => {
 })
 
 describe('#1678 Media tab in the agent editor', () => {
-  it('is a labelled tab in the vertical rail, right after Identity', async () => {
+  it('is a labelled tab in the vertical rail after Basics (#2564)', async () => {
     stubApis()
     renderEditor()
     const rail = screen.getByTestId('agent-editor-tabs')
     const tabs = within(rail).getAllByRole('tab')
     const labels = tabs.map((tab) => tab.textContent)
-    expect(labels.indexOf('Media')).toBe(labels.indexOf('Identity') + 1)
+    expect(labels[0]).toBe('Basics')
+    expect(labels).toContain('Media')
     const mediaTab = within(rail).getByRole('tab', { name: 'Media' })
     expect(mediaTab).toHaveAttribute('aria-controls', 'agent-editor-panel-media')
   })

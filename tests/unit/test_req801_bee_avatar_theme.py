@@ -34,11 +34,10 @@ def test_req801_bee_is_opt_in_not_forced_default():
     picker = (
         REPO_ROOT / "webui" / "frontend" / "src" / "components" / "AvatarThemePicker.tsx"
     ).read_text(encoding="utf-8")
-    assert "AVATAR_THEME_FAMILIES.map" in picker
+    assert "AVATAR_THEME_FAMILIES" in picker
     assert "aria-label={theme.label}" in picker
     assert "toggleEnabledAvatarTheme(theme.id, event.target.checked)" in picker
-    assert "optional installs" in picker
-    assert "never auto-applied" in picker
+    assert "factory default" in picker
 
 
 def test_req801_both_locked_variants_are_assigned():

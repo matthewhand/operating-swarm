@@ -1,0 +1,136 @@
+/**
+ * Grouping taxonomy — relation surfaces.
+ *
+ * Kept in its own file rather than appended to `index.css`: that file is large,
+ * shared, and under concurrent edit, so a narrow new file avoids both a merge
+ * conflict and a chance of reverting someone else's hunk.
+ *
+ * Every colour is a DaisyUI theme token, so light and dark are both covered by
+ * the tokens themselves — there is no `prefers-color-scheme` block here because
+ * hardcoding one would override the operator's chosen theme. Nothing here
+ * animates except the edge arrow, which is disabled under
+ * `prefers-reduced-motion`.
+ */
+.os-grouping-entry {
+  border: 1px solid var(--color-base-300);
+  border-radius: var(--radius-box, 0.5rem);
+  padding: 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.375rem;
+}
+.os-grouping-entry__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.os-grouping-entry__title {
+  font-weight: 600;
+}
+/* The relation is a word, not a colour. It stays legible in monochrome and is
+   read aloud, which a hue alone would not be. */
+.os-grouping-entry__relation {
+  font-size: 0.75rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: color-mix(in srgb, var(--color-base-content) 60%, transparent);
+}
+.os-grouping-entry__summary,
+.os-grouping-entry__transcript {
+  font-size: 0.8125rem;
+  color: color-mix(in srgb, var(--color-base-content) 70%, transparent);
+}
+.os-grouping-entry__transcript {
+  border-left: 2px solid var(--color-base-300);
+  padding-left: 0.5rem;
+}
+.os-grouping-entry__empty {
+  font-size: 0.8125rem;
+  color: color-mix(in srgb, var(--color-base-content) 60%, transparent);
+}
+/* Unconfigured is a state, not a decoration: it borrows the warning token so it
+   reads as "not finished" without a second meaning competing for the hue. */
+.os-grouping-entry__unconfigured {
+  font-size: 0.8125rem;
+  color: var(--color-warning-content, var(--color-base-content));
+  background-color: color-mix(in srgb, var(--color-warning) 18%, transparent);
+  border: 1px solid var(--color-warning);
+  border-radius: var(--radius-box, 0.5rem);
+  padding: 0.375rem 0.5rem;
+}
+.os-grouping-entry__problems {
+  font-size: 0.8125rem;
+  color: var(--color-error);
+}
+
+.os-grouping-members {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.375rem;
+  margin: 0;
+  padding: 0;
+}
+.os-grouping-member {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.375rem;
+  border: 1px solid var(--color-base-300);
+  border-radius: var(--radius-box, 0.5rem);
+  padding: 0.1875rem 0.5rem;
+  font-size: 0.8125rem;
+}
+.os-grouping-member__kind {
+  font-size: 0.6875rem;
+  color: color-mix(in srgb, var(--color-base-content) 60%, transparent);
+}
+
+/* The chain. Steps are stacked and connected so the direction is a visual fact
+   rather than a consequence of array position. */
+.os-grouping-chain {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+.os-grouping-chain__step {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  border: 1px solid var(--color-base-300);
+  border-radius: var(--radius-box, 0.5rem);
+  padding: 0.3125rem 0.5rem;
+  font-size: 0.8125rem;
+}
+.os-grouping-chain__ordinal {
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: color-mix(in srgb, var(--color-base-content) 60%, transparent);
+  min-width: 1.25rem;
+  text-align: right;
+}
+.os-grouping-entry,
+.os-grouping-member,
+.os-grouping-chain__step {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.os-grouping-wiring {
+  border-top: 1px solid var(--color-base-300);
+  padding-block-start: 0.375rem;
+  font-size: 0.8125rem;
+}
+.os-grouping-wiring h5 { font-weight: 600; }
+.os-grouping-wiring li {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.125rem 0.5rem;
+  padding-block: 0.125rem;
+}
+.os-grouping-wiring small { color: color-mix(in srgb, var(--color-base-content) 70%, transparent); }

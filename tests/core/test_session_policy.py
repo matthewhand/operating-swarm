@@ -74,9 +74,19 @@ def test_on_mints_new_session_per_task(tmp_path, monkeypatch):
     )
     assert loaded_a["messages"][0]["content"] == "task-a"
     assert loaded_b["messages"][0]["content"] == "task-b"
-    sessions = policy.list_active_task_sessions("u7", "worker")
-    assert a.conversation_id in sessions
-    assert b.conversation_id in sessions
+    # A-052's declared departure, now closed. This used to require a *minted*
+    # on-mode session to be an *active* one, which is the defect that entry
+    # recorded: nothing released the registration, so merely opening an on-mode
+    # seat produced a thread that reported `status="running"` for the life of
+    # the process. A mint is not a turn. What is still asserted here is that a
+    # minted id is addressable in the registry once something really is running
+    # on it, and that the release gives it back; the turn that registers and
+    # releases is driven end to end in tests/core/test_task_session_liveness.py.
+    assert policy.list_active_task_sessions("u7", "worker") == []
+    policy.register_active_session("u7", "worker", a.conversation_id)
+    assert policy.list_active_task_sessions("u7", "worker") == [a.conversation_id]
+    assert policy.release_active_session("u7", "worker", a.conversation_id) is True
+    assert policy.list_active_task_sessions("u7", "worker") == []
 
 
 def test_cli_and_api_do_not_resume_when_on(tmp_path, monkeypatch):

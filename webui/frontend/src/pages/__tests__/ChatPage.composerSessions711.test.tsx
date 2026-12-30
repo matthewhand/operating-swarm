@@ -1,10 +1,15 @@
 /**
- * #711 — the composer picker's CLI stage 2 offers the CLI's resumable
- * sessions (REQ-104 payload), fetched when the picker opens (not on mount),
- * and picking one runs exactly what the History switcher runs:
- * POST /v1/cli-sessions/select/ → CLI_SESSION_SWITCHED_EVENT.
+ * #711 + #1812 — CLI sessions are a NAVBAR surface, not a composer one.
+ *
+ * #711 gave the composer picker a stage 2 of resumable CLI sessions
+ * (REQ-104 payload, fetched when the picker opens). #1812 supersedes that:
+ * the composer control is a PROVIDER select — sessions stay in the navbar
+ * session switcher and the model stays on agent config. These tests pin both
+ * halves: the composer never offers a session row, and the REQ-104 select
+ * flow (POST /v1/cli-sessions/select/ → CLI_SESSION_SWITCHED_EVENT) still
+ * runs end-to-end from the navbar switcher that owns it.
  */
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -100,6 +105,11 @@ const SELECT_RESULT = {
 
 type FetchCall = { url: string; init?: RequestInit }
 
+function isNativeHistoryRequest({ url }: FetchCall) {
+  const parsed = new URL(url, 'http://testserver')
+  return parsed.pathname === '/v1/cli-sessions/' && parsed.searchParams.get('workspace') !== '1'
+}
+
 function stubChat(opts: { selectFails?: boolean } = {}) {
   MockWebSocket.instances = []
   Element.prototype.scrollIntoView = vi.fn()
@@ -114,8 +124,11 @@ function stubChat(opts: { selectFails?: boolean } = {}) {
       }
       return { ok: true, status: 200, json: async () => SELECT_RESULT } as Response
     }
-    if (url.includes('/v1/cli-sessions')) {
+    if (isNativeHistoryRequest({ url })) {
       return { ok: true, status: 200, json: async () => SESSION_LIST } as Response
+    }
+    if (url.includes('/v1/cli-sessions')) {
+      return { ok: true, status: 200, json: async () => ({ available: false }) } as Response
     }
     if (url.includes('/v1/cli-agents/') && url.includes('/models')) {
       return { ok: true, status: 200, json: async () => ({ cli: 'grok', models: ['grok-4'] }) } as Response
@@ -142,14 +155,47 @@ function postBodies(calls: FetchCall[], path: string): Array<Record<string, unkn
     .map((c) => JSON.parse(c.init!.body as string) as Record<string, unknown>)
 }
 
-describe('#711 CLI resumable sessions in the composer picker', () => {
+describe('CLI sessions live in the navbar, not the composer’s model list', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
     window.localStorage.clear()
     resetConversationThreads()
   })
 
-  it('stage 2 lists the sessions; picking one runs the REQ-104 select flow', async () => {
+  it('the stage the chip opens at lists this CLI’s models and never a session', async () => {
+    const { calls } = stubChat()
+    renderChat('/chat?blueprint=cli_agent&mode=cli&cli=grok')
+    await act(async () => {
+      MockWebSocket.instances[0]?.open()
+    })
+
+    const models = await screen.findByRole('combobox', {name:'Model'})
+    expect(within(models).getByText('grok-4')).toBeTruthy()
+    expect(within(models).queryByText('Refactor auth')).toBeNull()
+    expect(calls.some(isNativeHistoryRequest)).toBe(false)
+    fireEvent.click(await screen.findByTestId('os-cli-session-switcher'))
+    expect(await screen.findByText('Refactor auth')).toBeTruthy()
+    expect(postBodies(calls, '/v1/cli-sessions/select')).toHaveLength(0)
+  })
+
+  it('does not fetch cli-sessions on mount — only when the picker opens', async () => {
+    const { calls } = stubChat()
+    renderChat('/chat?blueprint=cli_agent&mode=cli&cli=grok')
+    await act(async () => {
+      MockWebSocket.instances[0]?.open()
+    })
+    await waitFor(() => {
+      expect(calls.some((c) => c.url.includes('/v1/cli-agents'))).toBe(true)
+    })
+    expect(calls.some(isNativeHistoryRequest)).toBe(false)
+
+    fireEvent.click(await screen.findByTestId('os-cli-session-switcher'))
+    await waitFor(() => {
+      expect(calls.some(isNativeHistoryRequest)).toBe(true)
+    })
+  })
+
+  it('REQ-104: the navbar session switcher lists the session and runs the select flow', async () => {
     const { calls } = stubChat()
     const switched: Array<CustomEvent<Record<string, unknown>>> = []
     window.addEventListener('swarm:cli-session-switched', (e) => {
@@ -160,14 +206,9 @@ describe('#711 CLI resumable sessions in the composer picker', () => {
       MockWebSocket.instances[0]?.open()
     })
 
-    // Deferred fetch: opening the picker pulls the session payload.
-    fireEvent.click(await screen.findByTestId('routing-pill-agent'))
-    await waitFor(() => {
-      expect(calls.some((c) => c.url.includes('/v1/cli-sessions'))).toBe(true)
-    })
-
-    // Descend into the CLI provider; the session row rides stage 2.
-    fireEvent.click(await screen.findByText('grok'))
+// #1812: the navbar session switcher owns session resume, so the pick goes
+    // through it (the composer picker no longer offers a session row).
+    fireEvent.click(await screen.findByTestId('os-cli-session-switcher'))
     fireEvent.click(await screen.findByText('Refactor auth'))
 
     await waitFor(() => {
@@ -188,31 +229,13 @@ describe('#711 CLI resumable sessions in the composer picker', () => {
     })
   })
 
-  it('does not fetch cli-sessions on mount — only when the picker opens', async () => {
-    const { calls } = stubChat()
-    renderChat('/chat?blueprint=cli_agent&mode=cli&cli=grok')
-    await act(async () => {
-      MockWebSocket.instances[0]?.open()
-    })
-    await waitFor(() => {
-      expect(calls.some((c) => c.url.includes('/v1/cli-agents'))).toBe(true)
-    })
-    expect(calls.some((c) => c.url.includes('/v1/cli-sessions'))).toBe(false)
-
-    fireEvent.click(await screen.findByTestId('routing-pill-agent'))
-    await waitFor(() => {
-      expect(calls.some((c) => c.url.includes('/v1/cli-sessions'))).toBe(true)
-    })
-  })
-
   it('a failed select surfaces a toast, never a silent no-op', async () => {
     stubChat({ selectFails: true })
     renderChat('/chat?blueprint=cli_agent&mode=cli&cli=grok')
     await act(async () => {
       MockWebSocket.instances[0]?.open()
     })
-    fireEvent.click(await screen.findByTestId('routing-pill-agent'))
-    fireEvent.click(await screen.findByText('grok'))
+fireEvent.click(await screen.findByTestId('os-cli-session-switcher'))
     fireEvent.click(await screen.findByText('Refactor auth'))
     expect(await screen.findByText('Could not start CLI session')).toBeTruthy()
   })

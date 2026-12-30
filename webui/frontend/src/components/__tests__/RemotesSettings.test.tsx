@@ -5,7 +5,7 @@ import { AddRemoteForm, RemoteOperatePane } from '../RemotesSettings'
 import { ToastProvider } from '../DaisyUI'
 import * as api from '../../lib/api'
 
-function renderPane(remote = { id: 'omb', label: 'OpenMousBot', base_url: 'http://localhost:8000' }) {
+function renderPane(remote: { id: string; label: string; base_url: string; kind?: string } = { id: 'omb', label: 'OpenMousBot', base_url: 'http://localhost:8000' }) {
   const queryClient = new QueryClient({
     defaultOptions: {
       queries: { retry: false },
@@ -40,7 +40,7 @@ describe('RemotesSettings RemoteOperatePane (REQ-131)', () => {
     vi.clearAllMocks()
   })
 
-  it('populates the target field from AnythingLLM sessions', async () => {
+  it('requires explicit selection from listed AnythingLLM sessions', async () => {
     vi.spyOn(api, 'operateRemote').mockResolvedValue({
       remote: 'anythingllm',
       op: 'list',
@@ -48,8 +48,8 @@ describe('RemotesSettings RemoteOperatePane (REQ-131)', () => {
       detail: 'listed 2 AnythingLLM thread(s) across 1 workspace(s)',
       data: {
         sessions: [
-          { id: 'teamstinky:thread-1', title: 'latest hacker news?' },
-          { id: 'teamstinky:thread-2', title: 'onboarding docs' },
+          { id: 'demo-bastion:thread-1', title: 'latest hacker news?' },
+          { id: 'demo-bastion:thread-2', title: 'onboarding docs' },
         ],
         source: 'anythingllm',
       },
@@ -64,10 +64,84 @@ describe('RemotesSettings RemoteOperatePane (REQ-131)', () => {
     fireEvent.click(screen.getByRole('button', { name: /^list$/i }))
 
     await waitFor(() => {
-      expect(screen.getByText(/teamstinky:thread-1 · latest hacker news\?/i)).toBeInTheDocument()
-      expect(screen.getByText(/teamstinky:thread-2 · onboarding docs/i)).toBeInTheDocument()
-      expect(screen.getByDisplayValue('teamstinky:thread-1')).toBeInTheDocument()
+      expect(screen.getByText(/latest hacker news\?/i)).toBeInTheDocument()
+      expect(screen.getByText(/onboarding docs/i)).toBeInTheDocument()
+      expect(screen.getByLabelText('Target')).toHaveValue('')
     })
+    fireEvent.click(screen.getByRole('button', { name: /latest hacker news/i }))
+    expect(screen.getByLabelText('Target')).toHaveValue('demo-bastion:thread-1')
+  })
+
+  it('keeps direct drafts and send eligibility with the selected bot on a named connection', async () => {
+    const operate = vi.spyOn(api, 'operateRemote').mockResolvedValue({
+      remote: 'desk-west', op: 'list', ok: true, detail: 'ready',
+      data: { bots: [{ id: 'west-a', name: 'Alpha' }, { id: 'west-b', name: 'Beta' }] },
+    })
+    const remote = { id: 'desk-west', kind: 'omb', label: 'West', base_url: 'http://localhost:8000' }
+    renderPane(remote)
+    const alpha = await screen.findByRole('button', { name: /Alpha/ })
+    const beta = screen.getByRole('button', { name: /Beta/ })
+    const target = screen.getByLabelText('Bot id')
+    const input = screen.getByPlaceholderText('Message to send')
+    const form = input.closest('form')!
+    expect(target).toHaveValue('')
+    expect(form.querySelector('button[type="submit"]')).toBeDisabled()
+    fireEvent.click(alpha)
+    fireEvent.change(input, { target: { value: 'alpha only' } })
+    fireEvent.click(beta)
+    expect(input).toHaveValue('')
+    fireEvent.submit(form)
+    fireEvent.change(target, { target: { value: 'no-longer-listed' } })
+    fireEvent.change(input, { target: { value: 'unavailable' } })
+    fireEvent.submit(form)
+    fireEvent.click(alpha)
+    expect(input).toHaveValue('alpha only')
+    fireEvent.submit(form)
+    await waitFor(() => expect(operate.mock.calls.filter(([, req]) => req.op === 'send')).toHaveLength(1))
+    expect(operate.mock.calls.find(([, req]) => req.op === 'send')?.[1]).toMatchObject({
+      prompt: 'alpha only', target: 'west-a',
+    })
+  })
+
+  it('holds named bot controls through a pending native model change', async () => {
+    let finish!: () => void
+    const barrier = new Promise<void>(resolve => { finish = resolve })
+    const operate = vi.spyOn(api, 'operateRemote').mockImplementation(async (remote, request) => {
+      let data: unknown = { bots: [{ id: 'a', name: 'Alpha' }, { id: 'b', name: 'Beta' }] }
+      if (request.op === 'list-threads') data = { bot_id: 'a', threads: [] }
+      if (request.op === 'bot-models') {
+        data = { bot_id: 'a', models: ['current', 'next'], current: 'current', editable: true, view: 'fixture' }
+      }
+      if (request.op === 'set-bot-model') {
+        await barrier
+        data = { bot_id: 'a', current: 'next' }
+      }
+      return { remote, op: request.op, ok: true, detail: 'ready', data }
+    })
+    renderPane({ id: 'desk-west', kind: 'omb', label: 'West', base_url: 'https://example.invalid' })
+    fireEvent.click(await screen.findByRole('button', { name: /^Alpha$/ }))
+    const input = screen.getByPlaceholderText('Message to send')
+    fireEvent.change(input, { target: { value: 'pending draft' } })
+    const details = screen.getByText('Native threads').closest('details')!
+    details.open = true
+    fireEvent(details, new Event('toggle'))
+    fireEvent.click(screen.getByRole('button', { name: 'Bot model' }))
+    fireEvent.change(await screen.findByLabelText('Bot model'), { target: { value: 'next' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Apply to this bot' }))
+    expect(screen.getByRole('button', { name: /^Beta$/ })).toBeDisabled()
+    expect(screen.getByLabelText('Bot id')).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'List bots' })).toBeDisabled()
+    const submit = input.closest('form')!.querySelector('button[type="submit"]')!
+    expect(submit).toBeDisabled()
+    fireEvent.click(submit)
+    fireEvent.submit(input.closest('form')!)
+    expect(operate.mock.calls.some(([, req]) => req.op === 'send')).toBe(false)
+    finish()
+    await screen.findByText('Bot model confirmed · next')
+    // Wait for scheduled mutations before checking that Enter stayed blocked.
+    expect(operate.mock.calls.some(([, req]) => req.op === 'send')).toBe(false)
+    expect(screen.getByLabelText('Bot id')).toBeEnabled()
+    expect(input).toHaveValue('pending draft')
   })
 
   it('renders List bots button and stops spinner on success', async () => {
@@ -87,8 +161,8 @@ describe('RemotesSettings RemoteOperatePane (REQ-131)', () => {
     fireEvent.click(listBtn)
 
     await waitFor(() => {
-      expect(screen.getByText(/bot-1 · Alpha Bot/i)).toBeInTheDocument()
-      expect(screen.getByText(/bot-2 · Beta Bot/i)).toBeInTheDocument()
+      expect(screen.getByText(/Alpha Bot/i)).toBeInTheDocument()
+      expect(screen.getByText(/Beta Bot/i)).toBeInTheDocument()
       expect(listBtn).not.toHaveAttribute('aria-busy', 'true')
     })
   })
@@ -111,49 +185,75 @@ describe('RemotesSettings RemoteOperatePane (REQ-131)', () => {
     })
   })
 
-  it('lists targets on mount and enables Send without the operator clicking List (#453)', async () => {
-    vi.spyOn(api, 'operateRemote').mockResolvedValue({
-      remote: 'herdr',
-      op: 'list',
-      ok: true,
-      detail: 'Herdr listed 2 member(s) via local herdr (no SSH)',
-      data: {
-        members: [
-          { kind: 'herdr', name: 'w2:pG', object: 'herdr.member' },
-          { kind: 'herdr', name: 'w3:p1', object: 'herdr.member' },
-        ],
-      },
-    } as any)
-
-    renderPane({ id: 'herdr', label: 'Herdr', base_url: '' } as any)
-
-    await waitFor(() => {
-      expect(screen.getByLabelText(/cli \/ pane/i)).toHaveValue('w2:pG')
-    })
-    expect(screen.getByRole('button', { name: /^send$/i })).toBeEnabled()
+  it('lists native machines on mount and on refresh for the exact Herdr instance', async () => {
+    const id = 'herdr-west'
+    const operate = vi.mocked(api.operateRemote)
+      .mockResolvedValueOnce({
+        remote: id, op: 'herdr-native-catalog', ok: true, detail: 'Ready',
+        data: { machines: [{ id: 'local', label: 'West workstation' }] },
+      })
+      .mockResolvedValueOnce({
+        remote: id, op: 'herdr-native-catalog', ok: true, detail: 'Updated',
+        data: { machines: [{ id: 'local', label: 'Updated west workstation' }] },
+      })
+    renderPane({ id, kind: 'herdr', label: 'West', base_url: '' })
+    expect(await screen.findByText('West workstation')).toBeVisible()
+    expect(screen.queryByLabelText('Test message')).toBeNull()
+    expect(screen.queryByRole('button', { name: /^send test message$/i })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'List machines' }))
+    expect(await screen.findByText('Updated west workstation')).toBeVisible()
+    expect(screen.queryByText('West workstation')).toBeNull()
+    expect(operate.mock.calls.map(([remote, request]) => [remote, request])).toEqual([
+      [id, { op: 'herdr-native-catalog', machine_id: 'local' }],
+      [id, { op: 'herdr-native-catalog', machine_id: 'local' }],
+    ])
   })
 
-  it('keeps Send disabled when the target list comes back empty (#453)', async () => {
+  it('blocks both click and form submit until the pending AnythingLLM send completes', async () => {
+    const id = 'anythingllm'
+    let finish!: () => void
+    const pending = new Promise<void>(resolve => { finish = resolve })
+    const operate = vi.spyOn(api, 'operateRemote').mockImplementation(async (remote, request) => {
+      if (request.op === 'send') await pending
+      return {
+        remote, op: request.op, ok: true, detail: 'Ready',
+        data: { source: 'anythingllm', sessions: [{ id: 'work:thread-1', title: 'Diagnostic thread' }] },
+      }
+    })
+    renderPane({ id, kind: 'anythingllm', label: 'AnythingLLM', base_url: 'http://localhost:3001' })
+    fireEvent.click(await screen.findByRole('button', { name: 'Diagnostic thread' }))
+    const button = screen.getByRole('button', { name: /^send test message$/i })
+    const form = button.closest('form')!
+    fireEvent.change(screen.getByLabelText('Test message'), { target: { value: 'Check the draft' } })
+    fireEvent.submit(form)
+    await waitFor(() => expect(button).toBeDisabled())
+    fireEvent.click(button)
+    fireEvent.submit(form)
+    finish()
+    await waitFor(() => expect(button).toBeEnabled())
+    expect(operate.mock.calls.filter(([, req]) => req.op === 'send')).toHaveLength(1)
+  })
+
+  it('keeps Herdr read-only when the native machine list is empty (#453)', async () => {
     vi.spyOn(api, 'operateRemote').mockResolvedValue({
       remote: 'herdr',
-      op: 'list',
+      op: 'herdr-native-catalog',
       ok: true,
-      detail: 'Herdr listed 0 member(s) via local herdr (no SSH)',
-      data: { members: [] },
+      detail: 'No machines are available',
+      data: { machines: [] },
     } as any)
 
     renderPane({ id: 'herdr', label: 'Herdr', base_url: '' } as any)
 
-    await waitFor(() => {
-      expect(screen.getByRole('button', { name: /^send$/i })).toBeDisabled()
-    })
+    expect(await screen.findByText('Native machines (0)')).toBeVisible()
+    expect(screen.queryByRole('button', { name: /^send test message$/i })).toBeNull()
   })
 
   it('ignores a target list that belongs to another remote (#453)', async () => {
     // Browser-verified on the LAN app: a stale OpenMousBot list reached the
     // Herdr pane and its first row was adopted as the Herdr target — a UUID no
     // Herdr pane can accept. A list from another remote is ignored outright.
-    vi.spyOn(api, 'operateRemote').mockResolvedValue({
+    const operate = vi.mocked(api.operateRemote).mockResolvedValue({
       remote: 'omb',
       op: 'list',
       ok: true,
@@ -163,10 +263,9 @@ describe('RemotesSettings RemoteOperatePane (REQ-131)', () => {
 
     renderPane({ id: 'herdr', label: 'Herdr', base_url: '' } as any)
 
-    await waitFor(() => {
-      expect(screen.getByRole('button', { name: /^send$/i })).toBeDisabled()
-    })
-    expect(screen.getByLabelText(/cli \/ pane/i)).toHaveValue('')
+    await waitFor(() => expect(operate).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'List machines' })).toBeEnabled())
+    expect(screen.queryByText(/Native machines/)).toBeNull()
     expect(screen.queryByText(/hide-qa-beta/i)).not.toBeInTheDocument()
   })
 
@@ -264,9 +363,9 @@ describe('RemotesSettings RemoteOperatePane (REQ-131)', () => {
     fireEvent.click(screen.getByRole('button', { name: /list/i }))
 
     await waitFor(() => {
-      expect(screen.getByText(/docs:t1 · latest hacker news/i)).toBeInTheDocument()
+      expect(screen.getByText(/latest hacker news/i)).toBeInTheDocument()
     })
-    fireEvent.click(screen.getByRole('button', { name: /docs:t1/i }))
+    fireEvent.click(screen.getByRole('button', { name: /latest hacker news/i }))
     expect(screen.getByLabelText(/target/i)).toHaveValue('docs:t1')
   })
 
@@ -294,9 +393,9 @@ describe('RemotesSettings RemoteOperatePane (REQ-131)', () => {
     fireEvent.click(screen.getByRole('button', { name: /list/i }))
 
     await waitFor(() => {
-      expect(screen.getByText(/support-bot:chat-hn · latest hacker news/i)).toBeInTheDocument()
+      expect(screen.getByText(/latest hacker news/i)).toBeInTheDocument()
     })
-    fireEvent.click(screen.getByRole('button', { name: /support-bot:chat-hn/i }))
+    fireEvent.click(screen.getByRole('button', { name: /latest hacker news/i }))
     expect(screen.getByLabelText(/target/i)).toHaveValue('support-bot:chat-hn')
   })
 
@@ -336,11 +435,11 @@ describe('RemotesSettings RemoteOperatePane (REQ-131)', () => {
 
     expect(screen.getByTestId('remote-routines-section')).toBeInTheDocument()
 
-    const healthBtn = screen.getByRole('button', { name: /health/i })
+    const healthBtn = screen.getByRole('button', { name: /check connection/i })
     fireEvent.click(healthBtn)
 
     await waitFor(() => {
-      expect(screen.getByText(/report, not a crash/i)).toBeInTheDocument()
+      expect(screen.getByText(/Connection DOWN/i)).toBeInTheDocument()
       expect(screen.queryByTestId('remote-routines-section')).not.toBeInTheDocument()
     })
   })
@@ -482,5 +581,94 @@ describe('#503 naming remote instances', () => {
     await waitFor(() => {
       expect(patchSpy).toHaveBeenCalledWith('trueforge-2', { title: '' })
     })
+  })
+})
+
+describe('Orca read-only remote settings', () => {
+  it('AddRemoteForm submits Orca without requiring Base URL or API key env', async () => {
+    const addSpy = vi.spyOn(api, 'addRemote').mockResolvedValue({
+      id: 'orca',
+      kind: 'orca',
+      title: 'Local Orca',
+      label: 'Orca',
+      base_url: '',
+    } as any)
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ToastProvider>
+          <AddRemoteForm kinds={[{ id: 'orca', label: 'Orca' }]} onAdded={() => {}} />
+        </ToastProvider>
+      </QueryClientProvider>,
+    )
+
+    expect(screen.queryByLabelText(/Base URL/i)).not.toBeInTheDocument()
+    expect(screen.queryByLabelText(/API key env/i)).not.toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText(/Name/i), { target: { value: 'Local Orca' } })
+    fireEvent.click(screen.getByRole('button', { name: /add remote/i }))
+    await waitFor(() => {
+      expect(addSpy).toHaveBeenCalledWith({ kind: 'orca', title: 'Local Orca' })
+    })
+  })
+
+  it('RemoteOperatePane hides List and Send and does not auto-list for read-only Orca connections', () => {
+    const operateSpy = vi.spyOn(api, 'operateRemote')
+    operateSpy.mockClear()
+    renderPane({
+      id: 'orca',
+      kind: 'orca',
+      label: 'Orca',
+      title: 'Local Orca',
+      base_url: '',
+      host_label: 'local Orca',
+      capabilities: { health: true, list: false, send: false, sessions: false, agents: false },
+    } as any)
+
+    expect(screen.getByRole('button', { name: /^Check connection$/i })).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^List/i })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /^Send$/i })).not.toBeInTheDocument()
+    expect(screen.getByText(/No Orca chats are assigned to your account/i)).toBeInTheDocument()
+    expect(operateSpy).not.toHaveBeenCalled()
+  })
+
+  it('unwraps Rakazo json bot lists for the matching remote id', async () => {
+    vi.spyOn(api, 'operateRemote').mockResolvedValue({
+      remote: 'rakazo-lab',
+      op: 'list',
+      ok: true,
+      detail: 'listed',
+      data: { json: [{ id: 'rk-1', name: 'Researcher' }] },
+    })
+    renderPane({
+      id: 'rakazo-lab',
+      kind: 'rakazo',
+      label: 'Rakazo',
+      base_url: 'http://127.0.0.1:9000',
+    })
+    fireEvent.click(await screen.findByRole('button', { name: 'Researcher' }))
+    expect(screen.getByDisplayValue('rk-1')).toBeInTheDocument()
+    // Rakazo bot list now unwraps properly (instead of falling through to empty Alert).
+    expect(screen.getByRole('button', { name: /Researcher/i })).toBeInTheDocument()
+  })
+
+  it('ignores operate list results whose remote matches only kind or another instance', async () => {
+    vi.spyOn(api, 'operateRemote').mockResolvedValue({
+      remote: 'rakazo',
+      op: 'list',
+      ok: true,
+      detail: 'wrong-remote-listed',
+      data: { json: [{ id: 'rk-other', name: 'Other' }] },
+    })
+    renderPane({
+      id: 'rakazo-lab',
+      kind: 'rakazo',
+      label: 'Rakazo',
+      base_url: 'http://127.0.0.1:9000',
+    })
+    await waitFor(() => expect(api.operateRemote).toHaveBeenCalled())
+    expect(screen.queryByDisplayValue('rk-other')).not.toBeInTheDocument()
+    expect(screen.queryByText('wrong-remote-listed')).not.toBeInTheDocument()
   })
 })

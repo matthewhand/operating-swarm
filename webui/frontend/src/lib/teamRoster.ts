@@ -35,6 +35,12 @@ export interface TeamRoster {
   /** Optional team-scoped CoS (REQ-107). Composer defaults to First agent (#105). */
   chief_of_staff_id?: string | null
   chief_of_staff_instructions?: string
+  /**
+   * Run the members one at a time in roster order, relaying each reply into
+   * the next member's prompt. Defaults to **false**: a roster that predates
+   * the toggle keeps fanning its members out concurrently.
+   */
+  sequential?: boolean
 }
 
 export type TeamMemberRole =
@@ -821,4 +827,34 @@ export function toggleToolMatrixCell(
   }
   explicit.push(memberId)
   return explicit.length === columnIds.length ? { ...tool, agents: [] } : { ...tool, agents: explicit }
+}
+
+/**
+ * True when this member dispatches to the openai-agents runtime.
+ *
+ * Mirrors `dispatch_target` on the Python side: a `blueprint:` source is the
+ * only member shape that becomes an openai-agents `Agent` / `Runner`. CLI and
+ * remote members are host subprocesses and external bridges, so a roster
+ * mixing them is not an openai-agents team.
+ */
+export function isOpenAiAgentsMember(member: Pick<TeamRosterMember, 'kind' | 'source'>): boolean {
+  return (
+    member.kind === 'api' &&
+    String(member.source || '').trim().toLowerCase().startsWith('blueprint:')
+  )
+}
+
+/**
+ * The switch is available for declared API-blueprint and CLI members.
+ * This validates the routing shape, not provider availability or authentication.
+ * An unsupported member must not silently rewrite an already saved run mode.
+ */
+export function supportsSequentialRun(members: TeamRosterMember[]): boolean {
+  return members.length > 0 && members.every((member) => {
+    const prefix = member.kind === 'api' ? 'blueprint:' : member.kind === 'cli' ? 'cli:' : null
+    const source = String(member.source || '').trim()
+    return prefix !== null &&
+      source.toLowerCase().startsWith(prefix) &&
+      source.slice(prefix.length).trim().length > 0
+  })
 }

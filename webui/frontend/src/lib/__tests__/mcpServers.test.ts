@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   MCP_SERVERS_KEY,
+  MCP_SERVER_TEMPLATES,
   entryToUpsertBody,
   loadConfiguredMcpServers,
   newMcpServerId,
@@ -33,6 +34,19 @@ describe('mcpServers document store', () => {
     expect(JSON.stringify(saved)).not.toMatch(/api[_-]?key|token|secret|password/i)
     expect(removeMcpServer('fetch')).toEqual([])
     expect(loadConfiguredMcpServers()).toEqual([])
+  })
+
+  it('includes VNC Remote Desktop template with secure placeholder env', () => {
+    const vnc = MCP_SERVER_TEMPLATES.find((t) => t.name === 'VNC Remote Desktop')
+    expect(vnc).toBeDefined()
+    expect(vnc?.command).toBe('npx')
+    expect(vnc?.args).toEqual(['-y', '@hrrrsn/mcp-vnc'])
+    expect(vnc?.env).toEqual({
+      VNC_HOST: '${VNC_HOST}',
+      VNC_PORT: '5900',
+      VNC_PASSWORD: '${VNC_PASSWORD}',
+    })
+    expect(vnc?.provides).toContain('screenshot')
   })
 
   it('keeps only ${VAR} env and header placeholders', () => {
